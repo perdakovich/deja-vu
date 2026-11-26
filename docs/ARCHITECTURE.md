@@ -70,6 +70,9 @@ keeping real links inside a store out of the walk.
 | Doubao | `doubao.go` | Chromium IndexedDB (LevelDB + snappy + V8 structured clone) under the Electron user-data root |
 | Qoder | `qoder.go` | Claude Code-shaped JSONL under `~/.qoder/projects` |
 | GigaCode CLI | `gigacode.go` | JSONL chats under `${DEJA_GIGACODE_ROOT:-${GIGACODE_HOME:-~/.gigacode}}/projects/<encoded-project>/chats/*.jsonl` plus subagent logs under `subagents/<session>/agent-*.jsonl` |
+| Google AI Mode | `carve.go` | Carve (`.crv`) conversation ledgers under `~/Documents/Notes/gorge/ai-mode` (`DEJA_AIMODE_ROOT`) |
+| Gemini Web | `carve.go` | Carve (`.crv`) conversation ledgers under `~/Documents/Notes/gorge/gemini` (`DEJA_GEMINI_WEB_ROOT`) |
+| Carve | `carve.go` | Generic Carve (`.crv`) ledgers and documents under `DEJA_CARVE_ROOTS` |
 | deja notes | `notes.go` | `deja remember` entries in `notes.jsonl` |
 
 File-based sources are parsed with a worker pool sized to `runtime.NumCPU()`. Results are collected by input file index and then appended in sorted path order, so parsing can be parallel while index writes stay deterministic.

@@ -1188,7 +1188,7 @@ func TestParseOriginValidation(t *testing.T) {
 // were not (#3099). Same rule, one directory over.
 func TestPackagesCountTheOtherHarnesses(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	other, words := harnessCountWords(t, root, -1)
 	dirs, err := filepath.Glob(filepath.Join(root, "extensions", "*", "package.json"))
 	if err != nil || len(dirs) == 0 {
@@ -1230,7 +1230,7 @@ func TestPackagesCountTheOtherHarnesses(t *testing.T) {
 // people arrive at.
 func TestPageTitlesCountTheRestOfTheHarnesses(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	for _, c := range []struct {
 		file  string

@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 	stores := map[string]string{
 		"HOME":        root,
 		"USERPROFILE": root,
+		"ZDOTDIR":     "",
 		// Neutralize ambient profile overrides so install/read paths resolve
 		// under the temp HOME instead of the developer's real agent profiles.
 		"CLAUDE_CONFIG_DIR":       "",
@@ -81,7 +82,13 @@ func TestMain(m *testing.M) {
 		"DEJA_ANTIGRAVITY_ROOT": filepath.Join(root, "antigravity"),
 		"DEJA_GROK_ROOT":        filepath.Join(root, "grok"),
 		"DEJA_QWEN_ROOT":        filepath.Join(root, "qwen"),
-		"DEJA_GIGACODE_ROOT":    filepath.Join(root, "gigacode"),
+		"DEJA_GIGACODE_ROOT":           filepath.Join(root, "gigacode"),
+		"DEJA_AIMODE_ROOT":             "",
+		"DEJA_GEMINI_WEB_ROOT":         "",
+		"DEJA_CARVE_ROOTS":             "",
+		"DEJA_CARVE_THOUGHTS":          "",
+		"DEJA_CARVE_SOURCES":           "",
+		"DEJA_CARVE_INCLUDE_AUTOMATED": "",
 		// Claude Code's managed settings win over the user's, and a machine
 		// with a real file there would set cleanupPeriodDays for every test.
 		"DEJA_CLAUDE_MANAGED_SETTINGS": filepath.Join(root, "no-managed-settings.json"),

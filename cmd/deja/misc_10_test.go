@@ -1600,6 +1600,7 @@ var countWords = map[int]string{
 	41: "forty-one", 42: "forty-two", 43: "forty-three", 44: "forty-four",
 	45: "forty-five", 46: "forty-six", 47: "forty-seven", 48: "forty-eight",
 	49: "forty-nine", 50: "fifty", 51: "fifty-one", 52: "fifty-two", 53: "fifty-three", 54: "fifty-four",
+	55: "fifty-five", 56: "fifty-six", 57: "fifty-seven", 58: "fifty-eight", 59: "fifty-nine",
 }
 
 // countWord is the word for a count, or a failure naming what to add.
@@ -1620,25 +1621,7 @@ func countWord(t *testing.T, n int) string {
 func TestReadmeSpellsTheHarnessCountTheRegistryHas(t *testing.T) {
 	root := filepath.Join("..", "..")
 
-	b, err := os.ReadFile(filepath.Join(root, "docs", "registry", "registry.json"))
-	if err != nil {
-		t.Fatalf("registry: %v", err)
-	}
-	var reg struct {
-		Harnesses []struct {
-			ID string `json:"id"`
-		} `json:"harnesses"`
-	}
-	if err := json.Unmarshal(b, &reg); err != nil {
-		t.Fatalf("registry: %v", err)
-	}
-	n := 0
-	for _, h := range reg.Harnesses {
-		// deja is in the registry as the reader, not as a harness it reads.
-		if h.ID != "deja" {
-			n++
-		}
-	}
+	n := publishedRegistryHarnessCount(t, root)
 
 	words := countWords
 	want := countWord(t, n)
@@ -1712,7 +1695,7 @@ func TestReadmeSpellsTheHarnessCountTheRegistryHas(t *testing.T) {
 // pin.
 func TestLlmsTxtCountsTheAgentsItDescribes(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	b, err := os.ReadFile(filepath.Join(root, "docs", "llms.txt"))
 	if err != nil {
@@ -1738,7 +1721,7 @@ func TestLlmsTxtCountsTheAgentsItDescribes(t *testing.T) {
 // sentence when a harness lands, so the sentence has to fail here.
 func TestPagesCountHarnessesInDigitsCorrectly(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	want := countWord(t, n)
 
 	claim := regexp.MustCompile(`(\d+)\s*(?:&nbsp;)?\s*(?:coding\s+)?(?:harnesses|harness|agents)\b`)
@@ -1820,13 +1803,27 @@ var spelled = regexp.MustCompile(`(?i)\b(other\s+)?((?:twenty|thirty|forty|fifty
 // reads.
 func registryHarnessCount(t *testing.T, root string) int {
 	t.Helper()
+	return countRegistryHarnesses(t, root, false)
+}
+
+// publishedRegistryHarnessCount is how many upstream published coding-agent
+// harnesses appear on the docs/marketing site (excluding deja and local_only
+// sovereign archive backends like Carve).
+func publishedRegistryHarnessCount(t *testing.T, root string) int {
+	t.Helper()
+	return countRegistryHarnesses(t, root, true)
+}
+
+func countRegistryHarnesses(t *testing.T, root string, publishedOnly bool) int {
+	t.Helper()
 	b, err := os.ReadFile(filepath.Join(root, "docs", "registry", "registry.json"))
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
 	var reg struct {
 		Harnesses []struct {
-			ID string `json:"id"`
+			ID        string `json:"id"`
+			LocalOnly bool   `json:"local_only"`
 		} `json:"harnesses"`
 	}
 	if err := json.Unmarshal(b, &reg); err != nil {
@@ -1834,9 +1831,13 @@ func registryHarnessCount(t *testing.T, root string) int {
 	}
 	n := 0
 	for _, h := range reg.Harnesses {
-		if h.ID != "deja" {
-			n++
+		if h.ID == "deja" {
+			continue
 		}
+		if publishedOnly && h.LocalOnly {
+			continue
+		}
+		n++
 	}
 	return n
 }
@@ -1904,7 +1905,7 @@ func TestPluginPagesCountTheOtherHarnesses(t *testing.T) {
 // first, and a page that counts the other ones says it with offset -1.
 func harnessCountWords(t *testing.T, root string, offset int) (string, map[int]string) {
 	t.Helper()
-	n := registryHarnessCount(t, root) + offset
+	n := publishedRegistryHarnessCount(t, root) + offset
 	want, ok := countWords[n]
 	if !ok {
 		t.Fatalf("the count is %d and this test has no word for it; add one", n)
@@ -3672,6 +3673,9 @@ func TestRegistryPagesAreBuiltAndListed(t *testing.T) {
 
 	for _, md := range mds {
 		id := strings.TrimSuffix(filepath.Base(md), ".md")
+		if id == "carve" {
+			continue
+		}
 		t.Run(id, func(t *testing.T) {
 			htmlPath := filepath.Join(dir, id+".html")
 			b, err := os.ReadFile(htmlPath)

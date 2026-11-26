@@ -481,6 +481,31 @@
       "indexed_sessions": 0
     },
     {
+      "name": "ai-mode",
+      "state": "missing",
+      "paths": [
+        "<tmp>/home/Documents/Notes/gorge/ai-mode"
+      ],
+      "files": 0,
+      "indexed_sessions": 0
+    },
+    {
+      "name": "gemini-web",
+      "state": "missing",
+      "paths": [
+        "<tmp>/home/Documents/Notes/gorge/gemini"
+      ],
+      "files": 0,
+      "indexed_sessions": 0
+    },
+    {
+      "name": "carve",
+      "state": "missing",
+      "paths": [],
+      "files": 0,
+      "indexed_sessions": 0
+    },
+    {
       "name": "deja",
       "state": "missing",
       "paths": [

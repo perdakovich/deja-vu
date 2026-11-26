@@ -22,6 +22,9 @@ var named = map[string]int{
 	"antigravity": 111, // light blue
 	"copilot":     147, // lavender
 	"pi":          149, // lime
+	"ai-mode":     39,  // bright sky blue
+	"gemini-web":  177, // orchid purple
+	"carve":       114, // sage green
 }
 
 // fallback colours every other harness, picked by a hash of its name so the

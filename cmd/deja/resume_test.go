@@ -294,6 +294,7 @@ func readHarnessResume(t *testing.T, root string) harnessResume {
 	var reg struct {
 		Harnesses []struct {
 			ID           string `json:"id"`
+			LocalOnly    bool   `json:"local_only"`
 			DisplayName  string `json:"display_name"`
 			Capabilities struct {
 				Resume bool `json:"resume"`
@@ -305,7 +306,7 @@ func readHarnessResume(t *testing.T, root string) harnessResume {
 	}
 	out := harnessResume{names: map[string]bool{}}
 	for _, h := range reg.Harnesses {
-		if h.ID == "deja" {
+		if h.ID == "deja" || h.LocalOnly {
 			continue
 		}
 		out.total++
@@ -674,6 +675,7 @@ func TestTheResumeCountFollowsTheRegistry(t *testing.T) {
 	var reg struct {
 		Harnesses []struct {
 			ID           string `json:"id"`
+			LocalOnly    bool   `json:"local_only"`
 			DisplayName  string `json:"display_name"`
 			Capabilities struct {
 				Resume bool `json:"resume"`
@@ -686,7 +688,12 @@ func TestTheResumeCountFollowsTheRegistry(t *testing.T) {
 
 	var without []string
 	resumable := 0
+	published := 0
 	for _, h := range reg.Harnesses {
+		if h.LocalOnly {
+			continue
+		}
+		published++
 		if h.Capabilities.Resume {
 			resumable++
 			continue
@@ -696,7 +703,7 @@ func TestTheResumeCountFollowsTheRegistry(t *testing.T) {
 	if resumable == 0 || len(without) == 0 {
 		t.Fatal("registry.json has no resume capabilities — this checks nothing")
 	}
-	total := countWord(t, len(reg.Harnesses))
+	total := countWord(t, published)
 	yes := countWord(t, resumable)
 
 	// "twenty-seven of the thirty-four harnesses", in either voice and

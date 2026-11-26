@@ -200,7 +200,10 @@ func TestInteractiveHooksNeverCallUnboundedHarnessFiles(t *testing.T) {
 		"TeleAgentSessionFiles":    true,
 		"OmnigentFiles":            true,
 		"OrcaFiles":                true,
-		"AnteSessionFiles":         true,
+		"AnteSessionFiles":           true,
+		"AiModeFiles":                true,
+		"GeminiWebFiles":             true,
+		"CarveFiles":                 true,
 	}
 
 	var files []string

@@ -1028,6 +1028,35 @@ func harnessTable() []Harness { //nolint:funlen // one entry per supported harne
 			}},
 		},
 		{
+			// Google Search AI Mode (udm=50) conversations archived as Carve (.crv)
+			// ledgers by gorge/guard; rewritten atomically on enrichment or new turns.
+			Name: "ai-mode", Load: LoadAiMode, Files: AiModeFiles,
+			Kinds: []FileKind{{
+				Name:  "ai-mode",
+				Match: AiModeUnderRoot,
+				Parse: fullParse(ParseAiModeFile),
+			}},
+		},
+		{
+			// Gemini Web conversations archived as Carve (.crv) ledgers by gorge/guard.
+			Name: "gemini-web", Load: LoadGeminiWeb, Files: GeminiWebFiles,
+			Kinds: []FileKind{{
+				Name:  "gemini-web",
+				Match: GeminiWebUnderRoot,
+				Parse: fullParse(ParseGeminiWebFile),
+			}},
+		},
+		{
+			// Generic Carve (.crv) backend for additional user-configured vaults
+			// listed in DEJA_CARVE_ROOTS.
+			Name: "carve", Load: LoadCarve, Files: CarveFiles,
+			Kinds: []FileKind{{
+				Name:  "carve",
+				Match: CarveUnderRoot,
+				Parse: fullParse(ParseCarveFile),
+			}},
+		},
+		{
 			// deja's own notes, and the entries committed in the .deja/ of
 			// the repositories deja has been run in. A repo file is read
 			// whole: a merge or a deleted line rewrites it.

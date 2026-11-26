@@ -255,6 +255,9 @@ func printSourcesTo(w io.Writer, dir string) {
 		// project, under the project, and the registry is the only thing that
 		// says where they are.
 		{"crush", sources.CrushDataHome(), sources.CrushDBs(), sources.CrushDBs, sources.LoadCrush},
+		{"ai-mode", sources.AiModeRoot(), []string{sources.AiModeRoot()}, sources.AiModeFiles, sources.LoadAiMode},
+		{"gemini-web", sources.GeminiWebRoot(), []string{sources.GeminiWebRoot()}, sources.GeminiWebFiles, sources.LoadGeminiWeb},
+		{"carve", rootsOrDefault(sources.CarveRoots(), "DEJA_CARVE_ROOTS"), sources.CarveRoots(), sources.CarveFiles, sources.LoadCarve},
 		{"deja", sources.NotesFile(), []string{sources.NotesFile()}, func() []string { return presentFiles(sources.NotesFile()) }, sources.LoadNotes},
 	}
 	skipStore := sources.ExcludedHarnesses()

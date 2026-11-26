@@ -901,7 +901,7 @@ func TestTheEmptyScreenDoesNotParseEveryStore(t *testing.T) {
 // reader would do.
 func TestEveryStoreListingCountsTheRestOfTheHarnesses(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	for _, c := range []struct {
 		file  string
@@ -1779,14 +1779,18 @@ func TestTheParityTableIsRenderedFromTheRegistry(t *testing.T) {
 	}
 	var reg struct {
 		Harnesses []struct {
-			ID       string                  `json:"id"`
-			Surfaces map[string]surfaceClaim `json:"surfaces"`
+			ID        string                  `json:"id"`
+			LocalOnly bool                    `json:"local_only"`
+			Surfaces  map[string]surfaceClaim `json:"surfaces"`
 		} `json:"harnesses"`
 	}
 	if err := json.Unmarshal(b, &reg); err != nil {
 		t.Fatal(err)
 	}
 	for _, h := range reg.Harnesses {
+		if h.LocalOnly {
+			continue
+		}
 		for s, c := range h.Surfaces {
 			cell := `data-surface="` + h.ID + "/" + s + `" data-status="` + c.Status + `"`
 			if !strings.Contains(table, cell) {
@@ -3134,7 +3138,7 @@ var rosterTail = regexp.MustCompile(`Zed\s*[.。]`)
 
 func TestTheTranslatedReadmesListEveryHarnessTheRegistryHas(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	// English and Japanese carry the capability matrix instead of a prose
 	// roster, and the two English tests already count that. Every file that

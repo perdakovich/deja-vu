@@ -695,6 +695,9 @@ func doctorStoreChecks() []doctorStoreCheck {
 		{"teleagent", []string{sources.TeleAgentDataDir()}, sources.TeleAgentSessionFiles, doctorProbeTeleagent},
 		{"omnigent", []string{sources.OmnigentDB()}, func() []string { return presentDoctorFile(sources.OmnigentDB()) }, sources.ParseOmnigentDB},
 		{"orca", []string{sources.OrcaDB()}, func() []string { return presentDoctorFile(sources.OrcaDB()) }, sources.ParseOrcaDB},
+		{"ai-mode", []string{sources.AiModeRoot()}, sources.AiModeFiles, sources.ParseAiModeFile},
+		{"gemini-web", []string{sources.GeminiWebRoot()}, sources.GeminiWebFiles, sources.ParseGeminiWebFile},
+		{"carve", sources.CarveRoots(), sources.CarveFiles, sources.ParseCarveFile},
 		{"deja", []string{sources.NotesFile()}, func() []string { return presentDoctorFile(sources.NotesFile()) }, sources.ParseNotesFile},
 	}
 	// A store DEJA_STORES silences has no row: it is not missing, not empty and

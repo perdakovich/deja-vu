@@ -1745,6 +1745,7 @@ func TestTheHarnessMatrixNamesEveryStorePath(t *testing.T) {
 	var reg struct {
 		Harnesses []struct {
 			ID         string   `json:"id"`
+			LocalOnly  bool     `json:"local_only"`
 			StorePaths []string `json:"store_paths"`
 		} `json:"harnesses"`
 	}
@@ -1759,7 +1760,7 @@ func TestTheHarnessMatrixNamesEveryStorePath(t *testing.T) {
 
 	checked := 0
 	for _, h := range reg.Harnesses {
-		if h.ID == "deja" {
+		if h.ID == "deja" || h.LocalOnly {
 			continue
 		}
 		for _, p := range h.StorePaths {

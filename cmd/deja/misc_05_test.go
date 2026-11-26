@@ -3177,7 +3177,7 @@ func TestAPerAgentPageCountsTheOtherAgentsCorrectly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherWord := countWord(t, registryHarnessCount(t, root)-1)
+	otherWord := countWord(t, publishedRegistryHarnessCount(t, root)-1)
 	want := "the other " + otherWord
 	// Only a number: "the other agents" and "the other half" are prose.
 	stale := regexp.MustCompile(`the other (twenty[a-z-]*|thirty[a-z-]*|forty[a-z-]*|fifty[a-z-]*|\d+)`)
@@ -3194,13 +3194,13 @@ func TestAPerAgentPageCountsTheOtherAgentsCorrectly(t *testing.T) {
 		for _, m := range stale.FindAllString(string(b), -1) {
 			checked++
 			if m != want {
-				t.Errorf("docs/guide/%s says %q; the registry has %d harnesses", e.Name(), m, registryHarnessCount(t, root))
+				t.Errorf("docs/guide/%s says %q; the registry has %d harnesses", e.Name(), m, publishedRegistryHarnessCount(t, root))
 			}
 		}
 		for _, m := range otherAgents.FindAllStringSubmatch(string(b), -1) {
 			checked++
 			if !strings.EqualFold(m[1], otherWord) {
-				t.Errorf("docs/guide/%s says %q; the registry has %d harnesses", e.Name(), m[0], registryHarnessCount(t, root))
+				t.Errorf("docs/guide/%s says %q; the registry has %d harnesses", e.Name(), m[0], publishedRegistryHarnessCount(t, root))
 			}
 		}
 	}
@@ -3300,7 +3300,7 @@ func TestEveryPerAgentGuideLinksItsRegistryEntry(t *testing.T) {
 // number after "and" is every harness deja reads.
 func TestTheIntroductionsCountEveryHarness(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	// "and <count> more", with the agents it names in the words just before it.
 	phrase := regexp.MustCompile(`and\s+([a-z-]+)\s+more`)
 	names := regexp.MustCompile(`Claude Code|Codex|Cursor|opencode|Gemini|Qwen Code|Copilot|Zed`)

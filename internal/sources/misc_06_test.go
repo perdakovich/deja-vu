@@ -2507,6 +2507,12 @@ func parseRegistryFixtureIn(t *testing.T, id, path, work string) []model.Session
 		sessions, err = ParseDeepSeekFile(path)
 	case "ante":
 		sessions, err = ParseAnteFile(path)
+	case "ai-mode":
+		sessions, err = ParseAiModeFile(path)
+	case "gemini-web":
+		sessions, err = ParseGeminiWebFile(path)
+	case "carve":
+		sessions, err = ParseCarveFile(path)
 	default:
 		t.Fatalf("no conformance parser for %q", id)
 	}

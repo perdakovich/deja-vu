@@ -61,6 +61,9 @@ This registry records observed on-disk session formats for the harnesses that de
 | [Claw Code](clawcode.md) | JSONL transcripts and legacy JSON snapshots under `~/.claw/sessions` |
 | [CodeArts Desktop](codearts.md) | JSONL transcript in a two-level session directory |
 | [Doubao](doubao.md) | Chromium IndexedDB in a LevelDB directory; the streaming history keeps the bodies |
+| [Google AI Mode](carve.md) | Carve (`.crv`) conversation ledger with YAML frontmatter and attributed turn containers |
+| [Gemini Web](carve.md) | Carve (`.crv`) conversation ledger with YAML frontmatter and attributed turn containers |
+| [Carve](carve.md) | Carve (`.crv`) conversation ledger or document under `DEJA_CARVE_ROOTS` |
 
 ## Reporting drift
 

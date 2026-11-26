@@ -811,7 +811,7 @@ func TestTheHomeGridShowsEveryHarnessItCounts(t *testing.T) {
 		}
 		linked[string(m[1])] = true
 	}
-	if n := registryHarnessCount(t, root); shown != n {
+	if n := publishedRegistryHarnessCount(t, root); shown != n {
 		t.Errorf("the grid shows %d agents under a heading that counts %d", shown, n)
 	}
 
@@ -2511,9 +2511,26 @@ func TestIntegratingNamesCommandsThatExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var parsed struct {
+		Harnesses []struct {
+			LocalOnly  bool     `json:"local_only"`
+			StorePaths []string `json:"store_paths"`
+		} `json:"harnesses"`
+	}
+	if err := json.Unmarshal(reg, &parsed); err != nil {
+		t.Fatal(err)
+	}
 	vars := map[string]bool{}
-	for _, m := range regexp.MustCompile(`DEJA_[A-Z0-9_]+`).FindAllString(string(reg), -1) {
-		vars[m] = true
+	re := regexp.MustCompile(`DEJA_[A-Z0-9_]+`)
+	for _, h := range parsed.Harnesses {
+		if h.LocalOnly {
+			continue
+		}
+		for _, sp := range h.StorePaths {
+			for _, m := range re.FindAllString(sp, -1) {
+				vars[m] = true
+			}
+		}
 	}
 	if len(vars) != said {
 		t.Errorf("the page says %d store variables; the published registry names %d", said, len(vars))
@@ -2535,7 +2552,7 @@ var jaHarnessClaims = []*regexp.Regexp{
 
 func TestTheJapanesePageCountsTheRegistry(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	page := filepath.Join(root, "docs", "readme", "README.ja.md")
 	b, err := os.ReadFile(page)

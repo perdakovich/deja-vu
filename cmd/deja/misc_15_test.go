@@ -3887,7 +3887,7 @@ var zhHarnessClaims = []*regexp.Regexp{
 
 func TestChineseDocsCountTheHarnessesTheRegistryHas(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	want, ok := zhCountWords[n]
 	if !ok {
 		t.Fatalf("registry has %d harnesses and this test has no Chinese numeral for it; add one", n)

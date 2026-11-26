@@ -369,7 +369,8 @@ func TestAgentsPageCountsTheWiredSurfaces(t *testing.T) {
 	}
 	var reg struct {
 		Harnesses []struct {
-			Surfaces map[string]struct {
+			LocalOnly bool `json:"local_only"`
+			Surfaces  map[string]struct {
 				Status string `json:"status"`
 			} `json:"surfaces"`
 		} `json:"harnesses"`
@@ -377,9 +378,18 @@ func TestAgentsPageCountsTheWiredSurfaces(t *testing.T) {
 	if err = json.Unmarshal(b, &reg); err != nil {
 		t.Fatal(err)
 	}
+	published := 0
+	for _, h := range reg.Harnesses {
+		if !h.LocalOnly {
+			published++
+		}
+	}
 	count := func(surface, status string) int {
 		n := 0
 		for _, h := range reg.Harnesses {
+			if h.LocalOnly {
+				continue
+			}
 			if h.Surfaces[surface].Status == status {
 				n++
 			}
@@ -410,7 +420,7 @@ func TestAgentsPageCountsTheWiredSurfaces(t *testing.T) {
 			t.Fatalf("%s: no \"in N of the M harnesses … in part in K more\" sentence:\n%s", c.surface, li)
 		}
 		got := []string{m[1], m[2], m[3]}
-		want := []string{strconv.Itoa(count(c.surface, "yes")), strconv.Itoa(len(reg.Harnesses)), strconv.Itoa(count(c.surface, "partial"))}
+		want := []string{strconv.Itoa(count(c.surface, "yes")), strconv.Itoa(published), strconv.Itoa(count(c.surface, "partial"))}
 		if strings.Join(got, "/") != strings.Join(want, "/") {
 			t.Errorf("%s: page says %s (wired/harnesses/partial), registry says %s", c.surface, strings.Join(got, "/"), strings.Join(want, "/"))
 		}
@@ -2643,6 +2653,7 @@ func TestFilesSaysWhenItCutTheList(t *testing.T) {
 type capRegistry struct {
 	Harnesses []struct {
 		ID           string `json:"id"`
+		LocalOnly    bool   `json:"local_only"`
 		DisplayName  string `json:"display_name"`
 		Capabilities *struct {
 			MCP     bool   `json:"mcp"`
@@ -2912,7 +2923,7 @@ func TestCapabilityRegistryMatchesCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, h := range reg.Harnesses {
-		if h.ID == "deja" {
+		if h.ID == "deja" || h.LocalOnly {
 			continue
 		}
 		if !strings.Contains(string(readme), "| "+h.DisplayName+" |") {
@@ -3738,7 +3749,7 @@ func chineseTens(n int) string {
 // one topic, eleven tools in the comparison.
 func TestTheChinesePagesCountTheRegistry(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	current := chineseTens(n) + "个"
 	if current == "个" {
 		t.Fatalf("no Chinese numeral for %d harnesses", n)

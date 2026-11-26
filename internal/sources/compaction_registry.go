@@ -686,6 +686,9 @@ var compactionPlanBuilders = map[string]func(id string, safeID bool) compactionS
 	"omnigent":     compactionPlanOmnigent,
 	"orca":         compactionPlanOrca,
 	"ante":         compactionPlanAnte,
+	"ai-mode":      compactionPlanAiMode,
+	"gemini-web":   compactionPlanGeminiWeb,
+	"carve":        compactionPlanCarve,
 	"deja":         compactionPlanDeja,
 }
 
@@ -1302,6 +1305,43 @@ func compactionPlanAnte(id string, safeID bool) compactionSearchPlan {
 
 func compactionPlanDeja(_ string, _ bool) compactionSearchPlan {
 	return compactionSearchPlan{histories: append(NotesFiles(), RepoMemoryFiles()...)}
+}
+
+func compactionPlanAiMode(id string, safeID bool) compactionSearchPlan {
+	root := AiModeRoot()
+	if root == "" || !safeID {
+		return compactionSearchPlan{}
+	}
+	return compactionSearchPlan{
+		direct: []string{filepath.Join(root, id+".crv")},
+		walks:  []compactionDatedSpec{{dir: root, maxDepth: 1, wantPrefix: id}},
+	}
+}
+
+func compactionPlanGeminiWeb(id string, safeID bool) compactionSearchPlan {
+	root := GeminiWebRoot()
+	if root == "" || !safeID {
+		return compactionSearchPlan{}
+	}
+	return compactionSearchPlan{
+		direct: []string{filepath.Join(root, id+".crv")},
+		walks:  []compactionDatedSpec{{dir: root, maxDepth: 1, wantPrefix: id}},
+	}
+}
+
+func compactionPlanCarve(id string, safeID bool) compactionSearchPlan {
+	var p compactionSearchPlan
+	for _, r := range CarveRoots() {
+		if safeID {
+			p.direct = append(p.direct, filepath.Join(r, id+".crv"))
+		}
+		p.walks = append(p.walks, compactionDatedSpec{
+			dir:      r,
+			maxDepth: 3,
+			skipDirs: map[string]bool{"attachments": true, "node_modules": true},
+		})
+	}
+	return p
 }
 
 func compactionCandidateProbeMatch(harness, path, id string, needle []byte, totalRead *int64) (keep, stop bool) {

@@ -4785,6 +4785,161 @@
           "proof": "fixture"
         }
       }
+    },
+    {
+      "id": "ai-mode",
+      "local_only": true,
+      "store_paths": [
+        "~/Documents/Notes/gorge/ai-mode/*.crv",
+        "${DEJA_AIMODE_ROOT}/*.crv"
+      ],
+      "format_kind": "carve",
+      "fixture_paths": [
+        "fixtures/registry/ai-mode/sample.crv"
+      ],
+      "parser_source": "internal/sources/carve.go",
+      "last_verified": "2026-11-24",
+      "display_name": "Google AI Mode",
+      "capabilities": {
+        "mcp": false,
+        "auto": false,
+        "skill": false,
+        "command": false,
+        "resume": false,
+        "handoff": "paste",
+        "prereq": "none"
+      },
+      "gaps": {
+        "mcp": {
+          "state": "impossible",
+          "why": "Google Search AI Mode runs in the browser and is archived offline as .crv files; it exposes no local MCP server configuration."
+        },
+        "auto": {
+          "state": "impossible",
+          "why": "Google Search AI Mode runs in the browser with no local lifecycle hook surface for automatic prompt or tool recall."
+        },
+        "skill": {
+          "state": "impossible",
+          "why": "Google Search AI Mode runs in the browser and has no local agent skill or instructions directory to install guidance into."
+        },
+        "command": {
+          "state": "impossible",
+          "why": "Google Search AI Mode runs in the browser and has no local slash-command directory for custom agent commands."
+        },
+        "resume": {
+          "state": "impossible",
+          "why": "Google Search AI Mode is a web-only surface archived to .crv files; there is no local CLI command to reopen a web chat."
+        }
+      },
+      "surfaces": {
+        "reader": {
+          "status": "yes",
+          "proof": "fixture"
+        }
+      }
+    },
+    {
+      "id": "gemini-web",
+      "local_only": true,
+      "store_paths": [
+        "~/Documents/Notes/gorge/gemini/*.crv",
+        "${DEJA_GEMINI_WEB_ROOT}/*.crv"
+      ],
+      "format_kind": "carve",
+      "fixture_paths": [
+        "fixtures/registry/gemini-web/sample.crv"
+      ],
+      "parser_source": "internal/sources/carve.go",
+      "last_verified": "2026-11-24",
+      "display_name": "Gemini Web",
+      "capabilities": {
+        "mcp": false,
+        "auto": false,
+        "skill": false,
+        "command": false,
+        "resume": false,
+        "handoff": "paste",
+        "prereq": "none"
+      },
+      "gaps": {
+        "mcp": {
+          "state": "impossible",
+          "why": "Gemini Web runs in the browser and is archived offline as .crv files; it exposes no local MCP server configuration."
+        },
+        "auto": {
+          "state": "impossible",
+          "why": "Gemini Web runs in the browser with no local lifecycle hook surface for automatic prompt or tool recall."
+        },
+        "skill": {
+          "state": "impossible",
+          "why": "Gemini Web runs in the browser and has no local agent skill or instructions directory to install guidance into."
+        },
+        "command": {
+          "state": "impossible",
+          "why": "Gemini Web runs in the browser and has no local slash-command directory for custom agent commands."
+        },
+        "resume": {
+          "state": "impossible",
+          "why": "Gemini Web is a browser-only chat archived to .crv files; there is no local CLI command to resume a web session."
+        }
+      },
+      "surfaces": {
+        "reader": {
+          "status": "yes",
+          "proof": "fixture"
+        }
+      }
+    },
+    {
+      "id": "carve",
+      "local_only": true,
+      "store_paths": [
+        "${DEJA_CARVE_ROOTS}/**/*.crv"
+      ],
+      "format_kind": "carve",
+      "fixture_paths": [
+        "fixtures/registry/carve/sample.crv"
+      ],
+      "parser_source": "internal/sources/carve.go",
+      "last_verified": "2026-11-24",
+      "display_name": "Carve",
+      "capabilities": {
+        "mcp": false,
+        "auto": false,
+        "skill": false,
+        "command": false,
+        "resume": false,
+        "handoff": "paste",
+        "prereq": "none"
+      },
+      "gaps": {
+        "mcp": {
+          "state": "impossible",
+          "why": "Carve (.crv) is a static offline archive format read from DEJA_CARVE_ROOTS, not an interactive coding agent with MCP support."
+        },
+        "auto": {
+          "state": "impossible",
+          "why": "Carve (.crv) is a static offline archive format with no runtime agent process or lifecycle hook surface."
+        },
+        "skill": {
+          "state": "impossible",
+          "why": "Carve (.crv) is a static offline archive format with no agent runtime or local skill directory."
+        },
+        "command": {
+          "state": "impossible",
+          "why": "Carve (.crv) is a static offline archive format with no interactive prompt or slash-command surface."
+        },
+        "resume": {
+          "state": "impossible",
+          "why": "Carve (.crv) files are static archived ledgers and documents; there is no CLI session runner to resume them."
+        }
+      },
+      "surfaces": {
+        "reader": {
+          "status": "yes",
+          "proof": "fixture"
+        }
+      }
     }
   ]
 }

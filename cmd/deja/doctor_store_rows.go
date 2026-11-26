@@ -430,4 +430,17 @@ func (r *doctorStoreRows) laterStores(sqlite bool) {
 	for _, db := range sources.CrushDBs() {
 		r.row("crush", db, doctorFilePresent(db), doctorSQLiteDetail(db, sqlite))
 	}
+	aiModeRoot := sources.AiModeRoot()
+	aiModeFiles := sources.AiModeFiles()
+	r.row("ai-mode", aiModeRoot, doctorExists(aiModeRoot), doctorCount(len(aiModeFiles), "file"))
+	geminiWebRoot := sources.GeminiWebRoot()
+	geminiWebFiles := sources.GeminiWebFiles()
+	r.row("gemini-web", geminiWebRoot, doctorExists(geminiWebRoot), doctorCount(len(geminiWebFiles), "file"))
+	carveRoots := sources.CarveRoots()
+	carveFiles := sources.CarveFiles()
+	carveLoc := "DEJA_CARVE_ROOTS"
+	if len(carveRoots) > 0 {
+		carveLoc = strings.Join(carveRoots, string(os.PathListSeparator))
+	}
+	r.row("carve", carveLoc, doctorAnyExists(carveRoots), doctorCount(len(carveFiles), "file"))
 }

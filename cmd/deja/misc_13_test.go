@@ -1042,7 +1042,8 @@ func TestTheHomePageNamesEveryHarnessItCounts(t *testing.T) {
 	}
 	var reg struct {
 		Harnesses []struct {
-			ID string `json:"id"`
+			ID        string `json:"id"`
+			LocalOnly bool   `json:"local_only"`
 		} `json:"harnesses"`
 	}
 	if err := json.Unmarshal(b, &reg); err != nil {
@@ -1058,7 +1059,7 @@ func TestTheHomePageNamesEveryHarnessItCounts(t *testing.T) {
 	missing := []string{}
 	count := 0
 	for _, h := range reg.Harnesses {
-		if h.ID == "deja" {
+		if h.ID == "deja" || h.LocalOnly {
 			continue
 		}
 		count++
@@ -2534,16 +2535,20 @@ func TestSourcesListsEveryHarnessInTheRegistry(t *testing.T) {
 			rows++
 		}
 	}
-	word, ok := countWords[rows]
+	publishedRows := publishedRegistryHarnessCount(t, filepath.Join("..", "..")) + 1
+	if rows < publishedRows {
+		t.Fatalf("deja sources printed %d rows, fewer than published %d", rows, publishedRows)
+	}
+	word, ok := countWords[publishedRows]
 	if !ok {
-		t.Fatalf("deja sources prints %d rows and this test has no word for it; add one", rows)
+		t.Fatalf("deja sources published count is %d and this test has no word for it; add one", publishedRows)
 	}
 	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "SECURITY-MODEL.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "the " + word + " `deja sources` prints"; !strings.Contains(string(b), want) {
-		t.Errorf("docs/SECURITY-MODEL.md does not say %q — deja sources prints %d rows", want, rows)
+		t.Errorf("docs/SECURITY-MODEL.md does not say %q — published sources count is %d", want, publishedRows)
 	}
 }
 

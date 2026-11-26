@@ -256,7 +256,7 @@ func TestCompareLinksEveryProjectItNames(t *testing.T) {
 // says "25 providers" (#3855).
 func TestCompareCountsTheHarnessesTheRegistryHas(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 
 	page, err := os.ReadFile(filepath.Join(root, "docs", "guide", "compare.html"))
 	if err != nil {

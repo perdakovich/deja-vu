@@ -1,0 +1,23 @@
+---yaml
+id: "ai-mode:a1b2c3d4e5f60001"
+chat_id: "a1b2c3d4e5f60001"
+title: "Carve registry fixture"
+generator: "gorge:ai-mode@1"
+created_at: "2026-11-24T02:07:28Z"
+updated_at: "2026-11-24T09:53:31Z"
+---
+
+{#turn-t_1 .ai-mode-turn turn-id="t_1" turn-num=1 date="2026-11-24T02:07:28Z"}
+::: turn [#1 id="t_1"]
+::: user
+How does Carve match container fences?
+:::
+
+::: model
+Carve uses exact colon-length stack matching without backtracking.
+:::
+
+::: sources
+- [Carve Docs](https://markup-carve.github.io/carve/) `(markup-carve.github.io)`
+:::
+:::

@@ -1725,7 +1725,7 @@ func TestCodexReinstallLowersOldSessionEndTimeout(t *testing.T) {
 // registry held twenty-five.
 func TestEveryCodingAgentCountMatchesTheRegistry(t *testing.T) {
 	root := filepath.Join("..", "..")
-	n := registryHarnessCount(t, root)
+	n := publishedRegistryHarnessCount(t, root)
 	phrase := regexp.MustCompile(`(?i)((?:twenty|thirty|forty|fifty)(?:-[a-z]+)?) (other )?coding agents`)
 
 	files := []string{
