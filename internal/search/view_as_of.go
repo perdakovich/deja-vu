@@ -8,7 +8,8 @@ import (
 
 // ViewAsOf is the ranking read as of now: within a subject cluster — same
 // project, overlapping matches, the rule markEarlierAttempts already applies —
-// the latest session leads and the pass it replaced sits directly beneath it.
+// the latest session takes the cluster's lead slot and the superseded pass
+// moves below it.
 //
 // It runs strictly after fusion. The dense leg carries a prior of its own: an
 // embedding scores "the limit is 5432" and "the limit is 6433" nearly alike,
@@ -25,38 +26,50 @@ func ViewAsOf(hits []Hit, query string, now time.Time) []Hit {
 		return hits
 	}
 	markEarlierAttemptsAt(hits, now)
-	return demoteSuperseded(hits)
+	return promoteLatestInCluster(hits)
 }
 
-// demoteSuperseded moves each hit that names its superseder to just below that
-// superseder when the superseder ranks lower, inside the window the marks were
-// taken over. Bounded: every move places a hit after one that does not move
-// again for it, so the passes end within the window size.
-func demoteSuperseded(hits []Hit) []Hit {
+// promoteLatestInCluster promotes the latest superseder into the leading slot
+// held by any earlier pass it replaces, swapping the superseded pass down to
+// the superseder's old slot. That preserves unrelated distractors in place
+// while letting the latest authoritative fact inherit the subject cluster's
+// top rank.
+func promoteLatestInCluster(hits []Hit) []Hit {
 	n := min(len(hits), earlierAttemptWindow)
 	for range n {
 		moved := false
 		pos := make(map[string]int, n)
 		for i := range n {
-			pos[hits[i].Session.ID] = i
+			k := clusterID(hits[i].Session.Project, hits[i].Session.ID)
+			if _, exists := pos[k]; !exists {
+				pos[k] = i
+			}
 		}
 		for i := range n {
 			by := hits[i].SupersededBy
 			if by == "" || hits[i].Session.Harness == notesHarness {
 				continue
 			}
-			j, ok := pos[by]
+			j, ok := pos[clusterID(hits[i].Session.Project, by)]
 			if !ok || j <= i {
 				continue
 			}
 			stale := hits[i]
-			// Ties fall to the newer session in every sort this package uses,
-			// so a caller that re-sorts by score reads the same order back.
-			stale.Score = hits[j].Score
-			if stale.LexRaw > hits[j].LexRaw {
-				stale.LexRaw = hits[j].LexRaw
+			latest := hits[j]
+			// Inherit the cluster's top score on the promoted latest hit and
+			// stamp the demoted pass with the lower slot's score so scores
+			// remain non-increasing if a caller re-sorts.
+			hiScore, loScore := stale.Score, latest.Score
+			if latest.Score > hiScore {
+				hiScore, loScore = latest.Score, stale.Score
 			}
-			copy(hits[i:j], hits[i+1:j+1])
+			hiLex, loLex := stale.LexRaw, latest.LexRaw
+			if latest.LexRaw > hiLex {
+				hiLex, loLex = latest.LexRaw, stale.LexRaw
+			}
+			latest.Score, latest.LexRaw = hiScore, hiLex
+			stale.Score, stale.LexRaw = loScore, loLex
+			hits[i] = latest
 			hits[j] = stale
 			moved = true
 			break
@@ -68,34 +81,34 @@ func demoteSuperseded(hits []Hit) []Hit {
 	return hits
 }
 
+func clusterID(project, id string) string { return project + "\x00" + id }
+
 // historicalWords are the words a question about the past is asked with.
 var historicalWords = map[string]bool{
 	"did": true, "was": true, "were": true, "had": true,
 	"previous": true, "previously": true, "before": true, "originally": true,
 	"original": true, "earlier": true, "earliest": true, "old": true,
 	"older": true, "oldest": true, "formerly": true, "initially": true,
-	"first": true, "ago": true, "history": true, "historical": true,
-	"prior": true, "then": true,
+	"ago": true, "history": true, "historical": true, "prior": true,
 }
 
 // historicalPhrases are the multi-word forms of the same question.
 var historicalPhrases = []string{"used to", "back then", "at first", "at the time", "in the past", "last time"}
 
-// historicalDate matches an explicit year or calendar date: a question pinned
-// to a moment wants that moment's answer, not today's.
-var historicalDate = regexp.MustCompile(`\b(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b`)
+// historicalDateToken matches a standalone year or calendar date token.
+// Checked per temporalWord so hyphenated names like `api-2025` or paths like
+// `internal/2025/config.go` are never misread as historical dates.
+var historicalDateToken = regexp.MustCompile(`^(?:(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?|\d{1,2}/\d{1,2}/\d{2,4})$`)
 
 // HistoricalQuery reports whether a query asks about the past rather than the
 // current state. Words are split on whitespace and punctuation but not on the
-// hyphen, so `old-config` or `new-api` is a name, never a temporal modifier.
+// hyphen, so `old-config`, `new-api`, or `api-2025` is a name, never a
+// temporal modifier.
 func HistoricalQuery(q string) bool {
 	low := lower(q)
-	if historicalDate.MatchString(low) {
-		return true
-	}
 	words := temporalWords(low)
 	for _, w := range words {
-		if historicalWords[w] {
+		if historicalWords[w] || historicalDateToken.MatchString(w) {
 			return true
 		}
 	}

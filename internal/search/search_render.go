@@ -717,7 +717,9 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 		hit.Score = float64(len(ss) - rank)
 		// The rank is what the page shows; the evidence is what fusion needs.
 		if len(best) > 0 {
-			hit.LexRaw = best[0].weighted * idfShare(terms, held, weight)
+			cov := idfShare(terms, held, weight)
+			hit.LexRaw = best[0].weighted * cov
+			hit.LexCov = cov
 		}
 		hits[rank] = hit
 	})

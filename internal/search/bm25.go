@@ -94,10 +94,12 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 		}
 		score *= freshnessDecay(doc.hit.Session.Updated, now)
 		doc.hit.Score = score
-		doc.hit.LexRaw = score
+		cov := 1.0
 		if queryIDF > 0 && !emptyQuery {
-			doc.hit.LexRaw = score * matchedIDF / queryIDF
+			cov = matchedIDF / queryIDF
 		}
+		doc.hit.LexRaw = score * cov
+		doc.hit.LexCov = cov
 		hits = append(hits, doc.hit)
 	}
 	sortHits(hits)

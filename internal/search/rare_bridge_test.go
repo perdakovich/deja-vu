@@ -72,3 +72,35 @@ func TestRareBridgeNeedsASharedRareEntity(t *testing.T) {
 		t.Fatal("short page reordered")
 	}
 }
+
+// Up to two bridges may land at slots #4/#5 in descending complementary weight,
+// skipping rejected sessions and keeping scores non-increasing.
+func TestRareBridgeCapsTwoMonotoneAndSkipsRejected(t *testing.T) {
+	hits := []Hit{
+		{Session: bridgeSession("h1", "pgbouncer pool broke after MIG_4471")},
+		{Session: bridgeSession("h2", "pgbouncer pool sizing in KUBE_8812")},
+		{Session: bridgeSession("h3", "pgbouncer restart")},
+		{Session: bridgeSession("n1", "filler one")},
+		{Session: bridgeSession("n2", "filler two")},
+		{Session: bridgeSession("rej", "MIG_4471 vaultsync rollback canary"), Lifecycle: model.LifecycleRejected},
+		{Session: bridgeSession("hopWeak", "KUBE_8812 canary check")},
+		{Session: bridgeSession("hopStrong", "MIG_4471 vaultsync rollback canary")},
+		{Session: bridgeSession("hopThird", "KUBE_8812 canary notes")},
+	}
+	for i := range hits {
+		hits[i].Score = float64(len(hits) - i)
+	}
+	idf := map[string]float64{"pgbouncer": 2, "vaultsync": 5, "canary": 2}
+	got := RareBridge(hits, []string{"pgbouncer", "vaultsync", "canary"}, idf)
+	if got[0].Session.ID != "h1" || got[1].Session.ID != "h2" || got[2].Session.ID != "h3" {
+		t.Fatalf("single-hop lead displaced: %s, %s, %s", got[0].Session.ID, got[1].Session.ID, got[2].Session.ID)
+	}
+	if got[3].Session.ID != "hopStrong" || got[4].Session.ID != "hopWeak" {
+		t.Fatalf("slots #4/#5 = %s, %s; want hopStrong, hopWeak (skipping rejected & capping at 2)", got[3].Session.ID, got[4].Session.ID)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Score > got[i-1].Score {
+			t.Fatalf("scores non-monotone at %d: %v > %v", i, got[i].Score, got[i-1].Score)
+		}
+	}
+}

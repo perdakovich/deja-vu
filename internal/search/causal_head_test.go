@@ -97,3 +97,55 @@ func TestCausalSurvivalHeadCacheFollowsMtime(t *testing.T) {
 		t.Fatal("stale cache served a deleted line")
 	}
 }
+
+// Two lifted hits still order by their lifted strength, and the disk check is
+// bounded to causalMaxFiles (6) files per query.
+func TestCausalSurvivalOrdersTwoLiftedHitsAndBoundsDiskFiles(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lineA := "const poolAcquireRetryLimit = 10 // surviving line alpha"
+	lineB := "const poolAcquireRetryLimit = 20 // replaced experiment beta"
+	lineC := "const poolAcquireTimeoutSec = 30 // surviving line gamma"
+	p := filepath.Join(repo, "pool.go")
+	if err := os.WriteFile(p, []byte("package pool\n"+lineA+"\n"+lineC+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// partial survives 1/2 lines -> factor 1.125 -> 10 * 1.125 = 11.25.
+	// full survives 1/1 line -> factor 1.25 -> 9.5 * 1.25 = 11.875 > 11.25.
+	partial := Hit{Session: model.Session{ID: "partial", Harness: "claude", Messages: []model.Message{
+		writeRecord(p, lineA, lineB),
+	}}, Score: 10, LexRaw: 10}
+	full := Hit{Session: model.Session{ID: "full", Harness: "claude", Messages: []model.Message{
+		writeRecord(p, lineC),
+	}}, Score: 9.5, LexRaw: 9.5}
+	got := CausalSurvival([]Hit{partial, full}, repo)
+	if got[0].Session.ID != "full" {
+		t.Fatalf("fully surviving edit did not beat partially surviving edit: %s first", got[0].Session.ID)
+	}
+	// Eight distinct files: at most causalMaxFiles (6) are read from disk, so
+	// files beyond the 6th stay neutral (1.00x).
+	var hits []Hit
+	for i := range 8 {
+		name := filepath.Join(repo, string(rune('a'+i))+"_file.go")
+		line := "const uniqueSurvivingConstantName_" + string(rune('a'+i)) + " = 42 // kept"
+		if err := os.WriteFile(name, []byte("package p\n"+line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hits = append(hits, Hit{
+			Session: model.Session{ID: string(rune('a' + i)), Harness: "claude", Messages: []model.Message{writeRecord(name, line)}},
+			Score:   10, LexRaw: 10,
+		})
+	}
+	got = CausalSurvival(hits, repo)
+	liftedCount := 0
+	for _, h := range got {
+		if h.Score > 10 {
+			liftedCount++
+		}
+	}
+	if liftedCount > causalMaxFiles {
+		t.Fatalf("read %d files, exceeds causalMaxFiles=%d", liftedCount, causalMaxFiles)
+	}
+}

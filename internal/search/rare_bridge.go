@@ -74,15 +74,19 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	ents := make([]map[string]bool, depth)
 	df := map[string]int{}
 	for i := range depth {
+		if i >= bridgeFirstSlot && (hits[i].Lifecycle == model.LifecycleRejected || hits[i].Session.Lifecycle == model.LifecycleRejected) {
+			continue
+		}
 		ents[i] = sessionEntities(hits[i].Session, isTerm)
 		for e := range ents[i] {
 			df[e]++
 		}
 	}
-	// Rare on this page: held by at most two of its sessions, or a tenth of
-	// a long page. A word the whole page shares links everything to
-	// everything and so bridges nothing.
-	rareMax := max(2, depth/10)
+	// Rare on this page: held by at most 3 sessions (or a tenth of a long
+	// page), capped at half the page so tiny pages still exclude ubiquitous
+	// words. A word the whole page shares links everything to everything and
+	// so bridges nothing.
+	rareMax := min(max(3, depth/10), max(2, depth/2))
 	bridges := map[string]bool{}
 	for i := range bridgeLead {
 		for e := range ents[i] {
@@ -100,6 +104,9 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	}
 	var cands []cand
 	for k := bridgeFirstSlot; k < depth; k++ {
+		if hits[k].Lifecycle == model.LifecycleRejected || hits[k].Session.Lifecycle == model.LifecycleRejected {
+			continue
+		}
 		shares := false
 		for e := range ents[k] {
 			if bridges[e] {
@@ -127,12 +134,12 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	if len(cands) == 0 {
 		return hits
 	}
+	// Highest uncovered weight first (ties keep original rank), so the strongest
+	// complementary second hop lands at slot #4 and the runner-up at slot #5.
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].weight > cands[j].weight })
 	if len(cands) > bridgeMax {
 		cands = cands[:bridgeMax]
 	}
-	// The picks in their ranked order, so the higher one takes #4.
-	sort.Slice(cands, func(i, j int) bool { return cands[i].at < cands[j].at })
 	picked := make(map[int]bool, len(cands))
 	for _, c := range cands {
 		picked[c.at] = true
@@ -147,14 +154,17 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 			out = append(out, hits[k])
 		}
 	}
-	// Scores follow the new order inside the slots that moved, so a caller
-	// that re-sorts reads it back.
-	for i := bridgeFirstSlot; i < bridgeFirstSlot+len(cands) && i < len(out); i++ {
+	// Scores follow the new order inside the slots that moved, walking
+	// backwards so two injected bridges stay non-increasing with each other
+	// and with the unmoved hits flanking them.
+	end := min(bridgeFirstSlot+len(cands), len(out))
+	ceil := out[bridgeFirstSlot-1].Score
+	for i := end - 1; i >= bridgeFirstSlot; i-- {
 		if next := i + 1; next < len(out) && out[i].Score < out[next].Score {
 			out[i].Score = out[next].Score
 		}
-		if prev := out[i-1].Score; out[i].Score > prev {
-			out[i].Score = prev
+		if out[i].Score > ceil {
+			out[i].Score = ceil
 		}
 	}
 	return out

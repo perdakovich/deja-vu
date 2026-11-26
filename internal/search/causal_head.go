@@ -130,12 +130,18 @@ func CausalSurvival(hits []Hit, repoRoot string) []Hit {
 	if !lifted {
 		return hits
 	}
-	// Only a lifted hit moves, and only up past unlifted ones it now
-	// outweighs: everything else keeps the order it was ranked in. The
-	// relevance tier publishes rank positions as its score, and a re-sort of
-	// the whole window by any one number would re-rank what nobody lifted.
+	// Only a lifted hit moves, and only when the survival lift actually flips
+	// its strength above the neighbour ahead of it: everything else keeps the
+	// order it was ranked in. The relevance tier publishes rank positions as
+	// its score, so checking pre[j-1] >= pre[j] prevents an unlifted hit with
+	// lower raw weight (e.g. a promoted note) from being displaced unless the
+	// lift itself crossed it.
+	pre := make([]float64, n)
+	post := make([]float64, n)
 	lifts := make([]bool, n)
 	for i := range n {
+		pre[i] = strength(hits[i])
+		post[i] = pre[i] * factors[i]
 		if factors[i] > 1 {
 			lifts[i] = true
 			hits[i].Score *= factors[i]
@@ -146,8 +152,10 @@ func CausalSurvival(hits []Hit, repoRoot string) []Hit {
 		if !lifts[i] {
 			continue
 		}
-		for j := i; j > 0 && !lifts[j-1] && strength(hits[j-1]) < strength(hits[j]); j-- {
+		for j := i; j > 0 && post[j] > post[j-1] && (pre[j-1] >= pre[j] || lifts[j-1]); j-- {
 			hits[j-1], hits[j] = hits[j], hits[j-1]
+			pre[j-1], pre[j] = pre[j], pre[j-1]
+			post[j-1], post[j] = post[j], post[j-1]
 			lifts[j-1], lifts[j] = lifts[j], lifts[j-1]
 		}
 	}
@@ -175,10 +183,16 @@ func strength(h Hit) float64 {
 	return h.Score
 }
 
-// repoWrites is what a session wrote inside repoRoot, by absolute path.
+// repoWrites is what a session wrote inside repoRoot, by absolute path, with
+// duplicate hashes per file collapsed so repeated edits do not skew the ratio.
 func repoWrites(s model.Session, repoRoot string) map[string][]uint64 {
 	var out map[string][]uint64
-	prefix := repoRoot + string(filepath.Separator)
+	var seen map[string]map[uint64]bool
+	repoRoot = filepath.Clean(repoRoot)
+	prefix := repoRoot
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
 	for _, m := range s.Messages {
 		if m.Role != sources.RoleWrote {
 			continue
@@ -201,7 +215,15 @@ func repoWrites(s model.Session, repoRoot string) map[string][]uint64 {
 			}
 			if out == nil {
 				out = map[string][]uint64{}
+				seen = map[string]map[uint64]bool{}
 			}
+			if seen[p] == nil {
+				seen[p] = map[uint64]bool{}
+			}
+			if seen[p][h] {
+				continue
+			}
+			seen[p][h] = true
 			out[p] = append(out[p], h)
 		}
 	}

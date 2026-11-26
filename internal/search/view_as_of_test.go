@@ -71,9 +71,12 @@ func TestHistoricalQueryHyphenGuard(t *testing.T) {
 		"old config loader":        true,
 		"what did the fix change":  true,
 		"build v2026.1":            false,
+		"deploy api-2025":          false,
+		"internal/2025/config.go":  false,
 		"build on 2026-11-20":      true,
 		"current postgres port":    false,
 		"used_to_be variable name": false,
+		"first check current port": false,
 	} {
 		if got := HistoricalQuery(q); got != want {
 			t.Errorf("HistoricalQuery(%q) = %v, want %v", q, got, want)
@@ -115,6 +118,45 @@ func TestViewAsOfLeavesNotesAndSettledOrdersAlone(t *testing.T) {
 	got = ViewAsOf([]Hit{nOld, nNew}, "postgres port", now)
 	if got[0].Session.ID != "port-old" || got[0].Superseded != "" {
 		t.Fatalf("notes treated as attempts: %+v", got)
+	}
+}
+
+// Even when a distractor sits between an older fact and its replacement, or
+// when three versions form a chain v1 -> v2 -> v3, the latest version takes
+// the cluster's lead slot and every earlier version points directly to v3.
+func TestViewAsOfPromotesLatestAcrossDistractorsAndChains(t *testing.T) {
+	now := time.Now()
+	mk := func(id, port string, age time.Duration, score float64) Hit {
+		return Hit{
+			Session:  model.Session{ID: id, Harness: "claude", Project: "api", Updated: now.Add(-age)},
+			Snippets: []string{"postgres listens on port " + port + " for the staging database cluster"},
+			Score:    score, Count: 1,
+		}
+	}
+	distractor := Hit{
+		Session:  model.Session{ID: "backup", Harness: "claude", Project: "api", Updated: now.Add(-2 * time.Hour)},
+		Snippets: []string{"nightly tar archive upload schedule for s3 buckets"},
+		Score:    0.85, Count: 1,
+	}
+	v1 := mk("v1", "5432", 6*time.Hour, 0.95)
+	v2 := mk("v2", "6432", 3*time.Hour, 0.80)
+	v3 := mk("v3", "6433", 10*time.Minute, 0.70)
+	got := ViewAsOf([]Hit{v1, distractor, v2, v3}, "what port does postgres listen on", now)
+	if got[0].Session.ID != "v3" {
+		t.Fatalf("latest version v3 did not take rank 0: %s first", got[0].Session.ID)
+	}
+	if got[1].Session.ID != "backup" {
+		t.Fatalf("distractor displaced: %s at rank 1", got[1].Session.ID)
+	}
+	for _, h := range got {
+		if (h.Session.ID == "v1" || h.Session.ID == "v2") && h.SupersededBy != "v3" {
+			t.Errorf("%s superseded_by = %q, want v3", h.Session.ID, h.SupersededBy)
+		}
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Score > got[i-1].Score {
+			t.Fatalf("scores not monotone at %d: %.2f > %.2f", i, got[i].Score, got[i-1].Score)
+		}
 	}
 }
 
