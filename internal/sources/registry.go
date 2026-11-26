@@ -379,24 +379,39 @@ func harnessTable() []Harness { //nolint:funlen // one entry per supported harne
 			},
 		},
 		{
-			Name: "antigravity", Load: LoadAntigravity, Files: AntigravityTranscripts,
-			Kinds: []FileKind{{
-				Name: "antigravity",
-				Match: func(p string) bool {
-					if !hasBase(p, "transcript.jsonl") {
-						return false
-					}
-					for _, root := range AntigravityRoots() {
-						if strings.HasPrefix(p, root+string(filepath.Separator)) {
-							return true
+			Name: "antigravity", Load: LoadAntigravity, Files: AntigravityFiles,
+			Kinds: []FileKind{
+				{
+					Name: "antigravity",
+					Match: func(p string) bool {
+						if !hasBase(p, "transcript.jsonl") {
+							return false
 						}
-					}
-					return false
+						for _, root := range AntigravityRoots() {
+							if strings.HasPrefix(p, root+string(filepath.Separator)) {
+								return true
+							}
+						}
+						return false
+					},
+					Parse:     fullParse(ParseAntigravityFile),
+					ParseFrom: offsetParse(ParseAntigravityFileFromOffset),
+					Resumes:   antigravityResumes,
 				},
-				Parse:     fullParse(ParseAntigravityFile),
-				ParseFrom: offsetParse(ParseAntigravityFileFromOffset),
-				Resumes:   antigravityResumes,
-			}},
+				{
+					Name:    "antigravity-artifact",
+					Match:   IsAntigravityArtifactFile,
+					Parse:   fullParse(ParseAntigravityArtifactFile),
+					Sidecar: antigravityArtifactSidecar,
+				},
+				{
+					Name:      "antigravity-swarm-board",
+					Match:     IsAntigravitySwarmBoardFile,
+					Parse:     fullParse(ParseAntigravitySwarmBoardFile),
+					ParseFrom: offsetParse(ParseAntigravitySwarmBoardFileFromOffset),
+					Sidecar:   besideSidecar("plan.json"),
+				},
+			},
 		},
 		{
 			Name: "grok",

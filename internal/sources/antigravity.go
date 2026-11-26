@@ -23,6 +23,9 @@ var (
 	// "Comments on artifact URI: file:///…/implementation_plan.md" and the
 	// sentence under it, which is the IDE recording what the person clicked.
 	antigravityArtifactCommentRE = regexp.MustCompile(`(?m)^Comments on artifact URI:.*$|^The user has (?:approved|rejected) this document\.$`)
+	// Middle-truncation marker Antigravity writes into compact transcript.jsonl
+	// steps when the full payload only lives in sibling transcript_full.jsonl.
+	antigravityTruncatedMarkerRE = regexp.MustCompile(`<truncated \d+ bytes>`)
 )
 
 var antigravityUserBlockREs = []*regexp.Regexp{
@@ -91,10 +94,17 @@ func AntigravitySidecarFiles() []string {
 				// content nowhere else, and the row must say so.
 				return fileExists(filepath.Join(filepath.Dir(p), "transcript.jsonl"))
 			}
-			// A conversation's scratch/ directory and the parent's
+			// A conversation's scratch/ directory, internal teamwork prompts,
+			// swarm metadata beside board.jsonl, and the parent's
 			// .system_generated/subagents/<child>.json descriptors are not
 			// transcripts deja failed to read (#5765).
 			if len(parts) >= 3 && parts[2] == "scratch" {
+				return true
+			}
+			if len(parts) == 3 && strings.HasPrefix(base, "teamwork_prompt_") && strings.HasSuffix(base, ".md") {
+				return true
+			}
+			if strings.HasSuffix(dir, "/.system_generated/swarm") && base != "board.jsonl" {
 				return true
 			}
 			return strings.Contains(dir, "/.system_generated/messages") ||
@@ -212,9 +222,101 @@ func antigravitySubagentInfo(path string) (parent, agent, workspace string) {
 	return parent, agent, workspace
 }
 
-// LoadAntigravity reads every Antigravity session on this machine.
+// AntigravityArtifactFiles lists sibling markdown artifacts under
+// <root>/brain/<id>/*.md (plans, walkthroughs, task lists), skipping internal
+// teamwork prompt dumps.
+func AntigravityArtifactFiles() []string {
+	var out []string
+	for _, root := range AntigravityRoots() {
+		matches, err := filepath.Glob(filepath.Join(root, "brain", "*", "*.md"))
+		if err != nil {
+			continue
+		}
+		for _, p := range keepRegular(matches) {
+			if strings.HasPrefix(filepath.Base(p), "teamwork_prompt_") {
+				continue
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// IsAntigravityArtifactFile reports whether p is a top-level markdown artifact
+// inside an Antigravity conversation's brain/<id>/ directory.
+func IsAntigravityArtifactFile(p string) bool {
+	base := filepath.Base(p)
+	if !strings.HasSuffix(base, ".md") || strings.HasPrefix(base, "teamwork_prompt_") {
+		return false
+	}
+	for _, root := range AntigravityRoots() {
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 3 && parts[0] == "brain" && parts[1] != "" && parts[1] != "." && parts[2] == base {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityArtifactSidecar(p string) (int64, int64) {
+	return sidecarStat(p + ".metadata.json")
+}
+
+// AntigravitySwarmBoardFiles lists canonical swarm message boards under
+// <root>/brain/<id>/.system_generated/swarm/board.jsonl.
+func AntigravitySwarmBoardFiles() []string {
+	var out []string
+	for _, root := range AntigravityRoots() {
+		matches, err := filepath.Glob(filepath.Join(root, "brain", "*", ".system_generated", "swarm", "board.jsonl"))
+		if err != nil {
+			continue
+		}
+		out = append(out, keepRegular(matches)...)
+	}
+	return out
+}
+
+// IsAntigravitySwarmBoardFile reports whether p is an Antigravity swarm
+// message board log.
+func IsAntigravitySwarmBoardFile(p string) bool {
+	if filepath.Base(p) != "board.jsonl" {
+		return false
+	}
+	for _, root := range AntigravityRoots() {
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 5 && parts[0] == "brain" && parts[1] != "" && parts[1] != "." &&
+			parts[2] == ".system_generated" && parts[3] == "swarm" && parts[4] == "board.jsonl" {
+			return true
+		}
+	}
+	return false
+}
+
+// AntigravityFiles lists every file deja indexes from Antigravity stores:
+// conversation transcripts, brain/<id>/*.md artifacts, and canonical swarm
+// message boards.
+func AntigravityFiles() []string {
+	out := AntigravityTranscripts()
+	out = append(out, AntigravityArtifactFiles()...)
+	out = append(out, AntigravitySwarmBoardFiles()...)
+	return out
+}
+
+// LoadAntigravity reads every Antigravity session, artifact, and swarm board
+// on this machine.
 func LoadAntigravity() []model.Session {
-	return parseFiles(AntigravityTranscripts(), ParseAntigravityFile)
+	ss := parseFiles(AntigravityTranscripts(), ParseAntigravityFile)
+	ss = append(ss, parseFiles(AntigravityArtifactFiles(), ParseAntigravityArtifactFile)...)
+	ss = append(ss, parseFiles(AntigravitySwarmBoardFiles(), ParseAntigravitySwarmBoardFile)...)
+	return ss
 }
 
 // ParseAntigravityFile reads one Antigravity transcript.
@@ -222,10 +324,17 @@ func ParseAntigravityFile(path string) ([]model.Session, error) {
 	return ParseAntigravityFileFromOffset(path, 0)
 }
 
-// ParseAntigravityNewest probes an Antigravity transcript for doctor, stopping
-// once the first conversational message is parsed so a multi-megabyte active
-// session or subagent does not re-parse the whole file and its parent.
+// ParseAntigravityNewest probes an Antigravity transcript, artifact, or swarm
+// board for doctor, stopping once the first conversational message is parsed so
+// a multi-megabyte active session or subagent does not re-parse the whole file
+// and its parent.
 func ParseAntigravityNewest(path string) ([]model.Session, error) {
+	if IsAntigravityArtifactFile(path) {
+		return ParseAntigravityArtifactFile(path)
+	}
+	if IsAntigravitySwarmBoardFile(path) {
+		return ParseAntigravitySwarmBoardFile(path)
+	}
 	id := antigravitySessionID(path)
 	if id == "" || id == "." || id == string(filepath.Separator) {
 		return nil, nil
@@ -310,6 +419,10 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 	// it answers the call it follows (#4530).
 	var running []int
 	asked := 0
+	// Lazy hydration cache for sibling transcript_full.jsonl. Stays nil unless
+	// a CHECKPOINT step in transcript.jsonl is actually truncated (zero I/O on
+	// untruncated sessions).
+	var fullCheckpoints *antigravityFullCheckpoints
 	err := scan(func(m map[string]any) {
 		var role string
 		source, _ := m["source"].(string)
@@ -324,7 +437,16 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 			if str(m["type"]) != "CHECKPOINT" {
 				return
 			}
-			if text := antigravityCheckpointSummary(str(m["content"])); text != "" {
+			rawContent := str(m["content"])
+			if antigravityCheckpointTruncated(m, rawContent) {
+				if fullCheckpoints == nil {
+					fullCheckpoints = loadAntigravityFullCheckpoints(path)
+				}
+				if hydrated := fullCheckpoints.lookup(m); hydrated != "" {
+					rawContent = hydrated
+				}
+			}
+			if text := antigravityCheckpointSummary(rawContent); text != "" {
 				t, _ := time.Parse(time.RFC3339Nano, str(m["created_at"]))
 				if t.IsZero() {
 					t = s.Started
@@ -723,10 +845,152 @@ func antigravityStep(kind, text string, t time.Time) []model.Message {
 	}
 	if IndexToolOutput() {
 		if body := antigravityBody(text); body != "" {
-			out = append(out, model.Message{Role: RoleToolOutput, Text: body, Time: t})
+			if kind != "GENERIC" || !isAntigravitySwarmBoardEcho(text, body) {
+				out = append(out, model.Message{Role: RoleToolOutput, Text: body, Time: t})
+			}
 		}
 	}
 	return out
+}
+
+type antigravityFullCheckpoints struct {
+	byStep      map[int]string
+	byCreatedAt map[string]string
+}
+
+func antigravityCheckpointTruncated(m map[string]any, content string) bool {
+	switch tf := m["truncated_fields"].(type) {
+	case []any:
+		for _, item := range tf {
+			if s, ok := item.(string); ok && s == "content" {
+				return true
+			}
+		}
+	case []string:
+		if slices.Contains(tf, "content") {
+			return true
+		}
+	}
+	return strings.Contains(content, "<truncated ") && antigravityTruncatedMarkerRE.MatchString(content)
+}
+
+func antigravityStepIndex(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return int(i), err == nil
+	}
+	return 0, false
+}
+
+func loadAntigravityFullCheckpoints(transcriptPath string) *antigravityFullCheckpoints {
+	c := &antigravityFullCheckpoints{}
+	if filepath.Base(transcriptPath) != "transcript.jsonl" {
+		return c
+	}
+	fullPath := filepath.Join(filepath.Dir(transcriptPath), "transcript_full.jsonl")
+	_ = scanJSONLHinted(fullPath, 0, []byte(`"CHECKPOINT"`), func(m map[string]any) {
+		if str(m["source"]) != "SYSTEM" || str(m["type"]) != "CHECKPOINT" {
+			return
+		}
+		content := str(m["content"])
+		if strings.TrimSpace(content) == "" {
+			return
+		}
+		if idx, ok := antigravityStepIndex(m["step_index"]); ok {
+			if c.byStep == nil {
+				c.byStep = map[int]string{}
+			}
+			c.byStep[idx] = content
+		}
+		if ca := str(m["created_at"]); ca != "" {
+			if c.byCreatedAt == nil {
+				c.byCreatedAt = map[string]string{}
+			}
+			c.byCreatedAt[ca] = content
+		}
+	})
+	return c
+}
+
+func (c *antigravityFullCheckpoints) lookup(m map[string]any) string {
+	if c == nil {
+		return ""
+	}
+	if idx, ok := antigravityStepIndex(m["step_index"]); ok {
+		if content := c.byStep[idx]; content != "" {
+			return content
+		}
+	}
+	if ca := str(m["created_at"]); ca != "" {
+		if content := c.byCreatedAt[ca]; content != "" {
+			return content
+		}
+	}
+	return ""
+}
+
+func jsonStartsWithKey(s, key string) bool {
+	if !strings.HasPrefix(s, "{") {
+		return false
+	}
+	rest := strings.TrimSpace(s[1:])
+	return strings.HasPrefix(rest, `"`+key+`"`)
+}
+
+// isAntigravitySwarmBoardEcho reports whether a GENERIC step's body is a
+// redundant read_board or swarm_wait tool result echoed into a worker or
+// coordinator transcript. Canonical posts are indexed once from
+// .system_generated/swarm/board.jsonl, so keeping every worker's read_board
+// dumps would duplicate the entire board N times.
+func isAntigravitySwarmBoardEcho(rawStep, body string) bool {
+	if antigravityField(rawStep, "Task Description:") != "" ||
+		antigravityCLIEditPath(rawStep) != "" {
+		return false
+	}
+	if _, hasExit := antigravityExitCode("GENERIC", rawStep); hasExit {
+		return false
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	if tn := antigravityField(trimmed, "Tool Name:"); tn == "read_board" || tn == "swarm_wait" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "Waiting for a message that calls on you by name") ||
+		strings.HasPrefix(trimmed, "Waiting for board") ||
+		strings.HasPrefix(trimmed, "Sleeping until another member of the swarm") {
+		return true
+	}
+	candidate := trimmed
+	if strings.HasPrefix(candidate, "The tool's output was truncated") ||
+		strings.HasPrefix(candidate, "Tool output truncated") ||
+		strings.HasPrefix(candidate, "[output truncated") {
+		idx := strings.IndexByte(candidate, '{')
+		if idx < 0 {
+			return false
+		}
+		candidate = candidate[idx:]
+	}
+	if !strings.HasPrefix(candidate, "{") {
+		return false
+	}
+	if (jsonStartsWithKey(candidate, "messages") || jsonStartsWithKey(candidate, "head")) &&
+		strings.Contains(candidate, `"messages"`) &&
+		(strings.Contains(candidate, `"head"`) || (strings.Contains(candidate, `"seq"`) && strings.Contains(candidate, `"agent"`))) {
+		return true
+	}
+	if jsonStartsWithKey(candidate, "members") && strings.Contains(candidate, `"state"`) {
+		return true
+	}
+	return false
 }
 
 // IsNonShellTaskDescription reports whether an Antigravity Task Description
@@ -1459,11 +1723,18 @@ type antigravityCachedProj struct {
 }
 
 func antigravityParentProject(path, parent string) string {
-	if pp := antigravityProject(parent); !isHomeOrEmptyProject(pp) {
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(path)))))
+	return antigravityTranscriptProject(root, parent)
+}
+
+func antigravityTranscriptProject(root, convID string) string {
+	if pp := antigravityProject(convID); !isHomeOrEmptyProject(pp) {
 		return pp
 	}
-	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(path)))))
-	parentTranscript := filepath.Join(root, "brain", parent, ".system_generated", "logs", "transcript.jsonl")
+	if root == "" || convID == "" || convID == "." {
+		return ""
+	}
+	parentTranscript := filepath.Join(root, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 	fi, err := os.Stat(parentTranscript)
 	if err != nil {
 		return ""
@@ -1494,4 +1765,247 @@ func antigravityParentProject(path, parent string) string {
 		proj:    proj,
 	})
 	return proj
+}
+
+func antigravityBrainRootAndID(p string) (root, convID string, ok bool) {
+	cur := filepath.Dir(filepath.Clean(p))
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", false
+		}
+		if filepath.Base(parent) == "brain" {
+			cid := filepath.Base(cur)
+			if cid == "" || cid == "." || cid == string(filepath.Separator) {
+				return "", "", false
+			}
+			return filepath.Dir(parent), cid, true
+		}
+		cur = parent
+	}
+}
+
+func antigravityConversationProject(root, convID string, msgs []model.Message) string {
+	if p := projectFromPaths(msgs); !isHomeOrEmptyProject(p) {
+		return p
+	}
+	if p := antigravityProject(convID); !isHomeOrEmptyProject(p) {
+		return p
+	}
+	if p := antigravityTranscriptProject(root, convID); !isHomeOrEmptyProject(p) {
+		return p
+	}
+	if p := antigravityProjectFromFiles(msgs); !isHomeOrEmptyProject(p) {
+		return p
+	}
+	if p := antigravityProject(convID); p != "" && p != "-" {
+		return p
+	}
+	return "-"
+}
+
+func antigravityMarkdownHeading(body string) string {
+	for line := range strings.SplitSeq(body, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "#") {
+			h := strings.TrimSpace(strings.TrimLeft(t, "#"))
+			if h != "" {
+				return h
+			}
+		}
+	}
+	return ""
+}
+
+// ParseAntigravityArtifactFile reads a sibling brain/<id>/*.md artifact and
+// optional *.metadata.json sidecar. Messages are emitted strictly as non-user
+// roles ("assistant" for the markdown body so artifact edits do not trigger
+// in-place compaction carryover, plus RoleSummary when metadata.json carries a
+// summary) so agent-authored artifacts never poison standing-rule extraction or
+// user-intent queries.
+func ParseAntigravityArtifactFile(path string) ([]model.Session, error) {
+	root, convID, ok := antigravityBrainRootAndID(path)
+	if !ok {
+		return nil, nil
+	}
+	base := filepath.Base(path)
+	if strings.HasPrefix(base, "teamwork_prompt_") {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	body := strings.TrimSpace(string(raw))
+	if body == "" {
+		return nil, nil
+	}
+	var meta struct {
+		Title     string `json:"title"`
+		Summary   string `json:"summary"`
+		UpdatedAt string `json:"updatedAt"`
+	}
+	if mb, mErr := os.ReadFile(path + ".metadata.json"); mErr == nil {
+		_ = json.Unmarshal(mb, &meta)
+	}
+	var ts time.Time
+	if meta.UpdatedAt != "" {
+		if parsed, pErr := time.Parse(time.RFC3339Nano, meta.UpdatedAt); pErr == nil {
+			ts = parsed
+		} else if parsed, pErr := time.Parse(time.RFC3339, meta.UpdatedAt); pErr == nil {
+			ts = parsed
+		}
+	}
+	if ts.IsZero() {
+		if fi, sErr := os.Stat(path); sErr == nil {
+			ts = fi.ModTime().UTC()
+		}
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	title := strings.TrimSpace(meta.Title)
+	if title == "" {
+		title = antigravityMarkdownHeading(body)
+	}
+	if title == "" {
+		title = stem
+	}
+	msgs := []model.Message{{
+		Role: "assistant",
+		Text: capParsedMessage(body),
+		Time: ts,
+	}}
+	if summary := strings.TrimSpace(meta.Summary); summary != "" {
+		msgs = append(msgs, model.Message{
+			Role: RoleSummary,
+			Text: capParsedMessage(summary),
+			Time: ts,
+		})
+	}
+	s := model.Session{
+		Harness:  "antigravity",
+		ID:       "artifact-" + convID + "-" + stem,
+		OrigID:   convID,
+		Path:     path,
+		Title:    "[artifact] " + title,
+		Started:  ts,
+		Updated:  ts,
+		Messages: msgs,
+	}
+	s.Project = antigravityConversationProject(root, convID, s.Messages)
+	return []model.Session{s}, nil
+}
+
+func parseAntigravityBoardTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func antigravitySwarmBoardTitle(boardPath, convID string) string {
+	planPath := filepath.Join(filepath.Dir(boardPath), "plan.json")
+	if b, err := os.ReadFile(planPath); err == nil {
+		var plan struct {
+			Goal struct {
+				Title string `json:"title"`
+			} `json:"goal"`
+			Title string `json:"title"`
+		}
+		if json.Unmarshal(b, &plan) == nil {
+			if t := strings.TrimSpace(plan.Goal.Title); t != "" {
+				return "[swarm] " + t
+			}
+			if t := strings.TrimSpace(plan.Title); t != "" {
+				return "[swarm] " + t
+			}
+		}
+	}
+	return "[swarm] " + convID
+}
+
+// ParseAntigravitySwarmBoardFile reads a canonical swarm message board
+// (<root>/brain/<id>/.system_generated/swarm/board.jsonl) once, emitting every
+// board post strictly as "assistant" (never "user").
+func ParseAntigravitySwarmBoardFile(path string) ([]model.Session, error) {
+	return ParseAntigravitySwarmBoardFileFromOffset(path, 0)
+}
+
+// ParseAntigravitySwarmBoardFileFromOffset incrementally parses appended posts
+// from a canonical swarm message board starting at byte offset.
+func ParseAntigravitySwarmBoardFileFromOffset(path string, offset int64) ([]model.Session, error) {
+	root, convID, ok := antigravityBrainRootAndID(path)
+	if !ok {
+		return nil, nil
+	}
+	s := model.Session{
+		Harness: "antigravity",
+		ID:      "swarm-" + convID,
+		OrigID:  convID,
+		Path:    path,
+		Title:   antigravitySwarmBoardTitle(path, convID),
+	}
+	if offset > 0 {
+		if f, err := os.Open(path); err == nil {
+			r := jsonlReader()
+			r.Reset(f)
+			l, _ := readJSONLine(r)
+			r.Reset(nil)
+			jsonlReaders.Put(r)
+			_ = f.Close()
+			first, lok := l.m, l.ok
+			if !l.long {
+				first, lok, _ = decodeJSONObjectLine(l.raw)
+			}
+			if lok {
+				if t := parseAntigravityBoardTime(str(first["time"])); !t.IsZero() {
+					s.Started = t
+				}
+			}
+		}
+	}
+	err := scanJSONLFromOffset(path, offset, func(m map[string]any) {
+		text := strings.TrimSpace(str(m["text"]))
+		if text == "" {
+			return
+		}
+		t := parseAntigravityBoardTime(str(m["time"]))
+		if t.IsZero() {
+			t = s.Started
+		}
+		s.Touch(t)
+		agent := strings.TrimSpace(str(m["agent"]))
+		seq, hasSeq := antigravityStepIndex(m["seq"])
+		var formatted string
+		switch {
+		case hasSeq && agent != "":
+			formatted = fmt.Sprintf("[#%d @%s] %s", seq, agent, text)
+		case agent != "":
+			formatted = fmt.Sprintf("[@%s] %s", agent, text)
+		case hasSeq:
+			formatted = fmt.Sprintf("[#%d] %s", seq, text)
+		default:
+			formatted = text
+		}
+		s.Messages = append(s.Messages, model.Message{
+			Role: "assistant",
+			Text: capParsedMessage(formatted),
+			Time: t,
+		})
+	})
+	if len(s.Messages) == 0 {
+		return nil, err
+	}
+	s.Project = antigravityConversationProject(root, convID, s.Messages)
+	return []model.Session{s}, err
 }

@@ -200,7 +200,7 @@ func printSourcesTo(w io.Writer, dir string) {
 		{"trae", sources.TraeRoot(), []string{sources.TraeRoot()}, sources.TraeFiles, sources.LoadTrae},
 		{"gemini", sources.GeminiRoot(), []string{filepath.Join(sources.GeminiRoot(), "tmp")}, sources.GeminiChatFiles, sources.LoadGemini},
 		{"cursor", strings.Join([]string{sources.CursorUserRoot(), sources.CursorCLIRoot()}, string(os.PathListSeparator)), []string{sources.CursorUserRoot(), sources.CursorCLIRoot()}, cursorReadFiles, sources.LoadCursor},
-		{"antigravity", antigravityLocation, antigravityRoots, sources.AntigravityTranscripts, sources.LoadAntigravity},
+		{"antigravity", antigravityLocation, antigravityRoots, sources.AntigravityFiles, sources.LoadAntigravity},
 		// Both halves, the way the registry's grok entry loads them: the
 		// maintained CLI writes one SQLite store beside the config and no
 		// session files at all, so a machine on that build read as zero

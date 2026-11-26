@@ -634,7 +634,7 @@ func doctorStoreChecks() []doctorStoreCheck {
 		{"aider", aiderPaths, sources.AiderFiles, sources.ParseAiderFile},
 		{"gemini", []string{sources.GeminiRoot()}, sources.GeminiChatFiles, sources.ParseGeminiFile},
 		{"cursor", []string{sources.CursorUserRoot(), sources.CursorCLIRoot()}, func() []string { return append(sources.CursorTranscripts(), sources.CursorDBs()...) }, parseDoctorCursor},
-		{"antigravity", sources.AntigravityRoots(), sources.AntigravityTranscripts, sources.ParseAntigravityNewest},
+		{"antigravity", sources.AntigravityRoots(), sources.AntigravityFiles, sources.ParseAntigravityNewest},
 		{"grok", []string{filepath.Join(sources.GrokRoot(), "sessions")}, sources.GrokSessionFiles, sources.ParseGrokFile},
 		{"hermes", []string{sources.HermesHome(), sources.HermesProfilesRoot()}, sources.HermesSessionFiles, parseDoctorHermes},
 		{"qwen", []string{filepath.Join(sources.QwenRoot(), "projects")}, sources.QwenSessionFiles, sources.ParseQwenFile},

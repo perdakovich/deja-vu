@@ -135,7 +135,7 @@ func doctorHarnessStoresReport(w io.Writer, dir string, all bool, rep *doctorRep
 	// every other row reports as `missing`.
 	agyRoots := sources.AntigravityRoots()
 	rows.filesSkippingIn("antigravity", doctorAntigravityLocation(), agyRoots, doctorAnyExists(agyRoots),
-		sources.AntigravityTranscripts(), sources.AntigravitySubagentFile, sources.AntigravitySidecarFiles()...)
+		sources.AntigravityFiles(), sources.AntigravitySubagentFile, sources.AntigravitySidecarFiles()...)
 
 	// The store root also holds Grok's settings, credentials and caches, which
 	// are not transcripts and never will be; the sessions directory is what the
