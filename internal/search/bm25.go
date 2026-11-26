@@ -18,11 +18,14 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 	hits := make([]Hit, 0, len(documents))
 	for _, doc := range documents {
 		score := 0.0
+		matchedIDF, queryIDF := 0.0, 0.0
 		for i, tf := range doc.termCount {
+			idf := math.Log(1 + (float64(corpusDocuments-df[i])+.5)/(float64(df[i])+.5))
+			queryIDF += idf
 			if tf == 0 {
 				continue
 			}
-			idf := math.Log(1 + (float64(corpusDocuments-df[i])+.5)/(float64(df[i])+.5))
+			matchedIDF += idf
 			norm := 1 - bm25B
 			if avgLength > 0 {
 				norm += bm25B * float64(doc.length) / avgLength
@@ -91,6 +94,12 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 		}
 		score *= freshnessDecay(doc.hit.Session.Updated, now)
 		doc.hit.Score = score
+		cov := 1.0
+		if queryIDF > 0 && !emptyQuery {
+			cov = matchedIDF / queryIDF
+		}
+		doc.hit.LexRaw = score * cov
+		doc.hit.LexCov = cov
 		hits = append(hits, doc.hit)
 	}
 	sortHits(hits)

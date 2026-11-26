@@ -150,7 +150,8 @@ session (`connection->conection`); it is omitted on every other tier.
 
 Stemmed search may also include `variants`; semantic search sets `semantic`.
 `superseded` (optional) carries the date of a newer same-project session whose
-matches overlap this hit — an earlier-attempt signal. `reused` (optional)
+matches overlap this hit — an earlier-attempt signal. `superseded_by` (optional) names
+that newer session's id, so a reader can open the latest pass directly. `reused` (optional)
 counts recent agent recalls that served this session. `moved` (optional) is a
 sentence saying how many of the files the session touched have commits since
 it ended; only the first three hits are checked, and `DEJA_MOVED=0` turns it

@@ -29,7 +29,43 @@ type Client struct {
 	// so an endpoint that wants none sees the text as before.
 	QueryPrefix   string
 	PassagePrefix string
-	sendInputType bool
+	// queryPrefixSet records that DEJA_EMBED_QUERY_PREFIX was set, even to
+	// nothing: a prefix someone chose is never second-guessed.
+	queryPrefixSet bool
+	sendInputType  bool
+}
+
+// autoQueryPrefix is what goes in front of a query embedded against vectors
+// made with a "Document: " passage prefix. Models trained on that pair
+// (jina-embeddings-v5, the omni retrieval family) were embedded with the
+// passage half — the sidecar's model name says so — and a query sent without
+// the matching half lands in the passage space and ranks by accident.
+const autoQueryPrefix = "Query: "
+
+// queryPrefixFor is the query prefix to use against s: the configured one,
+// or "Query: " when none was configured and s was made with "Document: ".
+func (c *Client) queryPrefixFor(s Sidecar) string {
+	if c.QueryPrefix != "" || c.queryPrefixSet {
+		return c.QueryPrefix
+	}
+	if _, set := os.LookupEnv("DEJA_EMBED_QUERY_PREFIX"); set {
+		return c.QueryPrefix
+	}
+	if strings.HasSuffix(s.Model, "Document: ") || strings.HasSuffix(strings.TrimRight(s.Model, " "), "Document:") {
+		return autoQueryPrefix
+	}
+	return c.QueryPrefix
+}
+
+// embedQueryFor embeds a query for comparison against s's vectors, with the
+// query prefix that pairs with the passage prefix they were made with.
+func (c *Client) embedQueryFor(ctx context.Context, s Sidecar, query string) ([]float32, error) {
+	if p := c.queryPrefixFor(s); p != c.QueryPrefix {
+		paired := *c
+		paired.QueryPrefix = p
+		return paired.EmbedQuery(ctx, query)
+	}
+	return c.EmbedQuery(ctx, query)
 }
 
 // Made reports whether the vectors of s came from this client's model and
@@ -97,18 +133,23 @@ func New() (*Client, error) {
 	if endpoint := os.Getenv("DEJA_EMBED_URL"); strings.EqualFold(strings.TrimSpace(endpoint), "off") {
 		return nil, errNoEmbedEndpoint
 	} else if endpoint != "" {
-		return &Client{URL: endpoint, Model: model, apiKey: embedAPIKey(endpoint), HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}, nil
+		return &Client{URL: endpoint, Model: model, apiKey: embedAPIKey(endpoint), HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), queryPrefixSet: queryPrefixSet(), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}, nil
 	}
 	if Off() {
 		return nil, errors.New("embedding is off (DEJA_EMBED_OFF=1)")
 	}
 	for _, endpoint := range probeURLs {
-		c := &Client{URL: endpoint, Model: model, HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}
+		c := &Client{URL: endpoint, Model: model, HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), queryPrefixSet: queryPrefixSet(), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}
 		if err := c.probe(); err == nil {
 			return c, nil
 		}
 	}
 	return nil, errNoEmbedEndpoint
+}
+
+func queryPrefixSet() bool {
+	_, set := os.LookupEnv("DEJA_EMBED_QUERY_PREFIX")
+	return set
 }
 
 // errNoEmbedEndpoint is what every "nothing to embed with" path returns, so a

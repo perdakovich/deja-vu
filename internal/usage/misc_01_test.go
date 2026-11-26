@@ -208,3 +208,36 @@ func TestWornSessionsCountsOnlyRecalls(t *testing.T) {
 		t.Fatal("a session-start injection counted as agent-initiated re-use")
 	}
 }
+
+// Ranking reads explicit opens only. A recall listing serves ten sessions and
+// the agent reads one; counting it rewarded being shown, which got a session
+// shown more. A blame naming several sessions is a listing too.
+func TestWornSessionsForRankingCountsExplicitOpensOnly(t *testing.T) {
+	dir := usageDir(t)
+	if got := WornSessionsForRanking(dir); got != nil {
+		t.Fatalf("empty log returned %v, want nil", got)
+	}
+	RecordServedSessions(dir, KindRecall, 10, 3, false, 0, []string{"listed", "opened", "blamed"})
+	RecordServedSessions(dir, KindContext, 10, 1, false, 0, []string{"opened"})
+	RecordServedSessions(dir, KindResource, 10, 1, false, 0, []string{"opened"})
+	RecordServedSessions(dir, KindBlame, 10, 1, false, 0, []string{"blamed"})
+	RecordServedSessions(dir, KindBlame, 10, 2, false, 0, []string{"multi1", "multi2"})
+	RecordServedSessions(dir, KindHook, 10, 1, false, 0, []string{"injected"})
+	RecordServedSessions(dir, KindDejaVu, 10, 1, false, 0, []string{"injected"})
+	got := WornSessionsForRanking(dir)
+	if got["opened"] != 2 || got["blamed"] != 1 {
+		t.Fatalf("explicit opens miscounted: %v", got)
+	}
+	for _, id := range []string{"listed", "multi1", "multi2", "injected"} {
+		if _, ok := got[id]; ok {
+			t.Errorf("%s counted as an explicit open: %v", id, got)
+		}
+	}
+	// The stats view is unchanged: a recall still counts there.
+	if WornSessions(dir)["listed"] != 1 {
+		t.Fatal("WornSessions lost passive recalls")
+	}
+	if got := WornSessionsForRankingSince(dir, time.Now().Add(time.Hour)); got != nil {
+		t.Fatalf("since in the future returned %v", got)
+	}
+}

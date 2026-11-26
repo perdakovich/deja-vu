@@ -100,6 +100,9 @@ type Hit struct {
 	// Superseded holds the date of a newer session in the same project whose
 	// matches overlap this one — a signal that this hit is an earlier attempt.
 	Superseded string `json:"superseded,omitempty"`
+	// SupersededBy names the newer session that superseded this hit, so an
+	// agent can jump straight to the latest pass instead of re-reading this one.
+	SupersededBy string `json:"superseded_by,omitempty"`
 	// Reused counts recent agent recalls that served this session.
 	Reused int `json:"reused,omitempty"`
 	// Lifecycle carries what was later recorded about this session: that its
@@ -136,6 +139,12 @@ type Hit struct {
 	// quoted are the messages the rendered excerpts were cut from, kept so a
 	// caller can find where in the session the hit is about.
 	quoted []string
+	// LexRaw is the lexical strength the hit was ranked on before any display
+	// normalisation, weighted by the share of the query's idf it holds
+	// (matchedIDF/queryIDF). LexCov records that share (0 when unset, meaning
+	// full coverage) so hybrid fusion does not inflate a partial match to 1.0.
+	LexRaw float64 `json:"-"`
+	LexCov float64 `json:"-"`
 }
 
 // QuotedMessages are the texts of the messages this hit's excerpts were cut
@@ -593,6 +602,11 @@ func RunDetailedKeeping(ss []model.Session, o Options, keep func([]Hit) []Hit) (
 	if keep != nil {
 		hits = keep(hits)
 	}
+	if o.Sort != SortDate && !o.Regex {
+		hits = CausalSurvival(hits, cwdRepo())
+		hits = ViewAsOf(hits, o.Query, o.Clock())
+		LiftNotesAboveTheirSource(hits)
+	}
 	r := Results{Total: len(hits), Tier: setTier(o)}
 	if o.Sort == SortDate {
 		ByDate(hits)
@@ -681,6 +695,10 @@ const notesHarness = "deja"
 // checked against each other, and so how many have to be quoted first.
 const earlierAttemptWindow = 50
 
+// supersedeGap is how much newer a same-project session has to be before it
+// marks an overlapping older one as an earlier attempt.
+const supersedeGap = time.Hour
+
 // markEarlierAttempts flags hits that look like older passes over the same
 // problem: same project, heavy overlap in what matched, and a newer session
 // above some margin. The old session stays in the results — history is the
@@ -712,11 +730,16 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 		sets[i] = set
 	}
 	for i := range n {
+		a := hits[i]
+		if a.Session.Harness == notesHarness || a.Session.Project == "" {
+			continue
+		}
+		var best *Hit
 		for j := range n {
-			if i == j || hits[i].Superseded != "" {
+			if i == j {
 				continue
 			}
-			a, b := hits[i], hits[j]
+			b := hits[j]
 			// Notes are not attempts. A day of what someone wrote down is
 			// grouped into one session, so two days of notes about the same
 			// decision overlap by construction — on a store with a thousand
@@ -724,14 +747,20 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 			// moved past, including decisions nobody took back. deja already
 			// has a way to say a decision was replaced, and it is the person
 			// saying it: `promote --state superseded` (#863).
-			if a.Session.Harness == notesHarness || b.Session.Harness == notesHarness {
+			if b.Session.Harness == notesHarness {
 				continue
 			}
-			if a.Session.Project == "" || a.Session.Project != b.Session.Project {
+			if b.Lifecycle == model.LifecycleRejected || b.Session.Lifecycle == model.LifecycleRejected {
 				continue
 			}
-			// b must be meaningfully newer than a
-			if !b.Session.Updated.After(a.Session.Updated.Add(24 * time.Hour)) {
+			if a.Session.Project != b.Session.Project {
+				continue
+			}
+			// b must be meaningfully newer than a. An hour, not a day: a
+			// fact corrected in the afternoon of the morning it was stated is
+			// still corrected, and a day-wide gap let the stale morning
+			// answer stand unmarked beside its own correction.
+			if !b.Session.Updated.After(a.Session.Updated.Add(supersedeGap)) {
 				continue
 			}
 			// …and it must have happened. A transcript stamped ahead of the
@@ -744,7 +773,16 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 			if ov < 0.6 && !(ov > 0 && sharedTouchedTarget(a.Session, b.Session)) {
 				continue
 			}
-			hits[i].Superseded = b.Session.Updated.Local().Format("2006-01-02")
+			// Pick the latest valid superseder so a three-step chain
+			// v1 -> v2 -> v3 points directly to v3.
+			if best == nil || b.Session.Updated.After(best.Session.Updated) {
+				cand := b
+				best = &cand
+			}
+		}
+		if best != nil {
+			hits[i].Superseded = best.Session.Updated.Local().Format("2006-01-02")
+			hits[i].SupersededBy = best.Session.ID
 		}
 	}
 }
