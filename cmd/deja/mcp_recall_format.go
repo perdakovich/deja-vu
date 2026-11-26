@@ -305,10 +305,16 @@ func writeRecallConciseHit(hb *strings.Builder, h search.Hit, i, roomLeft int, t
 	if h.Reused > 1 {
 		fmt.Fprintf(hb, " · reused %d×", h.Reused)
 	}
-	if scent := firstHitScent(h.Snippets); scent != "" {
+	var meta strings.Builder
+	if line := lifecycleLine(h); line != "" {
+		fmt.Fprintf(&meta, "%s\n", line)
+	}
+	writeRecallHitMeta(&meta, h, twins)
+	scent := firstHitScent(h.Snippets)
+	if scent != "" {
 		maxScent := 96
 		if roomLeft > 0 {
-			used := hb.Len() - before
+			used := hb.Len() - before + meta.Len()
 			if avail := roomLeft - used - 16; avail > 32 && avail < maxScent {
 				maxScent = avail
 			}
@@ -316,15 +322,19 @@ func writeRecallConciseHit(hb *strings.Builder, h search.Hit, i, roomLeft int, t
 		if len(scent) > maxScent {
 			scent = strings.TrimSpace(trimUTF8(scent, maxScent-len("…"))) + "…"
 		}
+	}
+	if meta.Len() == 0 {
 		if scent != "" {
 			fmt.Fprintf(hb, " — %s", scent)
 		}
+		hb.WriteByte('\n')
+		return
 	}
 	hb.WriteByte('\n')
-	if line := lifecycleLine(h); line != "" {
-		fmt.Fprintf(hb, "%s\n", line)
+	hb.WriteString(meta.String())
+	if scent != "" {
+		fmt.Fprintf(hb, "  %s\n", scent)
 	}
-	writeRecallHitMeta(hb, h, twins)
 }
 
 func firstHitScent(snippets []string) string {
@@ -613,7 +623,11 @@ func writeRecallHitMeta(hb *strings.Builder, h search.Hit, twins map[string][]st
 		}
 	}
 	if h.Superseded != "" {
-		fmt.Fprintf(hb, "[earlier attempt — a newer session in this project covers the same ground, updated %s]\n", h.Superseded)
+		if h.SupersededBy != "" {
+			fmt.Fprintf(hb, "[earlier attempt — a newer session in this project covers the same ground, updated %s — superseded by %s]\n", h.Superseded, h.SupersededBy)
+		} else {
+			fmt.Fprintf(hb, "[earlier attempt — a newer session in this project covers the same ground, updated %s]\n", h.Superseded)
+		}
 	}
 	// `deja brief` counts these — a wrong clock, a transcript copied from a
 	// machine set wrong, a harness writing local time as UTC — so deja knew

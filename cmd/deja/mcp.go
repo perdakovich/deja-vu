@@ -421,7 +421,7 @@ func dejaToolDescription() string {
 		b.WriteByte('\n')
 	}
 	b.WriteString("Bracketed markers show user judgement (permit nothing). " +
-		"When a hit helps, open with: \"déjà vu: <what> — <how> (deja:<id>)\". Say nothing about recalls that did not help.")
+		"When a hit helps, open with one line: \"déjà vu: <what> — <how> (deja:<id>)\". Say nothing about recalls that did not help.")
 	return b.String()
 }
 

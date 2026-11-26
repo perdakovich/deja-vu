@@ -3307,7 +3307,8 @@
           "note": "internal/sources/teleagent.go reads the per-account OpenCode-schema stores"
         }
       }
-    },    {
+    },
+    {
       "id": "omnigent",
       "store_paths": [
         "${OMNIGENT_DATA_DIR:-~/.omnigent}/chat.db",
@@ -4832,6 +4833,66 @@
         }
       },
       "surfaces": {
+        "digest": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "prompt": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "pre_tool": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "failure": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_reset": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_capture": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_packet": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "mcp": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "handoff": {
+          "status": "partial",
+          "proof": "fixture",
+          "note": "paste only: deja prints the handoff prompt to paste into the browser/external surface, no CLI exec command exists"
+        },
+        "session_end": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "rules": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "statusline": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Google Search AI Mode runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
         "reader": {
           "status": "yes",
           "proof": "fixture"
@@ -4884,6 +4945,66 @@
         }
       },
       "surfaces": {
+        "digest": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "prompt": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "pre_tool": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "failure": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_reset": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_capture": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "compaction_packet": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "mcp": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "handoff": {
+          "status": "partial",
+          "proof": "fixture",
+          "note": "paste only: deja prints the handoff prompt to paste into the browser/external surface, no CLI exec command exists"
+        },
+        "session_end": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "rules": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
+        "statusline": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Gemini Web runs in the browser and is archived offline to local .crv files; there is no local agent process or hook/MCP/rules host surface."
+        },
         "reader": {
           "status": "yes",
           "proof": "fixture"
@@ -4935,6 +5056,66 @@
         }
       },
       "surfaces": {
+        "digest": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "prompt": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "pre_tool": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "failure": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "compaction_reset": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "compaction_capture": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "compaction_packet": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "mcp": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "handoff": {
+          "status": "partial",
+          "proof": "fixture",
+          "note": "paste only: deja prints the handoff prompt to paste into the browser/external surface, no CLI exec command exists"
+        },
+        "session_end": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "rules": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
+        "statusline": {
+          "status": "no",
+          "proof": "blocked",
+          "note": "Carve (.crv) is a static offline archive ledger read from DEJA_CARVE_ROOTS; there is no interactive agent runtime, MCP config, or lifecycle hook surface."
+        },
         "reader": {
           "status": "yes",
           "proof": "fixture"

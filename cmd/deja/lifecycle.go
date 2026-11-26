@@ -198,6 +198,7 @@ func demoteRejected(hits []search.Hit) int {
 		for _, r := range rejected {
 			if r.Session.Project == h.Session.Project && r.Session.Updated.Local().Format("2006-01-02") == h.Superseded {
 				h.Superseded = ""
+				h.SupersededBy = ""
 				break
 			}
 		}

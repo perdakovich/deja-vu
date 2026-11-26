@@ -75,7 +75,7 @@ func withContextMapMeta(printed, dir string, s model.Session, activation string)
 	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
 		meta.WriteString(lineage + "\n")
 	}
-	if n := len(s.Messages); n > 0 {
+	if n := len(s.Messages); n > 4 {
 		fmt.Fprintf(&meta, "Turns: %d total — pass offset=K (with optional limit/filter) for unclipped verbatim turns.\n", n)
 	}
 	if meta.Len() == 0 {
