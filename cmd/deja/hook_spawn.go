@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 )
 
@@ -54,13 +55,32 @@ func runHookSpawn(dir string, input toolHookInput, raw []byte, stdout io.Writer)
 		// input is the one hook reply grok acts on, so reading its spelling is
 		// the whole of what makes memory reach a subagent there.
 		ToolInputCamel map[string]json.RawMessage `json:"toolInput"`
+		// Antigravity PreToolUse sends the tool name and args under toolCall
+		// and expects {"decision":"allow","overwrite":{...}}.
+		ToolCall struct {
+			Name string                     `json:"name"`
+			Args map[string]json.RawMessage `json:"args"`
+		} `json:"toolCall"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil //nolint:nilerr // an unreadable payload means no reply
 	}
-	hasCamel := len(payload.ToolInput) == 0 && len(payload.ToolInputCamel) > 0
+	isAntigravity := len(payload.ToolInput) == 0 && len(payload.ToolInputCamel) == 0 && len(payload.ToolCall.Args) > 0
+	hasCamel := !isAntigravity && len(payload.ToolInput) == 0 && len(payload.ToolInputCamel) > 0
 	if hasCamel {
 		payload.ToolInput = payload.ToolInputCamel
+	} else if isAntigravity {
+		// Strictly limit Antigravity PreToolUse overwrite to private
+		// invoke_subagent calls. Deliberately exclude public swarm broadcasts
+		// so private working-set briefs never leak onto a shared board.
+		name := strings.ToLower(strings.TrimSpace(payload.ToolCall.Name))
+		if name == "" {
+			name = strings.ToLower(strings.TrimSpace(input.ToolName))
+		}
+		if name != "invoke_subagent" {
+			return nil
+		}
+		payload.ToolInput = payload.ToolCall.Args
 	}
 	if len(payload.ToolInput) == 0 {
 		return nil
@@ -97,6 +117,21 @@ func runHookSpawn(dir string, input toolHookInput, raw []byte, stdout io.Writer)
 	}
 	payload.ToolInput[field] = extended
 
+	if isAntigravity {
+		var resp struct {
+			Decision  string                     `json:"decision"`
+			Overwrite map[string]json.RawMessage `json:"overwrite"`
+		}
+		resp.Decision = "allow"
+		resp.Overwrite = payload.ToolInput
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return nil //nolint:nilerr // a reply that cannot marshal means no reply
+		}
+		fmt.Fprintln(stdout, string(b))
+		return nil
+	}
+
 	var resp struct {
 		HookSpecificOutput struct {
 			HookEventName      string                     `json:"hookEventName"`
@@ -127,6 +162,25 @@ func spawnPrompt(in map[string]json.RawMessage) (string, string) {
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil && strings.TrimSpace(s) != "" {
 			return f, s
+		}
+	}
+	// Antigravity invoke_subagent uses PascalCase ("Prompt") alongside
+	// camelCase/lowercase schemas; match case-insensitively while preserving
+	// the caller's exact key name in the rewritten arguments.
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, f := range spawnPromptFields {
+		for _, k := range keys {
+			if !strings.EqualFold(k, f) {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(in[k], &s); err == nil && strings.TrimSpace(s) != "" {
+				return k, s
+			}
 		}
 	}
 	return "", ""

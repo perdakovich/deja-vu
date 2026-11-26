@@ -269,6 +269,11 @@ type ToolEvent struct {
 	ToolUseID      string          `json:"tool_use_id"`
 	CWD            string          `json:"cwd"`
 	WorkspaceRoots []string        `json:"workspace_roots"`
+	WorkspacePaths []string        `json:"workspacePaths"`
+	ToolCall       struct {
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"toolCall"`
 	GrokEnvelope
 }
 
@@ -291,7 +296,10 @@ func (ev *ToolEvent) Normalize() {
 	ev.SessionID, ev.TranscriptPath, ev.WorkspaceRoots = ev.AdoptCommon(
 		ev.SessionID, ev.ConversationID, ev.TranscriptPath, ev.WorkspaceRoots,
 	)
-	ev.ToolName = AdoptValue(AdoptValue(ev.ToolName, ev.GrokEnvelope.ToolName), ev.LLMToolName)
+	if len(ev.WorkspaceRoots) == 0 && len(ev.WorkspacePaths) > 0 {
+		ev.WorkspaceRoots = ev.WorkspacePaths
+	}
+	ev.ToolName = AdoptValue(AdoptValue(AdoptValue(ev.ToolName, ev.GrokEnvelope.ToolName), ev.LLMToolName), ev.ToolCall.Name)
 	ev.ToolInput.Command = AdoptValue(ev.ToolInput.Command, ev.GrokEnvelope.ToolInput.Command)
 	ev.ToolInput.Command = FirstNonEmpty(
 		ev.ToolInput.Command,

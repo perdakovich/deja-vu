@@ -82,6 +82,12 @@ type toolHookInput struct {
 	CWD            string          `json:"cwd"`
 	// Cursor leaves cwd empty and names the project here instead.
 	WorkspaceRoots []string `json:"workspace_roots"`
+	// Antigravity PreToolUse sends workspacePaths and toolCall.{name,args}.
+	WorkspacePaths []string `json:"workspacePaths"`
+	ToolCall       struct {
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"toolCall"`
 	// Grok spells all of this in camelCase. See hook_grok.go.
 	grokEnvelope
 }
@@ -127,7 +133,15 @@ func (i *toolHookInput) adopt() {
 		ToolUseID:      i.ToolUseID,
 		CWD:            i.CWD,
 		WorkspaceRoots: i.WorkspaceRoots,
-		GrokEnvelope:   i.GrokEnvelope,
+		WorkspacePaths: i.WorkspacePaths,
+		ToolCall: struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		}{
+			Name: i.ToolCall.Name,
+			Args: i.ToolCall.Args,
+		},
+		GrokEnvelope: i.GrokEnvelope,
 	}
 	ev.Normalize()
 	i.SessionID = ev.SessionID
