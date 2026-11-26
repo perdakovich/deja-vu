@@ -268,3 +268,43 @@ func TestRelevanceHitsKeepLexRaw(t *testing.T) {
 		}
 	}
 }
+
+// Unrelated newer sessions in the same project sharing generic boilerplate
+// ("author", "python", "file") must NEVER teleport over a gold hit that holds
+// the query's rare identifying subject ("figaro", "readonly").
+func TestViewAsOfDoesNotTeleportUnrelatedBoilerplateSessions(t *testing.T) {
+	now := time.Now()
+	hits := []Hit{
+		{
+			Session:  model.Session{ID: "figaro-old", Harness: "claude", Project: "mab", Updated: now.Add(-10 * time.Hour)},
+			Snippets: []string{"Record knowledge update: the author of The Marriage of Figaro is Beaumarchais"},
+			Score:    1.0, LexRaw: 12.0, Count: 2,
+		},
+		{
+			Session:  model.Session{ID: "gatsby-new", Harness: "claude", Project: "mab", Updated: now.Add(-1 * time.Hour)},
+			Snippets: []string{"Record knowledge update: the author of The Great Gatsby is Fitzgerald"},
+			Score:    0.75, LexRaw: 7.0, Count: 1,
+		},
+	}
+	got := ViewAsOf(hits, "Who is the author of The Marriage of Figaro?", now)
+	if got[0].Session.ID != "figaro-old" {
+		t.Fatalf("unrelated boilerplate session teleported to #1: got %s, want figaro-old", got[0].Session.ID)
+	}
+
+	cosqa := []Hit{
+		{
+			Session:  model.Session{ID: "cosqa-readonly", Harness: "claude", Project: "cosqa", Updated: now.Add(-24 * time.Hour)},
+			Snippets: []string{"python check file is readonly using os.access W_OK"},
+			Score:    0.95, LexRaw: 10.0, Count: 2,
+		},
+		{
+			Session:  model.Session{ID: "cosqa-exists-new", Harness: "claude", Project: "cosqa", Updated: now.Add(-1 * time.Hour)},
+			Snippets: []string{"python check file exists using os.path.exists"},
+			Score:    0.80, LexRaw: 8.0, Count: 2,
+		},
+	}
+	got2 := ViewAsOf(cosqa, "python check file is readonly", now)
+	if got2[0].Session.ID != "cosqa-readonly" {
+		t.Fatalf("unrelated newer CoSQA session teleported to #1: got %s, want cosqa-readonly", got2[0].Session.ID)
+	}
+}

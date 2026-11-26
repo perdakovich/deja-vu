@@ -130,16 +130,21 @@ func New() (*Client, error) {
 	// Ollama got a different answer out of `deja doctor` — and out of the
 	// tests — than a machine with nothing wired. Any other configured endpoint
 	// wins over the switch: saying where to embed is asking for it.
+	qPrefix, qSet := os.LookupEnv("DEJA_EMBED_QUERY_PREFIX")
+	pPrefix, pSet := os.LookupEnv("DEJA_EMBED_PASSAGE_PREFIX")
+	if !qSet && !pSet {
+		qPrefix, pPrefix = defaultModelPrefixes(model)
+	}
 	if endpoint := os.Getenv("DEJA_EMBED_URL"); strings.EqualFold(strings.TrimSpace(endpoint), "off") {
 		return nil, errNoEmbedEndpoint
 	} else if endpoint != "" {
-		return &Client{URL: endpoint, Model: model, apiKey: embedAPIKey(endpoint), HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), queryPrefixSet: queryPrefixSet(), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}, nil
+		return &Client{URL: endpoint, Model: model, apiKey: embedAPIKey(endpoint), HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: qPrefix, queryPrefixSet: qSet, PassagePrefix: pPrefix}, nil
 	}
 	if Off() {
 		return nil, errors.New("embedding is off (DEJA_EMBED_OFF=1)")
 	}
 	for _, endpoint := range probeURLs {
-		c := &Client{URL: endpoint, Model: model, HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: os.Getenv("DEJA_EMBED_QUERY_PREFIX"), queryPrefixSet: queryPrefixSet(), PassagePrefix: os.Getenv("DEJA_EMBED_PASSAGE_PREFIX")}
+		c := &Client{URL: endpoint, Model: model, HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: qPrefix, queryPrefixSet: qSet, PassagePrefix: pPrefix}
 		if err := c.probe(); err == nil {
 			return c, nil
 		}
@@ -147,9 +152,15 @@ func New() (*Client, error) {
 	return nil, errNoEmbedEndpoint
 }
 
-func queryPrefixSet() bool {
-	_, set := os.LookupEnv("DEJA_EMBED_QUERY_PREFIX")
-	return set
+// defaultModelPrefixes supplies canonical asymmetric retrieval prefixes for
+// known dual-prefix model families when the user has not explicitly configured
+// DEJA_EMBED_QUERY_PREFIX or DEJA_EMBED_PASSAGE_PREFIX.
+func defaultModelPrefixes(model string) (queryPrefix, passagePrefix string) {
+	low := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(low, "omni-small-retrieval") || strings.Contains(low, "omni-embed") || strings.Contains(low, "jina-embeddings-v5") {
+		return "Query: ", "Document: "
+	}
+	return "", ""
 }
 
 // errNoEmbedEndpoint is what every "nothing to embed with" path returns, so a

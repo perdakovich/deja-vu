@@ -48,9 +48,11 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 		return hits
 	}
 	terms = dedupe(terms)
-	lead := hits[:bridgeLead]
+	// Check which query terms are already covered across top-5; never evict
+	// strong #4/#5 hits that already cover query terms or score near #3.
+	topCheck := min(len(hits), bridgeFirstSlot+bridgeMax)
 	covered := map[string]bool{}
-	for _, h := range lead {
+	for _, h := range hits[:topCheck] {
 		for _, t := range terms {
 			if !covered[t] && sessionHolds(h.Session, t) {
 				covered[t] = true
@@ -59,13 +61,34 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	}
 	var missing []string
 	for _, t := range terms {
-		if !covered[t] {
+		if !covered[t] && !viewAsOfStopwords[lower(t)] && len([]rune(t)) >= 4 {
 			missing = append(missing, t)
 		}
 	}
 	if len(missing) == 0 || len(missing) == len(terms) {
 		return hits
 	}
+	// Protect real #4/#5 hits that actually match query terms from eviction;
+	// only replace low-relevance/zero-overlap filler slots.
+	insertAt := bridgeFirstSlot
+	ceilScore := hits[bridgeFirstSlot-1].Score
+	for insertAt < topCheck {
+		matchedHere := 0
+		for _, t := range terms {
+			if sessionHolds(hits[insertAt].Session, t) {
+				matchedHere++
+			}
+		}
+		if matchedHere >= 2 || (matchedHere >= 1 && ceilScore > 0 && hits[insertAt].Score >= 0.45*ceilScore) {
+			insertAt++
+			continue
+		}
+		break
+	}
+	if insertAt >= topCheck {
+		return hits
+	}
+	slotsAvail := topCheck - insertAt
 	depth := min(len(hits), bridgeDepth)
 	isTerm := make(map[string]bool, len(terms))
 	for _, t := range terms {
@@ -74,7 +97,7 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	ents := make([]map[string]bool, depth)
 	df := map[string]int{}
 	for i := range depth {
-		if i >= bridgeFirstSlot && (hits[i].Lifecycle == model.LifecycleRejected || hits[i].Session.Lifecycle == model.LifecycleRejected) {
+		if i >= insertAt && (hits[i].Lifecycle == model.LifecycleRejected || hits[i].Session.Lifecycle == model.LifecycleRejected) {
 			continue
 		}
 		ents[i] = sessionEntities(hits[i].Session, isTerm)
@@ -82,11 +105,8 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 			df[e]++
 		}
 	}
-	// Rare on this page: held by at most 3 sessions (or a tenth of a long
-	// page), capped at half the page so tiny pages still exclude ubiquitous
-	// words. A word the whole page shares links everything to everything and
-	// so bridges nothing.
-	rareMax := min(max(3, depth/10), max(2, depth/2))
+	// Strictly rare symbol/code bridge on this page (df <= 3).
+	rareMax := 3
 	bridges := map[string]bool{}
 	for i := range bridgeLead {
 		for e := range ents[i] {
@@ -103,7 +123,7 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 		weight float64
 	}
 	var cands []cand
-	for k := bridgeFirstSlot; k < depth; k++ {
+	for k := insertAt; k < depth; k++ {
 		if hits[k].Lifecycle == model.LifecycleRejected || hits[k].Session.Lifecycle == model.LifecycleRejected {
 			continue
 		}
@@ -134,32 +154,28 @@ func RareBridge(hits []Hit, terms []string, idf map[string]float64) []Hit {
 	if len(cands) == 0 {
 		return hits
 	}
-	// Highest uncovered weight first (ties keep original rank), so the strongest
-	// complementary second hop lands at slot #4 and the runner-up at slot #5.
+	// Highest uncovered weight first (ties keep original rank).
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].weight > cands[j].weight })
-	if len(cands) > bridgeMax {
-		cands = cands[:bridgeMax]
+	if len(cands) > slotsAvail {
+		cands = cands[:slotsAvail]
 	}
 	picked := make(map[int]bool, len(cands))
 	for _, c := range cands {
 		picked[c.at] = true
 	}
 	out := make([]Hit, 0, len(hits))
-	out = append(out, hits[:bridgeFirstSlot]...)
+	out = append(out, hits[:insertAt]...)
 	for _, c := range cands {
 		out = append(out, hits[c.at])
 	}
-	for k := bridgeFirstSlot; k < len(hits); k++ {
+	for k := insertAt; k < len(hits); k++ {
 		if !picked[k] {
 			out = append(out, hits[k])
 		}
 	}
-	// Scores follow the new order inside the slots that moved, walking
-	// backwards so two injected bridges stay non-increasing with each other
-	// and with the unmoved hits flanking them.
-	end := min(bridgeFirstSlot+len(cands), len(out))
-	ceil := out[bridgeFirstSlot-1].Score
-	for i := end - 1; i >= bridgeFirstSlot; i-- {
+	end := min(insertAt+len(cands), len(out))
+	ceil := out[insertAt-1].Score
+	for i := end - 1; i >= insertAt; i-- {
 		if next := i + 1; next < len(out) && out[i].Score < out[next].Score {
 			out[i].Score = out[next].Score
 		}

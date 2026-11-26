@@ -132,12 +132,14 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 		}
 	}
 	// Parse inline key:value operators (role:, since:/after:, re:/regex:,
-	// session:, proj:/project:, harness:) from pre-`--` tokens so CLI search
-	// shares 100% identical filtering grammar with MCP recall/context.
-	// Everything after `--` remains verbatim query text.
+	// session:, proj:/project:, harness:) identically across pre- and post-`--`
+	// query args (except when --re is already set verbatim) so `deja search --
+	// "role:command ..."` matches `deja recall` and MCP 1:1. Quoted phrases
+	// (`"role:command"`) remain literal text inside ParseQueryOps.
 	var qParts []string
-	if len(preDash) > 0 {
-		ops := search.ParseQueryOps(strings.Join(preDash, " "), o.Clock())
+	combined := append(append([]string(nil), preDash...), postDash...)
+	if len(combined) > 0 && !o.Regex {
+		ops := search.ParseQueryOps(strings.Join(combined, " "), o.Clock())
 		if ops.HasOps {
 			if ops.AllProjects && o.Project == "" {
 				explicitGlobal = true
@@ -147,10 +149,11 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 				qParts = append(qParts, ops.Query)
 			}
 		} else {
-			qParts = append(qParts, preDash...)
+			qParts = append(qParts, combined...)
 		}
+	} else {
+		qParts = append(qParts, combined...)
 	}
-	qParts = append(qParts, postDash...)
 	// Match the NFC canonicalisation ingest applies to stored text, so a query
 	// typed in either normalisation reaches the same records (#1098). Trim
 	// surrounding space: a leading space left the exact-match tier hunting for

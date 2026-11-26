@@ -261,26 +261,33 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 			cosines[v.Key] = c
 		}
 	}
-	// Normalize lexical strength against the page's maximum full-coverage raw
-	// score so a rank-1 partial match (matchedIDF/queryIDF < 1) keeps its true
-	// coverage share instead of inflating to 1.0 and blocking semantic lifts.
+	// Normalize lexical strength cleanly against max(lexStrength) scaled by
+	// topCov (the best query-term coverage achieved on the page). Never divide
+	// a low-coverage rank-20 hit by its tiny LexCov — doing so inflated rawMax
+	// and crushed rank-1 exact/high-coverage hits (HaluMem/LoCoMo) under vector
+	// noise, whereas scaling by topCov preserves strong lexical #1 (topCov~1)
+	// while still giving semantic evidence clean room on weak paraphrases (CoSQA).
 	rawMax := 0.0
+	topCov := 0.0
 	for _, h := range hits {
-		s := lexStrength(h)
-		if h.LexRaw > 0 && h.LexCov > 0 && h.LexCov < 1 {
-			s = h.LexRaw / h.LexCov
+		rawMax = max(rawMax, lexStrength(h))
+		if h.LexCov > topCov {
+			topCov = h.LexCov
 		}
-		rawMax = max(rawMax, s)
+	}
+	if topCov <= 0 {
+		topCov = 1.0
 	}
 	pLex := func(h search.Hit) float64 {
 		if rawMax <= 0 {
 			return 0
 		}
-		return min(lexStrength(h)/rawMax, 1)
+		return min(topCov*(lexStrength(h)/rawMax), 1)
 	}
-	// Effective tail ramp across all candidates: exact EVT ramp (0.375*tau_N)
-	// whenever maxExcess fits inside evidenceCap, stretched proportionally when
-	// strong candidates exceed the cap so cos=1.0 never ties cos=0.6 at 1.5.
+	// Effective tail ramp across all candidates: maps EVT excess into [0, 1]
+	// cleanly using max(tailRamp*tau_N, maxExcess) so strong candidates never
+	// flatline against a hard cap and stay strictly affine-invariant across
+	// embedding cones.
 	maxExcess := 0.0
 	for _, c := range cosines {
 		maxExcess = max(maxExcess, bg.excess(c))
@@ -288,7 +295,7 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	for _, h := range extra {
 		maxExcess = max(maxExcess, bg.excess(h.Score))
 	}
-	ramp := max(tailRamp*bg.tau, maxExcess/evidenceCap)
+	ramp := max(tailRamp*bg.tau, maxExcess)
 	// A candidate whose session has no vectors yet — indexed since the last
 	// `deja embed`, or synced from another machine — is not known to be
 	// unrelated. Scoring it as no evidence sank the newest sessions below
@@ -300,16 +307,15 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	cohort, cohortN := 0.0, 0
 	for i := range min(cohortSize, len(hits)) {
 		if c, ok := cosines[hits[i].Session.Key()]; ok {
-			cohort += bg.evidenceWithRamp(c, ramp)
+			cohort += min(bg.evidenceWithRamp(c, ramp), 1.0)
 			cohortN++
 		}
 	}
 	if cohortN > 0 {
 		cohort /= float64(cohortN)
 	}
-	// fused is (1-w)*p + w*e over its maximum, written so that a full
-	// lexical share and capped evidence come out at exactly 1.
-	fused := func(p, e float64) float64 { return (p + e/evidenceCap) / 2 }
+	// Symmetric [0, 1] convex combination (Bruch et al., ACM TOIS 2023).
+	fused := func(p, e float64) float64 { return (p + e) / 2 }
 	type scored struct {
 		hit   search.Hit
 		score float64
@@ -320,7 +326,7 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 		p := pLex(h)
 		e := 0.0
 		if c, ok := cosines[h.Session.Key()]; ok {
-			e = bg.evidenceWithRamp(c, ramp)
+			e = min(bg.evidenceWithRamp(c, ramp), 1.0)
 		} else if cohortN > 0 {
 			e = min(p, cohort)
 		}
@@ -328,7 +334,7 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	}
 	for i, h := range extra {
 		// The vector leg's score is the record's cosine.
-		e := bg.evidenceWithRamp(h.Score, ramp)
+		e := min(bg.evidenceWithRamp(h.Score, ramp), 1.0)
 		all = append(all, scored{h, fused(0, e), len(hits) + i})
 	}
 	sort.SliceStable(all, func(i, j int) bool {

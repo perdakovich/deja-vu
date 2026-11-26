@@ -250,8 +250,8 @@ func TestCohortImputationIsClampedToLexicalShare(t *testing.T) {
 			b = h.Score
 		}
 	}
-	// fresh: p=0.4, imputed min(0.4, cohort>=1) = 0.4.
-	want := (0.4 + 0.4/evidenceCap) / 2
+	// fresh: p=0.4, imputed min(0.4, cohort<=1) = 0.4 -> symmetric (0.4+0.4)/2.
+	want := (0.4 + 0.4) / 2
 	if math.Abs(fresh-want) > 1e-9 {
 		t.Fatalf("fresh fused %.6f, want clamped %.6f", fresh, want)
 	}

@@ -145,6 +145,12 @@ func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[s
 		}
 	}
 	floor := effectiveSemanticFloor(sidecar.Model, candidates)
+	if len(sidecar.Vectors) >= 32 && sidecar.Dim >= 16 {
+		bg := queryBackground(query, sidecar)
+		if bg.sigma > 0 && bg.tau > 0 {
+			floor = bg.med + tailOnset*bg.tau*bg.sigma
+		}
+	}
 	best := make(map[string]match)
 	heldNotes := make(map[string]match)
 	for key, m := range candidates {
