@@ -93,7 +93,7 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 	search.ScrubMessages(&whole)
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, "")
-	printed := withChanges(b.String(), whole)
+	printed := withChanges(b.String(), whole) + contextMapFooter(dir, whole, policy.ActivationMCP)
 	// The fact before the content, the way the CLI prints it: an agent handed
 	// the note promoted from a session it named has to be told the session was
 	// forgotten (#1624). It travels out of band — see idContext.note — because
@@ -108,6 +108,10 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 // recallContextResultFrom is recallContextResult plus the project behind the
 // session it served, for the reason recallTextResultFrom exists (#2324).
 func recallContextResultFrom(dir, q, harness string) (string, int, int64, []string, []string, string, error) {
+	return recallContextResultIn(dir, q, harness, "")
+}
+
+func recallContextResultIn(dir, q, harness, project string) (string, int, int64, []string, []string, string, error) {
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -120,12 +124,16 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	if err := checkHarness(&effectiveHarness); err != nil {
 		return "", 0, 0, nil, nil, "", asArgError(err)
 	}
-	gateProject := ops.Project
-	if ops.AllProjects {
-		gateProject = "*"
+	effectiveProject := strings.TrimSpace(project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
 	}
-	if gateProject != "" {
-		if err := checkMCPAccess(dir, "read", gateProject); err != nil {
+	if effectiveProject != "" && effectiveProject != strings.TrimSpace(project) {
+		if err := checkMCPAccess(dir, "read", effectiveProject); err != nil {
 			return "", 0, 0, nil, nil, "", err
 		}
 	}
@@ -163,8 +171,8 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 		Window:     1,
 		Activation: policy.ActivationMCP,
 	}
-	if !ops.AllProjects && ops.Project != "" {
-		o.Project = ops.Project
+	if !search.IsGlobalProject(effectiveProject) && effectiveProject != "" {
+		o.Project = effectiveProject
 	}
 	if stale, err := index.EnsureForSearchStale(dir, o, mcpProgress()); err != nil {
 		return "", 0, 0, nil, nil, "", err
@@ -250,7 +258,9 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, effectiveQ)
 	requireBind := hits[0].Tier != search.TierExact && !hits[0].Strict
-	text := withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)) + contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
+	text := withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)) +
+		contextMapFooter(dir, whole, policy.ActivationMCP) +
+		contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
 	if hits[0].Tier != search.TierExact {
 		tier := result.Tier
 		if hits[0].Tier == search.TierRelevance {

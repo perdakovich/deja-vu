@@ -3210,14 +3210,14 @@ func TestCtxRejectsFlagsInsteadOfSearchingForThem(t *testing.T) {
 	for _, args := range [][]string{
 		{"ctx", "pool", "--json"},
 		{"ctx", "--harness", "qwen", "pool"},
-		{"ctx", "--limit", "3", "pool"},
+		{"ctx", "--since", "7d", "pool"},
 	} {
 		_, err := captureRun(t, args...)
 		if err == nil {
 			t.Errorf("%v succeeded", args)
 			continue
 		}
-		if !strings.Contains(err.Error(), "ctx takes no flags") {
+		if !strings.Contains(err.Error(), "unknown flag") {
 			t.Errorf("%v: %v", args, err)
 		}
 		if strings.Contains(err.Error(), "no session matches") {

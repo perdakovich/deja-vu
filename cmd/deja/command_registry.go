@@ -92,7 +92,14 @@ var commandSpecs = []CommandSpec{
 	{Name: "brief"},
 	{Name: "check"},
 	{Name: "completion"},
-	{Name: "ctx"},
+	{
+		Name: "ctx",
+		Flags: []FlagSpec{
+			{Name: "--offset", TakesValue: true},
+			{Name: "--limit", TakesValue: true},
+			{Name: "--filter", TakesValue: true},
+		},
+	},
 	{
 		Name: "delete",
 		Flags: []FlagSpec{

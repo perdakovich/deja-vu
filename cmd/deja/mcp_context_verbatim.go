@@ -1,0 +1,471 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/nfcfold"
+	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/search"
+	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/usage"
+)
+
+// verbatimContextBudget caps two-step verbatim turn zoom replies at 8 KB.
+const (
+	verbatimContextBudget       = 8192
+	verbatimContextDefaultLimit = 12
+	verbatimContextMaxLimit     = 50
+)
+
+// contextLineageLine returns a concise 1-line subagent/parent lineage hint for
+// s when visible children or a parent exist, enforcing harness exclusion,
+// .dejaignore, activation trust policy, and #6071 client-project scope.
+func contextLineageLine(dir string, s model.Session, activation string) string {
+	pol := policy.Load()
+	var parts []string
+	if s.Parent != "" {
+		rel := "Parent session"
+		if s.Kind == "fork" {
+			rel = "Forked from"
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", rel, digest.Short(s.Parent)))
+	}
+	if children, err := ChildrenOfSession(dir, s.ID); err == nil && len(children) > 0 {
+		var visible []model.Session
+		for _, c := range children {
+			if !sources.HarnessExcluded(c.Harness) && !pol.Ignored(c.Path, c.Project) && policyAllowsProject(pol, activation, c.Project) {
+				visible = append(visible, c)
+			}
+		}
+		if len(visible) > 0 {
+			const named = 3
+			ids := make([]string, 0, min(named, len(visible)))
+			for _, c := range visible[:min(named, len(visible))] {
+				label := digest.Short(c.ID)
+				if c.Agent != "" {
+					label += " (" + search.SafeLine(c.Agent) + ")"
+				}
+				ids = append(ids, label)
+			}
+			rest := ""
+			if len(visible) > len(ids) {
+				rest = fmt.Sprintf(" and %d more", len(visible)-len(ids))
+			}
+			parts = append(parts, fmt.Sprintf("Spawned subagents (%d): %s%s", len(visible), strings.Join(ids, ", "), rest))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " · ")
+}
+
+// contextMapFooter appends the 1-line subagent lineage hint (when present) and
+// the turn-coordinate zoom hint to map-mode context digests.
+func contextMapFooter(dir string, s model.Session, activation string) string {
+	var b strings.Builder
+	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
+		b.WriteString("\n" + lineage + "\n")
+	}
+	if n := len(s.Messages); n > 0 {
+		fmt.Fprintf(&b, "\nTurns: %d total — pass offset=K (with optional limit/filter) for unclipped verbatim turns.\n", n)
+	}
+	return b.String()
+}
+
+// callMCPContextVerbatim implements step 2 of two-step context zoom on MCP:
+// resolves the target session, enforces #6071 client-project scope, and returns
+// an unclipped verbatim turn window strictly <= 8 KB framed.
+func callMCPContextVerbatim(dir string, a mcpContextArgs, served *int) (string, error) {
+	offset := 0
+	if a.Offset != nil {
+		offset = int(*a.Offset)
+	}
+	limit := int(a.Limit)
+	if limit <= 0 {
+		limit = verbatimContextDefaultLimit
+	}
+	if limit > verbatimContextMaxLimit {
+		limit = verbatimContextMaxLimit
+	}
+
+	whole, effectiveQ, note, policyHidden, found, err := resolveContextSessionMCP(dir, a.Query, a.Harness, a.Project)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		out := frameRecall(emptyRecallAnswerPolicy(dir, effectiveQ, policyHidden))
+		usage.RecordServedFromInto(dir, usage.KindContext, out, mcpConnID(), 0, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
+		return out, nil
+	}
+
+	// #6071: enforce AllowsClientProject explicitly on the resolved session's
+	// project before emitting verbatim turns (even when opened by bare session ID).
+	pol := policy.Load()
+	if !pol.AllowsClientProject(mcpActiveClientName(), whole.Project) {
+		if err := checkMCPAccess(dir, "read", whole.Project); err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("client not permitted to read project %q", whole.Project)
+	}
+	if pol.Ignored(whole.Path, whole.Project) || !pol.Allows(policy.ActivationMCP, whole.Project) {
+		out := frameRecall(emptyRecallAnswerPolicy(dir, effectiveQ, 1))
+		usage.RecordServedFromInto(dir, usage.KindContext, out, mcpConnID(), 0, 0, nil, nil, pol.Describe(policy.ActivationMCP))
+		return out, nil
+	}
+
+	cwdScope, _ := resolveQueryScope(QueryScopeInput{CWD: howCwd(), Activation: policy.ActivationMCP})
+	index.MarkUserRules(dir, &whole, cwdScope.Projects)
+	search.ScrubMessages(&whole)
+
+	lead := ""
+	if note != "" {
+		lead = "deja: " + note + "\n\n"
+	}
+	if line := manualIndexLine(dir); line != "" {
+		lead = line + "\n\n" + lead
+	}
+
+	bodyBudget := verbatimContextBudget - recallPlainFrameOverhead - len(lead)
+	body := renderVerbatimContextWindow(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP)
+	framed := lead + frameRecall(body)
+	if recallFrameOverheadFor(body) > recallPlainFrameOverhead && len(framed) > verbatimContextBudget {
+		bodyBudget = verbatimContextBudget - recallFrameOverhead - len(lead)
+		body = renderVerbatimContextWindow(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP)
+		framed = lead + frameRecall(body)
+	}
+
+	if served != nil {
+		*served = 1
+	}
+	usage.RecordServedFromInto(dir, usage.KindContext, framed, mcpConnID(), 1, rawSize([]model.Session{whole}), []string{whole.ID}, projectsOf(whole), pol.Describe(policy.ActivationMCP))
+	return framed, nil
+}
+
+// resolveContextSessionMCP resolves a session for MCP context zoom by ID or
+// search + inline query operators, returning the unredacted session and
+// forgotten note without blocking on index rebuilds.
+func resolveContextSessionMCP(dir, q, harness, project string) (model.Session, string, string, int, bool, error) {
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	effectiveQ := q
+	if ops.HasOps {
+		effectiveQ = ops.Query
+	}
+	effectiveHarness := strings.TrimSpace(harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
+		return model.Session{}, effectiveQ, "", 0, false, asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	if effectiveProject != "" && effectiveProject != strings.TrimSpace(project) {
+		if err := checkMCPAccess(dir, "read", effectiveProject); err != nil {
+			return model.Session{}, effectiveQ, "", 0, false, err
+		}
+	}
+
+	lookupByID := func(sel string) (model.Session, string, bool) {
+		if strings.ContainsAny(sel, " \t\n") {
+			return model.Session{}, "", false
+		}
+		s, ok, err := index.FindByPrefixIn(dir, sel, effectiveHarness)
+		if err != nil || !ok {
+			return model.Session{}, "", false
+		}
+		return s, forgottenSourceNote(s, sel, true), true
+	}
+
+	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
+		if s, note, ok := lookupByID(ops.Session); ok {
+			return s, ops.Session, note, 0, true, nil
+		}
+		return model.Session{}, ops.Session, "", 0, false, nil
+	}
+	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" {
+		return model.Session{}, effectiveQ, "", 0, false, argErrorf("query required")
+	}
+	if !ops.HasOps && looksLikeSessionID(effectiveQ) {
+		if s, note, ok := lookupByID(effectiveQ); ok {
+			return s, effectiveQ, note, 0, true, nil
+		}
+	}
+
+	o := search.Options{
+		Query:      nfcfold.Compose(effectiveQ),
+		Harness:    effectiveHarness,
+		Role:       ops.Role,
+		Since:      ops.Since,
+		Regex:      ops.Regex,
+		Session:    ops.Session,
+		All:        true,
+		RecallWorn: usage.WornSessions(dir),
+		Window:     1,
+		Activation: policy.ActivationMCP,
+	}
+	if !search.IsGlobalProject(effectiveProject) && effectiveProject != "" {
+		o.Project = effectiveProject
+	}
+	if stale, err := index.EnsureForSearchStale(dir, o, mcpProgress()); err != nil {
+		return model.Session{}, effectiveQ, "", 0, false, err
+	} else if stale && !warmupRunning(dir) {
+		requestWarmup(dir)
+	}
+	ctxScope, _ := resolveQueryScope(QueryScopeInput{
+		IndexDir:           dir,
+		Harness:            effectiveHarness,
+		Project:            o.Project,
+		AllProjects:        ops.AllProjects || o.Project == "",
+		IncludeLiveLineage: true,
+		Activation:         policy.ActivationMCP,
+	})
+	ctxScope.ApplyToSearch(&o)
+	result, err := index.SearchWithRecoveryDetailed(dir, o, mcpProgress())
+	if err != nil {
+		return model.Session{}, effectiveQ, "", 0, false, err
+	}
+	ss := withoutExcludedSessions(result.Sessions, ctxScope.ExcludeIDs)
+	o.Tier = result.Tier
+	o.Unread = result.Unread
+	if result.Stemmed {
+		o.Stemmed = true
+		o.FuzzyVariants = result.Variants
+	} else if result.Fuzzy {
+		o.FuzzyVariants = result.Variants
+	}
+	if o.Tier == search.TierClose && o.FuzzyVariants == nil {
+		o.FuzzyVariants = result.Variants
+	}
+	var hits []search.Hit
+	if result.Tier == search.TierError {
+		hits = search.ErrorHits(ss, o.Query)
+	} else if result.Tier == search.TierRelevance {
+		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(effectiveQ, result), result.TermIDF), result)
+	} else if hits, err = search.Run(ss, o); err != nil {
+		if o.Regex {
+			return model.Session{}, effectiveQ, "", 0, false, asArgError(rePatternError(o.Query, err))
+		}
+		return model.Session{}, effectiveQ, "", 0, false, err
+	}
+	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
+	policyHidden += unreadWithheld(result)
+	var semantic bool
+	hits, semantic = maybeSemantic(dir, hits, o, os.Stderr)
+	if semantic {
+		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
+	}
+	hits = dropCopiedHits(dir, hits)
+	if len(hits) == 0 {
+		if !ops.HasOps {
+			if s, note, ok := lookupByID(effectiveQ); ok {
+				return s, effectiveQ, note, 0, true, nil
+			}
+		}
+		return model.Session{}, effectiveQ, "", policyHidden, false, nil
+	}
+	attachLifecycles(dir, hits)
+	demoteRejected(hits)
+	whole := hits[0].Session
+	if full, ok, ferr := wholeSessionForMCP(dir, whole); ferr == nil && ok {
+		whole = cutSession(full, o)
+	}
+	return whole, effectiveQ, forgottenSourceNote(whole, effectiveQ, false), 0, true, nil
+}
+
+// matchContextTurnFilter reports whether m matches a verbatim zoom filter
+// (either a canonical role alias or a case-insensitive text substring).
+func matchContextTurnFilter(m model.Message, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" {
+		return true
+	}
+	switch f {
+	case "user", "assistant", "summary", "files", "command", "tool-output":
+		return m.Role == f
+	case "edit":
+		return m.Role == "edit" || m.Role == "wrote"
+	case "tool":
+		return m.Role == "tool" || m.Role == "tool-output"
+	}
+	return strings.Contains(strings.ToLower(m.Text), f) || strings.Contains(strings.ToLower(m.Role), f)
+}
+
+// renderVerbatimContextWindow formats an unclipped verbatim turn window of s
+// starting at 0-based turn index offset within budget bytes. It stops cleanly
+// between turns rather than slicing mid-turn, and if a single turn exceeds the
+// entire window budget it trims strictly on a line boundary so Markdown tables
+// and tool outputs are never sliced mid-row.
+func renderVerbatimContextWindow(dir string, s model.Session, offset, limit int, filter string, budget int, activation string) string {
+	total := len(s.Messages)
+	if budget < 256 {
+		budget = 256
+	}
+	if limit <= 0 {
+		limit = verbatimContextDefaultLimit
+	}
+	if limit > verbatimContextMaxLimit {
+		limit = verbatimContextMaxLimit
+	}
+	if total == 0 {
+		return fmt.Sprintf("# [%s] %s · %s — no turns recorded.\n",
+			search.SafeLine(s.Harness), search.SafeLine(s.Project), search.SafeLine(s.ID))
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return fmt.Sprintf("Turn offset %d is past end of session %s (%d turns total; valid offsets 0-%d).\n",
+			offset, search.SafeLine(s.ID), total, total-1)
+	}
+
+	var head strings.Builder
+	fmt.Fprintf(&head, "# [%s] %s · %s (verbatim turns, %d total",
+		search.SafeLine(s.Harness), search.SafeLine(s.Project), search.SafeLine(s.ID), total)
+	if !s.Updated.IsZero() {
+		fmt.Fprintf(&head, ", %s", s.Updated.Local().Format("2006-01-02"))
+	}
+	if f := strings.TrimSpace(filter); f != "" {
+		fmt.Fprintf(&head, ", filter=%q", search.SafeLine(f))
+	}
+	head.WriteString(")\n")
+	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
+		head.WriteString(lineage + "\n")
+	}
+
+	const footerReserve = 110
+	avail := budget - footerReserve
+	if avail < head.Len()+80 {
+		avail = budget
+	}
+
+	var body strings.Builder
+	body.WriteString(head.String())
+
+	included := 0
+	nextOffset := total
+	stoppedByBudget := false
+	singleTurnTruncated := false
+	matchedAny := false
+
+	for idx := offset; idx < total; idx++ {
+		m := s.Messages[idx]
+		if !matchContextTurnFilter(m, filter) {
+			continue
+		}
+		matchedAny = true
+		if included >= limit {
+			nextOffset = idx
+			break
+		}
+		turnHead := formatVerbatimTurnHeader(idx, m)
+		turnBody := strings.TrimRight(m.Text, "\n")
+		block := "\n" + turnHead + turnBody + "\n"
+		if body.Len()+len(block) <= avail {
+			body.WriteString(block)
+			included++
+			continue
+		}
+		if included > 0 {
+			// Stop cleanly before the next turn so every returned turn stays
+			// 100% unclipped verbatim.
+			nextOffset = idx
+			stoppedByBudget = true
+			break
+		}
+		// Extreme case: a single turn alone exceeds the 8 KB window. Trim
+		// strictly on a newline/row boundary so Markdown tables and tool
+		// outputs are never sliced mid-row.
+		note := fmt.Sprintf("\n[turn T%d trimmed at line boundary to fit 8 KB window — pass offset=%d for next turn]\n", idx, idx+1)
+		room := avail - body.Len() - len("\n") - len(turnHead) - len(note)
+		trimmed := trimVerbatimAtRowBoundary(turnBody, room)
+		body.WriteString("\n" + turnHead + trimmed + note)
+		included++
+		nextOffset = idx + 1
+		singleTurnTruncated = true
+		break
+	}
+
+	if !matchedAny {
+		if f := strings.TrimSpace(filter); f != "" {
+			fmt.Fprintf(&body, "\nNo turns matched filter %q from offset %d (%d turns total).\n", search.SafeLine(f), offset, total)
+		} else {
+			fmt.Fprintf(&body, "\nNo turns from offset %d (%d turns total).\n", offset, total)
+		}
+		return body.String()
+	}
+
+	// Build concise navigation footer inside budget.
+	var foot string
+	if singleTurnTruncated {
+		if nextOffset < total {
+			foot = fmt.Sprintf("\n--- next: offset=%d (%d turns remaining) ---\n", nextOffset, total-nextOffset)
+		}
+	} else if nextOffset < total {
+		reason := ""
+		if stoppedByBudget {
+			reason = " (8 KB window full)"
+		}
+		foot = fmt.Sprintf("\n--- next: offset=%d (%d turns remaining%s) ---\n", nextOffset, total-nextOffset, reason)
+	} else {
+		foot = fmt.Sprintf("\n--- end of session (%d turns total) ---\n", total)
+	}
+	if body.Len()+len(foot) <= budget {
+		body.WriteString(foot)
+	}
+	return body.String()
+}
+
+func formatVerbatimTurnHeader(idx int, m model.Message) string {
+	role := m.Role
+	if role == "" {
+		role = "turn"
+	}
+	if !m.Time.IsZero() {
+		return fmt.Sprintf("--- [T%d] %s (%s) ---\n", idx, role, m.Time.Local().Format("15:04:05"))
+	}
+	return fmt.Sprintf("--- [T%d] %s ---\n", idx, role)
+}
+
+// trimVerbatimAtRowBoundary trims s to at most limit bytes strictly on a line
+// boundary so Markdown tables and multi-line tool outputs are never cut mid-row.
+func trimVerbatimAtRowBoundary(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	// Find the last complete line ending at or before cut.
+	if nl := strings.LastIndexByte(s[:cut], '\n'); nl >= 0 {
+		return s[:nl]
+	}
+	// Single mega-line with no newlines at all: fall back to a clean space or
+	// UTF-8 boundary without splitting a Markdown pipe cell mid-token if possible.
+	if pipe := strings.LastIndexByte(s[:cut], '|'); pipe > cut/2 {
+		return strings.TrimRight(s[:pipe+1], " ")
+	}
+	if sp := strings.LastIndexByte(s[:cut], ' '); sp > cut/2 {
+		return s[:sp]
+	}
+	return s[:cut]
+}
+
+// _ prevents unused-import churn if sources stays referenced via metaVisible.
+var _ = sources.HarnessExcluded

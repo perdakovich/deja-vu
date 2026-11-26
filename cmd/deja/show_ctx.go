@@ -349,22 +349,107 @@ func parseShow(args []string) (showOptions, error) {
 	return o, nil
 }
 
+var ctxFlags = []string{"--offset", "--limit", "--filter"}
+
+type ctxOptions struct {
+	query     string
+	offset    int
+	hasOffset bool
+	limit     int
+	hasLimit  bool
+	filter    string
+}
+
+func parseCtxArgs(rest []string) (ctxOptions, error) {
+	var o ctxOptions
+	var terms []string
+	args := splitKnownValueFlags(rest, "--offset", "--limit", "--filter")
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			terms = append(terms, args[i+1:]...)
+			break
+		}
+		switch a {
+		case "--offset":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return o, errors.New("ctx: --offset needs a value")
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 0 {
+				return o, fmt.Errorf("ctx: --offset wants a number from 0 up, got %q", args[i])
+			}
+			o.offset = n
+			o.hasOffset = true
+		case "--limit":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return o, errors.New("ctx: --limit needs a value")
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n <= 0 {
+				return o, fmt.Errorf("ctx: --limit wants a positive number, got %q", args[i])
+			}
+			o.limit = n
+			o.hasLimit = true
+		case "--filter":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return o, errors.New("ctx: --filter needs a value")
+			}
+			i++
+			o.filter = args[i]
+		default:
+			if strings.HasPrefix(a, "--") {
+				return o, fmt.Errorf("%w; a question that starts with a dash goes after `--`", unknownFlag("ctx", a, ctxFlags))
+			}
+			terms = append(terms, a)
+		}
+	}
+	q := strings.Join(terms, " ")
+	if !strings.Contains(q, " ") {
+		q = cliarg.CleanSelector(q)
+	}
+	o.query = q
+	return o, nil
+}
+
+func (o ctxOptions) wantsVerbatim() bool {
+	return o.hasOffset || o.hasLimit || strings.TrimSpace(o.filter) != ""
+}
+
 // ctxFromIDPrefix answers from the session an id-prefix names, and reports
 // whether it did. Six characters is where cmdCtx starts reading an argument as
 // an id at all — below that a token is far likelier to be a word — so this also
 // runs after the text search comes up empty, where there is no answer left to
 // shadow (#1614).
 func ctxFromIDPrefix(dir, q string) (bool, error) {
+	return ctxFromIDPrefixIO(dir, q, ctxOptions{}, os.Stdout, os.Stderr)
+}
+
+func ctxFromIDPrefixIO(dir, q string, opts ctxOptions, stdout, stderr io.Writer) (bool, error) {
 	s, ok, err := findByPrefix(dir, q)
 	if err != nil || !ok {
 		return false, err
+	}
+	pol := policy.Load()
+	if !pol.AllowsClientProject(cliClientName(), s.Project) {
+		if cerr := checkCLIAccess(dir, "read", s.Project); cerr != nil {
+			return false, cerr
+		}
+		return false, fmt.Errorf("client not permitted to read project %q", s.Project)
 	}
 	// Every other reading surface stops here when a rule denies the session's
 	// origin; ctx handed the whole session over, and it is the command the hook
 	// tells an agent to call (#1026).
 	if kept, hidden := policyFilterSessionsCounted(policy.ActivationSearch, []model.Session{s}); len(kept) == 0 {
-		fmt.Fprint(os.Stderr, policyHiddenNote(policy.ActivationSearch, hidden))
+		fmt.Fprint(stderr, policyHiddenNote(policy.ActivationSearch, hidden))
 		return false, fmt.Errorf("no session matches %q", q)
+	}
+	if opts.wantsVerbatim() {
+		search.ScrubMessages(&s)
+		fmt.Fprint(stdout, renderVerbatimContextWindow(dir, s, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch))
+		return true, nil
 	}
 	// The one command an agent is told to call — the hook's lead line names
 	// recall_context — answered from one of several sessions behind an elided
@@ -377,47 +462,38 @@ func ctxFromIDPrefix(dir, q string) (bool, error) {
 	hits := []search.Hit{{Session: s}}
 	attachLifecycles(dir, hits)
 	if line := lifecycleLine(hits[0]); line != "" {
-		fmt.Fprintln(os.Stdout, line)
+		fmt.Fprintln(stdout, line)
 	}
-	cw := &countingWriter{w: os.Stdout}
+	cw := &countingWriter{w: stdout}
 	// The digest marks its own cuts; a message the index stored short is a
 	// cut made before it, and `deja show` says so the same way (#5392).
 	if line := clippedMessageNote(dir, s); line != "" {
-		fmt.Fprintln(os.Stderr, line)
+		fmt.Fprintln(stderr, line)
 	}
-	search.PrintContextStyled(cw, s, "", search.ColorOK(os.Stdout), printableWidth(os.Stdout))
+	search.PrintContextStyled(cw, s, "", search.ColorOK(stdout), printableWidth(stdout))
 	if blk := changesBlock(s, search.ContextBudget-cw.n); blk != "" {
-		fmt.Fprint(os.Stdout, "\n"+blk)
+		fmt.Fprint(stdout, "\n"+blk)
+	}
+	if lineage := contextLineageLine(dir, s, policy.ActivationSearch); lineage != "" {
+		fmt.Fprintln(stdout, "\n"+lineage)
 	}
 	return true, nil
 }
 
 func cmdCtx(dir string, rest []string) error {
+	return runCtxIO(dir, rest, os.Stdout, os.Stderr)
+}
+
+func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
 	if len(rest) < 1 {
 		return idPrefixNeeded(dir, "ctx needs a query or an id-prefix",
 			"ctx needs query or id-prefix (see `deja last`)")
 	}
-	// ctx takes no flags, and --json/--harness/--project/--since all exist on
-	// neighbouring commands — so reaching for one here is the obvious mistake.
-	// Folding it into the query answered "no session matches", which is a
-	// false statement about the store (#721).
-	// Except behind a leading `--`, which is how search, fix and how already
-	// spell "the rest is the query". Without it no caller can ask about a
-	// query that starts with a dash, and the refusal reads to a plugin exactly
-	// like an empty store.
-	if len(rest) > 0 && rest[0] == "--" {
-		rest = rest[1:]
-	} else {
-		for _, a := range rest {
-			if strings.HasPrefix(a, "--") {
-				return fmt.Errorf("ctx takes no flags, only a query or id-prefix — got %q; a question that starts with a dash goes after `--`", a)
-			}
-		}
+	opts, err := parseCtxArgs(rest)
+	if err != nil {
+		return err
 	}
-	q := strings.Join(rest, " ")
-	if !strings.Contains(q, " ") {
-		q = cliarg.CleanSelector(q)
-	}
+	q := opts.query
 	// Blank is not a query: it matched nothing and the search handed back the
 	// first session in the store, so `deja ctx "$TOPIC"` with the variable
 	// unset printed a transcript nobody asked for (#2259).
@@ -430,8 +506,17 @@ func cmdCtx(dir string, rest []string) error {
 	if ops.HasOps {
 		effectiveQ = ops.Query
 	}
+	gateProject := ops.Project
+	if ops.AllProjects {
+		gateProject = "*"
+	}
+	if gateProject != "" {
+		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
+			return err
+		}
+	}
 	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
-		done, err := ctxFromIDPrefix(dir, ops.Session)
+		done, err := ctxFromIDPrefixIO(dir, ops.Session, opts, stdout, stderr)
 		if err != nil {
 			return err
 		}
@@ -441,7 +526,7 @@ func cmdCtx(dir string, rest []string) error {
 		return fmt.Errorf("no session matches %q%s", ops.Session, movedBucketHint(dir, ops.Session))
 	}
 	if !ops.HasOps && !strings.Contains(q, " ") && len(q) >= 6 {
-		done, err := ctxFromIDPrefix(dir, q)
+		done, err := ctxFromIDPrefixIO(dir, q, opts, stdout, stderr)
 		if err != nil || done {
 			return err
 		}
@@ -465,11 +550,11 @@ func cmdCtx(dir string, rest []string) error {
 	if herr := checkHarness(&o.Harness); herr != nil {
 		return herr
 	}
-	if err := ensureForCLISearch(dir, o, false, os.Stderr); err != nil {
+	if err := ensureForCLISearch(dir, o, false, stderr); err != nil {
 		if !staleUnwritableIndex(dir, err) {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "deja: answering from the index as it was — %v\n", ensureError(dir, err))
+		fmt.Fprintf(stderr, "deja: answering from the index as it was — %v\n", ensureError(dir, err))
 	}
 	// Detailed, not the plain form: retrieval answers a sentence by dropping
 	// the terms nothing carries and returning the session under the close or
@@ -478,7 +563,7 @@ func cmdCtx(dir string, rest []string) error {
 	// and report "no session matches" — about a store `deja search` answered
 	// on the same words. ctx is the command the hook names to an agent, and
 	// agents ask in sentences (#R8).
-	result, err := index.SearchWithRecoveryDetailed(dir, o, os.Stderr)
+	result, err := index.SearchWithRecoveryDetailed(dir, o, stderr)
 	if err != nil {
 		return err
 	}
@@ -489,15 +574,15 @@ func cmdCtx(dir string, rest []string) error {
 	// answer to a word the caller never typed and said nothing about it.
 	switch {
 	case result.Neighbour:
-		printNeighbour(os.Stderr, result.Variants)
+		printNeighbour(stderr, result.Variants)
 		o.Stemmed = true
 		o.FuzzyVariants = result.Variants
 	case result.Stemmed:
-		printStemmed(os.Stderr, result.Variants)
+		printStemmed(stderr, result.Variants)
 		o.Stemmed = true
 		o.FuzzyVariants = result.Variants
 	case result.Fuzzy:
-		printSpellings(os.Stderr, result.Variants)
+		printSpellings(stderr, result.Variants)
 		o.Fuzzy = true
 		o.FuzzyVariants = result.Variants
 	}
@@ -506,14 +591,14 @@ func cmdCtx(dir string, rest []string) error {
 	}
 	var hits []search.Hit
 	if result.Tier == search.TierError {
-		fmt.Fprintln(os.Stderr, "deja: matched by error signature; showing the sessions that hit it")
+		fmt.Fprintln(stderr, "deja: matched by error signature; showing the sessions that hit it")
 		// Both tiers below build their own hits and never went through the cap
 		// in RunDetailed, so `--limit 3` printed the whole window — fifty
 		// sessions — and so did a query with no flag (#3345).
 		hits, _ = capTierHits(search.ErrorHits(ss, o.Query), o)
 	} else if result.Tier == search.TierRelevance {
 		o.Strict = result.Strict
-		fmt.Fprintln(os.Stderr, relevanceLead(result.Strict))
+		fmt.Fprintln(stderr, relevanceLead(result.Strict))
 		hits, _ = capTierHits(markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(o.Query, result), result.TermIDF), result), o)
 	} else if hits, err = search.Run(ss, o); err != nil {
 		if o.Regex {
@@ -523,7 +608,7 @@ func cmdCtx(dir string, rest []string) error {
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationSearch, hits)
 	if len(hits) == 0 && policyHidden > 0 {
-		fmt.Fprint(os.Stderr, policyHiddenNote(policy.ActivationSearch, policyHidden))
+		fmt.Fprint(stderr, policyHiddenNote(policy.ActivationSearch, policyHidden))
 		return fmt.Errorf("no session matches %q", effectiveQ)
 	}
 	// The same order the search screen shows: ctx took the top hit off its own
@@ -537,7 +622,7 @@ func cmdCtx(dir string, rest []string) error {
 		// reported as no session at all (#1614). The query has already failed
 		// here, so there is no answer for the id to shadow.
 		if !ops.HasOps && !strings.Contains(q, " ") && len(q) < 6 {
-			done, ferr := ctxFromIDPrefix(dir, q)
+			done, ferr := ctxFromIDPrefixIO(dir, q, opts, stdout, stderr)
 			if ferr != nil {
 				return ferr
 			}
@@ -566,18 +651,33 @@ func cmdCtx(dir string, rest []string) error {
 	if full, ok, ferr := index.FindByIdentity(dir, whole.Harness, whole.ID); ferr == nil && ok {
 		whole = full
 	}
-	cw := &countingWriter{w: os.Stdout}
-	if line := clippedMessageNote(dir, whole); line != "" {
-		fmt.Fprintln(os.Stderr, line)
+	pol := policy.Load()
+	if !pol.AllowsClientProject(cliClientName(), whole.Project) {
+		if cerr := checkCLIAccess(dir, "read", whole.Project); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("client not permitted to read project %q", whole.Project)
 	}
-	search.PrintContextStyled(cw, whole, effectiveQ, search.ColorOK(os.Stdout), printableWidth(os.Stdout))
+	if opts.wantsVerbatim() {
+		search.ScrubMessages(&whole)
+		fmt.Fprint(stdout, renderVerbatimContextWindow(dir, whole, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch))
+		return nil
+	}
+	cw := &countingWriter{w: stdout}
+	if line := clippedMessageNote(dir, whole); line != "" {
+		fmt.Fprintln(stderr, line)
+	}
+	search.PrintContextStyled(cw, whole, effectiveQ, search.ColorOK(stdout), printableWidth(stdout))
 	tier := result.Tier
 	if tier == "" && len(hits) > 0 {
 		tier = hits[0].Tier
 	}
 	requireBind := tier != search.TierExact && (len(hits) == 0 || !hits[0].Strict)
 	if blk := changesBlockForSearch(whole, search.ContextBudget-cw.n, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)); blk != "" {
-		fmt.Fprint(os.Stdout, "\n"+blk)
+		fmt.Fprint(stdout, "\n"+blk)
+	}
+	if lineage := contextLineageLine(dir, whole, policy.ActivationSearch); lineage != "" {
+		fmt.Fprintln(stdout, "\n"+lineage)
 	}
 	return nil
 }

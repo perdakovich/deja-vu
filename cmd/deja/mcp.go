@@ -796,10 +796,19 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 		if err := checkHarness(&a.Harness); err != nil {
 			return "", asArgError(err)
 		}
+		if a.Offset != nil && int(*a.Offset) < 0 {
+			return "", argErrorf("context: offset must be >= 0")
+		}
+		if int(a.Limit) < 0 {
+			return "", argErrorf("context: limit must be >= 0")
+		}
 		if line := buildingNowForAgent(dir); line != "" {
 			return frameRecall(line), nil
 		}
-		text, sessions, raw, ids, projects, note, err := recallContextResultFrom(dir, a.Query, a.Harness)
+		if a.Offset != nil {
+			return callMCPContextVerbatim(dir, a, served)
+		}
+		text, sessions, rawBytes, ids, projects, note, err := recallContextResultIn(dir, a.Query, a.Harness, a.Project)
 		if err == nil {
 			// Above the frame, the way the resource reader puts its own note:
 			// inside it, deja's statement of fact would read as recalled text
@@ -819,7 +828,7 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 			if served != nil {
 				*served = sessions
 			}
-			usage.RecordServedFromInto(dir, usage.KindContext, text, mcpConnID(), sessions, raw, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+			usage.RecordServedFromInto(dir, usage.KindContext, text, mcpConnID(), sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 		}
 		return text, err
 	case "blame":
