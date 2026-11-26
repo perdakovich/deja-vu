@@ -66,17 +66,25 @@ func contextLineageLine(dir string, s model.Session, activation string) string {
 	return strings.Join(parts, " · ")
 }
 
-// contextMapFooter appends the 1-line subagent lineage hint (when present) and
-// the turn-coordinate zoom hint to map-mode context digests.
-func contextMapFooter(dir string, s model.Session, activation string) string {
-	var b strings.Builder
+// withContextMapMeta inserts the 1-line subagent lineage hint (when present)
+// and turn-coordinate zoom hint immediately beneath the digest's `# deja
+// context:` header line so they survive digest tail-trimming and preserve
+// PrintContext's trailing cut marker (`[X of Y turns shown — ...]\n`).
+func withContextMapMeta(printed, dir string, s model.Session, activation string) string {
+	var meta strings.Builder
 	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
-		b.WriteString("\n" + lineage + "\n")
+		meta.WriteString(lineage + "\n")
 	}
 	if n := len(s.Messages); n > 0 {
-		fmt.Fprintf(&b, "\nTurns: %d total — pass offset=K (with optional limit/filter) for unclipped verbatim turns.\n", n)
+		fmt.Fprintf(&meta, "Turns: %d total — pass offset=K (with optional limit/filter) for unclipped verbatim turns.\n", n)
 	}
-	return b.String()
+	if meta.Len() == 0 {
+		return printed
+	}
+	if head, rest, ok := strings.Cut(printed, "\n"); ok {
+		return head + "\n" + meta.String() + rest
+	}
+	return printed + "\n" + meta.String()
 }
 
 // callMCPContextVerbatim implements step 2 of two-step context zoom on MCP:

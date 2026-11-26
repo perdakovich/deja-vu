@@ -93,7 +93,7 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 	search.ScrubMessages(&whole)
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, "")
-	printed := withChanges(b.String(), whole) + contextMapFooter(dir, whole, policy.ActivationMCP)
+	printed := withContextMapMeta(withChanges(b.String(), whole), dir, whole, policy.ActivationMCP)
 	// The fact before the content, the way the CLI prints it: an agent handed
 	// the note promoted from a session it named has to be told the session was
 	// forgotten (#1624). It travels out of band — see idContext.note — because
@@ -258,8 +258,7 @@ func recallContextResultIn(dir, q, harness, project string) (string, int, int64,
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, effectiveQ)
 	requireBind := hits[0].Tier != search.TierExact && !hits[0].Strict
-	text := withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)) +
-		contextMapFooter(dir, whole, policy.ActivationMCP) +
+	text := withContextMapMeta(withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)), dir, whole, policy.ActivationMCP) +
 		contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
 	if hits[0].Tier != search.TierExact {
 		tier := result.Tier
