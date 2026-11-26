@@ -298,6 +298,13 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name: "orient",
+		Flags: []FlagSpec{
+			{Name: "--project", TakesValue: true},
+			{Name: "--limit", TakesValue: true},
+		},
+	},
+	{
 		Name: "origin",
 		Flags: []FlagSpec{
 			{Name: "--json"},

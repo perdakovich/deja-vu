@@ -95,6 +95,13 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
             ;;
+        orient)
+            if [[ "$prev" == "--project" || "$prev" == "--limit" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--project --limit" -- "$cur") )
+            fi
+            ;;
         origin|review)
             if [[ "$prev" == "--harness" ]]; then
                 COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
@@ -421,6 +428,7 @@ _deja() {
   local -a commands harnesses install_targets
   commands=(
     'blame:find sessions that discussed a file'
+    'orient:recent commands, files, traps and corrections here'
     'origin:which session and user turn produced a commit or range'
     'review:prior sessions and settled notes for a diff or commit'
     'bench:run benchmarks'
@@ -485,6 +493,9 @@ _deja() {
   case "$words[2]" in
     blame)
       _arguments '--attribution[show line attribution]' '--git-note[write attribution as a git note; implies --attribution]' '--all[include all matching sessions]' '--all-projects[include other projects]' '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '1:path:_files'
+      ;;
+    orient)
+      _arguments '--project=[filter by project]:project:' '--limit=[maximum commands]:count:'
       ;;
     origin|review)
       _arguments '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--limit=[maximum items]:count:' '1:revision:'
@@ -714,6 +725,8 @@ complete -c deja -n '__fish_seen_subcommand_from blame' -F
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l offset -r
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l filter -r
+complete -c deja -n '__fish_seen_subcommand_from orient' -l project -r
+complete -c deja -n '__fish_seen_subcommand_from orient' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l json
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l project -r
@@ -916,6 +929,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -in @('--project', '--since')) { @() }
                 else { @('--all', '--all-projects', '--json', '--harness', '--project', '--since', '--attribution', '--git-note') }
+            }
+            'orient' {
+                if ($previous -in @('--project', '--limit')) { @() }
+                else { @('--project', '--limit') }
             }
             { $_ -in @('origin', 'review') } {
                 if ($previous -eq '--harness') { $harnesses }

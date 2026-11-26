@@ -33,6 +33,12 @@ type rpcRequest struct {
 	// served, when set, is told how many sessions a recall answered from, so
 	// the server knows whether an answer it kept is worth handing on.
 	served *int
+	// sessionID isolates pending requests, cancellations, in-flight joins, and
+	// late-answer piggybacking per HTTP Mcp-Session-Id on shared listeners.
+	// Empty on stdio (single-client process). anonymousHTTP marks HTTP POSTs
+	// without Mcp-Session-Id so they never read or populate shared late state.
+	sessionID     string
+	anonymousHTTP bool
 }
 
 // isNotification reports whether a request omitted id (a JSON-RPC notification,

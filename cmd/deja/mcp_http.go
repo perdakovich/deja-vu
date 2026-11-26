@@ -162,6 +162,9 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 		}
 		switch r.Method {
 		case http.MethodDelete:
+			if sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id")); sessID != "" {
+				srv.dropSession(sessID)
+			}
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodGet:
 			// Streamable HTTP allows 405 when the server does not offer a
@@ -286,8 +289,8 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 	}
 
 	if isNotification(req.ID) {
-		if req.Method == "notifications/cancelled" {
-			srv.cancel(req.Params)
+		if req.Method == "notifications/cancelled" && sessID != "" {
+			srv.cancelForSession(sessID, req.Params)
 		}
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -303,6 +306,8 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 			w.Header().Set("Mcp-Session-Id", sessID)
 		}
 	}
+	req.sessionID = sessID
+	req.anonymousHTTP = sessID == ""
 
 	ch := make(chan mcpHTTPReply, 1)
 	p := srv.serveRequest(req, func(id any, result any, code int, msg string) { //nolint:contextcheck // mcpServer workers outlive individual requests to populate the late-answer cache
