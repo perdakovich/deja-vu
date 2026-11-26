@@ -38,6 +38,8 @@ var contentSidecars = []string{
 	".forks",
 	".embeddings",
 	".embeddings.bin",
+	".vectors.bin",
+	".vectors.wal",
 	".firstrecall",
 }
 

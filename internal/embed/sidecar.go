@@ -14,9 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vshulcz/deja-vu/internal/index"
-
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
+	"github.com/vshulcz/deja-vu/internal/index"
 )
 
 // sidecarVersion 2 adds each vector's Ident; 3 drops the record's time from
@@ -33,9 +32,10 @@ type Vector struct {
 	// Ident is the record's identity (RecordIdent), what finds the record
 	// again once a rewrite of records.bin has moved every offset. Zero in a
 	// vector from a version 1 sidecar.
-	Ident  uint64
-	Key    string
-	Values []float32
+	Ident    uint64
+	Key      string
+	Values   []float32
+	textHash [16]byte
 }
 
 // RecordIdent names a record by what it holds rather than where it sits: its
@@ -182,7 +182,18 @@ type Sidecar struct {
 	Covered           int
 	// Version is the format the file was read in, which names the identity
 	// its vectors hold. Zero means current.
-	Version uint16
+	Version     uint16
+	djv2        bool
+	corpusSigma float32
+}
+
+// CorpusSigma returns the empirical MAD of pairwise random cosine similarities
+// recorded in a DJV2 sidecar header, or 0 for DJV1 / uncalibrated sidecars.
+func (s Sidecar) CorpusSigma() float64 {
+	if !s.djv2 || s.Version < 2 || s.corpusSigma <= 0 || math.IsNaN(float64(s.corpusSigma)) || math.IsInf(float64(s.corpusSigma), 0) {
+		return 0
+	}
+	return float64(s.corpusSigma)
 }
 
 // Stale reports whether a sidecar was built for a different index than the one
@@ -245,6 +256,12 @@ func Path(dir string) string {
 	return strings.TrimSuffix(dir, string(os.PathSeparator)) + ".vectors.bin"
 }
 
+type pendingTextGroup struct {
+	hash    [16]byte
+	text    string
+	records []index.OffsetRecord
+}
+
 // EmbedIndex embeds the index's records through client and writes the sidecar.
 // keep decides which records are sent: it is how the caller keeps content the
 // trust policy withholds off the wire to an external endpoint. A nil keep
@@ -267,9 +284,12 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	if err != nil {
 		return Sidecar{}, err
 	}
-	old, _ := readFile(Path(dir))
-	if old.Model != client.storedModel() || old.Dim == 0 {
+	storedModel := client.storedModel()
+	baseCar, baseErr := readFile(Path(dir))
+	old, _ := readFileWithWAL(dir)
+	if old.Model != storedModel || old.Dim == 0 {
 		old = Sidecar{}
+		baseCar, baseErr = Sidecar{}, os.ErrNotExist
 	}
 	// A vector is carried to the record it was made from, found by identity
 	// and given that record's offset now. Only the records the caller allows
@@ -279,38 +299,113 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	// the withheld sessions back as answers (#1311). A version 1 vector has no
 	// identity and is carried only while the layout it was made for holds; a
 	// version 2 one is found by the identity it was written with.
-	lookup := newRecordLookup(recs, sameLayout(old.Generation, gen), identOf(old.Version))
+	layoutSame := sameLayout(old.Generation, gen)
+	lookup := newRecordLookup(recs, layoutSame, identOf(old.Version))
 	covered := make(map[uint64]bool, len(old.Vectors))
-	kept := old.Vectors[:0:0]
+	vecByTextHash := make(map[[16]byte][]float32, len(old.Vectors))
+	kept := make([]Vector, 0, len(old.Vectors))
+	var zeroHash [16]byte
+	offsetsUnchanged := true
 	for _, v := range old.Vectors {
 		r, ok := lookup.find(v)
 		if !ok {
+			offsetsUnchanged = false
 			continue
+		}
+		if r.Offset != v.Offset {
+			offsetsUnchanged = false
 		}
 		id := RecordIdent(r.Record)
 		if covered[id] {
 			continue
 		}
 		covered[id] = true
-		kept = append(kept, Vector{Offset: r.Offset, Ident: id, Key: v.Key, Values: v.Values})
+		th := v.textHash
+		if th == zeroHash {
+			th = textHash128(truncate(r.Record.Text))
+		}
+		if _, exists := vecByTextHash[th]; !exists && len(v.Values) > 0 {
+			vecByTextHash[th] = v.Values
+		}
+		kept = append(kept, Vector{Offset: r.Offset, Ident: id, Key: v.Key, Values: v.Values, textHash: th})
 	}
+
+	canAppendWAL := baseErr == nil &&
+		baseCar.djv2 &&
+		baseCar.Version == sidecarVersion &&
+		baseCar.Model == storedModel &&
+		baseCar.Dim > 0 &&
+		layoutSame &&
+		offsetsUnchanged &&
+		len(kept) == len(old.Vectors) &&
+		keyed(old)
+
 	old.Version = sidecarVersion
+	old.djv2 = true
 	old.Vectors = kept
-	pending := toEmbed(recs, covered)
+
+	dedupReused, uniqueGroups := planPendingByTextHash(recs, covered, vecByTextHash)
+	var deltaForWAL []Vector
+	if len(dedupReused) > 0 {
+		old.Vectors = append(old.Vectors, dedupReused...)
+		deltaForWAL = append(deltaForWAL, dedupReused...)
+	}
+
+	wroteBaseStub := false
+	ensureBaseStub := func() error {
+		if canAppendWAL || wroteBaseStub {
+			return nil
+		}
+		if baseErr == nil && baseCar.djv2 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
+			wroteBaseStub = true
+			return nil
+		}
+		stub := Sidecar{
+			Model:      storedModel,
+			Generation: gen,
+			Dim:        old.Dim,
+			Version:    sidecarVersion,
+			djv2:       true,
+			Vectors:    kept,
+			Covered:    len(kept),
+		}
+		if err := write(dir, stub); err != nil {
+			return err
+		}
+		wroteBaseStub = true
+		return nil
+	}
+
+	flushWALDelta := func(cov int) error {
+		if len(deltaForWAL) == 0 {
+			return nil
+		}
+		if err := ensureBaseStub(); err != nil {
+			return err
+		}
+		if err := appendWALBatch(dir, storedModel, gen, old.Dim, cov, deltaForWAL); err != nil {
+			return err
+		}
+		invalidateReadMemo()
+		deltaForWAL = deltaForWAL[:0]
+		return nil
+	}
+
 	batches := 0
-	for len(pending) > 0 {
-		n := min(len(pending), batchSize())
+	for len(uniqueGroups) > 0 {
+		n := min(len(uniqueGroups), batchSize())
 		texts := make([]string, n)
-		for i := range pending[:n] {
-			texts[i] = client.PassagePrefix + truncate(pending[i].Record.Text)
+		for i := range uniqueGroups[:n] {
+			texts[i] = client.PassagePrefix + uniqueGroups[i].text
 		}
 		vectors, err := client.Embed(context.Background(), texts)
 		if err != nil {
-			// Keep what this run embedded since the last checkpoint: a run
-			// that failed half an hour in lost all of it (#4975).
+			// Keep what this run embedded since the last checkpoint (#4975).
 			if len(old.Vectors) > 0 {
-				old.Model, old.Generation, old.Covered = client.storedModel(), gen, len(old.Vectors)
-				_ = write(dir, old)
+				old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
+				if werr := flushWALDelta(len(old.Vectors)); werr != nil {
+					_ = write(dir, old)
+				}
 			}
 			return Sidecar{}, err
 		}
@@ -321,32 +416,102 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			if len(values) != old.Dim {
 				return Sidecar{}, fmt.Errorf("embedding dimension changed from %d to %d", old.Dim, len(values))
 			}
-			old.Vectors = append(old.Vectors, Vector{Offset: pending[i].Offset, Ident: RecordIdent(pending[i].Record), Key: pending[i].Record.Key, Values: values})
+			grp := uniqueGroups[i]
+			vecByTextHash[grp.hash] = values
+			for _, rec := range grp.records {
+				v := Vector{
+					Offset:   rec.Offset,
+					Ident:    RecordIdent(rec.Record),
+					Key:      rec.Record.Key,
+					Values:   values,
+					textHash: grp.hash,
+				}
+				old.Vectors = append(old.Vectors, v)
+				deltaForWAL = append(deltaForWAL, v)
+			}
 		}
-		pending = pending[n:]
+		uniqueGroups = uniqueGroups[n:]
 		batches++
 		if batches%checkpointEvery == 0 {
-			// Covered is what the sidecar holds so far: doctor reads it as
-			// the share embedded, and the next run embeds only the rest.
-			old.Model, old.Generation, old.Covered = client.storedModel(), gen, len(old.Vectors)
-			if err := write(dir, old); err != nil {
+			old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
+			if err := flushWALDelta(len(old.Vectors)); err != nil {
 				return Sidecar{}, err
 			}
 		}
 	}
-	old.Model, old.Generation, old.Covered = client.storedModel(), gen, len(recs)
+
+	old.Model, old.Generation, old.Covered = storedModel, gen, len(recs)
+
+	if canAppendWAL {
+		existingWALCount := len(old.Vectors) - len(baseCar.Vectors)
+		baseCount := len(baseCar.Vectors)
+		if existingWALCount == 0 && old.Generation == baseCar.Generation && old.Covered == baseCar.Covered {
+			return old, nil
+		}
+		if baseCount > 0 && existingWALCount*walCompactRatio < baseCount {
+			// Append O(delta) batch to .vectors.wal without rewriting .vectors.bin!
+			if len(deltaForWAL) > 0 || old.Generation != baseCar.Generation || old.Covered != baseCar.Covered {
+				if err := appendWALBatch(dir, storedModel, gen, old.Dim, len(recs), deltaForWAL); err != nil {
+					return Sidecar{}, err
+				}
+				invalidateReadMemo()
+			}
+			return old, nil
+		}
+	}
+
 	if err := write(dir, old); err != nil {
 		return Sidecar{}, err
 	}
 	return old, nil
 }
 
+// planPendingByTextHash partitions unembedded non-empty records into:
+//  1. reused: records whose truncated passage text SHA256_128 already exists in vecByTextHash
+//  2. groups: unique texts to embed once and fan out across duplicate records.
+func planPendingByTextHash(
+	recs []index.OffsetRecord,
+	covered map[uint64]bool,
+	vecByTextHash map[[16]byte][]float32,
+) (reused []Vector, groups []pendingTextGroup) {
+	groupIdx := make(map[[16]byte]int)
+	for _, r := range recs {
+		if strings.TrimSpace(r.Record.Text) == "" {
+			continue
+		}
+		id := RecordIdent(r.Record)
+		if covered[id] {
+			continue
+		}
+		covered[id] = true
+		trunc := truncate(r.Record.Text)
+		th := textHash128(trunc)
+		if vals, ok := vecByTextHash[th]; ok {
+			reused = append(reused, Vector{
+				Offset:   r.Offset,
+				Ident:    id,
+				Key:      r.Record.Key,
+				Values:   vals,
+				textHash: th,
+			})
+			continue
+		}
+		if idx, queued := groupIdx[th]; queued {
+			groups[idx].records = append(groups[idx].records, r)
+			continue
+		}
+		groupIdx[th] = len(groups)
+		groups = append(groups, pendingTextGroup{
+			hash:    th,
+			text:    trunc,
+			records: []index.OffsetRecord{r},
+		})
+	}
+	return reused, groups
+}
+
 // toEmbed is the records still to embed: not embedded yet, and with text to
-// send. A record that cleaning left empty has nothing to embed, and Ollama
-// refuses the whole batch over one empty input ("empty content"), as OpenAI's
-// API does (#4975).
-// A record with the same identity as one already covered or queued shares its
-// vector, so it is sent once. covered is updated with what is queued.
+// send (#4975).
 func toEmbed(recs []index.OffsetRecord, covered map[uint64]bool) []index.OffsetRecord {
 	var pending []index.OffsetRecord
 	for _, r := range recs {
@@ -390,20 +555,26 @@ func truncate(s string) string {
 // readMemo keeps the last sidecar parsed by this process. One search reads the
 // file for the rerank and again for the semantic tier, and parsing a few hundred
 // megabytes twice is seconds the second time buys nothing for. It is valid for
-// the same file only: path, size and modification time must all still match.
-// A long-lived process (deja mcp) would otherwise hold the vectors, hundreds of
-// megabytes, between questions asked minutes apart, so the memo is dropped after
-// memoIdle without a read.
+// the same base + WAL files only: path, size and modification time must all still match.
 var readMemo struct {
 	sync.Mutex
-	path  string
-	size  int64
-	mod   time.Time
-	car   Sidecar
-	timer *time.Timer
+	path      string
+	size      int64
+	mod       time.Time
+	walExists bool
+	walSize   int64
+	walMod    time.Time
+	car       Sidecar
+	timer     *time.Timer
 }
 
 var memoIdle = 2 * time.Minute
+
+func invalidateReadMemo() {
+	readMemo.Lock()
+	readMemo.path = ""
+	readMemo.Unlock()
+}
 
 // touchMemo restarts the idle clock; readMemo must be locked.
 func touchMemo() {
@@ -417,48 +588,74 @@ func touchMemo() {
 	})
 }
 
-// Read parses the sidecar of dir. The result is shared between callers of one
-// process and must not be modified; EmbedIndex, which does, uses readFile.
+// Read parses the sidecar of dir (including any incremental .vectors.wal delta).
+// The result is shared between callers of one process and must not be modified.
 func Read(dir string) (Sidecar, error) {
 	path := Path(dir)
 	st, err := os.Stat(path)
 	if err != nil {
 		return Sidecar{}, err
 	}
+	var walExists bool
+	var walSize int64
+	var walMod time.Time
+	if wst, werr := os.Stat(WALPath(dir)); werr == nil {
+		walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
+	}
+
 	readMemo.Lock()
-	if readMemo.path == path && readMemo.size == st.Size() && readMemo.mod.Equal(st.ModTime()) && readMemo.car.Vectors != nil {
+	if readMemo.path == path &&
+		readMemo.size == st.Size() &&
+		readMemo.mod.Equal(st.ModTime()) &&
+		readMemo.walExists == walExists &&
+		readMemo.walSize == walSize &&
+		readMemo.walMod.Equal(walMod) &&
+		readMemo.car.Vectors != nil {
 		car := readMemo.car
 		touchMemo()
 		readMemo.Unlock()
 		return car, nil
 	}
 	readMemo.Unlock()
-	car, err := readFile(path)
+
+	car, err := readFileWithWAL(dir)
 	if err != nil {
 		return car, err
 	}
 	readMemo.Lock()
-	readMemo.path, readMemo.size, readMemo.mod, readMemo.car = path, st.Size(), st.ModTime(), car
+	readMemo.path, readMemo.size, readMemo.mod = path, st.Size(), st.ModTime()
+	readMemo.walExists, readMemo.walSize, readMemo.walMod = walExists, walSize, walMod
+	readMemo.car = car
 	touchMemo()
 	readMemo.Unlock()
 	return car, nil
 }
 
-//nolint:gocritic // one err carries through the fixed field sequence
 func readFile(path string) (Sidecar, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Sidecar{}, err
 	}
-	defer func() { _ = f.Close() }()
-	// Buffered: decoding straight off the file was a few syscalls per vector,
-	// and on windows the file stays open for all of it, which refuses the
-	// publish of the next sidecar over it (#5412).
-	r := bufio.NewReaderSize(f, 1<<16)
 	var got [4]byte
-	if _, err = io.ReadFull(r, got[:]); err != nil || got != magic {
+	_, rerr := io.ReadFull(f, got[:])
+	if rerr != nil {
+		_ = f.Close()
 		return Sidecar{}, errors.New("invalid vector sidecar")
 	}
+	if got == magicDJV2 {
+		_ = f.Close()
+		return readDJV2File(path)
+	}
+	defer func() { _ = f.Close() }()
+	if got != magic {
+		return Sidecar{}, errors.New("invalid vector sidecar")
+	}
+	return readDJV1Body(bufio.NewReaderSize(f, 1<<16))
+}
+
+//nolint:gocritic // one err carries through the fixed field sequence
+func readDJV1Body(r io.Reader) (Sidecar, error) {
+	var err error
 	var version, dim uint16
 	var count, covered uint64
 	var model, gen string
@@ -484,6 +681,10 @@ func readFile(path string) (Sidecar, error) {
 		return Sidecar{}, err
 	}
 	out := Sidecar{Model: model, Generation: gen, Dim: int(dim), Covered: int(covered), Vectors: make([]Vector, count), Version: version}
+	var floatArena []float32
+	if count > 0 && out.Dim > 0 {
+		floatArena = make([]float32, int(count)*out.Dim)
+	}
 	for i := range out.Vectors {
 		if err = binary.Read(r, binary.LittleEndian, &out.Vectors[i].Offset); err != nil {
 			return Sidecar{}, err
@@ -496,26 +697,37 @@ func readFile(path string) (Sidecar, error) {
 		if out.Vectors[i].Key, err = readString(r); err != nil {
 			return Sidecar{}, err
 		}
-		out.Vectors[i].Values = make([]float32, out.Dim)
-		if err = binary.Read(r, binary.LittleEndian, out.Vectors[i].Values); err != nil {
-			return Sidecar{}, err
+		if out.Dim > 0 {
+			out.Vectors[i].Values = floatArena[i*out.Dim : (i+1)*out.Dim : (i+1)*out.Dim]
+			if err = binary.Read(r, binary.LittleEndian, out.Vectors[i].Values); err != nil {
+				return Sidecar{}, err
+			}
+		} else {
+			out.Vectors[i].Values = make([]float32, 0)
 		}
 	}
 	return out, nil
 }
 
-// write publishes the sidecar in one step. The temp name used to be the
-// destination plus ".tmp", and EmbedIndex takes no lock — two embeds at once
-// shared that name, so one could rename a file the other was still writing and
-// leave a sidecar that decodes as nothing (#1319).
+// write publishes the compacted DJV2 sidecar in one atomic step and retires any
+// superseded .vectors.wal once the new base file is durable.
 func write(dir string, s Sidecar) error {
-	readMemo.Lock()
-	readMemo.path = ""
-	readMemo.Unlock()
-	return atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
-		// An error-remembering writer rather than a check after every field:
-		// the fields are a fixed sequence, the first failure is the one worth
-		// reporting, and the checks were branches nothing could reach.
+	invalidateReadMemo()
+	s.djv2 = true
+	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
+		return writeDJV2Stream(w, s)
+	}); err != nil {
+		return err
+	}
+	_ = os.Remove(WALPath(dir))
+	return nil
+}
+
+// writeDJV1 writes a legacy DJV1 float32 sidecar, kept for backward-compatibility
+// and sizing parity tests.
+func writeDJV1(dir string, s Sidecar) error {
+	invalidateReadMemo()
+	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
 		ew := &errWriter{w: w}
 		ew.write(magic[:])
 		ew.num(sidecarVersion)
@@ -531,7 +743,11 @@ func write(dir string, s Sidecar) error {
 			ew.num(v.Values)
 		}
 		return ew.err
-	})
+	}); err != nil {
+		return err
+	}
+	_ = os.Remove(WALPath(dir))
+	return nil
 }
 
 // errWriter keeps the first error and ignores everything after it.
@@ -565,10 +781,14 @@ func writeString(w interface{ Write([]byte) (int, error) }, s string) error {
 	_, err := w.Write([]byte(s))
 	return err
 }
+
 func readString(r io.Reader) (string, error) {
 	var n uint32
 	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
 		return "", err
+	}
+	if n > 1<<20 {
+		return "", errors.New("sidecar string exceeds limit")
 	}
 	b := make([]byte, n)
 	if _, err := io.ReadFull(r, b); err != nil {
@@ -578,20 +798,48 @@ func readString(r io.Reader) (string, error) {
 }
 
 // Cosine is the cosine similarity of a and b, zero when they differ in length
-// or either is empty or all zeros.
+// or either is empty or all zeros. Unrolled in float32 and skips math.Sqrt when
+// both vectors are already unit-normalized.
 func Cosine(a, b []float32) float64 {
-	if len(a) != len(b) || len(a) == 0 {
+	n := len(a)
+	if n != len(b) || n == 0 {
 		return 0
 	}
-	var dot, aa, bb float64
-	for i := range a {
-		x, y := float64(a[i]), float64(b[i])
-		dot += x * y
-		aa += x * x
-		bb += y * y
+	var dot0, dot1, dot2, dot3 float32
+	var aa0, aa1, aa2, aa3 float32
+	var bb0, bb1, bb2, bb3 float32
+	i := 0
+	for ; i+3 < n; i += 4 {
+		x0, x1, x2, x3 := a[i], a[i+1], a[i+2], a[i+3]
+		y0, y1, y2, y3 := b[i], b[i+1], b[i+2], b[i+3]
+		dot0 += x0 * y0
+		dot1 += x1 * y1
+		dot2 += x2 * y2
+		dot3 += x3 * y3
+		aa0 += x0 * x0
+		aa1 += x1 * x1
+		aa2 += x2 * x2
+		aa3 += x3 * x3
+		bb0 += y0 * y0
+		bb1 += y1 * y1
+		bb2 += y2 * y2
+		bb3 += y3 * y3
 	}
+	for ; i < n; i++ {
+		x, y := a[i], b[i]
+		dot0 += x * y
+		aa0 += x * x
+		bb0 += y * y
+	}
+	dot := float64((dot0 + dot1) + (dot2 + dot3))
+	aa := float64((aa0 + aa1) + (aa2 + aa3))
+	bb := float64((bb0 + bb1) + (bb2 + bb3))
 	if aa == 0 || bb == 0 {
 		return 0
 	}
-	return dot / math.Sqrt(aa*bb)
+	prod := aa * bb
+	if math.Abs(prod-1.0) <= 1e-5 {
+		return dot
+	}
+	return dot / math.Sqrt(prod)
 }

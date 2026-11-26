@@ -12,15 +12,21 @@ import (
 	"github.com/vshulcz/deja-vu/internal/search"
 )
 
-// embedFlags is empty: embed takes no flags.
-var embedFlags = []string{}
+var embedFlags = []string{"--no-index"}
 
 func runEmbed(dir string, args []string) error {
-	if len(args) != 0 {
-		return unknownFlag("embed", args[0], embedFlags)
+	noIndex := false
+	for _, a := range args {
+		if a == "--no-index" {
+			noIndex = true
+			continue
+		}
+		return unknownFlag("embed", a, embedFlags)
 	}
-	if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
-		return err
+	if !noIndex || !index.HasManifest(dir) {
+		if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
+			return err
+		}
 	}
 	client, err := embed.New()
 	if err != nil {

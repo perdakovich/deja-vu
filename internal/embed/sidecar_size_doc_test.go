@@ -95,18 +95,36 @@ func TestReadmeSidecarSizeMatchesWhatEmbedWrites(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if _, err = EmbedIndex(dir, &Client{URL: ts.URL, Model: "test", HTTP: ts.Client()}, nil); err != nil {
+	s, err := EmbedIndex(dir, &Client{URL: ts.URL, Model: "test", HTTP: ts.Client()}, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(Path(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	measuredPerMessage := float64(info.Size()) / float64(len(records))
+	measuredDJV2PerMessage := float64(info.Size()) / float64(len(records))
+
+	// README states the Float32 vector figure (~4 MB per 1k messages at 1,024 dims).
+	// Verify legacy DJV1 Float32 matches that sentence, while DJV2 AsymUINT8 is ~4x smaller.
+	wantDJV2 := claimedPerMessage / 4
+	if measuredDJV2PerMessage > 2*wantDJV2 || measuredDJV2PerMessage < wantDJV2/2 {
+		t.Errorf("DJV2 quantized sidecar expected ~1/4 of README Float32 figure (%.0f B/message); %d records wrote %d B (%.0f B/message)",
+			wantDJV2, len(records), info.Size(), measuredDJV2PerMessage)
+	}
+
+	if err = writeDJV1(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	djv1Info, err := os.Stat(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	measuredPerMessage := float64(djv1Info.Size()) / float64(len(records))
 
 	// A doc figure may round; three orders of magnitude is not rounding.
 	if measuredPerMessage > 2*claimedPerMessage || measuredPerMessage < claimedPerMessage/2 {
 		t.Errorf("README says %s %s per 1k messages at %d dimensions (%.0f B/message); %d records wrote %d B (%.0f B/message)",
-			m[1], m[2], dim, claimedPerMessage, len(records), info.Size(), measuredPerMessage)
+			m[1], m[2], dim, claimedPerMessage, len(records), djv1Info.Size(), measuredPerMessage)
 	}
 }

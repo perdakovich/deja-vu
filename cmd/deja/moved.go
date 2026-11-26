@@ -78,10 +78,10 @@ func filesMovedSince(paths []string, since time.Time, budget time.Duration) move
 			break
 		}
 		fi, err := os.Stat(p)
-		if err != nil {
-			// Gone or unreadable. It may have been renamed, or the whole
-			// checkout may live somewhere else now; either way this is not
-			// something to make a claim about.
+		if err != nil || fi.IsDir() {
+			// Gone, unreadable, or a directory rather than a file. Passing a
+			// directory to `git log -- <dir>` walks the whole subtree, counts
+			// unrelated files inside it, and blows movedHitBudget.
 			continue
 		}
 		// A file older on disk than the session cannot have changed since it,

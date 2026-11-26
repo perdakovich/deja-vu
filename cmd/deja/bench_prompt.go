@@ -903,7 +903,11 @@ func finishPromptArm(arm *promptArmReport, terms []int) {
 		arm.FireRate = float64(arm.Fired) / float64(arm.Cases)
 	}
 	if arm.Fired > 0 {
-		arm.Precision = float64(arm.Correct) / float64(arm.Fired)
+		tp := min(arm.Correct, arm.Fired-arm.FalseFires)
+		if tp < 0 {
+			tp = 0
+		}
+		arm.Precision = float64(tp) / float64(arm.Fired)
 	}
 	if len(terms) > 0 {
 		arm.MedianTerm = percentileInt(terms, 50)

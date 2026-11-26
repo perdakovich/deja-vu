@@ -159,7 +159,8 @@ func openBucketDir(p string) ([]bucketEntry, *os.File, error) {
 func readBucketDir(f *os.File, fi os.FileInfo) ([]bucketEntry, error) {
 	bucketDirReads.Add(1)
 	r := bufio.NewReader(f)
-	magic := make([]byte, len(bucketMagic))
+	var magicBuf [8]byte
+	magic := magicBuf[:len(bucketMagic)]
 	if _, err := io.ReadFull(r, magic); err != nil {
 		return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
 	}
@@ -183,20 +184,40 @@ func readBucketDir(f *os.File, fi os.FileInfo) ([]bucketEntry, error) {
 	if count > fileSize/2 {
 		return nil, fmt.Errorf("%w: bucket directory claims %d entries in %d bytes", errCorruptIndex, count, fileSize)
 	}
-	entries := make([]bucketEntry, 0, count)
+	if count == 0 {
+		return nil, nil
+	}
+	entries := make([]bucketEntry, count)
 	// Offsets are not stored; they are the running sum of the lengths, taken
-	// from where the directory ends.
+	// from where the directory ends. Token bytes are read into one contiguous
+	// arena and converted to string once per bucket file, collapsing 2*count
+	// per-token heap allocations to O(1).
 	dirLen := uint64(len(bucketMagic)) + uint64(uvarintLen(count)) //nolint:gosec // lengths are non-negative
-	for range count {
+	if dirLen > fileSize {
+		return nil, fmt.Errorf("%w: bucket directory exceeds bucket size %d", errCorruptIndex, fileSize)
+	}
+	remBytes := fileSize - dirLen
+	arenaCap := min(remBytes, max(count*16, 64))
+	arena := make([]byte, 0, arenaCap)
+	for i := range count {
 		ln, err := binary.ReadUvarint(r)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
 		}
-		if ln > fileSize {
+		lnVar := uint64(uvarintLen(ln)) //nolint:gosec // lengths are non-negative
+		if ln > fileSize || lnVar > fileSize-dirLen || ln > fileSize-dirLen-lnVar {
 			return nil, fmt.Errorf("%w: token length %d exceeds bucket size %d", errCorruptIndex, ln, fileSize)
 		}
-		tb := make([]byte, ln)
-		if _, err = io.ReadFull(r, tb); err != nil {
+		start := len(arena)
+		need := start + int(ln) //nolint:gosec // bounded by fileSize above
+		if need > cap(arena) {
+			grow := min(uint64(max(cap(arena)*2, need)), remBytes) //nolint:gosec // non-negative slice lengths
+			next := make([]byte, start, grow)
+			copy(next, arena)
+			arena = next
+		}
+		arena = arena[:need]
+		if _, err = io.ReadFull(r, arena[start:need]); err != nil {
 			return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
 		}
 		size, err := binary.ReadUvarint(r)
@@ -210,17 +231,31 @@ func readBucketDir(f *os.File, fi os.FileInfo) ([]bucketEntry, error) {
 		if size > math.MaxUint32 || size > fileSize {
 			return nil, fmt.Errorf("%w: posting block of %d bytes in a %d byte bucket", errCorruptIndex, size, fileSize)
 		}
-		dirLen += uint64(uvarintLen(ln)) + ln + uint64(uvarintLen(size)) //nolint:gosec // lengths are non-negative
-		entries = append(entries, bucketEntry{tok: string(tb), n: uint32(size)})
+		sizeVar := uint64(uvarintLen(size)) //nolint:gosec // lengths are non-negative
+		entryBytes := lnVar + ln + sizeVar
+		if entryBytes > fileSize-dirLen {
+			return nil, fmt.Errorf("%w: bucket directory exceeds bucket size %d", errCorruptIndex, fileSize)
+		}
+		dirLen += entryBytes
+		entries[i] = bucketEntry{off: ln, n: uint32(size)}
 	}
+	tokBuf := string(arena)
+	tokPos := 0
 	pos := dirLen
 	live := entries[:0]
 	for i := range entries {
+		tLen := int(entries[i].off) //nolint:gosec // bounded by fileSize above
+		tok := tokBuf[tokPos : tokPos+tLen]
+		tokPos += tLen
 		off := pos
+		if uint64(entries[i].n) > fileSize-pos {
+			return nil, fmt.Errorf("%w: posting block of %d bytes in a %d byte bucket", errCorruptIndex, entries[i].n, fileSize)
+		}
 		pos += uint64(entries[i].n)
-		if isBlankedWord(entries[i].tok) {
+		if isBlankedWord(tok) {
 			continue
 		}
+		entries[i].tok = tok
 		entries[i].off = off
 		live = append(live, entries[i])
 	}

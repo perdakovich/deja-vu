@@ -175,6 +175,9 @@ func measureLiveRepo(indexDir, cwd string) (liveBenchReport, error) {
 	if root == "" {
 		root = cwd
 	}
+	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil && resolved != "" {
+		root = resolved
+	}
 	files, err := collectLiveBenchFiles(root, liveBenchMaxFiles)
 	if err != nil {
 		return liveBenchReport{}, err
@@ -449,6 +452,9 @@ func measureLiveDelivery(indexDir, cwd string) liveDeliveryReport {
 	root := sources.RepoRoot(cwd)
 	if root == "" {
 		root = cwd
+	}
+	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil && resolved != "" {
+		root = resolved
 	}
 	tot := usage.Totals(indexDir)
 	snaps := usage.Snapshots(indexDir, 0)
