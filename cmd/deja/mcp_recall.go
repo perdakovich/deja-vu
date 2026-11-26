@@ -487,6 +487,10 @@ func recallTextResultFrom(dir, q, harness string, limit, offset, budget int) (st
 // names one, keeps only that project's sessions; otherwise the project of the
 // directory the server runs in comes first, unless DEJA_RECALL_GLOBAL=1.
 func recallTextResultIn(dir, q, harness, project string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
+	return recallTextResultInCWD(dir, howCwd(), q, harness, project, limit, offset, budget)
+}
+
+func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -542,7 +546,7 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 			return text, 1, id.size, []string{id.session}, nil, nil
 		}
 	}
-	r, err := rankRecall(dir, q, effectiveHarness, effectiveProject, offset+limit)
+	r, err := rankRecallInCWD(dir, cwd, q, effectiveHarness, effectiveProject, offset+limit)
 	if err != nil {
 		return "", 0, 0, nil, nil, err
 	}
@@ -657,6 +661,10 @@ type rankedRecall struct {
 // rankRecall runs the search recall serves from. context_search reads the
 // same ranking, so the two surfaces cannot disagree about what is relevant.
 func rankRecall(dir, q, harness, project string, window int) (rankedRecall, error) {
+	return rankRecallInCWD(dir, howCwd(), q, harness, project, window)
+}
+
+func rankRecallInCWD(dir, cwd, q, harness, project string, window int) (rankedRecall, error) {
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -755,7 +763,7 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 		// candidates altogether. The rest of the machine follows.
 		poolScope, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
-			CWD:                howCwd(),
+			CWD:                cwd,
 			RespectGlobalEnv:   true,
 			IncludeLiveLineage: true,
 			Activation:         policy.ActivationMCP,

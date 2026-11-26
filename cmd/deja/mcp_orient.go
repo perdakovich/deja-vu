@@ -58,6 +58,9 @@ var orientFlags = []string{"--project", "--limit"}
 // mcp_orient's non-blocking EnsureForSearchStale path so `deja orient` prints
 // the project map instead of falling through to bare search for "orient".
 func runOrient(dir string, args []string, stdout io.Writer) error {
+	if handled, err := tryDaemonCLI(dir, howCwd(), "orient", args, "", stdout, os.Stderr); handled {
+		return err
+	}
 	return runOrientIO(dir, howCwd(), args, stdout, os.Stderr)
 }
 

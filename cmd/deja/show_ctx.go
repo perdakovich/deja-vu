@@ -481,6 +481,9 @@ func ctxFromIDPrefixIO(dir, q string, opts ctxOptions, stdout, stderr io.Writer)
 }
 
 func cmdCtx(dir string, rest []string) error {
+	if handled, err := tryDaemonCLI(dir, howCwd(), "ctx", rest, "", os.Stdout, os.Stderr); handled {
+		return err
+	}
 	return runCtxIO(dir, rest, os.Stdout, os.Stderr)
 }
 

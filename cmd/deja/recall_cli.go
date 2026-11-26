@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,23 @@ var recallFlags = []string{"--project", "--harness", "--limit", "--offset"}
 // harness truncates to nothing; a skill that drives deja through the shell had
 // nothing it could read (#4781).
 func runRecall(dir string, args []string, stdout io.Writer) error {
+	var rawBuf bytes.Buffer
+	if handled, err := tryDaemonCLI(dir, howCwd(), "recall", args, "", &rawBuf, os.Stderr); handled {
+		if rawBuf.Len() > 0 {
+			text := strings.TrimRight(rawBuf.String(), "\n")
+			if f, ok := stdout.(*os.File); ok && briefWanted(f) {
+				if color, width := search.ColorOK(stdout), printableWidth(stdout); color || width > 0 {
+					text = recallForScreen(text, color, width)
+				}
+			}
+			_, _ = fmt.Fprintln(stdout, text)
+		}
+		return err
+	}
+	return runRecallIO(dir, howCwd(), args, stdout, os.Stderr)
+}
+
+func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	limit, offset := 0, 0
 	project, harness := "", ""
 	var terms []string
@@ -125,7 +143,7 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 	if ops.HasOps {
 		briefQ = ops.Query
 	}
-	brief := liveRecallBriefScoped(dir, howCwd(), briefProject, offset, briefQ)
+	brief := liveRecallBriefScoped(dir, cwd, briefProject, offset, briefQ)
 	budgetFor := func(frameOver int) int {
 		b := recallMCPBudget - frameOver
 		if brief != "" {
@@ -139,13 +157,13 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 		}
 		return body, frameRecall(body)
 	}
-	text, sessions, raw, ids, projects, err := recallTextResultIn(dir, q, harness, project, limit, offset, budgetFor(recallPlainFrameOverhead))
+	text, sessions, raw, ids, projects, err := recallTextResultInCWD(dir, cwd, q, harness, project, limit, offset, budgetFor(recallPlainFrameOverhead))
 	if err != nil {
 		return err
 	}
 	inner, framed := assemble(text)
 	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
-		text, sessions, raw, ids, projects, err = recallTextResultIn(dir, q, harness, project, limit, offset, budgetFor(recallFrameOverhead))
+		text, sessions, raw, ids, projects, err = recallTextResultInCWD(dir, cwd, q, harness, project, limit, offset, budgetFor(recallFrameOverhead))
 		if err != nil {
 			return err
 		}
