@@ -708,6 +708,8 @@ func touchMemo() {
 	})
 }
 
+var readLoadMu sync.Mutex
+
 // Read parses the sidecar of dir (including any incremental .vectors.wal delta).
 // The result is shared between callers of one process and must not be modified.
 func Read(dir string) (Sidecar, error) {
@@ -723,20 +725,35 @@ func Read(dir string) (Sidecar, error) {
 		walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
 	}
 
-	readMemo.Lock()
-	if readMemo.path == path &&
-		readMemo.size == st.Size() &&
-		readMemo.mod.Equal(st.ModTime()) &&
-		readMemo.walExists == walExists &&
-		readMemo.walSize == walSize &&
-		readMemo.walMod.Equal(walMod) &&
-		readMemo.car.Vectors != nil {
-		car := readMemo.car
-		touchMemo()
-		readMemo.Unlock()
+	checkMemo := func() (Sidecar, bool) {
+		readMemo.Lock()
+		defer readMemo.Unlock()
+		if readMemo.path == path &&
+			readMemo.size == st.Size() &&
+			readMemo.mod.Equal(st.ModTime()) &&
+			readMemo.walExists == walExists &&
+			readMemo.walSize == walSize &&
+			readMemo.walMod.Equal(walMod) &&
+			readMemo.car.Vectors != nil {
+			car := readMemo.car
+			touchMemo()
+			return car, true
+		}
+		return Sidecar{}, false
+	}
+
+	if car, ok := checkMemo(); ok {
 		return car, nil
 	}
-	readMemo.Unlock()
+
+	// Serialize cache-miss loads so concurrent HTTP MCP queries after a WAL
+	// append or rebuild never stampede N parallel multi-hundred-MB unpacks.
+	readLoadMu.Lock()
+	defer readLoadMu.Unlock()
+
+	if car, ok := checkMemo(); ok {
+		return car, nil
+	}
 
 	car, err := readFileWithWAL(dir)
 	if err != nil {

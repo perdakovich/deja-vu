@@ -219,4 +219,16 @@ func TestAVectorFindsItsRecordAfterARewrite(t *testing.T) {
 			t.Errorf("the dropped session came back: %+v", h)
 		}
 	}
+	// Repeated semantic searches on the rewritten generation must reuse the
+	// compact pointer-free identCatalog instead of re-walking records.bin (#OOM).
+	scansBefore := index.RecordLogScans()
+	for range 8 {
+		again, rerr := SemanticSearch(context.Background(), dir, search.Options{Query: "the scheduler", All: true}, s, client)
+		if rerr != nil || len(again) == 0 || again[0].Session.ID != "ccc" {
+			t.Fatalf("repeated post-rewrite search = %+v, err %v", again, rerr)
+		}
+	}
+	if got := index.RecordLogScans() - scansBefore; got != 0 {
+		t.Fatalf("8 repeated post-rewrite SemanticSearch calls scanned records.bin %d times, want 0 (memoized identCatalog)", got)
+	}
 }

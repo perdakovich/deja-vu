@@ -3,8 +3,11 @@ package embed
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -61,15 +64,250 @@ func semanticHitsForQuery(dir string, o search.Options, sidecar Sidecar, query [
 			return hits, oerr
 		}
 	}
-	records, err := index.ReadRecords(dir)
+	return semanticHitsViaCatalog(dir, gen, o, sidecar, query, byKey)
+}
+
+// identEntry is a 24-byte pointer-free (GC noscan) record locator streamed via
+// index.WalkRecords so semantic search after an index rewrite or with --role
+// never calls index.ReadRecords (~7 GiB Go heap per query on 1 GB stores).
+type identEntry struct {
+	offset int64
+	ident  uint64
+	keyID  uint32
+	roleID uint16
+}
+
+type identCatalog struct {
+	keys    []string
+	roles   []string
+	entries []identEntry // ascending by offset
+	byIdent []uint32     // indices into entries, ascending by entries[i].ident (first seen kept)
+}
+
+var (
+	identCatalogBuildMu sync.Mutex
+	identCatalogMemo    struct {
+		sync.Mutex
+		dir   string
+		gen   string
+		ver   uint16
+		cat   *identCatalog
+		timer *time.Timer
+	}
+)
+
+func identKeyVersion(sidecarVer uint16) uint16 {
+	if sidecarVer == 2 {
+		return 2
+	}
+	return 3
+}
+
+func loadIdentCatalog(dir, gen string, sidecarVer uint16) (*identCatalog, error) {
+	ver := identKeyVersion(sidecarVer)
+	check := func() *identCatalog {
+		identCatalogMemo.Lock()
+		defer identCatalogMemo.Unlock()
+		if identCatalogMemo.cat != nil &&
+			identCatalogMemo.dir == dir &&
+			identCatalogMemo.gen == gen &&
+			identCatalogMemo.ver == ver {
+			if identCatalogMemo.timer != nil {
+				identCatalogMemo.timer.Stop()
+			}
+			identCatalogMemo.timer = time.AfterFunc(memoIdle, func() {
+				identCatalogMemo.Lock()
+				identCatalogMemo.dir, identCatalogMemo.gen, identCatalogMemo.cat = "", "", nil
+				identCatalogMemo.Unlock()
+			})
+			return identCatalogMemo.cat
+		}
+		return nil
+	}
+	if cat := check(); cat != nil {
+		return cat, nil
+	}
+
+	identCatalogBuildMu.Lock()
+	defer identCatalogBuildMu.Unlock()
+	if cat := check(); cat != nil {
+		return cat, nil
+	}
+
+	identFn := identOf(sidecarVer)
+	keyIdx := make(map[string]uint32, 1024)
+	keys := make([]string, 0, 1024)
+	roleIdx := make(map[string]uint16, 16)
+	roles := make([]string, 0, 16)
+	var entries []identEntry
+
+	err := index.WalkRecords(dir, func(r index.OffsetRecord) error {
+		kid, ok := keyIdx[r.Record.Key]
+		if !ok {
+			kid = uint32(len(keys)) //nolint:gosec // bounded session count
+			kCopy := strings.Clone(r.Record.Key)
+			keyIdx[kCopy] = kid
+			keys = append(keys, kCopy)
+		}
+		rid, ok := roleIdx[r.Record.Role]
+		if !ok {
+			rid = uint16(len(roles)) //nolint:gosec // handful of roles
+			rCopy := strings.Clone(r.Record.Role)
+			roleIdx[rCopy] = rid
+			roles = append(roles, rCopy)
+		}
+		entries = append(entries, identEntry{
+			offset: r.Offset,
+			ident:  identFn(r.Record),
+			keyID:  kid,
+			roleID: rid,
+		})
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	lookup := newRecordLookup(records, sameLayout(sidecar.Generation, gen), identOf(sidecar.Version))
-	out, _, _, _ := rankVectors(o, sidecar, query, byKey, func(v Vector) (index.Record, bool) {
-		found, ok := lookup.find(v)
-		return found.Record, ok
+
+	order := make([]uint32, 0, len(entries))
+	for i, e := range entries {
+		if e.ident != 0 {
+			order = append(order, uint32(i)) //nolint:gosec // bounded record count
+		}
+	}
+	slices.SortFunc(order, func(a, b uint32) int {
+		ia, ib := entries[a].ident, entries[b].ident
+		if ia < ib {
+			return -1
+		}
+		if ia > ib {
+			return 1
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
 	})
+	// Keep only the first occurrence per Ident (matching newRecordLookup).
+	byIdent := order[:0]
+	var prevIdent uint64
+	for i, idx := range order {
+		id := entries[idx].ident
+		if i > 0 && id == prevIdent {
+			continue
+		}
+		prevIdent = id
+		byIdent = append(byIdent, idx)
+	}
+
+	cat := &identCatalog{
+		keys:    keys,
+		roles:   roles,
+		entries: entries,
+		byIdent: byIdent,
+	}
+	identCatalogMemo.Lock()
+	identCatalogMemo.dir, identCatalogMemo.gen, identCatalogMemo.ver, identCatalogMemo.cat = dir, gen, ver, cat
+	if identCatalogMemo.timer != nil {
+		identCatalogMemo.timer.Stop()
+	}
+	identCatalogMemo.timer = time.AfterFunc(memoIdle, func() {
+		identCatalogMemo.Lock()
+		identCatalogMemo.dir, identCatalogMemo.gen, identCatalogMemo.cat = "", "", nil
+		identCatalogMemo.Unlock()
+	})
+	identCatalogMemo.Unlock()
+	return cat, nil
+}
+
+func (c *identCatalog) findMeta(v Vector, layout bool) (offset int64, role string, ok bool) {
+	// 1. Check direct byte offset first.
+	pos, found := slices.BinarySearchFunc(c.entries, v.Offset, func(e identEntry, target int64) int {
+		if e.offset < target {
+			return -1
+		}
+		if e.offset > target {
+			return 1
+		}
+		return 0
+	})
+	if found {
+		e := c.entries[pos]
+		if c.keys[e.keyID] == v.Key {
+			if (v.Ident == 0 && layout) || (v.Ident != 0 && e.ident == v.Ident) {
+				return e.offset, c.roles[e.roleID], true
+			}
+		}
+	}
+	if v.Ident == 0 {
+		return 0, "", false
+	}
+	// 2. Fallback to RecordIdent lookup when offsets shifted after compaction.
+	ipos, ifound := slices.BinarySearchFunc(c.byIdent, v.Ident, func(idx uint32, target uint64) int {
+		id := c.entries[idx].ident
+		if id < target {
+			return -1
+		}
+		if id > target {
+			return 1
+		}
+		return 0
+	})
+	if !ifound {
+		return 0, "", false
+	}
+	e := c.entries[c.byIdent[ipos]]
+	if c.keys[e.keyID] != v.Key {
+		return 0, "", false
+	}
+	return e.offset, c.roles[e.roleID], true
+}
+
+func semanticHitsViaCatalog(dir, gen string, o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+	cat, err := loadIdentCatalog(dir, gen, sidecar.Version)
+	if err != nil {
+		return nil, err
+	}
+	layout := sameLayout(sidecar.Generation, gen)
+	out, best, heldNotes, floor := rankVectors(o, sidecar, query, byKey, func(v Vector) (index.Record, bool) {
+		_, role, ok := cat.findMeta(v, layout)
+		if !ok {
+			return index.Record{}, false
+		}
+		return index.Record{Key: v.Key, Role: role}, true
+	})
+	if len(out) == 0 {
+		return out, nil
+	}
+	hitOffsets := make([]int64, len(out))
+	uniqueOffsets := make([]int64, 0, len(out))
+	for i, hit := range out {
+		m := hitMatch(hit, best, heldNotes, floor)
+		off, _, ok := cat.findMeta(m.vector, layout)
+		if !ok {
+			hitOffsets[i] = -1
+			continue
+		}
+		hitOffsets[i] = off
+		uniqueOffsets = append(uniqueOffsets, off)
+	}
+	loaded, err := index.ReadRecordsAt(dir, uniqueOffsets)
+	if err != nil {
+		return nil, err
+	}
+	textByOff := make(map[int64]string, len(loaded))
+	for _, r := range loaded {
+		textByOff[r.Offset] = r.Record.Text
+	}
+	for i, hit := range out {
+		q := o.Query
+		if hit.Score < floor {
+			q = ""
+		}
+		out[i].Snippets = []string{search.Snippet(textByOff[hitOffsets[i]], q)}
+	}
 	return out, nil
 }
 
