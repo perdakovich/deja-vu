@@ -100,6 +100,9 @@ type Hit struct {
 	// Superseded holds the date of a newer session in the same project whose
 	// matches overlap this one — a signal that this hit is an earlier attempt.
 	Superseded string `json:"superseded,omitempty"`
+	// SupersededBy names the newer session that superseded this hit, so an
+	// agent can jump straight to the latest pass instead of re-reading this one.
+	SupersededBy string `json:"superseded_by,omitempty"`
 	// Reused counts recent agent recalls that served this session.
 	Reused int `json:"reused,omitempty"`
 	// Lifecycle carries what was later recorded about this session: that its
@@ -136,6 +139,12 @@ type Hit struct {
 	// quoted are the messages the rendered excerpts were cut from, kept so a
 	// caller can find where in the session the hit is about.
 	quoted []string
+	// LexRaw is the lexical strength the hit was ranked on before any display
+	// normalisation, weighted by the share of the query's idf it holds
+	// (matchedIDF/queryIDF). The relevance tier publishes rank positions as
+	// its Score, and hybrid fusion reading those saw every gap as one; this
+	// keeps the true lexical evidence for it.
+	LexRaw float64 `json:"-"`
 }
 
 // QuotedMessages are the texts of the messages this hit's excerpts were cut
@@ -681,6 +690,10 @@ const notesHarness = "deja"
 // checked against each other, and so how many have to be quoted first.
 const earlierAttemptWindow = 50
 
+// supersedeGap is how much newer a same-project session has to be before it
+// marks an overlapping older one as an earlier attempt.
+const supersedeGap = time.Hour
+
 // markEarlierAttempts flags hits that look like older passes over the same
 // problem: same project, heavy overlap in what matched, and a newer session
 // above some margin. The old session stays in the results — history is the
@@ -730,8 +743,11 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 			if a.Session.Project == "" || a.Session.Project != b.Session.Project {
 				continue
 			}
-			// b must be meaningfully newer than a
-			if !b.Session.Updated.After(a.Session.Updated.Add(24 * time.Hour)) {
+			// b must be meaningfully newer than a. An hour, not a day: a
+			// fact corrected in the afternoon of the morning it was stated is
+			// still corrected, and a day-wide gap let the stale morning
+			// answer stand unmarked beside its own correction.
+			if !b.Session.Updated.After(a.Session.Updated.Add(supersedeGap)) {
 				continue
 			}
 			// …and it must have happened. A transcript stamped ahead of the
@@ -745,6 +761,7 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 				continue
 			}
 			hits[i].Superseded = b.Session.Updated.Local().Format("2006-01-02")
+			hits[i].SupersededBy = b.Session.ID
 		}
 	}
 }

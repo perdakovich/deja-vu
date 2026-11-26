@@ -25,7 +25,7 @@ func TestSearchJSONKeysMatchTheDocumentedContract(t *testing.T) {
 		"semantic": true, "variants": true,
 		// hit
 		"session": true, "count": true, "snippets": true, "score": true,
-		"tier_detail": true, "superseded": true, "reused": true, "moved": true,
+		"tier_detail": true, "superseded": true, "superseded_by": true, "reused": true, "moved": true,
 		"lifecycle": true, "lifecycle_note": true, "lifecycle_at": true,
 		// session
 		"id": true, "harness": true, "project": true, "path": true, "title": true,
@@ -58,7 +58,7 @@ func TestSearchJSONKeysMatchTheDocumentedContract(t *testing.T) {
 				Lifecycle:  "accepted", LifecycleNote: "n", LifecycleAt: "2026",
 			},
 			Count: 1, Snippets: []string{"s"}, Score: 1, Tier: "exact",
-			TierDetail: "d", Superseded: "2026", Reused: 1, Moved: "2026",
+			TierDetail: "d", Superseded: "2026", SupersededBy: "s0", Reused: 1, Moved: "2026",
 			Lifecycle: "accepted", LifecycleNote: "n", LifecycleAt: "2026",
 			Strict: true,
 		}},

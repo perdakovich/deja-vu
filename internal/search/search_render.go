@@ -287,6 +287,9 @@ func Print(w io.Writer, hits []Hit, o Options) {
 		}
 		if h.Superseded != "" {
 			note := "  earlier attempt — this project has a newer session on the same ground (" + supersededDay(h.Superseded) + ")"
+			if h.SupersededBy != "" {
+				note += " — superseded by " + SafeLine(short(h.SupersededBy))
+			}
 			if color {
 				note = cDim + note + cReset
 			}
@@ -603,6 +606,8 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 		}
 		best := make([]msgScore, 0, 8)
 		found := make([]bool, len(terms))
+		// held is every term the session says anywhere, for LexRaw below.
+		held := make([]bool, len(terms))
 		var pos []int
 		for mi, m := range s.Messages {
 			// The same rule the scoring loop applies: a transcript's record of
@@ -622,6 +627,7 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 					continue
 				}
 				distinct++
+				held[ti] = true
 				weighted += weight[t]
 				if center == "" || weight[t] > heaviest {
 					center, heaviest = t, weight[t]
@@ -709,11 +715,37 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 			}
 		}
 		hit.Score = float64(len(ss) - rank)
+		// The rank is what the page shows; the evidence is what fusion needs.
+		if len(best) > 0 {
+			hit.LexRaw = best[0].weighted * idfShare(terms, held, weight)
+		}
 		hits[rank] = hit
 	})
 	out := liftedNotes(hits)
 	markEarlierAttempts(out)
 	return out
+}
+
+// idfShare is matchedIDF/queryIDF: how much of what the query's words are
+// worth the session holds. Repeated terms count once.
+func idfShare(terms []string, held []bool, weight map[string]float64) float64 {
+	var matched, total float64
+	seen := make(map[string]bool, len(terms))
+	for i, t := range terms {
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		w := weight[t]
+		total += w
+		if held[i] {
+			matched += w
+		}
+	}
+	if total <= 0 {
+		return 1
+	}
+	return matched / total
 }
 
 // parallelForSessions runs fn over 0..n-1, on one goroutine per core once there

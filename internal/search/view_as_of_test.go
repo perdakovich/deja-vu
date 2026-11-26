@@ -1,0 +1,147 @@
+package search
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/model"
+)
+
+func conflictPair(now time.Time) (Hit, Hit) {
+	old := Hit{Session: model.Session{ID: "port-old", Harness: "claude", Project: "api", Updated: now.Add(-3 * time.Hour)},
+		Snippets: []string{"postgres listens on port 5432 for the staging database cluster"}, Score: 0.9, Count: 2}
+	fresh := Hit{Session: model.Session{ID: "port-new", Harness: "claude", Project: "api", Updated: now.Add(-1 * time.Minute)},
+		Snippets: []string{"postgres listens on port 6433 for the staging database cluster now"}, Score: 0.7, Count: 1}
+	return old, fresh
+}
+
+// The dense leg cannot tell 5432 from 6433 and leans to whichever its prior
+// favours: fused, the replaced fact led. The view as of now puts the latest
+// first and names it on the replaced hit.
+func TestViewAsOfFlipsAConflictAfterFusion(t *testing.T) {
+	now := time.Now()
+	old, fresh := conflictPair(now)
+	got := ViewAsOf([]Hit{old, fresh}, "what port does postgres listen on", now)
+	if got[0].Session.ID != "port-new" || got[1].Session.ID != "port-old" {
+		t.Fatalf("order = %s, %s", got[0].Session.ID, got[1].Session.ID)
+	}
+	if got[1].SupersededBy != "port-new" || got[1].Superseded == "" {
+		t.Fatalf("replaced hit not labelled: %+v", got[1])
+	}
+	if got[1].Score > got[0].Score {
+		t.Fatalf("a re-sort by score would undo the view: %.3f > %.3f", got[1].Score, got[0].Score)
+	}
+	var b bytes.Buffer
+	Print(&b, got, Options{Query: "postgres port"})
+	if !strings.Contains(b.String(), "superseded by port-new") {
+		t.Fatalf("printout does not name the superseder:\n%s", b.String())
+	}
+}
+
+// A question about the past is answered by the past: the ranking is left
+// exactly as fused — zero movement, zero labels.
+func TestViewAsOfLeavesHistoricalQuestionsAlone(t *testing.T) {
+	now := time.Now()
+	for _, q := range []string{
+		"what port did postgres use before",
+		"which port was postgres on originally",
+		"what were we using earlier for the pool",
+		"previous postgres port",
+		"the port we used to have",
+		"postgres port in 2025",
+		"old postgres port",
+	} {
+		old, fresh := conflictPair(now)
+		got := ViewAsOf([]Hit{old, fresh}, q, now)
+		if got[0].Session.ID != "port-old" || got[0].Superseded != "" {
+			t.Errorf("%q: historical query was rewritten: %s first, label %q", q, got[0].Session.ID, got[0].Superseded)
+		}
+	}
+}
+
+// A hyphen joins a name: new-api and old-config are projects, not tense.
+func TestHistoricalQueryHyphenGuard(t *testing.T) {
+	for q, want := range map[string]bool{
+		"old-config loader":        false,
+		"deploy new-api to prod":   false,
+		"was-it-cached flag":       false,
+		"was it cached":            true,
+		"old config loader":        true,
+		"what did the fix change":  true,
+		"build v2026.1":            false,
+		"build on 2026-11-20":      true,
+		"current postgres port":    false,
+		"used_to_be variable name": false,
+	} {
+		if got := HistoricalQuery(q); got != want {
+			t.Errorf("HistoricalQuery(%q) = %v, want %v", q, got, want)
+		}
+	}
+}
+
+// Same project, an hour apart: the correction marks the morning's answer.
+// Under an hour is still the same pass.
+func TestSupersedeGapIsOneHour(t *testing.T) {
+	now := time.Now()
+	mk := func(id string, at time.Time) Hit {
+		return Hit{Session: model.Session{ID: id, Harness: "claude", Project: "api", Updated: at},
+			Snippets: []string{"retry budget for the ingest worker is twelve attempts per batch"}}
+	}
+	hits := []Hit{mk("a", now.Add(-3*time.Hour)), mk("b", now.Add(-90*time.Minute))}
+	markEarlierAttemptsAt(hits, now)
+	if hits[0].SupersededBy != "b" {
+		t.Fatalf("90 minutes apart not marked: %+v", hits[0])
+	}
+	hits = []Hit{mk("a", now.Add(-60*time.Minute)), mk("b", now.Add(-30*time.Minute))}
+	markEarlierAttemptsAt(hits, now)
+	if hits[0].Superseded != "" {
+		t.Fatalf("30 minutes apart marked: %+v", hits[0])
+	}
+}
+
+// Notes are not attempts, and a hit whose superseder already ranks above it
+// is not moved.
+func TestViewAsOfLeavesNotesAndSettledOrdersAlone(t *testing.T) {
+	now := time.Now()
+	old, fresh := conflictPair(now)
+	got := ViewAsOf([]Hit{fresh, old}, "postgres port", now)
+	if got[0].Session.ID != "port-new" || got[1].SupersededBy != "port-new" {
+		t.Fatalf("settled order disturbed: %+v", got)
+	}
+	nOld, nNew := conflictPair(now)
+	nOld.Session.Harness, nNew.Session.Harness = notesHarness, notesHarness
+	got = ViewAsOf([]Hit{nOld, nNew}, "postgres port", now)
+	if got[0].Session.ID != "port-old" || got[0].Superseded != "" {
+		t.Fatalf("notes treated as attempts: %+v", got)
+	}
+}
+
+// LexRaw keeps the relevance tier's lexical evidence where its Score is a rank,
+// weighted by the share of the query's worth the session holds.
+func TestRelevanceHitsKeepLexRaw(t *testing.T) {
+	full := model.Session{ID: "full", Harness: "claude", Updated: time.Now(), Messages: []model.Message{{Role: "user", Text: "pgbouncer pool exhausted"}}}
+	half := model.Session{ID: "half", Harness: "claude", Updated: time.Now(), Messages: []model.Message{{Role: "user", Text: "pgbouncer restarted"}}}
+	idf := map[string]float64{"pgbouncer": 2, "pool": 1, "exhausted": 1}
+	hits := RelevanceHitsWeighted([]model.Session{full, half}, []string{"pgbouncer", "pool", "exhausted"}, idf)
+	by := map[string]Hit{}
+	for _, h := range hits {
+		by[h.Session.ID] = h
+	}
+	if got := by["full"].LexRaw; got != 4 {
+		t.Fatalf("full LexRaw = %v, want 4 (weight 4 x share 1)", got)
+	}
+	if got := by["half"].LexRaw; got != 1 {
+		t.Fatalf("half LexRaw = %v, want 1 (weight 2 x share 0.5)", got)
+	}
+	exact, err := Run([]model.Session{full, half}, Options{Query: "pgbouncer pool", All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range exact {
+		if h.LexRaw <= 0 || h.LexRaw > h.Score {
+			t.Fatalf("BM25 LexRaw %v outside (0, score %v]", h.LexRaw, h.Score)
+		}
+	}
+}
