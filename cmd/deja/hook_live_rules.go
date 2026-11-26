@@ -19,11 +19,17 @@ import (
 )
 
 func isSubagentTranscriptPath(path string) bool {
-	p := strings.ToLower(filepath.ToSlash(strings.TrimSpace(path)))
+	raw := strings.TrimSpace(path)
+	p := strings.ToLower(filepath.ToSlash(raw))
 	if p == "" {
 		return false
 	}
-	if strings.Contains(p, "/subagents/") {
+	if strings.Contains(p, "/subagents/") ||
+		sources.IsSubagentPath(raw) ||
+		sources.AntigravitySubagentFile(raw) ||
+		sources.IsPrimeChildPath(raw) ||
+		sources.KimiSubagentRun(raw) ||
+		sources.MuseSubagentFile(raw) {
 		return true
 	}
 	base := filepath.Base(p)
@@ -47,7 +53,7 @@ func isSubagentOrProbePrompt(text string) bool {
 		}
 	}
 	for _, prefix := range []string{
-		"you are a ", "you are an ", "act as a ", "acting as a ",
+		"you are a ", "you are an ", "you are the ", "act as a ", "acting as a ",
 		"your role is", "your task is", "task prompt:", "subagent brief:",
 		"probe:", "eval:",
 	} {
@@ -60,6 +66,8 @@ func isSubagentOrProbePrompt(text string) bool {
 		"respond only with", "reply only with", "do not edit any files",
 		"do not modify any files", "never modify any files", "without editing any files",
 		"read-only audit", "read-only verification",
+		"call the finish tool with your result",
+		"your assignment (recorded on the board",
 	} {
 		if strings.Contains(low, marker) {
 			return true
@@ -382,6 +390,19 @@ func pinExtractedLiveRule(dir, cwd, sessionID, ruleText string, extraSyms ...str
 }
 
 func syncAntigravitySessionRules(dir, cwd, conversationID string, steps []transcriptStep) {
+	// steps are ordered newest-first; inspect the opening USER_INPUT (and any
+	// system swarm assignment) so spawned workflow/swarm workers never pin
+	// persona prompts as live standing rules.
+	for _, st := range slices.Backward(steps) {
+		if st.Type == "USER_INPUT" {
+			if q := userRequestText(st.Content); q != "" {
+				if isSubagentOrProbePrompt(q) {
+					return
+				}
+				break
+			}
+		}
+	}
 	var msgs []model.Message
 	var prevRules []model.ContextFact
 	if conversationID != "" {

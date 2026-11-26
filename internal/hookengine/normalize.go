@@ -591,19 +591,27 @@ func IsReadOnlyFileTool(toolName string) bool {
 	return IsExternalMCPReadTool(toolName)
 }
 
-// AntigravityEvent holds the PreInvocation payload sent by Antigravity CLI,
-// including agy 1.5.10 lastUserInput and cwd fields.
+// AntigravityEvent holds the SessionStart or PreInvocation payload sent by
+// Antigravity CLI, including agy 1.5.x hookEventName, lastUserInput, and cwd.
 type AntigravityEvent struct {
-	InvocationNum  int      `json:"invocationNum"`
-	WorkspacePaths []string `json:"workspacePaths"`
-	TranscriptPath string   `json:"transcriptPath"`
-	ConversationID string   `json:"conversationId"`
-	LastUserInput  string   `json:"lastUserInput"`
-	CWD            string   `json:"cwd"`
+	HookEventName      string   `json:"hookEventName"`
+	HookEventNameSnake string   `json:"hook_event_name"`
+	InvocationNum      int      `json:"invocationNum"`
+	WorkspacePaths     []string `json:"workspacePaths"`
+	TranscriptPath     string   `json:"transcriptPath"`
+	ConversationID     string   `json:"conversationId"`
+	LastUserInput      string   `json:"lastUserInput"`
+	CWD                string   `json:"cwd"`
 }
 
-// NormalizeAntigravityEvent parses and normalizes an Antigravity PreInvocation
-// hook payload. Malformed or empty payloads return ok=false so callers emit {}.
+// IsSessionStart reports whether e came from Antigravity's SessionStart event.
+func (e AntigravityEvent) IsSessionStart() bool {
+	return strings.EqualFold(e.HookEventName, "SessionStart")
+}
+
+// NormalizeAntigravityEvent parses and normalizes an Antigravity SessionStart
+// or PreInvocation hook payload. Malformed or empty payloads return ok=false so
+// callers emit {}.
 func NormalizeAntigravityEvent(payload []byte) (AntigravityEvent, bool) {
 	if len(bytes.TrimSpace(payload)) == 0 {
 		return AntigravityEvent{}, false
@@ -612,6 +620,7 @@ func NormalizeAntigravityEvent(payload []byte) (AntigravityEvent, bool) {
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return AntigravityEvent{}, false
 	}
+	ev.HookEventName = strings.TrimSpace(AdoptValue(ev.HookEventName, ev.HookEventNameSnake))
 	ev.TranscriptPath = strings.TrimSpace(ev.TranscriptPath)
 	ev.ConversationID = strings.TrimSpace(ev.ConversationID)
 	ev.CWD = strings.TrimSpace(ev.CWD)

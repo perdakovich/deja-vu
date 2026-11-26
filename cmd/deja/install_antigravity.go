@@ -195,10 +195,25 @@ func installAntigravityPlugin(exe string, uninstall bool) (installResult, error)
 	}
 	next, err := json.MarshalIndent(map[string]any{
 		"deja-recall": map[string]any{
+			"SessionStart": []any{map[string]any{
+				"type":    "command",
+				"command": fmt.Sprintf("%q hook-antigravity", exe),
+				"timeout": 10,
+			}},
 			"PreInvocation": []any{map[string]any{
 				"type":    "command",
 				"command": fmt.Sprintf("%q hook-antigravity", exe),
 				"timeout": 10,
+			}},
+			// Antigravity PreToolUse wraps handlers in a matcher group; match
+			// strictly private invoke_subagent (never public swarm broadcasts).
+			"PreToolUse": []any{map[string]any{
+				"matcher": "invoke_subagent",
+				"hooks": []any{map[string]any{
+					"type":    "command",
+					"command": fmt.Sprintf("%q hook-tool", exe),
+					"timeout": 10,
+				}},
 			}},
 			// Antigravity has no session-end event; Stop, when the execution
 			// loop ends, is the nearest. PreInvocation stamps the conversation

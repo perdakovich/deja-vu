@@ -9,26 +9,74 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/evidence"
 	"github.com/vshulcz/deja-vu/internal/hookengine"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
-// Antigravity's PreInvocation hook runs before every model call and injects
-// whatever steps the hook prints. It is the only place a hook can speak here:
-// PreToolUse fires but its reason never reaches the model, and PostToolUse must
-// answer with an empty object (checked on antigravity-cli 1.1.13). So this one
-// event carries both channels — the digest on the first invocation, and the
-// question's own answer on the ones after it.
+// Antigravity 1.5.x runs SessionStart once at the start of a conversation and
+// PreInvocation before every model call. Long-lived context (cold project
+// digest, standing user rules, and compaction recovery packets) must be sent
+// as persistent `systemMessage` steps so DefaultSerializer does not evict them
+// after Step 1 (which previously caused Step-1 digest amnesia and a recurring
+// +2,049-token trailing KV-cache chunk eviction). Transient mid-turn hints
+// remain `ephemeralMessage` so they do not accumulate context bloat across
+// marathon sessions.
 type antigravityHookInput = hookengine.AntigravityEvent
 
+// antigravitySystemMessage matches Antigravity's protojson contract:
+// {"systemMessage":{"systemMessage":"...","metadata":{"user_markdown":"..."}}}.
+type antigravitySystemMessage struct {
+	SystemMessage string         `json:"systemMessage"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+}
+
 type antigravityInjectStep struct {
-	EphemeralMessage string `json:"ephemeralMessage,omitempty"`
+	SystemMessage    *antigravitySystemMessage `json:"systemMessage,omitempty"`
+	EphemeralMessage string                    `json:"ephemeralMessage,omitempty"`
 }
 
 type antigravityHookResponse struct {
 	InjectSteps []antigravityInjectStep `json:"injectSteps,omitempty"`
+}
+
+func newAntigravitySystemStep(msg, userMarkdown string) antigravityInjectStep {
+	sm := &antigravitySystemMessage{SystemMessage: msg}
+	if md := strings.TrimSpace(userMarkdown); md != "" {
+		sm.Metadata = map[string]any{"user_markdown": md}
+	}
+	return antigravityInjectStep{SystemMessage: sm}
+}
+
+func antigravityStepText(s antigravityInjectStep) string {
+	if s.SystemMessage != nil {
+		return s.SystemMessage.SystemMessage
+	}
+	return s.EphemeralMessage
+}
+
+func antigravityIsStandingRuleText(text string) bool {
+	return strings.Contains(text, evidence.LabelUserRule) ||
+		strings.Contains(text, "User standing rule (do not violate or re-suggest):")
+}
+
+func antigravityDigestBadge(sessions int, projects []string) string {
+	if sessions <= 0 {
+		return ""
+	}
+	label := ""
+	for _, p := range projects {
+		if p = strings.TrimSpace(p); p != "" {
+			label = p
+			break
+		}
+	}
+	if label != "" {
+		return fmt.Sprintf("**deja** recalled %d recent session%s for `%s`", sessions, pluralS(sessions), label)
+	}
+	return fmt.Sprintf("**deja** recalled %d recent session%s", sessions, pluralS(sessions))
 }
 
 func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
@@ -91,7 +139,7 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 	// reading it as per-conversation put it in again on every turn of a
 	// continued one — so the conversation's own ledger decides, and the
 	// counter only says which call inside the turn we are on.
-	if input.InvocationNum > 0 || digestAlreadyInjected(dir, input.ConversationID) {
+	if !input.IsSessionStart() && (input.InvocationNum > 0 || digestAlreadyInjected(dir, input.ConversationID)) {
 		// A command that just failed is the more urgent memory, and it is only
 		// reachable from here: PostToolUse is handed the error and its contract
 		// allows no answer at all.
@@ -110,7 +158,7 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 		// next invocation with the edit's result.
 		var steps []antigravityInjectStep
 		if recovery != "" {
-			steps = append(steps, antigravityInjectStep{EphemeralMessage: recovery})
+			steps = append(steps, newAntigravitySystemStep(recovery, "**deja** restored compaction recovery context"))
 		}
 		editCalls := latestEditCallsFromSteps(tailSteps)
 		for _, c := range editCalls {
@@ -136,7 +184,11 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 			steps = append(steps, antigravityInjectStep{EphemeralMessage: planLine})
 		}
 		if block != "" {
-			steps = append(steps, antigravityInjectStep{EphemeralMessage: block})
+			if antigravityIsStandingRuleText(block) {
+				steps = append(steps, newAntigravitySystemStep(block, "**deja** pinned standing user rule"))
+			} else {
+				steps = append(steps, antigravityInjectStep{EphemeralMessage: block})
+			}
 		}
 		steps = coalesceAntigravitySteps(steps)
 		if len(steps) == 0 {
@@ -156,7 +208,7 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 	// next one in the same process and decided nothing else (#2185).
 	var steps []antigravityInjectStep
 	if recovery != "" {
-		steps = append(steps, antigravityInjectStep{EphemeralMessage: recovery})
+		steps = append(steps, newAntigravitySystemStep(recovery, "**deja** restored compaction recovery context"))
 	}
 	var self []string
 	if input.ConversationID != "" {
@@ -177,22 +229,37 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 		digest = frameRecall(startLead(antigravityLead) + digest)
 		usage.RecordDigestPolicySessionsFrom(dir, usage.KindHook, digest, "", sessions, raw,
 			policy.Load().Describe(policy.ActivationAuto), ids, projects)
-		steps = append(steps, antigravityInjectStep{EphemeralMessage: digest})
+		steps = append(steps, newAntigravitySystemStep(digest, antigravityDigestBadge(sessions, projects)))
 	}
-	failedOut := latestToolFailureFromSteps(tailSteps)
-	if failedOut == "" && latestToolStepSucceededFromSteps(tailSteps) {
-		coordResetFailStreak(dir, input.ConversationID, projectWorkspace)
-	}
-	block := antigravityFixPair(dir, failedOut, input.ConversationID, projectWorkspace)
-	if block == "" {
-		block = antigravityPromptBlockFrom(dir, input.PreferredPrompt(latestUserRequestFromSteps(tailSteps)),
-			input.ConversationID, projectWorkspace, input.TranscriptPath, ids)
-	}
-	if planLine := antigravityPlanBlock(dir, tailSteps, input.ConversationID, projectWorkspace); planLine != "" {
-		steps = append(steps, antigravityInjectStep{EphemeralMessage: planLine})
-	}
-	if block != "" {
-		steps = append(steps, antigravityInjectStep{EphemeralMessage: block})
+	if !input.IsSessionStart() {
+		failedOut := latestToolFailureFromSteps(tailSteps)
+		if failedOut == "" && latestToolStepSucceededFromSteps(tailSteps) {
+			coordResetFailStreak(dir, input.ConversationID, projectWorkspace)
+		}
+		block := antigravityFixPair(dir, failedOut, input.ConversationID, projectWorkspace)
+		if block == "" {
+			block = antigravityPromptBlockFrom(dir, input.PreferredPrompt(latestUserRequestFromSteps(tailSteps)),
+				input.ConversationID, projectWorkspace, input.TranscriptPath, ids)
+		}
+		hasPersistent := len(steps) > 0
+		if planLine := antigravityPlanBlock(dir, tailSteps, input.ConversationID, projectWorkspace); planLine != "" {
+			if hasPersistent {
+				steps = append(steps, newAntigravitySystemStep(planLine, ""))
+			} else {
+				steps = append(steps, antigravityInjectStep{EphemeralMessage: planLine})
+			}
+		}
+		if block != "" {
+			if hasPersistent || antigravityIsStandingRuleText(block) {
+				badge := ""
+				if !hasPersistent {
+					badge = "**deja** pinned standing user rule"
+				}
+				steps = append(steps, newAntigravitySystemStep(block, badge))
+			} else {
+				steps = append(steps, antigravityInjectStep{EphemeralMessage: block})
+			}
+		}
 	}
 	steps = coalesceAntigravitySteps(steps)
 	if len(steps) == 0 {
@@ -208,19 +275,36 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
-// coalesceAntigravitySteps merges multiple hook messages (recovery packet,
-// edit/command file lines, fix pairs, digest, and prompt recall) into a single
-// framed EphemeralMessage so trust headers appear once per invocation.
+// coalesceAntigravitySteps merges persistent systemMessage steps together (and
+// transient ephemeralMessage steps together) so trust headers appear once per
+// channel per invocation without collapsing persistent state into ephemeral.
 func coalesceAntigravitySteps(steps []antigravityInjectStep) []antigravityInjectStep {
-	msgs := make([]string, 0, len(steps))
+	var sysMsgs, ephMsgs, badges []string
+	seenBadge := map[string]bool{}
 	for _, s := range steps {
-		msgs = append(msgs, s.EphemeralMessage)
+		if s.SystemMessage != nil {
+			sysMsgs = append(sysMsgs, s.SystemMessage.SystemMessage)
+			if md, _ := s.SystemMessage.Metadata["user_markdown"].(string); strings.TrimSpace(md) != "" {
+				md = strings.TrimSpace(md)
+				if !seenBadge[md] {
+					seenBadge[md] = true
+					badges = append(badges, md)
+				}
+			}
+			continue
+		}
+		if s.EphemeralMessage != "" {
+			ephMsgs = append(ephMsgs, s.EphemeralMessage)
+		}
 	}
-	merged := hookengine.CoalesceRecallMessages(msgs)
-	if merged == "" {
-		return nil
+	var out []antigravityInjectStep
+	if merged := hookengine.CoalesceRecallMessages(sysMsgs); merged != "" {
+		out = append(out, newAntigravitySystemStep(merged, strings.Join(badges, " · ")))
 	}
-	return []antigravityInjectStep{{EphemeralMessage: merged}}
+	if merged := hookengine.CoalesceRecallMessages(ephMsgs); merged != "" {
+		out = append(out, antigravityInjectStep{EphemeralMessage: merged})
+	}
+	return out
 }
 
 // antigravityCompactionPacket captures a compaction the transcript shows and

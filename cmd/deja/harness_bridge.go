@@ -232,7 +232,10 @@ func runJSONMCPSpec(path, blockKey string, entry map[string]any, uninstall, open
 	if err != nil {
 		return installResult{}, err
 	}
-	note := replacedEntryNote(wres.PrevEntry, entry)
+	var note string
+	if !wres.PreservedServerURL {
+		note = replacedEntryNote(wres.PrevEntry, entry)
+	}
 	if wres.PreservedDisabled {
 		if note != "" {
 			note += "; "

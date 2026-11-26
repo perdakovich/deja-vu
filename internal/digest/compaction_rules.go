@@ -99,6 +99,9 @@ var (
 // compaction carried — a transcript read from its tail may no longer reach
 // the turn that stated them.
 func ExtractStandingRules(s model.Session, prev []model.ContextFact) []model.ContextFact {
+	if (&s).IsSpawned() {
+		return nil
+	}
 	var out []model.ContextFact
 	seen := map[string]bool{}
 	size := 0

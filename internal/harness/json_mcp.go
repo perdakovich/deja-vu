@@ -116,6 +116,21 @@ func (s *JSONMCPSpec) Wire() (WireResult, error) {
 		existingEntry = existingBlock[activeKey]
 	}
 	merged, preserved, disabledFor := mergeJSONEntry(ops, existingEntry, s.Entry, s.IgnoreSwitchOff)
+	preservedServerURL := jsonEntryHasServerURL(merged) && !jsonEntryHasServerURL(s.Entry)
+	if preservedServerURL {
+		if oldMap, ok := existingEntry.(map[string]any); ok && len(oldMap) == len(merged) {
+			return WireResult{
+				Path:               s.Path,
+				Action:             ActionUnchanged,
+				AdoptedKey:         adoptedKey,
+				LeftKeys:           leftKeys,
+				PreservedDisabled:  preserved,
+				PreservedServerURL: true,
+				DisabledFor:        disabledFor,
+				PrevEntry:          existingEntry,
+			}, nil
+		}
+	}
 
 	var next []byte
 	if useJSONC {
@@ -149,13 +164,14 @@ func (s *JSONMCPSpec) Wire() (WireResult, error) {
 		return WireResult{}, ops.formatErr(s.Path, err)
 	}
 	return WireResult{
-		Path:              s.Path,
-		Action:            action,
-		AdoptedKey:        adoptedKey,
-		LeftKeys:          leftKeys,
-		PreservedDisabled: preserved,
-		DisabledFor:       disabledFor,
-		PrevEntry:         existingEntry,
+		Path:               s.Path,
+		Action:             action,
+		AdoptedKey:         adoptedKey,
+		LeftKeys:           leftKeys,
+		PreservedDisabled:  preserved,
+		PreservedServerURL: preservedServerURL,
+		DisabledFor:        disabledFor,
+		PrevEntry:          existingEntry,
 	}, nil
 }
 

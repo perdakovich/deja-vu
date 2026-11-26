@@ -218,7 +218,7 @@ func TestACompactedConversationIsToldAgain(t *testing.T) {
 		if len(resp.InjectSteps) == 0 {
 			return ""
 		}
-		return resp.InjectSteps[0].EphemeralMessage
+		return antigravityStepText(resp.InjectSteps[0])
 	}
 
 	if first := call(0); !strings.Contains(first, antigravityLead) {
@@ -4250,10 +4250,10 @@ func TestHookAntigravityCallZeroCoalescesDigestAndPromptAndStripsFailureHeader(t
 	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
 		t.Fatalf("invalid JSON: %q (%v)", out.String(), err)
 	}
-	if len(resp.InjectSteps) != 1 {
-		t.Fatalf("len(InjectSteps) = %d, want 1 coalesced step: %+v", len(resp.InjectSteps), resp.InjectSteps)
+	if len(resp.InjectSteps) != 1 || resp.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("len(InjectSteps) = %d, want 1 coalesced persistent systemMessage step: %+v", len(resp.InjectSteps), resp.InjectSteps)
 	}
-	msg := resp.InjectSteps[0].EphemeralMessage
+	msg := resp.InjectSteps[0].SystemMessage.SystemMessage
 	if count := strings.Count(msg, "<deja-recall>"); count != 1 {
 		t.Errorf("expected 1 <deja-recall> header after coalescing, got %d:\n%s", count, msg)
 	}

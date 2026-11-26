@@ -65,11 +65,11 @@ func TestHookAntigravityUsesLastUserInputAndCWDFallback(t *testing.T) {
 			"cwd":            repoDir,
 			"lastUserInput":  "why does the frobnicator stall on startup",
 		})
-		if len(resp0.InjectSteps) == 0 || !strings.Contains(resp0.InjectSteps[0].EphemeralMessage, antigravityLead) {
-			t.Fatalf("invocation 0 missing digest with cwd fallback: %+v", resp0)
+		if len(resp0.InjectSteps) == 0 || resp0.InjectSteps[0].SystemMessage == nil || !strings.Contains(resp0.InjectSteps[0].SystemMessage.SystemMessage, antigravityLead) {
+			t.Fatalf("invocation 0 missing persistent systemMessage digest with cwd fallback: %+v", resp0)
 		}
-		if !strings.Contains(resp0.InjectSteps[0].EphemeralMessage, "frobnicator") {
-			t.Fatalf("invocation 0 missing recalled content: %q", resp0.InjectSteps[0].EphemeralMessage)
+		if !strings.Contains(resp0.InjectSteps[0].SystemMessage.SystemMessage, "frobnicator") {
+			t.Fatalf("invocation 0 missing recalled content: %q", resp0.InjectSteps[0].SystemMessage.SystemMessage)
 		}
 	})
 
@@ -101,7 +101,7 @@ func TestHookAntigravityUsesLastUserInputAndCWDFallback(t *testing.T) {
 			"cwd":            otherDir,
 			"lastUserInput":  "why does the frobnicator stall on startup",
 		})
-		if len(resp.InjectSteps) == 0 || !strings.Contains(resp.InjectSteps[0].EphemeralMessage, "frobnicator") {
+		if len(resp.InjectSteps) == 0 || !strings.Contains(antigravityStepText(resp.InjectSteps[0]), "frobnicator") {
 			t.Fatalf("workspacePaths did not take precedence over cwd: %+v", resp)
 		}
 	})

@@ -44,8 +44,9 @@ type WireResult struct {
 	Action            string
 	AdoptedKey        string
 	LeftKeys          []string
-	PreservedDisabled bool
-	DisabledFor       []string
+	PreservedDisabled  bool
+	PreservedServerURL bool
+	DisabledFor        []string
 	EditedByUser      bool
 	PrevEntry         any
 	Note              string

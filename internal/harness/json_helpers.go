@@ -309,10 +309,40 @@ func jsonEntryDisabledFlags(raw any) []string {
 	return flags
 }
 
+// jsonEntryHasServerURL reports whether m configures a Streamable HTTP MCP
+// endpoint via `serverUrl` (e.g. Antigravity wired to a shared `deja mcp --http`
+// daemon) so declarative upgrades do not overwrite it with a stdio command.
+func jsonEntryHasServerURL(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	u, ok := m["serverUrl"].(string)
+	if !ok {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
 func mergeJSONEntry(ops resolvedOps, existing any, desired map[string]any, ignoreSwitchOff bool) (map[string]any, bool, []string) {
 	out := make(map[string]any, len(desired))
 	maps.Copy(out, desired)
 	old, ok := existing.(map[string]any)
+	if ok && jsonEntryHasServerURL(old) && !jsonEntryHasServerURL(desired) {
+		merged := make(map[string]any, len(old))
+		maps.Copy(merged, old)
+		if ignoreSwitchOff {
+			if _, explicit := desired["disabled"]; !explicit {
+				delete(merged, "disabled")
+			}
+			if _, explicit := desired["enabled"]; !explicit {
+				delete(merged, "enabled")
+			}
+			return merged, false, nil
+		}
+		flags := jsonEntryDisabledFlags(merged)
+		return merged, len(flags) > 0, flags
+	}
 	if !ok || !ops.isDejaEntry(old) {
 		return out, false, nil
 	}
