@@ -723,6 +723,14 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 	})
 	out := liftedNotes(hits)
 	markEarlierAttempts(out)
+	// Both only ever move a hit the evidence names — a surviving edit, a
+	// second hop — and leave the rest in the ranking's order; the scores are
+	// re-stamped so a caller that re-sorts reads the same order back.
+	out = CausalSurvival(out, cwdRepo())
+	out = RareBridge(out, terms, weight)
+	for i := range out {
+		out[i].Score = float64(len(out) - i)
+	}
 	return out
 }
 

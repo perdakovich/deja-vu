@@ -602,6 +602,9 @@ func RunDetailedKeeping(ss []model.Session, o Options, keep func([]Hit) []Hit) (
 	if keep != nil {
 		hits = keep(hits)
 	}
+	if o.Sort != SortDate && !o.Regex {
+		hits = CausalSurvival(hits, cwdRepo())
+	}
 	r := Results{Total: len(hits), Tier: setTier(o)}
 	if o.Sort == SortDate {
 		ByDate(hits)
