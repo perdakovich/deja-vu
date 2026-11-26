@@ -488,7 +488,7 @@ func recallTextResultFrom(dir, q, harness string, limit, offset, budget int) (st
 // directory the server runs in comes first, unless DEJA_RECALL_GLOBAL=1.
 func recallTextResultIn(dir, q, harness, project string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
 	if limit <= 0 {
-		limit = 5
+		limit = 10
 	}
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveHarness := strings.TrimSpace(harness)
@@ -921,17 +921,7 @@ func recallPage(dir, q string, budget, offset, limit, total, demoted int, about 
 		case lone:
 			writeLoneWordHit(&hb, h, i)
 		default:
-			writeRecallHitHeadBudgeted(&hb, h, i, len(hits), budget-headerRoom-hb.Len(), budget, twins)
-		}
-		// Under the best hit only, and only when there is budget left: the
-		// excerpts say where the query words appear, which is not the same as
-		// what the session concluded. An agent had to open the session to learn
-		// the outcome; these are the decision-carrying lines `share` surfaces,
-		// so the common case — "did we solve this before?" — is answered in the
-		// recall itself. Later hits stay excerpt-only; they are candidates to
-		// choose between, not answers.
-		if i == 0 && !lone && !nothing {
-			writeRecallConclusions(&hb, dir, q, h, o, budget, headerRoom, len(hits)-1)
+			writeRecallHitProgressive(&hb, dir, q, h, o, i, len(hits), budget, headerRoom, twins)
 		}
 		served++
 		if headerRoom+hb.Len() >= budget {

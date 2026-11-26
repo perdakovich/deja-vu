@@ -39,6 +39,27 @@ func TestSealRecallIdempotentAndUserRuleAware(t *testing.T) {
 	if got := SealRecall("   \n\t "); got != "   \n\t " {
 		t.Fatalf("blank text should stay unchanged, got %q", got)
 	}
+	if PlainFrameOverhead != len(FrameHeader)+len(FrameFooter) {
+		t.Fatalf("PlainFrameOverhead = %d, want %d", PlainFrameOverhead, len(FrameHeader)+len(FrameFooter))
+	}
+	if PlainFrameOverhead != 282 {
+		t.Fatalf("PlainFrameOverhead = %d, want 282", PlainFrameOverhead)
+	}
+	if FrameOverhead != len(RuleFrameHeader)+len(FrameFooter) {
+		t.Fatalf("FrameOverhead = %d, want %d", FrameOverhead, len(RuleFrameHeader)+len(FrameFooter))
+	}
+	if FrameOverhead != 503 {
+		t.Fatalf("FrameOverhead = %d, want 503", FrameOverhead)
+	}
+	if diff := FrameOverhead - PlainFrameOverhead; diff != 221 {
+		t.Fatalf("FrameOverhead - PlainFrameOverhead = %d, want 221", diff)
+	}
+	if got := OverheadFor(plain); got != PlainFrameOverhead {
+		t.Fatalf("OverheadFor(plain) = %d, want %d", got, PlainFrameOverhead)
+	}
+	if got := OverheadFor(withRule); got != FrameOverhead {
+		t.Fatalf("OverheadFor(withRule) = %d, want %d", got, FrameOverhead)
+	}
 }
 
 func TestNeutralizeFrameMarkersAndRejectSpoofedOuterFrame(t *testing.T) {

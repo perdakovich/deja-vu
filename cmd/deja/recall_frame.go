@@ -29,10 +29,17 @@ const (
 	recallFrameFooter     = hookengine.FrameFooter
 )
 
-// recallFrameOverhead is subtracted from byte budgets so framing never pushes
-// an injection over its cap. The longer header, since the budget is spent
-// before the block is known.
-var recallFrameOverhead = hookengine.FrameOverhead
+// recallFrameOverhead is the worst-case framing overhead (RuleFrameHeader +
+// FrameFooter). recallPlainFrameOverhead is the common-case overhead when no
+// evidence.LabelUserRule line appears, reclaiming 221 B for recall content.
+var (
+	recallFrameOverhead      = hookengine.FrameOverhead
+	recallPlainFrameOverhead = hookengine.PlainFrameOverhead
+)
+
+func recallFrameOverheadFor(text string) int {
+	return hookengine.OverheadFor(text)
+}
 
 func frameRecall(text string) string {
 	return hookengine.SealRecall(text)

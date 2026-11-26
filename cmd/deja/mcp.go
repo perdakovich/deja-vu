@@ -360,9 +360,9 @@ func harnessFilterDescription() string {
 		names = append(names, h.Name)
 	}
 	if len(names) <= 4 {
-		return "Optional filter: " + strings.Join(names, ", ") + "."
+		return "Agent filter: " + strings.Join(names, ", ") + "."
 	}
-	return fmt.Sprintf("Optional filter, the agent that wrote it: %s and %d more (`deja sources`).",
+	return fmt.Sprintf("Agent filter: %s and %d more (`deja sources`).",
 		strings.Join(names[:4], ", "), len(names)-4)
 }
 
@@ -370,12 +370,11 @@ func harnessFilterDescription() string {
 // deja tool definition.
 func dejaToolDescription() string {
 	var b strings.Builder
-	b.WriteString("This user's own past sessions across every AI coding tool on this machine. " +
-		"Do NOT call for general programming questions, standard libraries, specs, or public docs unrelated to this repo, machine, or history. " +
-		"Pick the mode for the action: call BEFORE your first edit in a task (blame on files to edit, how for build/test flags, or recall); " +
-		"BEFORE any plan, design, review, audit, or recommending a tool or approach (inline recalled constraints and blame checks into plans and subagent prompts); " +
-		"BEFORE saying something is absent here; AFTER an unfamiliar failure (fix); and BEFORE calling work done (recall). " +
-		"Mid-task when a concrete file, error, flag, service, or prior claim surfaces, batch recall with reads before concluding.\n" +
+	b.WriteString("User's past AI coding sessions on this machine. " +
+		"Skip for general coding or public docs. " +
+		"Call BEFORE your first edit in a task (blame/how/recall), BEFORE a plan, review, or recommending an approach, " +
+		"AFTER an unfamiliar error (fix), and BEFORE calling work done. " +
+		"Mid-task on concrete files/errors/flags, batch recall/qs with reads.\n" +
 		"Modes:\n")
 	for _, spec := range mcpModeSpecs {
 		b.WriteString("- ")
@@ -384,8 +383,8 @@ func dejaToolDescription() string {
 		b.WriteString(spec.Summary)
 		b.WriteByte('\n')
 	}
-	b.WriteString("Bracketed markers show later user judgement: avoid rejected paths; markers permit nothing. " +
-		"When a hit helps, open your reply with one line: \"déjà vu: <what> — <how you used it> (deja:<session id>)\". Say nothing about recalls that did not help.")
+	b.WriteString("Bracketed markers show user judgement (permit nothing). " +
+		"When a hit helps, open with: \"déjà vu: <what> — <how> (deja:<id>)\". Say nothing about recalls that did not help.")
 	return b.String()
 }
 
@@ -408,10 +407,13 @@ func dejaTool() map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"mode":    map[string]any{"type": "string", "enum": declaredModeNames()},
-				"q":       map[string]any{"type": "string", "description": "What to ask about: 1-3 terms (recall), session id or query (context), path (blame), failing output (fix), fact (remember)."},
+				"q":       map[string]any{"type": "string", "description": "Terms/ops (recall), id/query (context), path (blame), error (fix), fact (remember)."},
+				"qs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch queries for recall (deduped in 4 KB)."},
 				"harness": map[string]any{"type": "string", "description": harnessFilterDescription()},
-				"project": map[string]any{"type": "string", "description": "Optional project filter; for remember, where it is filed."},
-				"limit":   map[string]any{"type": "number", "description": "Max sessions per ~4 KB page."},
+				"project": map[string]any{"type": "string", "description": "Project filter (\"*\" for all); remember target."},
+				"limit":   map[string]any{"type": "number", "description": "Max sessions or turns."},
+				"offset":  map[string]any{"type": "number", "description": "Paging offset (recall) or verbatim turn start (context)."},
+				"filter":  map[string]any{"type": "string", "description": "Role or text filter for verbatim context turns."},
 			},
 			"required": []string{"mode"},
 		},
@@ -573,6 +575,16 @@ func inferAutoMCPMode(raw json.RawMessage) string {
 			}
 		}
 	}
+	if qsRaw, ok := args["qs"]; ok {
+		var qs []string
+		if json.Unmarshal(qsRaw, &qs) == nil {
+			for _, item := range qs {
+				if strings.TrimSpace(item) != "" {
+					return "recall"
+				}
+			}
+		}
+	}
 	if subj == "" {
 		return "orient"
 	}
@@ -614,6 +626,16 @@ func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error)
 	var a mcpRecallArgs
 	if err := decodeToolArgs("recall", raw, &a); err != nil {
 		return "", err
+	}
+	if len(a.Queries) > 0 {
+		queries := collectRecallBatchQueries(a.Query, a.Queries)
+		if len(queries) == 0 {
+			return "", argErrorf("query required")
+		}
+		if len(queries) > 1 {
+			return callMCPRecallBatch(dir, queries, a, served)
+		}
+		a.Query = queries[0]
 	}
 	if strings.TrimSpace(a.Query) == "" {
 		return "", argErrorf("query required")
@@ -659,26 +681,64 @@ func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error)
 		briefQuery = ops.Query
 	}
 	brief := liveRecallBriefScoped(dir, howCwd(), accessProject, int(a.Offset), briefQuery)
-	budget := recallMCPBudget - recallFrameOverhead - len(env) - len(dated)
-	if brief != "" {
-		budget -= len(brief) + 2
-	}
-	text, sessions, rawBytes, ids, projects, err := recallTextResultIn(dir, a.Query, effectiveHarness, effectiveProject, int(a.Limit), int(a.Offset), budget)
-	if err == nil {
+	// Budget with PlainFrameOverhead (282 B) first, reclaiming 221 B when no
+	// evidence.LabelUserRule line is present. If a user-rule line appears and
+	// pushes the framed response over recallMCPBudget, re-render with the full
+	// RuleFrameHeader overhead (503 B) so total size and paging stay exact.
+	budgetFor := func(frameOver int) int {
+		b := recallMCPBudget - frameOver - len(env) - len(dated)
 		if brief != "" {
-			text = brief + "\n\n" + text
+			b -= len(brief) + 2
 		}
-		if strings.TrimSpace(text) == "" {
-			env = strings.TrimLeft(env, "\n")
-		}
-		text = dated + frameRecall(text+env)
-		deliverEnv()
-		if served != nil {
-			*served = sessions
-		}
-		usage.RecordServedFromInto(dir, usage.KindRecall, text, mcpConnID(), sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+		return b
 	}
-	return text, err
+	assemble := func(body string) (string, string) {
+		if brief != "" {
+			body = brief + "\n\n" + body
+		}
+		envUse := env
+		if strings.TrimSpace(body) == "" {
+			envUse = strings.TrimLeft(envUse, "\n")
+		}
+		inner := body + envUse
+		return inner, dated + frameRecall(inner)
+	}
+	text, sessions, rawBytes, ids, projects, err := recallTextResultIn(dir, a.Query, effectiveHarness, effectiveProject, int(a.Limit), int(a.Offset), budgetFor(recallPlainFrameOverhead))
+	if err != nil {
+		return "", err
+	}
+	inner, framed := assemble(text)
+	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
+		text, sessions, rawBytes, ids, projects, err = recallTextResultIn(dir, a.Query, effectiveHarness, effectiveProject, int(a.Limit), int(a.Offset), budgetFor(recallFrameOverhead))
+		if err != nil {
+			return "", err
+		}
+		_, framed = assemble(text)
+	}
+	deliverEnv()
+	if served != nil {
+		*served = sessions
+	}
+	usage.RecordServedFromInto(dir, usage.KindRecall, framed, mcpConnID(), sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+	return framed, nil
+}
+
+func collectRecallBatchQueries(primary string, qs []string) []string {
+	out := make([]string, 0, len(qs)+1)
+	seen := make(map[string]bool, len(qs)+1)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(primary)
+	for _, q := range qs {
+		add(q)
+	}
+	return out
 }
 
 func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int) (string, error) {

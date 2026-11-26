@@ -186,12 +186,12 @@ Reference: [CLI commands](https://vshulcz.github.io/deja-vu/guide/commands.html)
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `deja` | `mode`, `q`, `harness?`, `project?`, `limit?` | Mode-specific bounded payload below. |
+| `deja` | `mode`, `q`, `qs?`, `harness?`, `project?`, `limit?`, `offset?`, `filter?` | Mode-specific bounded payload below. |
 
 | Mode | `q` | Optional args | Returns |
 | --- | --- | --- | --- |
-| `recall` | 1–3 exact terms (path, error, flag, symbol) | `harness?`, `limit?`, `offset?` | Compact snippets capped at 4 KB. |
-| `context` | 1–3 exact terms | `harness?` | Markdown session digest with modified code spans. |
+| `recall` | 1–3 exact terms + inline ops (`role:`, `since:`, `re:`, `session:`, `proj:`, `harness:`) | `qs?`, `harness?`, `project?`, `limit?`, `offset?` | Progressive 4 KB page (rich top hits + compact scents, deduped batch for `qs`). |
+| `context` | Session id or 1–3 exact terms | `harness?`, `project?`, `offset?`, `limit?`, `filter?` | Markdown digest map, or unclipped verbatim turn window with `offset`. |
 | `blame` | File path (optional `:line`) | `harness?`, `project?`, `since?`, `limit?`, `all?` | Sessions and decisions tied to the file. |
 | `fix` | Verbatim failing output | `limit?` | Prior successful commands after the same error. |
 | `how` | Command or tool name (e.g. `go test`) | `project?`, `limit?` | Observed invocations and flags here. |

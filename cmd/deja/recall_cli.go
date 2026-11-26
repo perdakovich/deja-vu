@@ -126,18 +126,32 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 		briefQ = ops.Query
 	}
 	brief := liveRecallBriefScoped(dir, howCwd(), briefProject, offset, briefQ)
-	budget := recallMCPBudget - recallFrameOverhead
-	if brief != "" {
-		budget -= len(brief) + 2
+	budgetFor := func(frameOver int) int {
+		b := recallMCPBudget - frameOver
+		if brief != "" {
+			b -= len(brief) + 2
+		}
+		return b
 	}
-	text, sessions, raw, ids, projects, err := recallTextResultIn(dir, q, harness, project, limit, offset, budget)
+	assemble := func(body string) (string, string) {
+		if brief != "" {
+			body = brief + "\n\n" + body
+		}
+		return body, frameRecall(body)
+	}
+	text, sessions, raw, ids, projects, err := recallTextResultIn(dir, q, harness, project, limit, offset, budgetFor(recallPlainFrameOverhead))
 	if err != nil {
 		return err
 	}
-	if brief != "" {
-		text = brief + "\n\n" + text
+	inner, framed := assemble(text)
+	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
+		text, sessions, raw, ids, projects, err = recallTextResultIn(dir, q, harness, project, limit, offset, budgetFor(recallFrameOverhead))
+		if err != nil {
+			return err
+		}
+		_, framed = assemble(text)
 	}
-	text = frameRecall(text)
+	text = framed
 	usage.RecordServedFromInto(dir, usage.KindRecall, text, "", sessions, raw, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 	// Only a terminal gets the screen form: printableWidth answers COLUMNS for
 	// a pipe too, and a plugin tool that inherited it handed the model a
