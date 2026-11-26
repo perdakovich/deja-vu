@@ -764,6 +764,60 @@ func WornSessionsSince(indexDir string, since time.Time) map[string]int {
 	return out
 }
 
+// WornSessionsForRanking counts, per session id, how often an agent explicitly
+// opened a session inside the retention window: a context read, a resource
+// read, or a blame that named a single session. Ranking reads this rather
+// than WornSessions.
+//
+// A recall listing is not an open. It serves ten sessions and the agent reads
+// one, and the listing is most of the log — 94.1% of the counted events on a
+// real store — so counting it rewarded whichever sessions shared vocabulary
+// with the project for being shown, which got them shown more. An open is the
+// agent reaching for one session by name after reading the listing. A blame
+// that attributes a line to several sessions is a listing of its own.
+//
+// WornSessions keeps its meaning for the receipts and the novelty check, which
+// are about what was served, not what was chosen.
+func WornSessionsForRanking(indexDir string) map[string]int {
+	return WornSessionsForRankingSince(indexDir, time.Time{})
+}
+
+// WornSessionsForRankingSince is WornSessionsForRanking for the opens after
+// since.
+func WornSessionsForRankingSince(indexDir string, since time.Time) map[string]int {
+	out := map[string]int{}
+	for _, e := range read(Path(indexDir)) {
+		if !since.IsZero() && !e.Time.After(since) {
+			continue
+		}
+		if !explicitOpen(e) {
+			continue
+		}
+		for _, id := range e.SessionIDs {
+			out[id]++
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// explicitOpen reports whether an event is an agent opening a session it
+// chose, as opposed to a listing it was shown.
+func explicitOpen(e Event) bool {
+	if e.Empty {
+		return false
+	}
+	switch e.Kind {
+	case KindContext, KindResource:
+		return true
+	case KindBlame:
+		return len(e.SessionIDs) == 1
+	}
+	return false
+}
+
 // ImpactReport assembles the measured proof that recall changes outcomes.
 // Every number is counted from recorded events on this machine — nothing is
 // modeled, sampled, or estimated.
