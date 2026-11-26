@@ -322,7 +322,7 @@ func scrubMarked(dir string) (int64, [sha256.Size]byte, error) {
 // fifth of a 40,000-session store tokenized 200,000 dead records here on one,
 // 17 s of a pass the rewrite it replaced did in 63.
 func deadWords(path string, t *recordTables, offs []int64, unindexed bool) (bucketPostings, map[string]bool, error) {
-	workers := max(1, min(runtime.NumCPU(), (len(offs)+1023)/1024))
+	workers := max(1, min(runtime.GOMAXPROCS(0), (len(offs)+1023)/1024))
 	parts := make([]bucketPostings, workers)
 	rests := make([]map[string]bool, workers)
 	errs := make([]error, workers)

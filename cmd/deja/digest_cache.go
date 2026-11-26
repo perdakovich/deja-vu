@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -770,7 +771,23 @@ func requestWarmup(dir string) {
 
 func startDetachedWarmup(exe, sentinel string) error {
 	cmd := proc.CommandContext(context.Background(), exe, "index")
-	cmd.Env = append(os.Environ(), "DEJA_WARMUP_SENTINEL="+sentinel)
+	baseEnv := make([]string, 0, len(os.Environ())+3)
+	hasMaxProcs := false
+	for _, kv := range os.Environ() {
+		// Strip daemon-tight GC caps (e.g. GOMEMLIMIT=500MiB, GOGC=50 on deja-mcp.service)
+		// so detached index builds use build_gc.go's GOGC=200 without GC mark-assist stalls.
+		if strings.HasPrefix(kv, "GOMEMLIMIT=") || strings.HasPrefix(kv, "GOGC=") {
+			continue
+		}
+		if strings.HasPrefix(kv, "GOMAXPROCS=") {
+			hasMaxProcs = true
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	if !hasMaxProcs && runtime.NumCPU() <= 8 {
+		baseEnv = append(baseEnv, "GOMAXPROCS=2")
+	}
+	cmd.Env = append(baseEnv, "DEJA_WARMUP_SENTINEL="+sentinel)
 	// The child clears the sentinel only while it still holds this claim.
 	b, err := os.ReadFile(sentinel)
 	claim, claimed := parseWarmupClaim(b)
