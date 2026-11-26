@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/vshulcz/deja-vu/internal/search"
 )
@@ -44,7 +45,9 @@ func RerankAndFuse(ctx context.Context, dir string, hits []search.Hit, o search.
 	if strongLexical(hits, o.Query) {
 		// The same view the fused order gets, so whether the embedding call
 		// was skipped never decides which of two conflicting facts leads.
-		return search.ViewAsOf(hits, o.Query, o.Clock()), false, nil
+		out := search.ViewAsOf(hits, o.Query, o.Clock())
+		search.LiftNotesAboveTheirSource(out)
+		return out, false, nil
 	}
 	q, err := client.embedQueryFor(ctx, sidecar, o.Query)
 	if err != nil {
@@ -65,6 +68,8 @@ func RerankAndFuse(ctx context.Context, dir string, hits []search.Hit, o search.
 	}
 	fused := fuseHybrid(hits, extra, q, sidecar)
 	fused = search.ViewAsOf(fused, o.Query, o.Clock())
+	// Preserve #2803 note-over-source for every caller of RerankAndFuse.
+	search.LiftNotesAboveTheirSource(fused)
 	return fused, len(extra) > 0, nil
 }
 
@@ -105,7 +110,9 @@ const (
 	evidenceCap = 1.5
 	// semanticShare is the weight of the vector leg. Chosen so the two legs
 	// have the same range — (1-w)*1 == w*evidenceCap — and neither can
-	// out-shout the other by scale alone.
+	// out-shout the other by scale alone. fused below divides the blend by
+	// its maximum, 2*(1-w), which leaves the order alone and puts the score
+	// in [0, 1]: (p + e/evidenceCap) / 2.
 	semanticShare = 1 / (1 + evidenceCap)
 	// cohortSize is how many leading lexical hits a fresh, not-yet-embedded
 	// session borrows its semantic evidence from.
@@ -181,15 +188,32 @@ func newBackground(sample []float64, n int, sigmaCorpus float64) background {
 	}
 }
 
-// evidence is how far a cosine stands out of the background's tail, from 0
-// (indistinguishable from the best of N unrelated passages) to evidenceCap.
-func (b background) evidence(cos float64) float64 {
+// excess is how far a cosine stands above the EVT noise onset 0.75*tau_N in
+// Empirical-Bayes standard-deviation units (0 inside the background).
+func (b background) excess(cos float64) float64 {
 	if b.sigma <= 0 || b.tau <= 0 || math.IsNaN(cos) {
 		return 0
 	}
 	z := (cos - b.med) / b.sigma
-	e := (z - tailOnset*b.tau) / (tailRamp * b.tau)
-	return min(max(e, 0), evidenceCap)
+	return max(z-tailOnset*b.tau, 0)
+}
+
+// evidence is how far a cosine stands out of the background's tail, from 0
+// (indistinguishable from the best of N unrelated passages) to evidenceCap.
+func (b background) evidence(cos float64) float64 {
+	return b.evidenceWithRamp(cos, tailRamp*b.tau)
+}
+
+// evidenceWithRamp maps tail excess onto [0, evidenceCap] using ramp.
+// Using max(0.375*tau_N, maxExcess/evidenceCap) keeps the exact EVT scale for
+// moderate/noise queries while preventing multiple high-cosine candidates from
+// flatlining together against the hard cap — and stays strictly affine
+// invariant because both excess and maxExcess are functions of z_EB alone.
+func (b background) evidenceWithRamp(cos, ramp float64) float64 {
+	if ramp <= 0 {
+		return 0
+	}
+	return min(b.excess(cos)/ramp, evidenceCap)
 }
 
 func median(xs []float64) float64 {
@@ -237,16 +261,34 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 			cosines[v.Key] = c
 		}
 	}
-	lexMax := 0.0
+	// Normalize lexical strength against the page's maximum full-coverage raw
+	// score so a rank-1 partial match (matchedIDF/queryIDF < 1) keeps its true
+	// coverage share instead of inflating to 1.0 and blocking semantic lifts.
+	rawMax := 0.0
 	for _, h := range hits {
-		lexMax = max(lexMax, lexStrength(h))
+		s := lexStrength(h)
+		if h.LexRaw > 0 && h.LexCov > 0 && h.LexCov < 1 {
+			s = h.LexRaw / h.LexCov
+		}
+		rawMax = max(rawMax, s)
 	}
 	pLex := func(h search.Hit) float64 {
-		if lexMax <= 0 {
+		if rawMax <= 0 {
 			return 0
 		}
-		return lexStrength(h) / lexMax
+		return min(lexStrength(h)/rawMax, 1)
 	}
+	// Effective tail ramp across all candidates: exact EVT ramp (0.375*tau_N)
+	// whenever maxExcess fits inside evidenceCap, stretched proportionally when
+	// strong candidates exceed the cap so cos=1.0 never ties cos=0.6 at 1.5.
+	maxExcess := 0.0
+	for _, c := range cosines {
+		maxExcess = max(maxExcess, bg.excess(c))
+	}
+	for _, h := range extra {
+		maxExcess = max(maxExcess, bg.excess(h.Score))
+	}
+	ramp := max(tailRamp*bg.tau, maxExcess/evidenceCap)
 	// A candidate whose session has no vectors yet — indexed since the last
 	// `deja embed`, or synced from another machine — is not known to be
 	// unrelated. Scoring it as no evidence sank the newest sessions below
@@ -258,13 +300,16 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	cohort, cohortN := 0.0, 0
 	for i := range min(cohortSize, len(hits)) {
 		if c, ok := cosines[hits[i].Session.Key()]; ok {
-			cohort += bg.evidence(c)
+			cohort += bg.evidenceWithRamp(c, ramp)
 			cohortN++
 		}
 	}
 	if cohortN > 0 {
 		cohort /= float64(cohortN)
 	}
+	// fused is (1-w)*p + w*e over its maximum, written so that a full
+	// lexical share and capped evidence come out at exactly 1.
+	fused := func(p, e float64) float64 { return (p + e/evidenceCap) / 2 }
 	type scored struct {
 		hit   search.Hit
 		score float64
@@ -275,16 +320,16 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 		p := pLex(h)
 		e := 0.0
 		if c, ok := cosines[h.Session.Key()]; ok {
-			e = bg.evidence(c)
+			e = bg.evidenceWithRamp(c, ramp)
 		} else if cohortN > 0 {
 			e = min(p, cohort)
 		}
-		all = append(all, scored{h, (1-semanticShare)*p + semanticShare*e, i})
+		all = append(all, scored{h, fused(p, e), i})
 	}
 	for i, h := range extra {
 		// The vector leg's score is the record's cosine.
-		e := bg.evidence(h.Score)
-		all = append(all, scored{h, semanticShare * e, len(hits) + i})
+		e := bg.evidenceWithRamp(h.Score, ramp)
+		all = append(all, scored{h, fused(0, e), len(hits) + i})
 	}
 	sort.SliceStable(all, func(i, j int) bool {
 		if d := all[i].score - all[j].score; math.Abs(d) > fuseEpsilon {
@@ -333,27 +378,44 @@ func strongLexical(hits []search.Hit, q string) bool {
 // strongMargin is the lead the top lexical hit needs over the second.
 const strongMargin = 0.30
 
-// namesSomethingConcrete reports whether a query carries a quoted phrase or a
-// symbol- or path-shaped token with a letter in it. A bare number or version
-// is a value, not a name.
+// namesSomethingConcrete reports whether a query carries a quoted phrase, a
+// camelCase identifier, or a symbol- or path-shaped token with a letter in it.
+// A bare number or version is a value, not a name.
 func namesSomethingConcrete(q string) bool {
 	terms, phrases := search.QueryParts(q)
 	if len(phrases) > 0 {
 		return true
 	}
+	for _, raw := range strings.Fields(q) {
+		tok := strings.Trim(raw, `"'()[]{}.,:;!?`)
+		if hasInnerCamelCase(tok) {
+			return true
+		}
+	}
 	for _, t := range terms {
 		if strings.HasPrefix(t, "-") {
 			continue
 		}
-		if search.SymbolShaped(t) && strings.ContainsFunc(t, isLetter) {
+		if search.SymbolShaped(t) && strings.ContainsFunc(t, unicode.IsLetter) {
 			return true
 		}
 	}
 	return false
 }
 
-func isLetter(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r > 0x7f
+// hasInnerCamelCase reports whether tok has an uppercase letter after a
+// lowercase letter (e.g. RerankAndFuse, parseConfig), distinguishing code
+// identifiers from ordinary sentence-initial capitals or ALLCAPS prose.
+func hasInnerCamelCase(tok string) bool {
+	seenLower := false
+	for _, r := range tok {
+		if unicode.IsLower(r) {
+			seenLower = true
+		} else if seenLower && unicode.IsUpper(r) {
+			return true
+		}
+	}
+	return false
 }
 
 var errBadQueryVector = &queryVectorError{}

@@ -251,7 +251,7 @@ func TestCohortImputationIsClampedToLexicalShare(t *testing.T) {
 		}
 	}
 	// fresh: p=0.4, imputed min(0.4, cohort>=1) = 0.4.
-	want := (1-semanticShare)*0.4 + semanticShare*0.4
+	want := (0.4 + 0.4/evidenceCap) / 2
 	if math.Abs(fresh-want) > 1e-9 {
 		t.Fatalf("fresh fused %.6f, want clamped %.6f", fresh, want)
 	}
@@ -269,7 +269,7 @@ func TestCohortImputationIsClampedToLexicalShare(t *testing.T) {
 	if got[0].Session.ID != "x" {
 		t.Fatalf("unembedded page reordered: %+v", got)
 	}
-	if math.Abs(got[1].Score-(1-semanticShare)*0.8) > 1e-12 {
+	if math.Abs(got[1].Score-0.8/2) > 1e-12 {
 		t.Fatalf("unembedded hit borrowed evidence with no embedded neighbour: %v", got[1].Score)
 	}
 }
@@ -298,6 +298,33 @@ func TestFullCoverageHybridLiftsSemanticAnswer(t *testing.T) {
 	if got[len(got)-1].Session.ID != "stranger" {
 		t.Fatalf("a noise-level vector-only hit outranked lexical hits: %+v", got)
 	}
+	// When lexical only partially covers a paraphrase query (LexCov < 1) and is
+	// semantically unrelated, a strong vector-only hit decisively overtakes it.
+	partialLex := []search.Hit{
+		{Session: model.Session{ID: "loud", Harness: "claude"}, LexRaw: 2.0, LexCov: 0.25, Score: 2, Count: 1, Tier: search.TierRelevance},
+	}
+	goldVec := []search.Hit{
+		{Session: model.Session{ID: "gold", Harness: "claude"}, Score: 0.92, Tier: search.TierSemantic},
+	}
+	got = fuseHybrid(partialLex, goldVec, axis(dim), s)
+	if got[0].Session.ID != "gold" {
+		t.Fatalf("vector-only gold hit did not beat weak partial lexical hit: %s first (scores %.3f vs %.3f)", got[0].Session.ID, got[0].Score, got[1].Score)
+	}
+	// Two strong cosines above 1.3125*tau_N must not flatline at 1.5 == 1.5:
+	// cos=0.96 with slightly lower lexical score beats cos=0.65.
+	s2 := noiseSidecar(400, dim, 17)
+	s2.Vectors = append(s2.Vectors,
+		Vector{Key: "claude:med", Values: unitAt(dim, 1, 0.65)},
+		Vector{Key: "claude:exact", Values: unitAt(dim, 2, 0.96)},
+	)
+	twoStrong := []search.Hit{
+		{Session: model.Session{ID: "med", Harness: "claude"}, LexRaw: 10, Count: 2},
+		{Session: model.Session{ID: "exact", Harness: "claude"}, LexRaw: 8, Count: 1},
+	}
+	got = rerankWithQuery(twoStrong, axis(dim), s2)
+	if got[0].Session.ID != "exact" {
+		t.Fatalf("high-cosine candidates saturated together: %s first (%.4f vs %.4f)", got[0].Session.ID, got[0].Score, got[1].Score)
+	}
 }
 
 func TestStrongLexicalBypassNeedsAllThreeSignals(t *testing.T) {
@@ -315,6 +342,8 @@ func TestStrongLexicalBypassNeedsAllThreeSignals(t *testing.T) {
 		want  bool
 	}{
 		{"exact symbol, clear lead", lead(10, 5, true), "fix parseConfig_v2 crash", true},
+		{"camelCase identifier, clear lead", lead(10, 5, true), "how does RerankAndFuse work", true},
+		{"sentence caps is not camelCase", lead(10, 1, true), "Why did Postgres stop answering", false},
 		{"exact path, clear lead", lead(10, 6, true), "internal/embed/rerank.go fusion", true},
 		{"quoted phrase", lead(10, 2, true), `"connection reset by peer"`, true},
 		{"paraphrase never bypasses", lead(10, 1, true), "how did we make search understand meaning", false},
