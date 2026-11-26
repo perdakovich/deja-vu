@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -268,7 +269,9 @@ func TestRerankUsesBestDuplicateAndRejectsEmptyQueryVector(t *testing.T) {
 	hits := []search.Hit{{Session: session("a"), Score: 10}, {Session: session("b"), Score: 0}}
 	sidecar := Sidecar{Vectors: []Vector{{Key: "claude:a", Values: []float32{-1, 0}}, {Key: "claude:a", Values: []float32{1, 0}}, {Key: "claude:b", Values: []float32{0, 1}}}}
 	got, err := Rerank(context.Background(), hits, "q", sidecar, &Client{URL: s.URL})
-	if err != nil || got[0].Session.ID != "a" || got[0].Score != 1 {
+	// The best duplicate (cosine 1, not -1) is the session's similarity: the
+	// full lexical share plus the capped tail evidence of a perfect match.
+	if err != nil || got[0].Session.ID != "a" || math.Abs(got[0].Score-((1-semanticShare)+semanticShare*evidenceCap)) > 1e-9 {
 		t.Fatalf("rerank = %#v, %v", got, err)
 	}
 	many := make([]search.Hit, 0, 65)

@@ -33,7 +33,7 @@ type match struct {
 // match per session. The caller is responsible for checking generation and
 // endpoint availability before calling it.
 func SemanticSearch(ctx context.Context, dir string, o search.Options, sidecar Sidecar, client *Client) ([]search.Hit, error) {
-	query, err := client.EmbedQuery(ctx, o.Query)
+	query, err := client.embedQueryFor(ctx, sidecar, o.Query)
 	if err != nil {
 		return nil, err
 	}

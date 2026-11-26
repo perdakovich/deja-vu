@@ -2,147 +2,358 @@ package embed
 
 import (
 	"context"
+	"math"
 	"sort"
+	"strings"
 
 	"github.com/vshulcz/deja-vu/internal/search"
 )
 
-// Rerank reorders the top hits by an even blend of their lexical score and
-// their cosine similarity to the query.
+// Rerank reorders the lexical hits by fusing their lexical strength with the
+// Empirical-Bayes tail evidence of their cosine similarity to the query.
 func Rerank(ctx context.Context, hits []search.Hit, query string, sidecar Sidecar, client *Client) ([]search.Hit, error) {
 	if len(hits) == 0 || len(sidecar.Vectors) == 0 {
 		return hits, nil
 	}
-	q, err := client.EmbedQuery(ctx, query)
+	q, err := client.embedQueryFor(ctx, sidecar, query)
 	if err != nil {
 		return nil, err
 	}
 	return rerankWithQuery(hits, q, sidecar), nil
 }
 
-// rrfK is the reciprocal-rank smoothing constant used when fusing lexical and
-// vector-first rankings (#4976).
-const rrfK = 60
-
 // RerankAndFuse reorders the lexical candidates with Rerank and, when the
 // sidecar holds sessions above semanticFloor that the lexical pass missed,
-// fuses both legs by reciprocal rank (1/(60+rank)) using a single query
-// embedding.
+// fuses both legs on one scale using a single query embedding.
+//
+// Reciprocal rank (1/(60+rank)) used to do the fusing (#4976). Rank throws
+// away how far apart two candidates are, and on a store embedded only in part
+// it collapsed: a session the vector leg could not see scored one leg's worth
+// and fell below everything both legs saw, however much better its keywords
+// were. The fusion below reads strengths, not ranks — the lexical strength as
+// a share of the page's best, and the cosine as evidence above what this
+// corpus's background says an unrelated passage scores.
+//
+// The supersession view is applied last, after every re-sort: a dense prior
+// that cannot tell "5432" from "6433" must not lift a replaced fact back over
+// its replacement.
 func RerankAndFuse(ctx context.Context, dir string, hits []search.Hit, o search.Options, sidecar Sidecar, client *Client) ([]search.Hit, bool, error) {
 	if len(hits) == 0 || len(sidecar.Vectors) == 0 {
 		return hits, false, nil
 	}
-	q, err := client.EmbedQuery(ctx, o.Query)
+	if strongLexical(hits, o.Query) {
+		// The same view the fused order gets, so whether the embedding call
+		// was skipped never decides which of two conflicting facts leads.
+		return search.ViewAsOf(hits, o.Query, o.Clock()), false, nil
+	}
+	q, err := client.embedQueryFor(ctx, sidecar, o.Query)
 	if err != nil {
 		return nil, false, err
 	}
-	hits = rerankWithQuery(hits, q, sidecar)
-	if dir == "" {
-		return hits, false, nil
-	}
-	semHits, _ := semanticHitsForQuery(dir, o, sidecar, q)
-	if len(semHits) == 0 {
-		return hits, false, nil
-	}
-	lexRank := make(map[string]int, len(hits))
-	for i, h := range hits {
-		lexRank[h.Session.Key()] = i + 1
-	}
-	vecRank := make(map[string]int, len(semHits))
 	var extra []search.Hit
-	for i, h := range semHits {
-		key := h.Session.Key()
-		vecRank[key] = i + 1
-		if _, ok := lexRank[key]; !ok {
-			extra = append(extra, h)
+	if dir != "" {
+		semHits, _ := semanticHitsForQuery(dir, o, sidecar, q)
+		lexKeys := make(map[string]bool, len(hits))
+		for _, h := range hits {
+			lexKeys[h.Session.Key()] = true
+		}
+		for _, h := range semHits {
+			if !lexKeys[h.Session.Key()] {
+				extra = append(extra, h)
+			}
 		}
 	}
-	if len(extra) == 0 {
-		return hits, false, nil
-	}
-	fused := make([]search.Hit, 0, len(hits)+len(extra))
-	fused = append(fused, hits...)
-	fused = append(fused, extra...)
-	for i := range fused {
-		key := fused[i].Session.Key()
-		score := 0.0
-		if r := lexRank[key]; r > 0 {
-			score += 1.0 / float64(rrfK+r)
-		}
-		if r := vecRank[key]; r > 0 {
-			score += 1.0 / float64(rrfK+r)
-		}
-		fused[i].Score = score
-	}
-	sort.SliceStable(fused, func(i, j int) bool {
-		if fused[i].Score != fused[j].Score {
-			return fused[i].Score > fused[j].Score
-		}
-		li := lexRank[fused[i].Session.Key()] > 0
-		lj := lexRank[fused[j].Session.Key()] > 0
-		if li != lj {
-			return li
-		}
-		return fused[i].Session.Updated.After(fused[j].Session.Updated)
-	})
-	return fused, true, nil
+	fused := fuseHybrid(hits, extra, q, sidecar)
+	fused = search.ViewAsOf(fused, o.Query, o.Clock())
+	return fused, len(extra) > 0, nil
 }
 
 func rerankWithQuery(hits []search.Hit, q []float32, sidecar Sidecar) []search.Hit {
-	limit := min(len(hits), 64)
-	hi := hits[0].Score
-	lo := hits[0].Score
-	for _, h := range hits[:limit] {
-		if h.Score > hi {
-			hi = h.Score
-		}
-		if h.Score < lo {
-			lo = h.Score
+	return fuseHybrid(hits, nil, q, sidecar)
+}
+
+// Fusion constants. None is a ranking knob a user sets: each is fixed by the
+// shape of the evidence it weighs.
+const (
+	// ebSample is how many vectors the per-query background is measured on.
+	// A stride over the sidecar, so the sample is deterministic and spans the
+	// whole store rather than its oldest corner.
+	ebSample = 512
+	// ebMinSample is the fewest vectors a background median and spread mean
+	// anything over. Below it the median of two or three cosines is one of
+	// the candidates themselves, so the geometric null stands in: unrelated
+	// unit vectors are orthogonal.
+	ebMinSample = 5
+	// madToSigma turns a median absolute deviation into the standard deviation
+	// it estimates under Gaussian noise.
+	madToSigma = 1.4826
+	// fallbackSigmaSlope and fallbackSigmaFloor give the corpus dispersion for
+	// a sidecar that does not record one (DJV1): the spread of unrelated
+	// cosines narrows as the background approaches 1, as it does on
+	// anisotropic models whose every vector sits in one cone.
+	fallbackSigmaSlope = 0.085
+	fallbackSigmaFloor = 0.015
+	// tailOnset and tailRamp place the evidence on the extreme-value scale:
+	// the largest of N draws of pure noise lands near tau_N standard
+	// deviations, so evidence starts at three quarters of it (where the
+	// Empirical-Bayes shrinkage already holds noise back) and reaches one
+	// at tau_N * (0.75 + 0.375).
+	tailOnset = 0.75
+	tailRamp  = 0.375
+	// evidenceCap bounds what one cosine can contribute: a passage far out
+	// in the tail is evidence, not proof.
+	evidenceCap = 1.5
+	// semanticShare is the weight of the vector leg. Chosen so the two legs
+	// have the same range — (1-w)*1 == w*evidenceCap — and neither can
+	// out-shout the other by scale alone.
+	semanticShare = 1 / (1 + evidenceCap)
+	// cohortSize is how many leading lexical hits a fresh, not-yet-embedded
+	// session borrows its semantic evidence from.
+	cohortSize = 5
+	// fuseEpsilon is how close two fused scores are before the lexical order
+	// decides between them.
+	fuseEpsilon = 1e-9
+)
+
+// background is what an unrelated passage scores against this query on this
+// store: the median cosine, the Empirical-Bayes dispersion around it, and the
+// extreme-value threshold for a store of this size.
+type background struct {
+	med, sigma, tau float64
+}
+
+// corpusSigmaOf reads the corpus dispersion a sidecar records (DJV2), or
+// falls back to the slope rule when it records none or nothing usable.
+func corpusSigmaOf(s Sidecar, med float64) float64 {
+	if cs, ok := any(s).(interface{ CorpusSigma() float64 }); ok {
+		if v := cs.CorpusSigma(); v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v
 		}
 	}
-	// Only candidate sessions need a similarity; skipping the rest keeps the
-	// pass proportional to the result page, not the corpus.
-	wanted := make(map[string]bool, limit)
-	for _, h := range hits[:limit] {
+	return max(fallbackSigmaSlope*(1-med), fallbackSigmaFloor)
+}
+
+// queryBackground measures the background over a deterministic stride sample
+// of the sidecar.
+func queryBackground(q []float32, s Sidecar) background {
+	n := len(s.Vectors)
+	var sample []float64
+	if n >= ebMinSample {
+		stride := max(1, n/ebSample)
+		sample = make([]float64, 0, min(n, ebSample))
+		for i := 0; i < n && len(sample) < ebSample; i += stride {
+			sample = append(sample, Cosine(q, s.Vectors[i].Values))
+		}
+	}
+	med := 0.0
+	if len(sample) >= ebMinSample {
+		med = median(sample)
+	}
+	return newBackground(sample, n, corpusSigmaOf(s, med))
+}
+
+// newBackground is the background for a cosine sample drawn from a store of n
+// vectors, given the corpus dispersion. Split from the sampling so its
+// calibration can be checked on known distributions.
+func newBackground(sample []float64, n int, sigmaCorpus float64) background {
+	med, mad := 0.0, 0.0
+	if len(sample) >= ebMinSample {
+		med = median(sample)
+		dev := make([]float64, len(sample))
+		for i, c := range sample {
+			dev[i] = math.Abs(c - med)
+		}
+		mad = madToSigma * median(dev)
+	}
+	if math.IsNaN(med) || math.IsInf(med, 0) {
+		med = 0
+	}
+	if math.IsNaN(mad) || math.IsInf(mad, 0) {
+		mad = 0
+	}
+	if !(sigmaCorpus > 0) || math.IsInf(sigmaCorpus, 0) {
+		sigmaCorpus = max(fallbackSigmaSlope*(1-med), fallbackSigmaFloor)
+	}
+	return background{
+		med:   med,
+		sigma: math.Sqrt(mad*mad + sigmaCorpus*sigmaCorpus),
+		tau:   math.Sqrt(2 * math.Log(float64(max(n, 2)))),
+	}
+}
+
+// evidence is how far a cosine stands out of the background's tail, from 0
+// (indistinguishable from the best of N unrelated passages) to evidenceCap.
+func (b background) evidence(cos float64) float64 {
+	if b.sigma <= 0 || b.tau <= 0 || math.IsNaN(cos) {
+		return 0
+	}
+	z := (cos - b.med) / b.sigma
+	e := (z - tailOnset*b.tau) / (tailRamp * b.tau)
+	return min(max(e, 0), evidenceCap)
+}
+
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	m := len(s) / 2
+	if len(s)%2 == 1 {
+		return s[m]
+	}
+	return (s[m-1] + s[m]) / 2
+}
+
+// lexStrength is the lexical evidence a hit carries: the raw score kept
+// before display normalisation where there is one, else its score. A hit
+// that came from the vector leg alone has none.
+func lexStrength(h search.Hit) float64 {
+	if h.Tier == search.TierSemantic && h.Count == 0 {
+		return 0
+	}
+	if h.LexRaw > 0 {
+		return h.LexRaw
+	}
+	return max(h.Score, 0)
+}
+
+// fuseHybrid scores lexical hits and vector-only extras on one scale and
+// sorts them. Ties keep the lexical order.
+func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search.Hit {
+	bg := queryBackground(q, sidecar)
+	wanted := make(map[string]bool, len(hits))
+	for _, h := range hits {
 		wanted[h.Session.Key()] = true
 	}
-	cosines := make(map[string]float64)
-	seen := make(map[string]bool)
+	// A session is as close as its closest record.
+	cosines := make(map[string]float64, len(wanted))
 	for _, v := range sidecar.Vectors {
 		if !wanted[v.Key] {
 			continue
 		}
 		c := Cosine(q, v.Values)
-		if !seen[v.Key] || c > cosines[v.Key] {
-			cosines[v.Key], seen[v.Key] = c, true
+		if old, ok := cosines[v.Key]; !ok || c > old {
+			cosines[v.Key] = c
 		}
+	}
+	lexMax := 0.0
+	for _, h := range hits {
+		lexMax = max(lexMax, lexStrength(h))
+	}
+	pLex := func(h search.Hit) float64 {
+		if lexMax <= 0 {
+			return 0
+		}
+		return lexStrength(h) / lexMax
 	}
 	// A candidate whose session has no vectors yet — indexed since the last
 	// `deja embed`, or synced from another machine — is not known to be
-	// unrelated. Scoring it as cosine 0 sank the newest sessions below older
-	// ones they outranked on keywords; the candidates' mean similarity leaves
-	// its keyword score to decide.
-	neutral := 0.0
-	for _, c := range cosines {
-		neutral += c
-	}
-	if len(cosines) > 0 {
-		neutral /= float64(len(cosines))
-	}
-	for i := range hits[:limit] {
-		key := hits[i].Session.Key()
-		bm := 1.0
-		if hi != lo {
-			bm = (hits[i].Score - lo) / (hi - lo)
+	// unrelated. Scoring it as no evidence sank the newest sessions below
+	// older ones they outranked on keywords. It borrows the mean evidence of
+	// the embedded sessions among the leading lexical hits, capped at its own
+	// lexical share so the borrowing can never lift it past what its keywords
+	// earned; with no embedded neighbour it borrows nothing and the keyword
+	// order stands.
+	cohort, cohortN := 0.0, 0
+	for i := range min(cohortSize, len(hits)) {
+		if c, ok := cosines[hits[i].Session.Key()]; ok {
+			cohort += bg.evidence(c)
+			cohortN++
 		}
-		cos, ok := cosines[key]
-		if !ok {
-			cos = neutral
-		}
-		hits[i].Score = 0.5*bm + 0.5*cos
 	}
-	sort.SliceStable(hits[:limit], func(i, j int) bool { return hits[i].Score > hits[j].Score })
-	return hits
+	if cohortN > 0 {
+		cohort /= float64(cohortN)
+	}
+	type scored struct {
+		hit   search.Hit
+		score float64
+		order int
+	}
+	all := make([]scored, 0, len(hits)+len(extra))
+	for i, h := range hits {
+		p := pLex(h)
+		e := 0.0
+		if c, ok := cosines[h.Session.Key()]; ok {
+			e = bg.evidence(c)
+		} else if cohortN > 0 {
+			e = min(p, cohort)
+		}
+		all = append(all, scored{h, (1-semanticShare)*p + semanticShare*e, i})
+	}
+	for i, h := range extra {
+		// The vector leg's score is the record's cosine.
+		e := bg.evidence(h.Score)
+		all = append(all, scored{h, semanticShare * e, len(hits) + i})
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if d := all[i].score - all[j].score; math.Abs(d) > fuseEpsilon {
+			return d > 0
+		}
+		return all[i].order < all[j].order
+	})
+	out := make([]search.Hit, len(all))
+	for i, s := range all {
+		s.hit.Score = s.score
+		out[i] = s.hit
+	}
+	return out
+}
+
+// strongLexical reports whether the lexical answer is decisive enough that the
+// dense leg can only reorder noise below it, so the embedding call is skipped.
+//
+// All three must hold: the top hit holds every word of the query; it leads the
+// second by at least 30% of its own strength; and the query names something
+// concrete — a quoted phrase, a path, an identifier — rather than describing
+// it. A paraphrase never names the thing, so it always reaches the dense leg,
+// which is the only one that can answer it.
+func strongLexical(hits []search.Hit, q string) bool {
+	if len(hits) == 0 {
+		return false
+	}
+	top := hits[0]
+	if !(top.Strict || top.Tier == search.TierExact) {
+		return false
+	}
+	if !namesSomethingConcrete(q) {
+		return false
+	}
+	l1 := lexStrength(top)
+	if l1 <= 0 {
+		return false
+	}
+	l2 := 0.0
+	if len(hits) > 1 {
+		l2 = lexStrength(hits[1])
+	}
+	return (l1-l2)/l1 >= strongMargin
+}
+
+// strongMargin is the lead the top lexical hit needs over the second.
+const strongMargin = 0.30
+
+// namesSomethingConcrete reports whether a query carries a quoted phrase or a
+// symbol- or path-shaped token with a letter in it. A bare number or version
+// is a value, not a name.
+func namesSomethingConcrete(q string) bool {
+	terms, phrases := search.QueryParts(q)
+	if len(phrases) > 0 {
+		return true
+	}
+	for _, t := range terms {
+		if strings.HasPrefix(t, "-") {
+			continue
+		}
+		if search.SymbolShaped(t) && strings.ContainsFunc(t, isLetter) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r > 0x7f
 }
 
 var errBadQueryVector = &queryVectorError{}
