@@ -8,6 +8,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 )
@@ -66,7 +67,11 @@ func embedPolicyKeep(dir string) (func(index.Record) bool, func() int, error) {
 		byKey[m.Key()] = m
 	}
 	pol := policy.Load()
+	allRoles := os.Getenv("DEJA_EMBED_ALL_ROLES") == "1"
 	return func(r index.Record) bool {
+			if !allRoles && !isSemanticEmbedRole(r.Role) {
+				return false
+			}
 			m, ok := byKey[r.Key]
 			if !ok {
 				return true
@@ -79,6 +84,19 @@ func embedPolicyKeep(dir string) (func(index.Record) bool, func() int, error) {
 		}, func() int {
 			return held
 		}, nil
+}
+
+// isSemanticEmbedRole keeps conversational and summary prose for dense vector
+// search while skipping mechanical work records (raw terminal outputs, path
+// lists, diffs, and shell lines) that lexical search and --role/--re serve
+// directly and that otherwise bloat multi-hundred-MB coding stores 2-3x.
+func isSemanticEmbedRole(role string) bool {
+	switch role {
+	case model.RoleToolOutput, model.RoleFiles, model.RoleCommand, model.RoleEdit, model.RoleWrote:
+		return false
+	default:
+		return true
+	}
 }
 
 // saidSidecarUnreadable keeps the note below to once per broken file: an empty

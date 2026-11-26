@@ -460,8 +460,19 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		return nil
 	}
 
+	const maxWALBytes = 16 << 20
 	flushWALDelta := func(cov int) error {
 		if len(deltaForWAL) == 0 {
+			return nil
+		}
+		if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes {
+			old.Model, old.Generation, old.Covered = storedModel, gen, cov
+			if err := write(dir, old); err != nil {
+				return err
+			}
+			wroteBaseStub = true
+			canAppendWAL = true
+			deltaForWAL = deltaForWAL[:0]
 			return nil
 		}
 		if err := ensureBaseStub(); err != nil {
@@ -473,6 +484,10 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		invalidateReadMemo()
 		deltaForWAL = deltaForWAL[:0]
 		return nil
+	}
+
+	if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes && old.Dim > 0 {
+		_ = ensureBaseStub()
 	}
 
 	batches := 0
@@ -673,7 +688,7 @@ var readMemo struct {
 	timer     *time.Timer
 }
 
-var memoIdle = 2 * time.Minute
+var memoIdle = 30 * time.Minute
 
 func invalidateReadMemo() {
 	readMemo.Lock()

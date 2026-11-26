@@ -169,6 +169,8 @@ func readWAL(walPath, wantModel string, wantDim int) (lastGen string, lastCovere
 		return "", 0, nil, 0
 	}
 
+	sharedByHash := make(map[[16]byte][]float32)
+	var zeroHash [16]byte
 	for r.Len() >= 12 {
 		var frameHdr [12]byte
 		if _, err := io.ReadFull(r, frameHdr[:]); err != nil {
@@ -189,7 +191,7 @@ func readWAL(walPath, wantModel string, wantDim int) (lastGen string, lastCovere
 		if crc32.ChecksumIEEE(body) != wantCRC {
 			break
 		}
-		gen, cov, batch, ok := decodeWALFrameBody(body, dim)
+		gen, cov, batch, ok := decodeWALFrameBody(body, dim, sharedByHash, zeroHash)
 		if !ok {
 			break
 		}
@@ -201,7 +203,7 @@ func readWAL(walPath, wantModel string, wantDim int) (lastGen string, lastCovere
 	return lastGen, lastCovered, out, walRecords
 }
 
-func decodeWALFrameBody(body []byte, dim int) (gen string, covered int, vecs []Vector, ok bool) {
+func decodeWALFrameBody(body []byte, dim int, sharedByHash map[[16]byte][]float32, zeroHash [16]byte) (gen string, covered int, vecs []Vector, ok bool) {
 	br := bytes.NewReader(body)
 	var err error
 	gen, err = readString(br)
@@ -218,12 +220,8 @@ func decodeWALFrameBody(body []byte, dim int) (gen string, covered int, vecs []V
 		return "", 0, nil, false
 	}
 	vecs = make([]Vector, 0, n)
-	var floatArena []float32
-	if n > 0 && dim > 0 {
-		floatArena = make([]float32, n*dim)
-	}
 	codes := make([]uint8, dim)
-	for i := range n {
+	for range n {
 		if br.Len() < 8+8+16+4 {
 			return "", 0, nil, false
 		}
@@ -247,8 +245,18 @@ func decodeWALFrameBody(body []byte, dim int) (gen string, covered int, vecs []V
 			_, _ = io.ReadFull(br, b4[:])
 			mx := math.Float32frombits(binary.LittleEndian.Uint32(b4[:]))
 			_, _ = io.ReadFull(br, codes)
-			vals = floatArena[i*dim : (i+1)*dim : (i+1)*dim]
-			dequantizeAsymUINT8(codes, mn, mx, vals)
+			if th != zeroHash {
+				if existing, found := sharedByHash[th]; found {
+					vals = existing
+				}
+			}
+			if vals == nil {
+				vals = make([]float32, dim)
+				dequantizeAsymUINT8(codes, mn, mx, vals)
+				if th != zeroHash {
+					sharedByHash[th] = vals
+				}
+			}
 		}
 		vecs = append(vecs, Vector{
 			Offset:   off,
