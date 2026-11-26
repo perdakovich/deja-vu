@@ -69,9 +69,14 @@ func TestMain(m *testing.M) {
 		"DEEPSEEK_TOOL_CALL_ID": "",
 		"DEEPSEEK_TOOL_SUCCESS": "",
 		"DEEPSEEK_TOOL_RESULT":  "",
+		// Guard: unit tests must never accidentally dial a live host daemon on
+		// 127.0.0.1:8788. Daemon tests explicitly clear DEJA_NO_DAEMON and
+		// point DEJA_DAEMON_ADDR at an ephemeral httptest listener.
+		"DEJA_NO_DAEMON":   "1",
+		"DEJA_DAEMON_ADDR": "",
 		// Guard: hook tests must never spawn a real detached warmup —
 		// os.Executable() inside tests is the test binary itself.
-		"DEJA_WARMUP_SENTINEL":  filepath.Join(root, "warmup-guard"),
+		"DEJA_WARMUP_SENTINEL": filepath.Join(root, "warmup-guard"),
 		"DEJA_CLAUDE_ROOT":      filepath.Join(root, "claude"),
 		"DEJA_CODEX_ROOT":       filepath.Join(root, "codex"),
 		"DEJA_OPENCODE_DB":      filepath.Join(root, "opencode.db"),

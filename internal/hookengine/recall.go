@@ -24,8 +24,21 @@ const (
 	FrameFooter     = "\n</deja-recall>"
 )
 
-// FrameOverhead is the worst-case byte overhead of wrapping text in a recall frame.
+// FrameOverhead is the worst-case byte overhead of wrapping text in a recall frame
+// (RuleFrameHeader + FrameFooter, 503 B).
 var FrameOverhead = len(RuleFrameHeader) + len(FrameFooter)
+
+// PlainFrameOverhead is the byte overhead of wrapping text without
+// evidence.LabelUserRule (FrameHeader + FrameFooter, 282 B), reclaiming 221 B
+// on the common path.
+var PlainFrameOverhead = len(FrameHeader) + len(FrameFooter)
+
+// OverheadFor returns the exact byte overhead SealRecall adds for text:
+// FrameOverhead when text carries evidence.LabelUserRule, PlainFrameOverhead
+// otherwise.
+func OverheadFor(text string) int {
+	return len(HeaderFor(text)) + len(FrameFooter)
+}
 
 const (
 	frameEntity = `&(?:amp;)*`

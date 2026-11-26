@@ -63,13 +63,17 @@ func writeLeadLine(hb *strings.Builder, h search.Hit, i int, terms []string) {
 
 // recallMissAnswer answers a recall whose words matched nothing.
 func recallMissAnswer(dir, q string, budget int, cov index.Coverage, policyHidden int) (string, int, int64, []string, []string, error) {
+	return recallMissAnswerFor(dir, q, mcpActiveClientName(), budget, cov, policyHidden)
+}
+
+func recallMissAnswerFor(dir, q, clientName string, budget int, cov index.Coverage, policyHidden int) (string, int, int64, []string, []string, error) {
 	// The words found nothing, so try the string as an id, as
 	// recall_context does. The page sends a session too deep to quote back
 	// here by its id (#5579), and an id looksLikeSessionID turns away —
 	// a Devin subagent's carries a colon — would otherwise answer that
 	// nothing matched.
 	if !looksLikeSessionID(q) {
-		if text, id, ok := contextByID(dir, q); ok {
+		if text, id, ok := contextByIDFor(dir, q, clientName); ok {
 			note := ""
 			if id.note != "" {
 				note = id.note + "\n"
@@ -256,9 +260,253 @@ func writeFormsLine(b *strings.Builder, result index.SearchResult) {
 	fmt.Fprintf(b, "No exact match; using %s: %s\n", how, joinWordsCapped(fuzzySummary(result.Variants)))
 }
 
+// writeRecallHitProgressive renders a progressive 4 KB recall card:
+//   - Hits #1-#2: rich cards with outcome badge, Engelbart Turn-TOC
+//     ([T12:err · T45:fix] · offset=K/N), and budgeted snippets (#1 also
+//     carries conclusions, files touched, and commands run).
+//   - Hits #3+: concise 1-line scent cards (plus safety/provenance metadata
+//     when present) so ~10 hits pack cleanly into 4 KB without page-full
+//     starvation while large limits (e.g. 40) still saturate and page cleanly.
+func writeRecallHitProgressive(hb *strings.Builder, dir, q string, h search.Hit, o search.Options, i, totalHits, budget, headerRoom int, twins map[string][]string) {
+	roomLeft := budget - headerRoom - hb.Len()
+	if i >= 2 {
+		writeRecallConciseHit(hb, h, i, roomLeft, twins)
+		return
+	}
+	writeRecallHitHeadBudgeted(hb, h, i, totalHits, roomLeft, budget, twins)
+	if budget >= 1200 {
+		if toc := recallHitTurnTOC(dir, q, h, o); toc != "" {
+			if headerRoom+hb.Len()+len(toc) < budget || i == 0 {
+				hb.WriteString(toc)
+			}
+		}
+	}
+	if i == 0 {
+		writeRecallConclusions(hb, dir, q, h, o, budget, headerRoom, totalHits-1)
+	}
+}
+
+// writeRecallConciseHit writes a single-line scent card for hits #3+, keeping
+// critical safety/provenance markers (lifecycle, user rules, twins, superseded,
+// clock skew, non-exact tier) whenever present.
+func writeRecallConciseHit(hb *strings.Builder, h search.Hit, i, roomLeft int, twins map[string][]string) {
+	if i == 2 {
+		hb.WriteByte('\n')
+	}
+	before := hb.Len()
+	fmt.Fprintf(hb, "%d. [%s] %s · %s · %s", i+1,
+		recallListingLine(h.Session.Harness), recallListingLine(h.Session.Project), recallListingLine(h.Session.ID), search.MatchCount(h.Count))
+	if h.Session.AgentTitle {
+		fmt.Fprint(hb, " · agent-opened, no human turn")
+	}
+	if !h.Session.Updated.IsZero() {
+		fmt.Fprintf(hb, " · updated %s (%s)", h.Session.Updated.Local().Format("2006-01-02"), search.RelativeDate(h.Session.Updated))
+	}
+	if h.Reused > 1 {
+		fmt.Fprintf(hb, " · reused %d×", h.Reused)
+	}
+	if scent := firstHitScent(h.Snippets); scent != "" {
+		maxScent := 96
+		if roomLeft > 0 {
+			used := hb.Len() - before
+			if avail := roomLeft - used - 16; avail > 32 && avail < maxScent {
+				maxScent = avail
+			}
+		}
+		if len(scent) > maxScent {
+			scent = strings.TrimSpace(trimUTF8(scent, maxScent-len("…"))) + "…"
+		}
+		if scent != "" {
+			fmt.Fprintf(hb, " — %s", scent)
+		}
+	}
+	hb.WriteByte('\n')
+	if line := lifecycleLine(h); line != "" {
+		fmt.Fprintf(hb, "%s\n", line)
+	}
+	writeRecallHitMeta(hb, h, twins)
+}
+
+func firstHitScent(snippets []string) string {
+	for _, sn := range snippets {
+		if strings.HasPrefix(sn, search.UserRuleLabel) {
+			continue
+		}
+		s := strings.TrimSpace(recallListingLine(sn))
+		s = strings.TrimSpace(strings.TrimPrefix(s, "→"))
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// recallHitOutcomeBadge derives a short outcome badge for rich recall cards
+// from recorded lifecycle, command exit facts, or explicit abandonment.
+func recallHitOutcomeBadge(dir string, h search.Hit) string {
+	if h.Lifecycle != "" {
+		return h.Lifecycle
+	}
+	if fact, ok := index.SessionFactOf(dir, h.Session.Harness, h.Session.ID); ok && len(fact.Commands) > 0 {
+		hasFail := false
+		for _, c := range fact.Commands {
+			if c.Passed() {
+				return "verified"
+			}
+			if c.Known && c.Exit != 0 {
+				hasFail = true
+			}
+		}
+		if hasFail {
+			return "failed"
+		}
+	}
+	if h.Session.GaveUp {
+		return "abandoned"
+	}
+	return ""
+}
+
+// recallHitTurnTOC builds a 1-line Engelbart Turn-TOC for rich hits (#1-#2)
+// naming key turn coordinates (err/edit/fix/hit) and the exact offset=K/N
+// jump coordinate for verbatim context zoom.
+func recallHitTurnTOC(dir, q string, h search.Hit, o search.Options) string {
+	roles := map[string]bool{
+		"user":               true,
+		"assistant":          true,
+		"command":            true,
+		"edit":               true,
+		"wrote":              true,
+		"tool-output":        true,
+		index.RoleStubOthers: true,
+	}
+	full := h.Session
+	if loaded, ok, err := wholeSessionForMCPInRoles(dir, h.Session, roles); err == nil && ok && len(loaded.Messages) > 0 {
+		if _, hasCut := o.ExcludeUpTo[loaded.ID]; hasCut {
+			loaded = cutSession(loaded, o)
+		}
+		full = loaded
+	}
+	totalTurns := len(full.Messages)
+	if totalTurns == 0 {
+		return ""
+	}
+	outcome := recallHitOutcomeBadge(dir, h)
+	quoted := h.QuotedMessages()
+	qWords := contentWords(q)
+
+	errIdx, editIdx, fixIdx, hitIdx := -1, -1, -1, -1
+	for idx, m := range full.Messages {
+		text := strings.TrimSpace(m.Text)
+		if text == "" {
+			continue
+		}
+		if hitIdx < 0 {
+			for _, qm := range quoted {
+				if qm != "" && (text == qm || strings.Contains(text, qm)) {
+					hitIdx = idx
+					break
+				}
+			}
+			if hitIdx < 0 && len(qWords) > 0 && sharesAWord(contentWords(text), qWords) {
+				hitIdx = idx
+			}
+		}
+		if errIdx < 0 && looksLikeErrorTurn(m) {
+			errIdx = idx
+		}
+		if editIdx < 0 && (m.Role == "edit" || m.Role == "wrote") {
+			editIdx = idx
+		}
+		if m.Role == "assistant" && (errIdx >= 0 || editIdx >= 0 || hitIdx >= 0) && idx >= max(errIdx, editIdx) {
+			fixIdx = idx
+		}
+	}
+	if fixIdx < 0 && outcome == "verified" {
+		for idx := totalTurns - 1; idx >= 0; idx-- {
+			if full.Messages[idx].Role == "assistant" || full.Messages[idx].Role == "command" {
+				fixIdx = idx
+				break
+			}
+		}
+	}
+
+	type landmark struct {
+		idx   int
+		label string
+	}
+	var marks []landmark
+	addMark := func(idx int, label string) {
+		if idx < 0 {
+			return
+		}
+		for _, existing := range marks {
+			if existing.idx == idx {
+				return
+			}
+		}
+		marks = append(marks, landmark{idx: idx, label: label})
+	}
+	addMark(errIdx, "err")
+	addMark(editIdx, "edit")
+	if fixIdx >= 0 && (errIdx >= 0 || editIdx >= 0 || outcome == "verified") {
+		addMark(fixIdx, "fix")
+	}
+	if len(marks) == 0 && hitIdx >= 0 {
+		addMark(hitIdx, "hit")
+	}
+	slices.SortFunc(marks, func(a, b landmark) int { return a.idx - b.idx })
+	if len(marks) > 3 {
+		marks = []landmark{marks[0], marks[1], marks[len(marks)-1]}
+	}
+
+	bestOffset := hitIdx
+	if bestOffset < 0 && len(marks) > 0 {
+		bestOffset = marks[0].idx
+	}
+	if bestOffset < 0 {
+		bestOffset = 0
+	}
+	if outcome == "" && len(marks) == 0 && totalTurns <= 1 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("  ")
+	if outcome != "" {
+		fmt.Fprintf(&b, "[%s] ", outcome)
+	}
+	if len(marks) > 0 {
+		b.WriteByte('[')
+		for mi, mk := range marks {
+			if mi > 0 {
+				b.WriteString(" · ")
+			}
+			fmt.Fprintf(&b, "T%d:%s", mk.idx, mk.label)
+		}
+		b.WriteString("] · ")
+	}
+	fmt.Fprintf(&b, "offset=%d/%d\n", bestOffset, totalTurns)
+	return b.String()
+}
+
+func looksLikeErrorTurn(m model.Message) bool {
+	if m.Role != "tool-output" && m.Role != "command" && m.Role != "user" {
+		return false
+	}
+	if _, ok := index.FrictionLine(m.Text); ok {
+		return true
+	}
+	low := strings.ToLower(m.Text)
+	return strings.Contains(low, "error:") ||
+		strings.Contains(low, "panic:") ||
+		strings.Contains(low, "exit status ") ||
+		strings.Contains(low, "failed") ||
+		strings.Contains(m.Text, "--- FAIL:")
+}
+
 // writeRecallHitHeadBudgeted writes one hit's header, its marks and its
-// excerpts, capping verbose top hits on standard MCP pages so up to five hits
-// fit inside a single response.
+// excerpts, capping verbose top hits (#1-#2) on standard MCP pages so rich
+// top hits plus concise scent cards (#3-#10) fit inside a single 4 KB response.
 func writeRecallHitHeadBudgeted(hb *strings.Builder, h search.Hit, i, totalHits, roomLeft, budget int, twins map[string][]string) {
 	before := hb.Len()
 	writeRecallHitLine(hb, h, i)
@@ -268,43 +516,40 @@ func writeRecallHitHeadBudgeted(hb *strings.Builder, h search.Hit, i, totalHits,
 	writeRecallHitMeta(hb, h, twins)
 	metaUsed := hb.Len() - before
 
-	// Budget only hits 0..4 on standard MCP pages (>=2000B); small budgets
-	// (#1319) and overflow past hit 5 (#5511) keep full snippets.
-	targetHits := min(totalHits, 5)
-	if budget < 2000 || totalHits <= 1 || i >= targetHits {
+	// Budget rich hits #1-#2 on standard MCP pages (>=1800 B); small budgets
+	// (#1319) keep full snippets so paging arithmetic stays faithful.
+	if budget < 1800 || totalHits <= 1 {
 		writeRecallHitSnippets(hb, h.Snippets, -1, false)
 		return
 	}
 
-	remaining := targetHits - i
-	futureReserve := (remaining-1)*250 + 170
+	targetHits := min(totalHits, 10)
+	conciseAfter := max(0, targetHits-2)
+	futureReserve := conciseAfter*165 + 170
 	if i == 0 {
-		futureReserve += 500
+		if totalHits >= 2 {
+			futureReserve += 420
+		}
+		futureReserve += 480
 	}
 	avail := roomLeft - metaUsed - futureReserve
-	if avail <= 24 && totalHits <= 5 && roomLeft-metaUsed > 180 {
-		avail = 96
+	if i == 0 && avail < 160 && roomLeft-metaUsed > 360 {
+		avail = 160
+	}
+	if i == 1 && avail < 120 && roomLeft-metaUsed > 280 {
+		avail = 120
 	}
 	if avail <= 0 {
 		return
 	}
-	share := avail
-	if remaining > 1 {
-		pool := roomLeft - 170
-		if i == 0 {
-			pool -= 500
-		}
-		if fair := pool/remaining - metaUsed; fair > 0 {
-			share = max(240, fair)
-		}
+	capBytes := 440
+	if i == 0 {
+		capBytes = 720
 	}
-	if avail > share {
-		avail = share
+	if avail > capBytes {
+		avail = capBytes
 	}
-	if i == 0 && avail > 850 {
-		avail = 850
-	}
-	writeRecallHitSnippets(hb, h.Snippets, avail, totalHits <= 5)
+	writeRecallHitSnippets(hb, h.Snippets, avail, totalHits <= 10)
 }
 
 // loneWordPageHits is how many sessions a page answered on one word of two
@@ -722,6 +967,9 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 	} else if result.Tier == search.TierRelevance {
 		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(q, result), result.TermIDF), result)
 	} else if hits, err = search.Run(ss, o); err != nil {
+		if o.Regex {
+			return index.SearchResult{}, o, nil, 0, asArgError(rePatternError(o.Query, err))
+		}
 		return index.SearchResult{}, o, nil, 0, err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)

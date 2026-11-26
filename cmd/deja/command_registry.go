@@ -92,7 +92,14 @@ var commandSpecs = []CommandSpec{
 	{Name: "brief"},
 	{Name: "check"},
 	{Name: "completion"},
-	{Name: "ctx"},
+	{
+		Name: "ctx",
+		Flags: []FlagSpec{
+			{Name: "--offset", TakesValue: true},
+			{Name: "--limit", TakesValue: true},
+			{Name: "--filter", TakesValue: true},
+		},
+	},
 	{
 		Name: "delete",
 		Flags: []FlagSpec{
@@ -288,6 +295,13 @@ var commandSpecs = []CommandSpec{
 		Flags: []FlagSpec{
 			{Name: "--context-search"},
 			{Name: "--http", TakesValue: true},
+		},
+	},
+	{
+		Name: "orient",
+		Flags: []FlagSpec{
+			{Name: "--project", TakesValue: true},
+			{Name: "--limit", TakesValue: true},
 		},
 	},
 	{
@@ -657,15 +671,21 @@ func registryCompletionCommands() []string {
 
 type mcpRecallArgs struct {
 	Query   string    `json:"query"`
+	Queries []string  `json:"qs"`
 	Harness string    `json:"harness"`
 	Project string    `json:"project"`
 	Limit   mcpNumber `json:"limit"`
 	Offset  mcpNumber `json:"offset"`
+	Filter  string    `json:"filter"`
 }
 
 type mcpContextArgs struct {
-	Query   string `json:"query"`
-	Harness string `json:"harness"`
+	Query   string     `json:"query"`
+	Harness string     `json:"harness"`
+	Project string     `json:"project"`
+	Limit   mcpNumber  `json:"limit"`
+	Offset  *mcpNumber `json:"offset"`
+	Filter  string     `json:"filter"`
 }
 
 type mcpBlameArgs struct {
@@ -726,7 +746,7 @@ var mcpModeSpecs = []mcpModeSpec{
 		Mode:           "recall",
 		Target:         "recall",
 		Aliases:        []string{"search"},
-		Summary:        "search past sessions (1-3 exact terms: path, error, flag, identifier).",
+		Summary:        "search sessions (1-3 terms; ops: role: since: re: session: proj: harness:).",
 		QField:         "query",
 		AcceptsProject: true,
 		AcceptsHarness: true,
@@ -737,15 +757,17 @@ var mcpModeSpecs = []mcpModeSpec{
 		Mode:           "context",
 		Target:         "recall_context",
 		Aliases:        []string{"digest", "recall_context"},
-		Summary:        "full digest of one session when a recall hit needs detail.",
+		Summary:        "session digest, or verbatim turns with offset.",
 		QField:         "query",
+		AcceptsProject: true,
 		AcceptsHarness: true,
+		AcceptsLimit:   true,
 		ArgsType:       reflect.TypeFor[mcpContextArgs](),
 	},
 	{
 		Mode:           "blame",
 		Target:         "blame",
-		Summary:        "why a file or path:line is shaped this way, before editing or deleting.",
+		Summary:        "why a file/path:line is shaped this way, before edits.",
 		QField:         "path",
 		AcceptsProject: true,
 		AcceptsHarness: true,
@@ -755,7 +777,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:         "fix",
 		Target:       "fix",
-		Summary:      "what this machine ran after a failing output (pass verbatim).",
+		Summary:      "remedy run after a failing output (pass verbatim).",
 		QField:       "error",
 		AcceptsLimit: true,
 		ArgsType:     reflect.TypeFor[mcpFixArgs](),
@@ -763,7 +785,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "how",
 		Target:         "how",
-		Summary:        "real command and flags run here, before guessing.",
+		Summary:        "real command/flags run here.",
 		QField:         "what",
 		AcceptsProject: true,
 		AcceptsLimit:   true,
@@ -772,7 +794,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "orient",
 		Target:         "orient",
-		Summary:        "recent commands and files touched here.",
+		Summary:        "recent commands and files here.",
 		AcceptsProject: true,
 		AcceptsLimit:   true,
 		ArgsType:       reflect.TypeFor[mcpOrientArgs](),
@@ -780,7 +802,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "remember",
 		Target:         "remember",
-		Summary:        "store one user-corrected choice or non-obvious gotcha.",
+		Summary:        "save a user correction or gotcha.",
 		QField:         "text",
 		AcceptsProject: true,
 		IsWrite:        true,
@@ -789,7 +811,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "handoff",
 		Target:         "handoff",
-		Summary:        "continue another session (q: id or harness).",
+		Summary:        "continue a session (q: id or harness).",
 		QField:         "session",
 		AcceptsProject: true,
 		AcceptsHarness: true,

@@ -860,7 +860,7 @@ func TestCtxStillRefusesFlagsWithoutTheTerminator(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := captureRun(t, "ctx", "pool", "--json")
-	if err == nil || !strings.Contains(err.Error(), "ctx takes no flags") {
+	if err == nil || !strings.Contains(err.Error(), "unknown flag") {
 		t.Fatalf("a flag with no terminator must still be named: %v", err)
 	}
 	// The terminator on its own says nothing about what to look for.

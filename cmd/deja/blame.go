@@ -114,7 +114,26 @@ func parseBlame(args []string) (string, search.BlameOptions, blameMode, error) {
 
 var errBlameNeedsPath = errors.New("blame needs a path — `deja blame <file>` or `deja blame <file>:<line>`")
 
+func joinBlamePathCWD(cwd, raw string) string {
+	if cwd == "" || filepath.IsAbs(raw) {
+		return raw
+	}
+	head := candidatePathWithoutLine(raw)
+	if head == "" || filepath.IsAbs(head) {
+		return raw
+	}
+	suffix := raw[len(head):]
+	return filepath.Join(cwd, head) + suffix
+}
+
 func runBlame(dir string, args []string) error {
+	if handled, err := tryDaemonCLI(dir, howCwd(), "blame", args, "", os.Stdout, os.Stderr); handled {
+		return err
+	}
+	return runBlameIO(dir, howCwd(), args, os.Stdout, os.Stderr)
+}
+
+func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error {
 	path, o, mode, err := parseBlame(args)
 	if err != nil {
 		return err
@@ -126,7 +145,8 @@ func runBlame(dir string, args []string) error {
 	if herr := checkHarness(&o.Harness); herr != nil {
 		return herr
 	}
-	target, err := search.ResolveBlamePath(path)
+	resolvedArg := joinBlamePathCWD(cwd, path)
+	target, err := search.ResolveBlamePath(resolvedArg)
 	if err != nil {
 		return err
 	}
@@ -147,17 +167,19 @@ func runBlame(dir string, args []string) error {
 	// asked about a line: said afterwards it reads as a footnote to a result
 	// they think is line-level (#3738).
 	if target.LineNote != "" && !jsonOutput {
-		fmt.Fprintf(os.Stderr, "deja: %s — answering for the whole file\n", target.LineNote)
+		fmt.Fprintf(stderr, "deja: %s — answering for the whole file\n", target.LineNote)
 	}
 	// A path names a file in this checkout. Other repos have their own
 	// internal/pool/pool.go, and their sessions are about that file, not this
 	// one; they were listed in among this project's.
-	scope := blameScope(howCwd(), target, o.Project, mode.AllProjects)
+	scope := blameScope(cwd, target, o.Project, mode.AllProjects)
 	wantAll := o.All
 	if len(scope) > 0 {
 		o.All = true
 	}
-	hits, hidden, total, err := findBlameHits(dir, target, o, policy.ActivationSearch, os.Stderr)
+	// Non-blocking EnsureForSearchStale + detached warmup when an index already
+	// exists on disk (keeping first-build blocking natively inside EnsureForSearchStale).
+	hits, hidden, total, _, err := findBlameHitsStale(dir, target, o, policy.ActivationSearch, stderr)
 	if err != nil {
 		return fmt.Errorf("blame search: %w", err)
 	}
@@ -180,12 +202,12 @@ func runBlame(dir string, args []string) error {
 		hits = search.CapBlame(hits, o)
 	}
 	if onlyElsewhere && !jsonOutput && !mode.Attribution && !mode.GitNote {
-		fmt.Fprintf(os.Stderr, "deja: no session in %s mentions %s — these are from other projects\n", howScopeName(scope), target.Base)
+		fmt.Fprintf(stderr, "deja: no session in %s mentions %s — these are from other projects\n", howScopeName(scope), target.Base)
 	}
 	// The line answer alone, in either rendering, and nothing about the file
 	// under it: that is what was asked for.
 	if mode.Attribution || mode.GitNote {
-		return blameLineOnly(os.Stdout, dir, target, hits, mode)
+		return blameLineOnly(stdout, dir, target, hits, mode)
 	}
 	// A line was asked about, so answer about the line first: git says which
 	// commit wrote it, and the store says which session wrote the text that
@@ -193,7 +215,7 @@ func runBlame(dir string, args []string) error {
 	// session mentions still has a commit behind the line — and "no session
 	// wrote this" is the answer, not silence.
 	if target.Line > 0 && !jsonOutput {
-		lineBlame(os.Stdout, dir, target, hits)
+		lineBlame(stdout, dir, target, hits)
 	}
 	if jsonOutput {
 		// The session object search returns, source and all: a consumer
@@ -201,7 +223,7 @@ func runBlame(dir string, args []string) error {
 		for i := range hits {
 			hits[i].Session.SetSource(os.Getenv("DEJA_SOURCE_INSTANCE"))
 		}
-		search.PrintBlame(os.Stdout, hits, true)
+		search.PrintBlame(stdout, hits, true)
 		return nil
 	}
 	if len(hits) == 0 {
@@ -209,7 +231,7 @@ func runBlame(dir string, args []string) error {
 		// "no sessions mention it" reads as looked-and-absent, the misread
 		// search and last already avoid by naming the rule (#686, #680).
 		if note := policyHiddenNote(policy.ActivationSearch, hidden); note != "" {
-			fmt.Fprint(os.Stderr, note)
+			fmt.Fprint(stderr, note)
 			return nil
 		}
 		// And the other rule that empties this answer, which said nothing here
@@ -218,7 +240,7 @@ func runBlame(dir string, args []string) error {
 		// denominator that includes the ignored sessions reads as a store that
 		// was searched and came back empty.
 		if note := ignoredHiddenNoteFor("answer", ignoredTouching(dir, target)); note != "" {
-			fmt.Fprint(os.Stderr, note)
+			fmt.Fprint(stderr, note)
 			return nil
 		}
 		// "run deja index" is advice for an empty store. With sessions in the
@@ -226,27 +248,27 @@ func runBlame(dir string, args []string) error {
 		// nothing and doctor reports the stores as found — and it sends the
 		// reader to fix an index that is fine (#637, same shape).
 		if n, err := index.SessionCount(dir); err == nil && n > 0 {
-			fmt.Fprintf(os.Stderr, "deja: no sessions mention %s — searched %d indexed session%s\n", target.Base, n, pluralS(n))
+			fmt.Fprintf(stderr, "deja: no sessions mention %s — searched %d indexed session%s\n", target.Base, n, pluralS(n))
 		} else {
-			fmt.Fprintln(os.Stderr, emptyIndexHint("no sessions mention "+target.Base))
+			fmt.Fprintln(stderr, emptyIndexHint("no sessions mention "+target.Base))
 		}
 		return nil
 	}
-	search.PrintBlameWidth(os.Stdout, hits, printableWidth(os.Stdout))
+	search.PrintBlameWidth(stdout, hits, printableWidth(stdout))
 	// The name the reader has is the one in their editor, and a rename drops
 	// everything said under the old one out of this answer (#1627).
 	if note := earlierNameNote(dir, path, target); note != "" {
-		fmt.Fprint(os.Stderr, note)
+		fmt.Fprint(stderr, note)
 	}
 	// blame answers "who touched this file". Ten blocks and nothing else reads
 	// as all of them, the misread search already avoids with the same sentence
 	// (#2299). --json keeps its bare array: a machine consumer reading a total
 	// would need a different shape, and that is a break, not a note.
 	if total > len(hits) {
-		fmt.Fprintf(os.Stderr, "deja: showing %d of %d — add --all to see the rest\n", len(hits), total)
+		fmt.Fprintf(stderr, "deja: showing %d of %d — add --all to see the rest\n", len(hits), total)
 	}
 	if elsewhere > 0 && !onlyElsewhere {
-		fmt.Fprintln(os.Stderr, fitLine(os.Stderr, fmt.Sprintf("deja: %d session%s in other projects mention their own %s — --all-projects lists them", elsewhere, pluralS(elsewhere), target.Base)))
+		fmt.Fprintln(stderr, fitLine(stderr, fmt.Sprintf("deja: %d session%s in other projects mention their own %s — --all-projects lists them", elsewhere, pluralS(elsewhere), target.Base)))
 	}
 	return nil
 }

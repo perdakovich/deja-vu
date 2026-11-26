@@ -67,7 +67,9 @@ func handleContextMCP(dir string, req rpcRequest) (any, int, string) {
 			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		setMCPClient(p.ClientInfo.Name)
+		if !req.fromHTTP {
+			setMCPClient(p.ClientInfo.Name)
+		}
 		// structuredContent and outputSchema arrived in 2025-06-18; a client
 		// that speaks it or later gets it, an older one the version deja's
 		// own server speaks.
@@ -95,7 +97,7 @@ func handleContextMCP(dir string, req rpcRequest) (any, int, string) {
 		if p.Name != "context_search" {
 			return nil, -32602, fmt.Sprintf("unknown tool %q: this server serves context_search only", clampEcho(p.Name))
 		}
-		return contextSearchCall(dir, p.Arguments), 0, ""
+		return contextSearchCallFor(dir, p.Arguments, req.effectiveClientName(), req.effectiveConnID()), 0, ""
 	default:
 		return nil, -32601, "method not found"
 	}
@@ -105,11 +107,15 @@ func handleContextMCP(dir string, req rpcRequest) (any, int, string) {
 // failure is a stable isError result that carries neither the query nor the
 // underlying error.
 func contextSearchCall(dir string, raw json.RawMessage) map[string]any {
+	return contextSearchCallFor(dir, raw, mcpActiveClientName(), mcpConnID())
+}
+
+func contextSearchCallFor(dir string, raw json.RawMessage, clientName, connID string) map[string]any {
 	query, msg := contextSearchQuery(raw)
 	if msg != "" {
 		return contextSearchError(msg)
 	}
-	if err := checkMCPAccess(dir, "read", ""); err != nil {
+	if err := checkMCPAccessAs(dir, clientName, "read", ""); err != nil {
 		return contextSearchError(contextSearchFailed)
 	}
 	if buildingNowForAgent(dir) != "" {
@@ -121,7 +127,7 @@ func contextSearchCall(dir string, raw json.RawMessage) map[string]any {
 	}
 	text, structured := renderContextSearch(items)
 	rawBytes, ids, projects := recallServedFacts(hits, len(hits))
-	usage.RecordServedFromInto(dir, usage.KindRecall, text, mcpConnID(), len(hits), rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+	usage.RecordServedFromInto(dir, usage.KindRecall, text, connID, len(hits), rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 	return map[string]any{
 		"content":           []map[string]string{{"type": "text", "text": text}},
 		"structuredContent": structured,

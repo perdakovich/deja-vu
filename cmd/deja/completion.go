@@ -95,6 +95,13 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
             ;;
+        orient)
+            if [[ "$prev" == "--project" || "$prev" == "--limit" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--project --limit" -- "$cur") )
+            fi
+            ;;
         origin|review)
             if [[ "$prev" == "--harness" ]]; then
                 COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
@@ -386,7 +393,14 @@ _deja_completion() {
         help)
             COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
             ;;
-        aider|brief|check|ctx|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
+        ctx)
+            if [[ "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--filter" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--offset --limit --filter" -- "$cur") )
+            fi
+            ;;
+        aider|brief|check|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
             COMPREPLY=()
             ;;
         *)
@@ -414,6 +428,7 @@ _deja() {
   local -a commands harnesses install_targets
   commands=(
     'blame:find sessions that discussed a file'
+    'orient:recent commands, files, traps and corrections here'
     'origin:which session and user turn produced a commit or range'
     'review:prior sessions and settled notes for a diff or commit'
     'bench:run benchmarks'
@@ -478,6 +493,9 @@ _deja() {
   case "$words[2]" in
     blame)
       _arguments '--attribution[show line attribution]' '--git-note[write attribution as a git note; implies --attribution]' '--all[include all matching sessions]' '--all-projects[include other projects]' '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '1:path:_files'
+      ;;
+    orient)
+      _arguments '--project=[filter by project]:project:' '--limit=[maximum commands]:count:'
       ;;
     origin|review)
       _arguments '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--limit=[maximum items]:count:' '1:revision:'
@@ -646,7 +664,10 @@ _deja() {
     help)
       _describe -t commands 'deja command' commands
       ;;
-    aider|brief|check|ctx|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
+    ctx)
+      _arguments '--offset=[start verbatim turn index]:count:' '--limit=[maximum verbatim turns]:count:' '--filter=[role or text filter]:filter:' '*:query:'
+      ;;
+    aider|brief|check|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
       ;;
     *)
       _arguments '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--sort=[order of the results]:order:(relevance date)'
@@ -701,6 +722,11 @@ complete -c deja -n '__fish_seen_subcommand_from blame' -l harness -r -a '%HARNE
 complete -c deja -n '__fish_seen_subcommand_from blame' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from blame' -l since -r
 complete -c deja -n '__fish_seen_subcommand_from blame' -F
+complete -c deja -n '__fish_seen_subcommand_from ctx' -l offset -r
+complete -c deja -n '__fish_seen_subcommand_from ctx' -l limit -r
+complete -c deja -n '__fish_seen_subcommand_from ctx' -l filter -r
+complete -c deja -n '__fish_seen_subcommand_from orient' -l project -r
+complete -c deja -n '__fish_seen_subcommand_from orient' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l json
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l project -r
@@ -904,6 +930,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 elseif ($previous -in @('--project', '--since')) { @() }
                 else { @('--all', '--all-projects', '--json', '--harness', '--project', '--since', '--attribution', '--git-note') }
             }
+            'orient' {
+                if ($previous -in @('--project', '--limit')) { @() }
+                else { @('--project', '--limit') }
+            }
             { $_ -in @('origin', 'review') } {
                 if ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -in @('--project', '--limit')) { @() }
@@ -1049,7 +1079,11 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 else { @('--context-search', '--http') }
             }
             'help' { $commands }
-            { $_ -in @('aider', 'brief', 'check', 'ctx', 'embed', 'goose', 'hook-antigravity', 'hook-codewhale', 'hook-embed', 'hook-goose', 'hook-goose-prompt', 'hook-mcp-call', 'hook-plan', 'hook-precompact', 'hook-refresh', 'hook-stop', 'reasonix-ext', 'share', 'sources', 'statusline', 'version', 'warmup', 'warmup-status') } { @() }
+            'ctx' {
+                if ($previous -in @('--offset', '--limit', '--filter')) { @() }
+                else { @('--offset', '--limit', '--filter') }
+            }
+            { $_ -in @('aider', 'brief', 'check', 'embed', 'goose', 'hook-antigravity', 'hook-codewhale', 'hook-embed', 'hook-goose', 'hook-goose-prompt', 'hook-mcp-call', 'hook-plan', 'hook-precompact', 'hook-refresh', 'hook-stop', 'reasonix-ext', 'share', 'sources', 'statusline', 'version', 'warmup', 'warmup-status') } { @() }
             default { if ($previous -eq '--harness') { $harnesses } elseif ($previous -eq '--role') { $roles } elseif ($previous -eq '--sort') { @('relevance', 'date') } elseif ($previous -in @('--project', '--since', '--session', '--limit')) { @() } else { $defaultOptions } }
         }
     }

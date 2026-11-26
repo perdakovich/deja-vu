@@ -53,7 +53,11 @@ func resolveQueryScope(in QueryScopeInput) (QueryScope, error) {
 		return QueryScope{}, err
 	}
 	project := strings.TrimSpace(in.Project)
-	global := in.AllProjects || (in.RespectGlobalEnv && project == "" && os.Getenv("DEJA_RECALL_GLOBAL") == "1")
+	explicitGlobal := search.IsGlobalProject(project)
+	if explicitGlobal {
+		project = ""
+	}
+	global := in.AllProjects || explicitGlobal || (in.RespectGlobalEnv && project == "" && os.Getenv("DEJA_RECALL_GLOBAL") == "1")
 	var projects []string
 	if !global {
 		if project != "" {

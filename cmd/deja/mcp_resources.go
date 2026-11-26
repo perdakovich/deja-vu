@@ -21,7 +21,11 @@ const mcpResourceNameMax = 80
 // mcpResourcesList exposes recent sessions as browsable MCP resources, so an
 // agent can look around without guessing search terms first.
 func mcpResourcesList(dir string) (any, int, string) {
-	if err := checkMCPAccess(dir, "read", ""); err != nil {
+	return mcpResourcesListFor(dir, mcpActiveClientName())
+}
+
+func mcpResourcesListFor(dir, client string) (any, int, string) {
+	if err := checkMCPAccessAs(dir, client, "read", ""); err != nil {
 		return nil, -32603, err.Error()
 	}
 	// A browse is not worth a rebuild inside the handler: on a stale store
@@ -41,7 +45,6 @@ func mcpResourcesList(dir string) (any, int, string) {
 		return nil, -32603, err.Error()
 	}
 	pol := policy.Load()
-	client := mcpActiveClientName()
 	resources := make([]map[string]any, 0, mcpResourceLimit)
 	for _, s := range ss {
 		if !pol.Allows(policy.ActivationMCP, s.Project) || !pol.AllowsClientProject(client, s.Project) {
@@ -79,6 +82,10 @@ func mcpResourcesList(dir string) (any, int, string) {
 
 // mcpResourceRead serves one session's digest by its deja://session/ URI.
 func mcpResourceRead(dir, uri string) (any, int, string) {
+	return mcpResourceReadFor(dir, uri, mcpActiveClientName(), mcpConnID())
+}
+
+func mcpResourceReadFor(dir, uri, client, connID string) (any, int, string) {
 	ref, ok := strings.CutPrefix(uri, "deja://session/")
 	if !ok {
 		return nil, -32602, "unknown resource uri"
@@ -98,7 +105,7 @@ func mcpResourceRead(dir, uri string) (any, int, string) {
 	if strings.TrimSpace(id) == "" {
 		return nil, -32602, "resource uri carries no session id"
 	}
-	if err := checkMCPAccess(dir, "read", ""); err != nil {
+	if err := checkMCPAccessAs(dir, client, "read", ""); err != nil {
 		return nil, -32602, err.Error()
 	}
 	s, found, err := index.FindByPrefixIn(dir, id, harness)
@@ -112,7 +119,6 @@ func mcpResourceRead(dir, uri string) (any, int, string) {
 		return nil, -32602, fmt.Sprintf("no session matches %q", neutralizeFrameMarkers(safeForStatusline(id, mcpResourceNameMax)))
 	}
 	pol := policy.Load()
-	client := mcpActiveClientName()
 	if !pol.Allows(policy.ActivationMCP, s.Project) || !pol.AllowsClientProject(client, s.Project) || pol.Ignored(s.Path, s.Project) {
 		if !pol.AllowsClientProject(client, s.Project) {
 			usage.RecordAccess(dir, "mcp", client, "read", s.Project, "deny", "project outside client scope")
@@ -148,7 +154,7 @@ func mcpResourceRead(dir, uri string) (any, int, string) {
 	text := note + frameRecall(fitContextDigest(withChanges(b.String(), s), "", s.ID, contextMCPBudget-recallFrameOverhead))
 	// It also left no trace: a whole session reached the agent and `deja log`
 	// stayed empty — the gap #682 closed for blame.
-	usage.RecordServedFromInto(dir, usage.KindResource, text, mcpConnID(), 1, rawSize([]model.Session{s}), []string{s.ID}, projectsOf(s), policy.Load().Describe(policy.ActivationMCP))
+	usage.RecordServedFromInto(dir, usage.KindResource, text, connID, 1, rawSize([]model.Session{s}), []string{s.ID}, projectsOf(s), policy.Load().Describe(policy.ActivationMCP))
 	return map[string]any{"contents": []map[string]any{{
 		"uri":      uri,
 		"mimeType": "text/markdown",

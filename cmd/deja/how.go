@@ -110,6 +110,13 @@ func (e howEntry) failureNote() string {
 var howFlags = []string{"--project", "--all-projects", "--limit", "--json"}
 
 func runHow(dir string, args []string, stdout io.Writer) error {
+	if handled, err := tryDaemonCLI(dir, howCwd(), "how", args, "", stdout, os.Stderr); handled {
+		return err
+	}
+	return runHowIO(dir, howCwd(), args, stdout, os.Stderr)
+}
+
+func runHowIO(dir, cwd string, args []string, stdout, stderr io.Writer) error {
 	limit := 8
 	project := ""
 	allProjects := false
@@ -163,11 +170,15 @@ func runHow(dir string, args []string, stdout io.Writer) error {
 	if len(terms) == 0 {
 		return usageError("how")
 	}
-	if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
+	stale, err := index.EnsureForSearchStale(dir, search.Options{}, stderr)
+	if err != nil {
 		return ensureError(dir, err)
 	}
+	if stale && !warmupRunning(dir) {
+		requestWarmup(dir)
+	}
 	resolvedScope, _ := resolveQueryScope(QueryScopeInput{
-		CWD:         howCwd(),
+		CWD:         cwd,
 		Project:     project,
 		AllProjects: allProjects,
 		Activation:  policy.ActivationSearch,
@@ -187,7 +198,7 @@ func runHow(dir string, args []string, stdout io.Writer) error {
 		scope = nil
 	}
 	if note := ignoredHiddenNoteFor("answer", ignored); note != "" {
-		fmt.Fprint(os.Stderr, note)
+		fmt.Fprint(stderr, note)
 	}
 	if asJSON {
 		return writeHowJSON(stdout, entries, limit, hidden, ignored, howScopeName(scope))
@@ -215,7 +226,7 @@ func runHow(dir string, args []string, stdout io.Writer) error {
 	// thirteen — the misread the search screen already avoids (#1632). On
 	// stderr, where search puts the same line: stdout stays the list.
 	if note := howCapNote(len(entries), limit, "raise --limit for the rest"); note != "" {
-		fmt.Fprintf(os.Stderr, "deja: %s\n", note)
+		fmt.Fprintf(stderr, "deja: %s\n", note)
 	}
 	return nil
 }

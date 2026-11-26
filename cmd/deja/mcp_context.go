@@ -65,6 +65,10 @@ const mcpIDPrefixMin = 6
 // is not an id, when it names nothing, or when this machine's policy withholds
 // what it names.
 func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
+	return contextByIDFor(dir, q, mcpActiveClientName(), harness...)
+}
+
+func contextByIDFor(dir, q, clientName string, harness ...string) (string, idContext, bool) {
 	if strings.ContainsAny(q, " \t\n") {
 		return "", idContext{}, false
 	}
@@ -80,7 +84,8 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 	if err != nil || !ok {
 		return "", idContext{}, false
 	}
-	if policy.Load().Ignored(s.Path, s.Project) {
+	pol := policy.Load()
+	if pol.Ignored(s.Path, s.Project) || !pol.AllowsClientProject(clientName, s.Project) {
 		return "", idContext{}, false
 	}
 	kept, _ := policyFilterSessionsCounted(policy.ActivationMCP, []model.Session{s})
@@ -93,7 +98,7 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 	search.ScrubMessages(&whole)
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, "")
-	printed := withChanges(b.String(), whole)
+	printed := withContextMapMeta(withChanges(b.String(), whole), dir, whole, policy.ActivationMCP)
 	// The fact before the content, the way the CLI prints it: an agent handed
 	// the note promoted from a session it named has to be told the session was
 	// forgotten (#1624). It travels out of band — see idContext.note — because
@@ -108,6 +113,48 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 // recallContextResultFrom is recallContextResult plus the project behind the
 // session it served, for the reason recallTextResultFrom exists (#2324).
 func recallContextResultFrom(dir, q, harness string) (string, int, int64, []string, []string, string, error) {
+	return recallContextResultIn(dir, q, harness, "")
+}
+
+func recallContextResultIn(dir, q, harness, project string) (string, int, int64, []string, []string, string, error) {
+	return recallContextResultInFor(dir, q, harness, project, mcpActiveClientName())
+}
+
+func recallContextResultInFor(dir, q, harness, project, clientName string) (string, int, int64, []string, []string, string, error) {
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	effectiveQ := q
+	if ops.HasOps {
+		effectiveQ = ops.Query
+	}
+	effectiveHarness := strings.TrimSpace(harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
+		return "", 0, 0, nil, nil, "", asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	if effectiveProject != "" && effectiveProject != strings.TrimSpace(project) {
+		if err := checkMCPAccessAs(dir, clientName, "read", effectiveProject); err != nil {
+			return "", 0, 0, nil, nil, "", err
+		}
+	}
+	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
+		if text, id, ok := contextByIDFor(dir, ops.Session, clientName, effectiveHarness); ok {
+			return text, 1, id.size, []string{id.session}, nil, id.note, nil
+		}
+		return emptyRecallAnswerPolicy(dir, ops.Session, 0), 0, 0, nil, nil, "", nil
+	}
+	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" {
+		return "", 0, 0, nil, nil, "", argErrorf("query required")
+	}
 	// An id resolves as an id, before the words get a turn. Every session-start
 	// block prints one and tells the agent to follow up with this tool, and an
 	// id is also a searchable string: any transcript that mentions one matches
@@ -116,12 +163,26 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	// their own id prefix brought the right session back 24 times — the other
 	// 96 answers were a different session, stated as confidently (#3717). The
 	// CLI has had this order since #1614; this is the surface an agent uses.
-	if looksLikeSessionID(q) {
-		if text, id, ok := contextByID(dir, q, harness); ok {
+	if !ops.HasOps && looksLikeSessionID(effectiveQ) {
+		if text, id, ok := contextByIDFor(dir, effectiveQ, clientName, effectiveHarness); ok {
 			return text, 1, id.size, []string{id.session}, nil, id.note, nil
 		}
 	}
-	o := search.Options{Query: nfcfold.Compose(q), Harness: harness, All: true, RecallWorn: usage.WornSessions(dir), Window: 1, Activation: policy.ActivationMCP}
+	o := search.Options{
+		Query:      nfcfold.Compose(effectiveQ),
+		Harness:    effectiveHarness,
+		Role:       ops.Role,
+		Since:      ops.Since,
+		Regex:      ops.Regex,
+		Session:    ops.Session,
+		All:        true,
+		RecallWorn: usage.WornSessions(dir),
+		Window:     1,
+		Activation: policy.ActivationMCP,
+	}
+	if !search.IsGlobalProject(effectiveProject) && effectiveProject != "" {
+		o.Project = effectiveProject
+	}
 	if stale, err := index.EnsureForSearchStale(dir, o, mcpProgress()); err != nil {
 		return "", 0, 0, nil, nil, "", err
 	} else if stale && !warmupRunning(dir) {
@@ -129,7 +190,9 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	}
 	ctxScope, _ := resolveQueryScope(QueryScopeInput{
 		IndexDir:           dir,
-		Harness:            harness,
+		Harness:            effectiveHarness,
+		Project:            o.Project,
+		AllProjects:        ops.AllProjects || o.Project == "",
 		IncludeLiveLineage: true,
 		Activation:         policy.ActivationMCP,
 	})
@@ -155,8 +218,11 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	if result.Tier == search.TierError {
 		hits = search.ErrorHits(ss, o.Query)
 	} else if result.Tier == search.TierRelevance {
-		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(q, result), result.TermIDF), result)
+		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(effectiveQ, result), result.TermIDF), result)
 	} else if hits, err = search.Run(ss, o); err != nil {
+		if o.Regex {
+			return "", 0, 0, nil, nil, "", asArgError(rePatternError(o.Query, err))
+		}
 		return "", 0, 0, nil, nil, "", err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
@@ -170,6 +236,11 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
 	}
 	hits = dropCopiedHits(dir, hits)
+	if clientName != "" {
+		var clientHidden int
+		hits, clientHidden = filterHitsForClient(hits, clientName)
+		policyHidden += clientHidden
+	}
 	if len(hits) == 0 {
 		// The words found nothing, so try the string as an id. Every line deja
 		// prints carries one, and `deja ctx <id>` opens the session it names —
@@ -177,10 +248,12 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 		// "no prior deja sessions matched" about a session deja holds (#1622).
 		// After the search, like the CLI does since #1614: there is no answer
 		// left for the id to shadow.
-		if text, id, ok := contextByID(dir, q, harness); ok {
-			return text, 1, id.size, []string{id.session}, nil, id.note, nil
+		if !ops.HasOps {
+			if text, id, ok := contextByIDFor(dir, effectiveQ, clientName, effectiveHarness); ok {
+				return text, 1, id.size, []string{id.session}, nil, id.note, nil
+			}
 		}
-		return emptyRecallAnswerPolicy(dir, q, policyHidden), 0, 0, nil, nil, "", nil
+		return emptyRecallAnswerPolicy(dir, effectiveQ, policyHidden), 0, 0, nil, nil, "", nil
 	}
 	// The same order the search screen shows: this handed the agent a session
 	// the reader had rejected, while search demoted it and said why (#1099).
@@ -197,15 +270,16 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	index.MarkUserRules(dir, &whole, howScope(howCwd(), "", false))
 	search.ScrubMessages(&whole)
 	var b bytes.Buffer
-	search.PrintContext(&b, whole, q)
+	search.PrintContext(&b, whole, effectiveQ)
 	requireBind := hits[0].Tier != search.TierExact && !hits[0].Strict
-	text := withChangesForSearch(b.String(), whole, q, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)) + contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
+	text := withContextMapMeta(withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)), dir, whole, policy.ActivationMCP) +
+		contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
 	if hits[0].Tier != search.TierExact {
 		tier := result.Tier
 		if hits[0].Tier == search.TierRelevance {
 			tier = search.TierRelevance
 		}
-		qRel := quoteLoosenedQuery(q, tier)
+		qRel := quoteLoosenedQuery(effectiveQ, tier)
 		// The words below say which one was dropped, and a session matched
 		// without it does not name what was asked either — the dropped word
 		// is the one that identified the question.
@@ -222,7 +296,7 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 	return text, 1, rawSize([]model.Session{whole}), []string{whole.ID}, projectsOf(whole),
 		// The search path reaches a promoted note as often as the id path
 		// does — the note carries the id in its own text.
-		forgottenSourceNote(whole, q, false), nil
+		forgottenSourceNote(whole, effectiveQ, false), nil
 }
 
 // contextIgnoredWords names the query words the search could not use, the way

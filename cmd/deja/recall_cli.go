@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,23 @@ var recallFlags = []string{"--project", "--harness", "--limit", "--offset"}
 // harness truncates to nothing; a skill that drives deja through the shell had
 // nothing it could read (#4781).
 func runRecall(dir string, args []string, stdout io.Writer) error {
+	var rawBuf bytes.Buffer
+	if handled, err := tryDaemonCLI(dir, howCwd(), "recall", args, "", &rawBuf, os.Stderr); handled {
+		if rawBuf.Len() > 0 {
+			text := strings.TrimRight(rawBuf.String(), "\n")
+			if f, ok := stdout.(*os.File); ok && briefWanted(f) {
+				if color, width := search.ColorOK(stdout), printableWidth(stdout); color || width > 0 {
+					text = recallForScreen(text, color, width)
+				}
+			}
+			_, _ = fmt.Fprintln(stdout, text)
+		}
+		return err
+	}
+	return runRecallIO(dir, howCwd(), args, stdout, os.Stderr)
+}
+
+func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	limit, offset := 0, 0
 	project, harness := "", ""
 	var terms []string
@@ -103,26 +121,72 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 	if q == "" {
 		return errors.New("recall: what to recall? deja recall <words>")
 	}
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	if harness == "" && ops.Harness != "" {
+		harness = ops.Harness
+	}
 	if err := checkHarness(&harness); err != nil {
 		return err
+	}
+	// #6071: enforce identical client-project access gating on CLI recall as MCP
+	// recall for --project <x>, --project "*", inline proj:<x>, and inline proj:*.
+	gateProject := strings.TrimSpace(project)
+	if gateProject == "" {
+		if ops.AllProjects {
+			gateProject = "*"
+		} else if ops.Project != "" {
+			gateProject = ops.Project
+		}
+	} else if search.IsGlobalProject(gateProject) {
+		gateProject = "*"
+	}
+	if gateProject != "" {
+		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
+			return err
+		}
 	}
 	if line := buildingNowForAgent(dir); line != "" {
 		_, err := fmt.Fprintln(stdout, frameRecall(line))
 		return err
 	}
-	brief := liveRecallBriefScoped(dir, howCwd(), project, offset, q)
-	budget := recallMCPBudget - recallFrameOverhead
-	if brief != "" {
-		budget -= len(brief) + 2
+	briefProject := strings.TrimSpace(project)
+	if briefProject == "" && !ops.AllProjects {
+		briefProject = ops.Project
 	}
-	text, sessions, raw, ids, projects, err := recallTextResultIn(dir, q, harness, project, limit, offset, budget)
+	if search.IsGlobalProject(briefProject) {
+		briefProject = ""
+	}
+	briefQ := q
+	if ops.HasOps {
+		briefQ = ops.Query
+	}
+	brief := liveRecallBriefScoped(dir, cwd, briefProject, offset, briefQ)
+	budgetFor := func(frameOver int) int {
+		b := recallMCPBudget - frameOver
+		if brief != "" {
+			b -= len(brief) + 2
+		}
+		return b
+	}
+	assemble := func(body string) (string, string) {
+		if brief != "" {
+			body = brief + "\n\n" + body
+		}
+		return body, frameRecall(body)
+	}
+	text, sessions, raw, ids, projects, err := recallTextResultInCWD(dir, cwd, q, harness, project, limit, offset, budgetFor(recallPlainFrameOverhead))
 	if err != nil {
 		return err
 	}
-	if brief != "" {
-		text = brief + "\n\n" + text
+	inner, framed := assemble(text)
+	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
+		text, sessions, raw, ids, projects, err = recallTextResultInCWD(dir, cwd, q, harness, project, limit, offset, budgetFor(recallFrameOverhead))
+		if err != nil {
+			return err
+		}
+		_, framed = assemble(text)
 	}
-	text = frameRecall(text)
+	text = framed
 	usage.RecordServedFromInto(dir, usage.KindRecall, text, "", sessions, raw, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 	// Only a terminal gets the screen form: printableWidth answers COLUMNS for
 	// a pipe too, and a plugin tool that inherited it handed the model a

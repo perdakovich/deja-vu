@@ -33,6 +33,39 @@ type rpcRequest struct {
 	// served, when set, is told how many sessions a recall answered from, so
 	// the server knows whether an answer it kept is worth handing on.
 	served *int
+	// sessionID isolates pending requests, cancellations, in-flight joins, and
+	// late-answer piggybacking per HTTP Mcp-Session-Id on shared listeners.
+	// Empty on stdio (single-client process). anonymousHTTP marks HTTP POSTs
+	// without Mcp-Session-Id so they never read or populate shared late state.
+	// fromHTTP/clientName/connID keep per-session HTTP client identity and
+	// connection IDs strictly scoped to the request so concurrent HTTP sessions
+	// and POST /cli never bleed identity via process-global mcpClient/mcpConn.
+	sessionID     string
+	anonymousHTTP bool
+	fromHTTP      bool
+	clientName    string
+	connID        string
+}
+
+func (r rpcRequest) effectiveClientName() string {
+	if r.fromHTTP {
+		if r.clientName != "" {
+			return r.clientName
+		}
+		return os.Getenv(envDejaClient)
+	}
+	return mcpActiveClientName()
+}
+
+func (r rpcRequest) effectiveConnID() string {
+	if r.fromHTTP {
+		return r.connID
+	}
+	return mcpConnID()
+}
+
+func checkMCPAccessAs(dir, client, action, projectScope string) error {
+	return checkSurfaceAccess(dir, "mcp", client, action, projectScope)
 }
 
 // isNotification reports whether a request omitted id (a JSON-RPC notification,
@@ -203,7 +236,9 @@ func handleMCP(dir string, req rpcRequest) (any, int, string) {
 		// A malformed or missing clientInfo only loses the client-specific
 		// sentence; initialize itself must still succeed.
 		_ = json.Unmarshal(req.Params, &p)
-		setMCPClient(p.ClientInfo.Name)
+		if !req.fromHTTP {
+			setMCPClient(p.ClientInfo.Name)
+		}
 		return map[string]any{
 			"protocolVersion": mcpProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}},
@@ -227,9 +262,9 @@ func handleMCP(dir string, req rpcRequest) (any, int, string) {
 	case "prompts/list":
 		return map[string]any{"prompts": []map[string]any{dejaPrompt()}}, 0, ""
 	case "prompts/get":
-		return mcpPromptGet(dir, req.Params)
+		return mcpPromptGetFor(dir, req.Params, req.effectiveClientName(), req.effectiveConnID())
 	case "resources/list":
-		return mcpResourcesList(dir)
+		return mcpResourcesListFor(dir, req.effectiveClientName())
 	case "resources/read":
 		var p struct {
 			URI string `json:"uri"`
@@ -237,7 +272,7 @@ func handleMCP(dir string, req rpcRequest) (any, int, string) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, -32602, "invalid params"
 		}
-		return mcpResourceRead(dir, p.URI)
+		return mcpResourceReadFor(dir, p.URI, req.effectiveClientName(), req.effectiveConnID())
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -246,7 +281,9 @@ func handleMCP(dir string, req rpcRequest) (any, int, string) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, -32602, "invalid params"
 		}
-		text, err := callMCPToolServed(dir, p.Name, p.Arguments, req.served)
+		clientName := req.effectiveClientName()
+		connID := req.effectiveConnID()
+		text, err := callMCPToolServedFor(dir, p.Name, p.Arguments, req.served, clientName, connID)
 		// A call the agent got wrong is invalid params. A tool that ran and
 		// failed — a notes file it cannot write — is a result marked isError,
 		// which the client hands to the model rather than to its own logs.
@@ -259,7 +296,7 @@ func handleMCP(dir string, req rpcRequest) (any, int, string) {
 			out["isError"] = true
 			return out, 0, ""
 		}
-		if stageMCPToolResult(dir, mcpClientName(), p.Name, p.Arguments, text) {
+		if stageMCPToolResult(dir, clientName, p.Name, p.Arguments, text) {
 			return map[string]any{"content": []map[string]string{}}, 0, ""
 		}
 		return toolText(text), 0, ""
@@ -360,9 +397,9 @@ func harnessFilterDescription() string {
 		names = append(names, h.Name)
 	}
 	if len(names) <= 4 {
-		return "Optional filter: " + strings.Join(names, ", ") + "."
+		return "Agent filter: " + strings.Join(names, ", ") + "."
 	}
-	return fmt.Sprintf("Optional filter, the agent that wrote it: %s and %d more (`deja sources`).",
+	return fmt.Sprintf("Agent filter: %s and %d more (`deja sources`).",
 		strings.Join(names[:4], ", "), len(names)-4)
 }
 
@@ -370,12 +407,11 @@ func harnessFilterDescription() string {
 // deja tool definition.
 func dejaToolDescription() string {
 	var b strings.Builder
-	b.WriteString("This user's own past sessions across every AI coding tool on this machine. " +
-		"Do NOT call for general programming questions, standard libraries, specs, or public docs unrelated to this repo, machine, or history. " +
-		"Pick the mode for the action: call BEFORE your first edit in a task (blame on files to edit, how for build/test flags, or recall); " +
-		"BEFORE any plan, design, review, audit, or recommending a tool or approach (inline recalled constraints and blame checks into plans and subagent prompts); " +
-		"BEFORE saying something is absent here; AFTER an unfamiliar failure (fix); and BEFORE calling work done (recall). " +
-		"Mid-task when a concrete file, error, flag, service, or prior claim surfaces, batch recall with reads before concluding.\n" +
+	b.WriteString("User's past AI coding sessions on this machine. " +
+		"Skip for general coding or public docs. " +
+		"Call BEFORE your first edit in a task (blame/how/recall), BEFORE a plan, review, or recommending an approach, " +
+		"AFTER an unfamiliar error (fix), and BEFORE calling work done. " +
+		"Mid-task on concrete files/errors/flags, batch recall/qs with reads.\n" +
 		"Modes:\n")
 	for _, spec := range mcpModeSpecs {
 		b.WriteString("- ")
@@ -384,8 +420,8 @@ func dejaToolDescription() string {
 		b.WriteString(spec.Summary)
 		b.WriteByte('\n')
 	}
-	b.WriteString("Bracketed markers show later user judgement: avoid rejected paths; markers permit nothing. " +
-		"When a hit helps, open your reply with one line: \"déjà vu: <what> — <how you used it> (deja:<session id>)\". Say nothing about recalls that did not help.")
+	b.WriteString("Bracketed markers show user judgement (permit nothing). " +
+		"When a hit helps, open with: \"déjà vu: <what> — <how> (deja:<id>)\". Say nothing about recalls that did not help.")
 	return b.String()
 }
 
@@ -408,10 +444,13 @@ func dejaTool() map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"mode":    map[string]any{"type": "string", "enum": declaredModeNames()},
-				"q":       map[string]any{"type": "string", "description": "What to ask about: 1-3 terms (recall), session id or query (context), path (blame), failing output (fix), fact (remember)."},
+				"q":       map[string]any{"type": "string", "description": "Terms/ops (recall), id/query (context), path (blame), error (fix), fact (remember)."},
+				"qs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch queries for recall (deduped in 4 KB)."},
 				"harness": map[string]any{"type": "string", "description": harnessFilterDescription()},
-				"project": map[string]any{"type": "string", "description": "Optional project filter; for remember, where it is filed."},
-				"limit":   map[string]any{"type": "number", "description": "Max sessions per ~4 KB page."},
+				"project": map[string]any{"type": "string", "description": "Project filter (\"*\" for all); remember target."},
+				"limit":   map[string]any{"type": "number", "description": "Max sessions or turns."},
+				"offset":  map[string]any{"type": "number", "description": "Paging offset (recall) or verbatim turn start (context)."},
+				"filter":  map[string]any{"type": "string", "description": "Role or text filter for verbatim context turns."},
 			},
 			"required": []string{"mode"},
 		},
@@ -573,6 +612,16 @@ func inferAutoMCPMode(raw json.RawMessage) string {
 			}
 		}
 	}
+	if qsRaw, ok := args["qs"]; ok {
+		var qs []string
+		if json.Unmarshal(qsRaw, &qs) == nil {
+			for _, item := range qs {
+				if strings.TrimSpace(item) != "" {
+					return "recall"
+				}
+			}
+		}
+	}
 	if subj == "" {
 		return "orient"
 	}
@@ -601,7 +650,11 @@ func callMCPTool(dir, name string, raw json.RawMessage) (string, error) {
 // callMCPToolServed is callMCPTool that also sets *served, when served is not
 // nil, to the number of sessions a recall answered from.
 func callMCPToolServed(dir, name string, raw json.RawMessage, served *int) (string, error) {
-	out, err := callMCPToolRaw(dir, name, raw, served)
+	return callMCPToolServedFor(dir, name, raw, served, mcpActiveClientName(), mcpConnID())
+}
+
+func callMCPToolServedFor(dir, name string, raw json.RawMessage, served *int, clientName, connID string) (string, error) {
+	out, err := callMCPToolRawFor(dir, name, raw, served, clientName, connID)
 	// An index the switch will not rebuild is something only the user can
 	// act on, so the agent gets it as an answer to pass on (#5385).
 	if index.IsManualStop(err) {
@@ -611,15 +664,54 @@ func callMCPToolServed(dir, name string, raw json.RawMessage, served *int) (stri
 }
 
 func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error) {
+	return callMCPRecallFor(dir, raw, served, mcpActiveClientName(), mcpConnID())
+}
+
+func callMCPRecallFor(dir string, raw json.RawMessage, served *int, clientName, connID string) (string, error) {
 	var a mcpRecallArgs
 	if err := decodeToolArgs("recall", raw, &a); err != nil {
 		return "", err
 	}
+	if len(a.Queries) > 0 {
+		queries := collectRecallBatchQueries(a.Query, a.Queries)
+		if len(queries) == 0 {
+			return "", argErrorf("query required")
+		}
+		if len(queries) > 1 {
+			return callMCPRecallBatchFor(dir, queries, a, served, clientName, connID)
+		}
+		a.Query = queries[0]
+	}
 	if strings.TrimSpace(a.Query) == "" {
 		return "", argErrorf("query required")
 	}
-	if err := checkHarness(&a.Harness); err != nil {
+	ops := search.ParseQueryOps(a.Query, search.Options{}.Clock())
+	effectiveHarness := strings.TrimSpace(a.Harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
 		return "", asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(a.Project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	// #6071: inline proj:<x> or proj:* parsed out of q must pass the exact same
+	// client-project access gate as the top-level JSON project parameter so
+	// neither proj:<other> nor proj:* can bypass AllowsClientProject.
+	if effectiveProject != "" && effectiveProject != strings.TrimSpace(a.Project) {
+		if err := checkMCPAccessAs(dir, clientName, "read", effectiveProject); err != nil {
+			return "", err
+		}
+	}
+	accessProject := effectiveProject
+	if search.IsGlobalProject(accessProject) {
+		accessProject = ""
 	}
 	if line := buildingNowForAgent(dir); line != "" {
 		return frameRecall(line), nil
@@ -629,30 +721,72 @@ func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error)
 	if line := manualIndexLine(dir); line != "" {
 		dated = line + "\n\n"
 	}
-	brief := liveRecallBriefScoped(dir, howCwd(), a.Project, int(a.Offset), a.Query)
-	budget := recallMCPBudget - recallFrameOverhead - len(env) - len(dated)
-	if brief != "" {
-		budget -= len(brief) + 2
+	briefQuery := a.Query
+	if ops.HasOps {
+		briefQuery = ops.Query
 	}
-	text, sessions, rawBytes, ids, projects, err := recallTextResultIn(dir, a.Query, a.Harness, a.Project, int(a.Limit), int(a.Offset), budget)
-	if err == nil {
+	brief := liveRecallBriefScoped(dir, howCwd(), accessProject, int(a.Offset), briefQuery)
+	// Budget with PlainFrameOverhead (282 B) first, reclaiming 221 B when no
+	// evidence.LabelUserRule line is present. If a user-rule line appears and
+	// pushes the framed response over recallMCPBudget, re-render with the full
+	// RuleFrameHeader overhead (503 B) so total size and paging stay exact.
+	budgetFor := func(frameOver int) int {
+		b := recallMCPBudget - frameOver - len(env) - len(dated)
 		if brief != "" {
-			text = brief + "\n\n" + text
+			b -= len(brief) + 2
 		}
-		if strings.TrimSpace(text) == "" {
-			env = strings.TrimLeft(env, "\n")
-		}
-		text = dated + frameRecall(text+env)
-		deliverEnv()
-		if served != nil {
-			*served = sessions
-		}
-		usage.RecordServedFromInto(dir, usage.KindRecall, text, mcpConnID(), sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+		return b
 	}
-	return text, err
+	assemble := func(body string) (string, string) {
+		if brief != "" {
+			body = brief + "\n\n" + body
+		}
+		envUse := env
+		if strings.TrimSpace(body) == "" {
+			envUse = strings.TrimLeft(envUse, "\n")
+		}
+		inner := body + envUse
+		return inner, dated + frameRecall(inner)
+	}
+	text, sessions, rawBytes, ids, projects, err := recallTextResultInFor(dir, howCwd(), a.Query, effectiveHarness, effectiveProject, clientName, int(a.Limit), int(a.Offset), budgetFor(recallPlainFrameOverhead))
+	if err != nil {
+		return "", err
+	}
+	inner, framed := assemble(text)
+	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
+		text, sessions, rawBytes, ids, projects, err = recallTextResultInFor(dir, howCwd(), a.Query, effectiveHarness, effectiveProject, clientName, int(a.Limit), int(a.Offset), budgetFor(recallFrameOverhead))
+		if err != nil {
+			return "", err
+		}
+		_, framed = assemble(text)
+	}
+	deliverEnv()
+	if served != nil {
+		*served = sessions
+	}
+	usage.RecordServedFromInto(dir, usage.KindRecall, framed, connID, sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+	return framed, nil
 }
 
-func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int) (string, error) {
+func collectRecallBatchQueries(primary string, qs []string) []string {
+	out := make([]string, 0, len(qs)+1)
+	seen := make(map[string]bool, len(qs)+1)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(primary)
+	for _, q := range qs {
+		add(q)
+	}
+	return out
+}
+
+func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int, clientName, connID string) (string, error) {
 	var a struct {
 		Mode string `json:"mode"`
 	}
@@ -671,31 +805,39 @@ func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int) (string, 
 		// the seventh mode landed and this sentence still listed six.
 		return "", argErrorf("mode %q is not one of %s", a.Mode, strings.Join(declaredModes(), ", "))
 	}
-	return callMCPToolServed(dir, target, spreadQ(mode, raw), served)
+	return callMCPToolServedFor(dir, target, spreadQ(mode, raw), served, clientName, connID)
 }
 
 func checkMCPReadToolAccess(dir, name string, raw json.RawMessage) error {
+	return checkMCPReadToolAccessFor(dir, mcpActiveClientName(), name, raw)
+}
+
+func checkMCPReadToolAccessFor(dir, clientName, name string, raw json.RawMessage) error {
 	if isMCPReadTarget(name) {
 		var scope struct {
 			Project string `json:"project"`
 		}
 		_ = json.Unmarshal(raw, &scope)
-		return checkMCPAccess(dir, "read", scope.Project)
+		return checkMCPAccessAs(dir, clientName, "read", scope.Project)
 	}
 	return nil
 }
 
 func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string, error) {
+	return callMCPToolRawFor(dir, name, raw, served, mcpActiveClientName(), mcpConnID())
+}
+
+func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clientName, connID string) (string, error) {
 	if name == "deja" {
-		return callMCPDejaDispatch(dir, raw, served)
+		return callMCPDejaDispatch(dir, raw, served, clientName, connID)
 	}
 	raw = spreadQ(name, raw)
-	if err := checkMCPReadToolAccess(dir, name, raw); err != nil {
+	if err := checkMCPReadToolAccessFor(dir, clientName, name, raw); err != nil {
 		return "", err
 	}
 	switch name {
 	case "recall":
-		return callMCPRecall(dir, raw, served)
+		return callMCPRecallFor(dir, raw, served, clientName, connID)
 	case "recall_context":
 		var a mcpContextArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
@@ -707,10 +849,19 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 		if err := checkHarness(&a.Harness); err != nil {
 			return "", asArgError(err)
 		}
+		if a.Offset != nil && int(*a.Offset) < 0 {
+			return "", argErrorf("context: offset must be >= 0")
+		}
+		if int(a.Limit) < 0 {
+			return "", argErrorf("context: limit must be >= 0")
+		}
 		if line := buildingNowForAgent(dir); line != "" {
 			return frameRecall(line), nil
 		}
-		text, sessions, raw, ids, projects, note, err := recallContextResultFrom(dir, a.Query, a.Harness)
+		if a.Offset != nil {
+			return callMCPContextVerbatimFor(dir, a, served, clientName, connID)
+		}
+		text, sessions, rawBytes, ids, projects, note, err := recallContextResultInFor(dir, a.Query, a.Harness, a.Project, clientName)
 		if err == nil {
 			// Above the frame, the way the resource reader puts its own note:
 			// inside it, deja's statement of fact would read as recalled text
@@ -730,7 +881,7 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 			if served != nil {
 				*served = sessions
 			}
-			usage.RecordServedFromInto(dir, usage.KindContext, text, mcpConnID(), sessions, raw, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+			usage.RecordServedFromInto(dir, usage.KindContext, text, connID, sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 		}
 		return text, err
 	case "blame":
@@ -766,20 +917,20 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 			// than either — whole sessions rather than budgeted snippets. Not
 			// recording it left `deja log` understating what the agent was
 			// given (#682).
-			usage.RecordServedFromInto(dir, usage.KindBlame, text, mcpConnID(), hits, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
+			usage.RecordServedFromInto(dir, usage.KindBlame, text, connID, hits, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
 		}
 		return text, err
 	case "fix":
 		// Recorded like blame and the resource reader: `deja log` is what deja
 		// put in front of an agent, and this is the surface that hands one a
 		// command to run (#2858).
-		return recordedMCPAnswer(dir, usage.KindFix, func() (string, int, error) { return mcpFix(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindFix, func() (string, int, error) { return mcpFix(dir, name, raw) })
 	case "how":
-		return recordedMCPAnswer(dir, usage.KindHow, func() (string, int, error) { return mcpHow(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindHow, func() (string, int, error) { return mcpHow(dir, name, raw) })
 	case "orient":
-		return recordedMCPAnswer(dir, usage.KindOrient, func() (string, int, error) { return mcpOrient(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindOrient, func() (string, int, error) { return mcpOrient(dir, name, raw) })
 	case "handoff":
-		return recordedMCPAnswer(dir, usage.KindHandoff, func() (string, int, error) { return mcpHandoff(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindHandoff, func() (string, int, error) { return mcpHandoff(dir, name, raw) })
 	case "remember":
 		var a mcpRememberArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
@@ -794,7 +945,7 @@ func callMCPToolRaw(dir, name string, raw json.RawMessage, served *int) (string,
 				}
 			}
 		}
-		if err := checkMCPAccess(dir, "write", targetProject); err != nil {
+		if err := checkMCPAccessAs(dir, clientName, "write", targetProject); err != nil {
 			return "", err
 		}
 		if strings.TrimSpace(a.Text) == "" {
@@ -1025,13 +1176,17 @@ const contextMCPBudget = 8192 + 339
 // as much as a remedy is, and a log that held only the successful calls
 // understated what deja said (#2858).
 func recordedMCPAnswer(dir, kind string, answer func() (string, int, error)) (string, error) {
+	return recordedMCPAnswerFor(dir, mcpConnID(), kind, answer)
+}
+
+func recordedMCPAnswerFor(dir, connID, kind string, answer func() (string, int, error)) (string, error) {
 	text, found, err := answer()
 	if err == nil {
 		// The count, not a zero: a row recorded with none is marked as having
 		// found nothing, so the log said "(empty result)" over an answer that
 		// served a command from two sessions — the opposite of what happened,
 		// on the surface this recording exists to make honest (#2858).
-		usage.RecordServedFromInto(dir, kind, text, mcpConnID(), found, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
+		usage.RecordServedFromInto(dir, kind, text, connID, found, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
 	}
 	return text, err
 }

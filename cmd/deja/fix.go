@@ -38,7 +38,54 @@ func appendNonBlank(parts []string, args ...string) []string {
 	return parts
 }
 
+func fixArgsHaveText(args []string) bool {
+	args = splitKnownValueFlags(args, "--limit")
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--json":
+		case "--limit":
+			i++
+		case "--":
+			for _, w := range args[i+1:] {
+				if strings.TrimSpace(w) != "" {
+					return true
+				}
+			}
+			return false
+		default:
+			if strings.HasPrefix(args[i], "-") && args[i] != "-" && !looksLikeAPastedLine(args[i]) {
+				// Unknown flag will be rejected by parser; do not block reading stdin.
+				return true
+			}
+			if strings.TrimSpace(args[i]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func runFix(dir string, args []string, stdout io.Writer) error {
+	var piped string
+	if !daemonBypassedFor("fix", args) {
+		if !fixArgsHaveText(args) {
+			if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
+				if b, rerr := io.ReadAll(os.Stdin); rerr == nil {
+					piped = string(b)
+				}
+			}
+		}
+		if handled, err := tryDaemonCLI(dir, howCwd(), "fix", args, piped, stdout, os.Stderr); handled {
+			return err
+		}
+		if piped != "" {
+			return runFixIO(dir, howCwd(), args, strings.NewReader(piped), stdout, os.Stderr)
+		}
+	}
+	return runFixIO(dir, howCwd(), args, nil, stdout, os.Stderr)
+}
+
+func runFixIO(dir, cwd string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	limit := 3
 	asJSON := false
 	var parts []string
@@ -83,21 +130,31 @@ func runFix(dir string, args []string, stdout io.Writer) error {
 	}
 	text := strings.TrimSpace(strings.Join(parts, " "))
 	if text == "" {
-		// A pasted trace is many lines, and shells mangle those as arguments,
-		// so it can be piped in — but only read stdin when it is actually a
-		// pipe. Reading a terminal blocks the command until Ctrl-D with no
-		// prompt, which reads as a hang.
-		if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
-			if b, rerr := io.ReadAll(os.Stdin); rerr == nil {
+		if stdin != nil {
+			if b, rerr := io.ReadAll(stdin); rerr == nil {
 				text = strings.TrimSpace(string(b))
+			}
+		} else {
+			// A pasted trace is many lines, and shells mangle those as arguments,
+			// so it can be piped in — but only read stdin when it is actually a
+			// pipe. Reading a terminal blocks the command until Ctrl-D with no
+			// prompt, which reads as a hang.
+			if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
+				if b, rerr := io.ReadAll(os.Stdin); rerr == nil {
+					text = strings.TrimSpace(string(b))
+				}
 			}
 		}
 	}
 	if text == "" {
 		return errors.New("fix: give the error text as an argument, or pipe the failing output in")
 	}
-	if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
+	stale, err := index.EnsureForSearchStale(dir, search.Options{}, stderr)
+	if err != nil {
 		return ensureError(dir, err)
+	}
+	if stale && !warmupRunning(dir) {
+		requestWarmup(dir)
 	}
 	// The trust policy gates browsing everywhere else (search, friction,
 	// files); a peer's command must not surface here when imported content is
@@ -151,14 +208,14 @@ func runFix(dir string, args []string, stdout io.Writer) error {
 			if nearPairs := index.FixesFor(dir, near, limit, func(project string) bool {
 				return pol.Allows(policy.ActivationSearch, project)
 			}); len(nearPairs) > 0 {
-				return printFixPairsFrom(dir, stdout, nearPairs)
+				return printFixPairsFromCWD(dir, cwd, stdout, nearPairs)
 			}
 			return nil
 		}
 		fmt.Fprintln(stdout, "deja: no session on this machine ran a command after that error")
 		return nil
 	}
-	return printFixPairsFrom(dir, stdout, pairs)
+	return printFixPairsFromCWD(dir, cwd, stdout, pairs)
 }
 
 // fixWithheldLine is the empty answer when a remedy exists and was held back
@@ -167,7 +224,10 @@ func runFix(dir string, args []string, stdout io.Writer) error {
 const fixWithheldLine = "deja: what ran after that error on this machine was a merge, a force push or a deletion — deja does not hand those over as a fix"
 
 func printFixPairsFrom(dir string, stdout io.Writer, pairs []index.FixPair) error {
-	cwd := howCwd()
+	return printFixPairsFromCWD(dir, howCwd(), stdout, pairs)
+}
+
+func printFixPairsFromCWD(dir, cwd string, stdout io.Writer, pairs []index.FixPair) error {
 	for _, p := range pairs {
 		when := ""
 		if !p.When.IsZero() {

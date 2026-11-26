@@ -42,6 +42,7 @@ var mcpClientPrefixHarnesses = []struct {
 	{"claude-code-", []string{"claude"}},
 	{"codex", []string{"codex"}},
 	{"cursor", []string{"cursor"}},
+	{"gemini-web", []string{"gemini-web"}},
 	{"gemini", []string{"gemini"}},
 	{"qwen", []string{"qwen"}},
 	{"gigacode", []string{"gigacode"}},

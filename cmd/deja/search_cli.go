@@ -103,7 +103,7 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 		}
 		filtered = append(filtered, a)
 	}
-	o, err := parseSearch(filtered)
+	o, explicitGlobal, err := parseSearchWithAccess(filtered)
 	if err != nil {
 		return err
 	}
@@ -113,6 +113,15 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	}
 	if rerr := checkRole(o.Role); rerr != nil {
 		return rerr
+	}
+	gateProject := o.Project
+	if gateProject == "" && explicitGlobal {
+		gateProject = "*"
+	}
+	if gateProject != "" {
+		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
+			return err
+		}
 	}
 	sinceRaw := sinceRawArg(filtered)
 	// Before the index build, so the reader who meant a command sees it first,

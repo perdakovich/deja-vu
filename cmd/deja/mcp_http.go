@@ -148,33 +148,101 @@ type mcpHTTPReply struct {
 }
 
 func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler {
-	mcpConn.Store(newMCPConn())
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
+	canonDir := canonicalIndexDir(dir)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" && r.URL.Path != "/mcp" {
-			http.NotFound(w, r)
-			return
-		}
-		if !mcpHTTPAllowedRequest(w, r, token) {
-			return
-		}
-		switch r.Method {
-		case http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent)
-		case http.MethodGet:
-			// Streamable HTTP allows 405 when the server does not offer a
-			// standalone server-to-client SSE stream.
-			w.Header().Set("Allow", "POST, DELETE")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		case http.MethodPost:
-			serveMCPHTTPPost(w, r, srv)
+		switch r.URL.Path {
+		case "/", "/mcp":
+			if !mcpHTTPAllowedRequest(w, r, token) {
+				return
+			}
+			w.Header().Set(headerDejaIndexDir, canonDir)
+			switch r.Method {
+			case http.MethodDelete:
+				if sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id")); sessID != "" {
+					srv.dropSession(sessID)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case http.MethodGet:
+				// Streamable HTTP allows 405 when the server does not offer a
+				// standalone server-to-client SSE stream.
+				w.Header().Set("Allow", "POST, DELETE")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			case http.MethodPost:
+				serveMCPHTTPPost(w, r, srv)
+			default:
+				w.Header().Set("Allow", "POST, DELETE")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
+		case "/cli":
+			if !mcpHTTPAllowedRequest(w, r, token) {
+				return
+			}
+			w.Header().Set(headerDejaIndexDir, canonDir)
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			serveDaemonCLIPost(w, r, dir, canonDir)
 		default:
-			w.Header().Set("Allow", "POST, DELETE")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			http.NotFound(w, r)
 		}
 	})
+}
+
+func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir string) {
+	if hdrDir := strings.TrimSpace(r.Header.Get(headerDejaIndexDir)); hdrDir != "" && canonicalIndexDir(hdrDir) != canonDir {
+		http.Error(w, "index dir mismatch", http.StatusConflict)
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxFrame+1))
+	if err != nil || len(rawBody) > mcpMaxFrame {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	body := detachAuthenticatedBytes(rawBody)
+	var req daemonCLIRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if canonicalIndexDir(req.IndexDir) != canonDir {
+		http.Error(w, "index dir mismatch", http.StatusConflict)
+		return
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	var runErr error
+	switch req.Command {
+	case "recall":
+		runErr = runRecallIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	case "blame":
+		runErr = runBlameIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	case "fix":
+		runErr = runFixIO(dir, req.CWD, req.Args, strings.NewReader(req.Stdin), &outBuf, &errBuf)
+	case "how":
+		runErr = runHowIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	case "orient":
+		runErr = runOrientIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	case "ctx":
+		runErr = runCtxIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	default:
+		http.Error(w, "unsupported command", http.StatusBadRequest)
+		return
+	}
+
+	resp := daemonCLIResponse{
+		Stdout: outBuf.String(),
+		Stderr: errBuf.String(),
+	}
+	if runErr != nil {
+		resp.Error = runErr.Error()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp) //nolint:errchkjson // struct with string fields only
 }
 
 func mcpHTTPAllowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
@@ -240,10 +308,7 @@ func cleanMCPSessionID(raw string) string {
 func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 	sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id"))
 	if sessID != "" {
-		mcpConn.Store(sessID)
 		w.Header().Set("Mcp-Session-Id", sessID)
-	} else if mcpConnID() == "" {
-		mcpConn.Store(newMCPConn())
 	}
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxFrame+1))
@@ -286,8 +351,8 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 	}
 
 	if isNotification(req.ID) {
-		if req.Method == "notifications/cancelled" {
-			srv.cancel(req.Params)
+		if req.Method == "notifications/cancelled" && sessID != "" {
+			srv.cancelForSession(sessID, req.Params)
 		}
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -296,12 +361,30 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 		writeMCPHTTPRefusal(w, r, req.ID, -32600, "request has no method")
 		return
 	}
-	if req.Method == "initialize" && sessID == "" {
-		sessID = newMCPConn()
-		if sessID != "" {
-			mcpConn.Store(sessID)
-			w.Header().Set("Mcp-Session-Id", sessID)
+	if req.Method == "initialize" {
+		if sessID == "" {
+			sessID = newMCPConn()
+			if sessID != "" {
+				w.Header().Set("Mcp-Session-Id", sessID)
+			}
 		}
+		var initParams struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		}
+		if json.Unmarshal(req.Params, &initParams) == nil && sessID != "" {
+			srv.setSessionClient(sessID, initParams.ClientInfo.Name)
+		}
+	}
+	req.fromHTTP = true
+	req.sessionID = sessID
+	req.anonymousHTTP = sessID == ""
+	if sessID != "" {
+		req.connID = sessID
+		req.clientName = srv.sessionClient(sessID)
+	} else {
+		req.connID = newMCPConn()
 	}
 
 	ch := make(chan mcpHTTPReply, 1)
