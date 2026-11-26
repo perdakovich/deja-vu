@@ -160,6 +160,87 @@ func TestViewAsOfPromotesLatestAcrossDistractorsAndChains(t *testing.T) {
 	}
 }
 
+// End-to-end lexical Run: even when embeddings are off (--no-embed or absent
+// sidecar), ViewAsOf promotes the latest fact above an older higher-TF pass
+// on present-tense queries while preserving the earlier pass on past-tense
+// historical queries.
+func TestRunLexicalViewAsOfPromotesLatestAndRespectsHistoricalBypass(t *testing.T) {
+	now := time.Date(2026, 11, 20, 15, 0, 0, 0, time.UTC)
+	// Repeat the query words in the older session so raw BM25 ranks it #1
+	// ahead of the concise newer correction.
+	old := model.Session{
+		ID:      "port-old",
+		Harness: "claude",
+		Project: "api",
+		Updated: now.Add(-4 * time.Hour),
+		Messages: []model.Message{{
+			Role: "user",
+			Text: "what port does postgres listen on? postgres listen on port 5432, what port does postgres listen on for staging database cluster",
+			Time: now.Add(-4 * time.Hour),
+		}},
+	}
+	fresh := model.Session{
+		ID:      "port-new",
+		Harness: "claude",
+		Project: "api",
+		Updated: now.Add(-10 * time.Minute),
+		Messages: []model.Message{{
+			Role: "user",
+			Text: "what port does postgres listen on for staging database cluster: now 6433",
+			Time: now.Add(-10 * time.Minute),
+		}},
+	}
+	// Present-tense query: latest fact (6433) must win rank #1 even in lexical-only Run.
+	present, err := Run([]model.Session{old, fresh}, Options{
+		Query: "what port does postgres listen on",
+		Now:   now,
+		All:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(present) != 2 || present[0].Session.ID != "port-new" || present[1].Session.ID != "port-old" {
+		t.Fatalf("present-tense lexical Run order = %v", present)
+	}
+	if present[1].SupersededBy != "port-new" || present[1].Superseded == "" {
+		t.Fatalf("replaced hit missing superseder metadata: %+v", present[1])
+	}
+	// Past-tense historical query: ViewAsOf bypasses, so higher-BM25 old stays #1.
+	oldPast := model.Session{
+		ID:      "port-old",
+		Harness: "claude",
+		Project: "api",
+		Updated: now.Add(-4 * time.Hour),
+		Messages: []model.Message{{
+			Role: "user",
+			Text: "what port did postgres use before? postgres use port 5432 before, what port did postgres use before for staging database cluster",
+			Time: now.Add(-4 * time.Hour),
+		}},
+	}
+	freshPast := model.Session{
+		ID:      "port-new",
+		Harness: "claude",
+		Project: "api",
+		Updated: now.Add(-10 * time.Minute),
+		Messages: []model.Message{{
+			Role: "user",
+			Text: "what port did postgres use before for staging database cluster: switched to 6433",
+			Time: now.Add(-10 * time.Minute),
+		}},
+	}
+	past, err := Run([]model.Session{oldPast, freshPast}, Options{
+		Query: "what port did postgres use before",
+		Now:   now,
+		All:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(past) != 2 || past[0].Session.ID != "port-old" {
+		t.Fatalf("historical lexical Run reordered: got %s first, want port-old", past[0].Session.ID)
+	}
+}
+
 // LexRaw keeps the relevance tier's lexical evidence where its Score is a rank,
 // weighted by the share of the query's worth the session holds.
 func TestRelevanceHitsKeepLexRaw(t *testing.T) {

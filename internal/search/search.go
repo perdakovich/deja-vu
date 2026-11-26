@@ -604,6 +604,8 @@ func RunDetailedKeeping(ss []model.Session, o Options, keep func([]Hit) []Hit) (
 	}
 	if o.Sort != SortDate && !o.Regex {
 		hits = CausalSurvival(hits, cwdRepo())
+		hits = ViewAsOf(hits, o.Query, o.Clock())
+		LiftNotesAboveTheirSource(hits)
 	}
 	r := Results{Total: len(hits), Tier: setTier(o)}
 	if o.Sort == SortDate {
