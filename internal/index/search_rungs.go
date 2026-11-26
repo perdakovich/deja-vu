@@ -2,8 +2,16 @@ package index
 
 import (
 	"fmt"
+	"regexp/syntax"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/nfcfold"
 	"github.com/vshulcz/deja-vu/internal/query"
 )
 
@@ -20,7 +28,8 @@ type postingsHit struct {
 func postingsRung(dir string, m Manifest, o query.Options, ranking *relevanceOnce) (postingsHit, *SearchResult, error) {
 	hit := postingsHit{tier: query.TierExact}
 	if o.Regex {
-		return hit, nil, nil
+		res, err := regexPrefilterSearch(dir, m, o)
+		return hit, res, err
 	}
 	keys := queryKeys(o.Query)
 	if len(keys) == 0 {
@@ -226,4 +235,355 @@ func withPoolScope(dir string, m Manifest, o query.Options, res SearchResult, un
 	res.Sessions = append(res.Sessions, extra...)
 	unread.ScopeWhole = true
 	return res
+}
+
+const (
+	regexMinLiteralRunes = 3
+	regexMaxLiteralRunes = 24
+	regexMaxPrefilterTok = 3
+)
+
+// regexPrefilterSearch narrows a --re query using mandatory literal word runs
+// extracted from regexp/syntax, intersecting existing posting buckets before
+// reading records.bin. Whenever no safe mandatory literal exists (or when the
+// query asks for edit/tool-only unindexed spans), it returns (nil, nil) so
+// SearchDetailed falls back to the full record scan unchanged.
+func regexPrefilterSearch(dir string, m Manifest, o query.Options) (*SearchResult, error) {
+	if o.All || o.Role == roleEdit || o.Role == roleWrote || o.Role == "tool" || o.Role == roleToolOutput {
+		return nil, nil
+	}
+	bare := regexMandatoryWordLiterals(o.Query)
+	if len(bare) == 0 {
+		return nil, nil
+	}
+	posts, _, err := intersectSubstringPostingsDetailed(dir, bare)
+	if err != nil {
+		return nil, fmt.Errorf("regex prefilter postings: %w", err)
+	}
+	metaByOrd := sessionMetaByOrd(m)
+	filtered := make([]posting, 0, len(posts))
+	for _, p := range posts {
+		if meta, ok := metaAt(metaByOrd, p.Sid); ok && sessionMetaMatches(meta, o) {
+			filtered = append(filtered, p)
+		}
+	}
+	if len(filtered) == 0 {
+		return &SearchResult{Tier: query.TierExact}, nil
+	}
+	ss, err := scanRecords(dir, m, o, postingOffsets(filtered))
+	if err != nil {
+		return nil, err
+	}
+	return &SearchResult{Sessions: ss, Tier: query.TierExact}, nil
+}
+
+type regexLits struct {
+	exact   string
+	isExact bool
+	prefix  string
+	suffix  string
+	must    []string
+}
+
+func regexMandatoryWordLiterals(q string) []string {
+	if q == "" {
+		return nil
+	}
+	re, err := syntax.Parse("(?im)"+q, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	re = re.Simplify()
+	extracted := extractRegexLiterals(re)
+	return selectRegexWordRuns(extracted.must)
+}
+
+func extractRegexLiterals(re *syntax.Regexp) regexLits {
+	switch re.Op { //nolint:exhaustive // all other ops conservatively yield no mandatory literals
+	case syntax.OpEmptyMatch:
+		return regexLits{isExact: true}
+	case syntax.OpLiteral:
+		s := string(re.Rune)
+		return regexLits{
+			exact:   s,
+			isExact: true,
+			prefix:  s,
+			suffix:  s,
+			must:    nonEmptyStrings(s),
+		}
+	case syntax.OpCharClass:
+		if r, ok := singleFoldedClassRune(re.Rune); ok {
+			s := string(r)
+			return regexLits{
+				exact:   s,
+				isExact: true,
+				prefix:  s,
+				suffix:  s,
+				must:    []string{s},
+			}
+		}
+		return regexLits{}
+	case syntax.OpCapture:
+		if len(re.Sub) == 1 {
+			return extractRegexLiterals(re.Sub[0])
+		}
+		return regexLits{}
+	case syntax.OpPlus:
+		if len(re.Sub) == 1 {
+			sub := extractRegexLiterals(re.Sub[0])
+			return regexLits{
+				prefix: sub.prefix,
+				suffix: sub.suffix,
+				must:   sub.must,
+			}
+		}
+		return regexLits{}
+	case syntax.OpRepeat:
+		if re.Min >= 1 && len(re.Sub) == 1 {
+			sub := extractRegexLiterals(re.Sub[0])
+			return regexLits{
+				prefix: sub.prefix,
+				suffix: sub.suffix,
+				must:   sub.must,
+			}
+		}
+		return regexLits{}
+	case syntax.OpConcat:
+		cur := regexLits{isExact: true}
+		for _, sub := range re.Sub {
+			part := extractRegexLiterals(sub)
+			switch {
+			case cur.isExact && part.isExact:
+				joined := cur.exact + part.exact
+				cur = regexLits{
+					exact:   joined,
+					isExact: true,
+					prefix:  joined,
+					suffix:  joined,
+					must:    nonEmptyStrings(joined),
+				}
+			case cur.isExact:
+				joined := cur.exact + part.prefix
+				cur = regexLits{
+					prefix: joined,
+					suffix: part.suffix,
+					must:   appendNonEmpty(part.must, cur.exact, joined),
+				}
+			case part.isExact:
+				joined := cur.suffix + part.exact
+				cur = regexLits{
+					prefix: cur.prefix,
+					suffix: joined,
+					must:   appendNonEmpty(cur.must, part.exact, joined),
+				}
+			default:
+				bridge := cur.suffix + part.prefix
+				combined := make([]string, 0, len(cur.must)+len(part.must)+1)
+				combined = append(combined, cur.must...)
+				combined = append(combined, part.must...)
+				cur = regexLits{
+					prefix: cur.prefix,
+					suffix: part.suffix,
+					must:   appendNonEmpty(combined, bridge),
+				}
+			}
+		}
+		return cur
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return regexLits{}
+		}
+		branches := make([]regexLits, len(re.Sub))
+		for i, sub := range re.Sub {
+			b := extractRegexLiterals(sub)
+			if len(b.must) == 0 && b.prefix == "" && b.suffix == "" {
+				return regexLits{}
+			}
+			branches[i] = b
+		}
+		lcp := branches[0].prefix
+		lcs := branches[0].suffix
+		for _, b := range branches[1:] {
+			lcp = commonRunePrefix(lcp, b.prefix)
+			lcs = commonRuneSuffix(lcs, b.suffix)
+		}
+		var shared []string
+		if lcp != "" {
+			shared = append(shared, lcp)
+		}
+		if lcs != "" {
+			shared = append(shared, lcs)
+		}
+		firstRuns := collectSafeWordRuns(branches[0].must)
+		for _, run := range firstRuns {
+			inAll := true
+			for _, b := range branches[1:] {
+				found := false
+				for _, m := range collectSafeWordRuns(b.must) {
+					if strings.Contains(m, run) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					inAll = false
+					break
+				}
+			}
+			if inAll {
+				shared = append(shared, run)
+			}
+		}
+		return regexLits{
+			prefix: lcp,
+			suffix: lcs,
+			must:   shared,
+		}
+	default:
+		return regexLits{}
+	}
+}
+
+func singleFoldedClassRune(ranges []rune) (rune, bool) {
+	if len(ranges) == 0 || len(ranges)%2 != 0 {
+		return 0, false
+	}
+	var target rune
+	count := 0
+	for i := 0; i < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		if hi-lo > 4 {
+			return 0, false
+		}
+		for r := lo; r <= hi; r++ {
+			count++
+			if count > 4 || !isSafeRegexWordRune(r) {
+				return 0, false
+			}
+			low := query.LowerRune(r)
+			if target == 0 {
+				target = low
+			} else if low != target {
+				return 0, false
+			}
+		}
+	}
+	return target, target != 0
+}
+
+// isSafeRegexWordRune reports whether r is indexed as part of a word token by
+// eachWord and has clean 1-to-1 case folding consistent with query.LowerRune.
+func isSafeRegexWordRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-'
+	}
+	if cjkfold.Unspaced(r) {
+		return false
+	}
+	if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		return false
+	}
+	switch r {
+	case 'ß', 'ẞ', 'İ', 'ı', 'ſ', 'K':
+		return false
+	}
+	if r >= 0x1C80 && r <= 0x1C88 {
+		return false
+	}
+	comp := nfcfold.Compose(string(r))
+	return utf8.RuneCountInString(comp) == 1
+}
+
+func collectSafeWordRuns(lits []string) []string {
+	var runs []string
+	var buf []rune
+	flush := func() {
+		if len(buf) >= regexMinLiteralRunes {
+			if len(buf) > regexMaxLiteralRunes {
+				buf = buf[:regexMaxLiteralRunes]
+			}
+			runs = append(runs, string(buf))
+		}
+		buf = buf[:0]
+	}
+	for _, s := range lits {
+		for _, r := range s {
+			if isSafeRegexWordRune(r) {
+				buf = append(buf, query.LowerRune(r))
+			} else {
+				flush()
+			}
+		}
+		flush()
+	}
+	return runs
+}
+
+func selectRegexWordRuns(lits []string) []string {
+	raw := collectSafeWordRuns(lits)
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		ri, rj := utf8.RuneCountInString(raw[i]), utf8.RuneCountInString(raw[j])
+		if ri != rj {
+			return ri > rj
+		}
+		return raw[i] < raw[j]
+	})
+	var kept []string
+	for _, cand := range raw {
+		redundant := false
+		for _, prev := range kept {
+			if strings.Contains(prev, cand) {
+				redundant = true
+				break
+			}
+		}
+		if !redundant {
+			kept = append(kept, cand)
+			if len(kept) == regexMaxPrefilterTok {
+				break
+			}
+		}
+	}
+	return kept
+}
+
+func nonEmptyStrings(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return []string{s}
+}
+
+func appendNonEmpty(base []string, extra ...string) []string {
+	out := slices.Clone(base)
+	for _, s := range extra {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func commonRunePrefix(a, b string) string {
+	ra, rb := []rune(a), []rune(b)
+	n := min(len(ra), len(rb))
+	i := 0
+	for i < n && query.LowerRune(ra[i]) == query.LowerRune(rb[i]) {
+		i++
+	}
+	return string(ra[:i])
+}
+
+func commonRuneSuffix(a, b string) string {
+	ra, rb := []rune(a), []rune(b)
+	ia, ib := len(ra), len(rb)
+	for ia > 0 && ib > 0 && query.LowerRune(ra[ia-1]) == query.LowerRune(rb[ib-1]) {
+		ia--
+		ib--
+	}
+	return string(ra[ia:])
 }
