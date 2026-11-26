@@ -20,6 +20,9 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 		score := 0.0
 		matchedIDF, queryIDF := 0.0, 0.0
 		for i, tf := range doc.termCount {
+			if i >= len(df) {
+				break
+			}
 			idf := math.Log(1 + (float64(corpusDocuments-df[i])+.5)/(float64(df[i])+.5))
 			queryIDF += idf
 			if tf == 0 {

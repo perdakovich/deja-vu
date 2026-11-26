@@ -418,11 +418,6 @@ func (o ctxOptions) wantsVerbatim() bool {
 	return o.hasOffset || o.hasLimit || strings.TrimSpace(o.filter) != ""
 }
 
-// ctxFromIDPrefix answers from the session an id-prefix names, and reports
-// whether it did. Six characters is where cmdCtx starts reading an argument as
-// an id at all — below that a token is far likelier to be a word — so this also
-// runs after the text search comes up empty, where there is no answer left to
-// shadow (#1614).
 func writeAmbiguousPrefixNote(w io.Writer, dir, id, action string) {
 	if w == nil {
 		return
@@ -460,6 +455,11 @@ func writeForgottenSourceNote(w io.Writer, s model.Session, selector string, res
 	}
 }
 
+// ctxFromIDPrefix answers from the session an id-prefix names, and reports
+// whether it did. Six characters is where cmdCtx starts reading an argument as
+// an id at all — below that a token is far likelier to be a word — so this also
+// runs after the text search comes up empty, where there is no answer left to
+// shadow (#1614).
 func ctxFromIDPrefix(dir, q string) (bool, error) {
 	return ctxFromIDPrefixIO(dir, howCwd(), q, ctxOptions{}, os.Stdout, os.Stderr)
 }
