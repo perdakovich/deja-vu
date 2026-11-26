@@ -23,7 +23,8 @@ import (
 
 func parseSearch(args []string) (search.Options, error) {
 	o := search.Options{}
-	var q []string
+	var preDash []string
+	var postDash []string
 	// --limit=100 used to fall through and be searched for as a query term,
 	// silently returning results for a different question than the one asked.
 	args = splitEqualsForms(args)
@@ -34,7 +35,7 @@ func parseSearch(args []string) (search.Options, error) {
 			// spells a flag. Without this there is no way to search for the
 			// literal text of a flag name — `deja -- --json` kept parsing
 			// --json as the flag and left "--" stranded in the query.
-			q = append(q, args[i+1:]...)
+			postDash = append(postDash, args[i+1:]...)
 			break
 		}
 		switch a {
@@ -64,7 +65,9 @@ func parseSearch(args []string) (search.Options, error) {
 			case "--harness":
 				o.Harness = v
 			case "--project":
-				o.Project = v
+				if !search.IsGlobalProject(v) {
+					o.Project = v
+				}
 			case "--role":
 				o.Role = v
 			case "--session":
@@ -114,18 +117,35 @@ func parseSearch(args []string) (search.Options, error) {
 			// for both words that found nothing, where the word alone had 40
 			// hits. A query that starts with one (`--retry budget`), a phrase
 			// with a dash inside, or a single dash is still a query.
-			if len(q) > 0 && flagShaped(flagName(a)) {
+			if len(preDash) > 0 && flagShaped(flagName(a)) {
 				return o, fmt.Errorf("search: unknown flag %q — `deja search --help` lists its flags; put it after `--` to search for the text", a)
 			}
-			q = append(q, a)
+			preDash = append(preDash, a)
 		}
 	}
+	// Parse inline key:value operators (role:, since:/after:, re:/regex:,
+	// session:, proj:/project:, harness:) from pre-`--` tokens so CLI search
+	// shares 100% identical filtering grammar with MCP recall/context.
+	// Everything after `--` remains verbatim query text.
+	var qParts []string
+	if len(preDash) > 0 {
+		ops := search.ParseQueryOps(strings.Join(preDash, " "), o.Clock())
+		if ops.HasOps {
+			ops.ApplyToOptions(&o)
+			if ops.Query != "" {
+				qParts = append(qParts, ops.Query)
+			}
+		} else {
+			qParts = append(qParts, preDash...)
+		}
+	}
+	qParts = append(qParts, postDash...)
 	// Match the NFC canonicalisation ingest applies to stored text, so a query
 	// typed in either normalisation reaches the same records (#1098). Trim
 	// surrounding space: a leading space left the exact-match tier hunting for
 	// " token" and an exact-only term (an error code, a coined name) missed,
 	// while a real word was rescued by its word-forms and hid the gap.
-	o.Query = nfcfold.Compose(strings.TrimSpace(strings.Join(q, " ")))
+	o.Query = nfcfold.Compose(strings.TrimSpace(strings.Join(qParts, " ")))
 	if o.Query == "" {
 		return o, errors.New("query required")
 	}

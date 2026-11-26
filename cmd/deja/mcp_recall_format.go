@@ -722,6 +722,9 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 	} else if result.Tier == search.TierRelevance {
 		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(q, result), result.TermIDF), result)
 	} else if hits, err = search.Run(ss, o); err != nil {
+		if o.Regex {
+			return index.SearchResult{}, o, nil, 0, asArgError(rePatternError(o.Query, err))
+		}
 		return index.SearchResult{}, o, nil, 0, err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)

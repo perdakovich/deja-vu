@@ -490,13 +490,47 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 	if limit <= 0 {
 		limit = 5
 	}
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	effectiveHarness := strings.TrimSpace(harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
+		return "", 0, 0, nil, nil, asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	effectiveQ := q
+	if ops.HasOps {
+		effectiveQ = ops.Query
+	}
+	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
+		if text, id, ok := contextByID(dir, ops.Session, effectiveHarness); ok {
+			note := ""
+			if id.note != "" {
+				note = id.note + "\n"
+			}
+			text = fitContextDigest(note+text, ops.Session, id.session, budget+contextMCPBudget-recallMCPBudget)
+			return text, 1, id.size, []string{id.session}, nil, nil
+		}
+		return emptyRecallAnswerPolicy(dir, ops.Session, 0), 0, 0, nil, nil, nil
+	}
+	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" {
+		return "", 0, 0, nil, nil, argErrorf("query required")
+	}
 	// An id resolves as an id here too. `recall` is the tool an agent reaches
 	// for first and the block it reads prints a session id beside every
 	// session: asked for the 120 most recent ids on a real store, recall
 	// answered about *other* sessions 77 times, named the right one 37 and
 	// said nothing 6 (#3717).
-	if looksLikeSessionID(q) {
-		if text, id, ok := contextByID(dir, q, harness); ok {
+	if !ops.HasOps && looksLikeSessionID(effectiveQ) {
+		if text, id, ok := contextByID(dir, effectiveQ, effectiveHarness); ok {
 			note := ""
 			if id.note != "" {
 				note = id.note + "\n"
@@ -504,18 +538,18 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 			// A deep read, not a page: it gets recall_context's room and cut
 			// marker on top of what the caller reserved. It used to return
 			// before any budget applied, up to 3653 bytes over (#4023).
-			text = fitContextDigest(note+text, q, id.session, budget+contextMCPBudget-recallMCPBudget)
+			text = fitContextDigest(note+text, effectiveQ, id.session, budget+contextMCPBudget-recallMCPBudget)
 			return text, 1, id.size, []string{id.session}, nil, nil
 		}
 	}
-	r, err := rankRecall(dir, q, harness, project, offset+limit)
+	r, err := rankRecall(dir, q, effectiveHarness, effectiveProject, offset+limit)
 	if err != nil {
 		return "", 0, 0, nil, nil, err
 	}
 	var fixHead string
 	var fixCount int
-	if offset == 0 {
-		fixHead, fixCount = recallErrorFixesBlock(dir, q)
+	if offset == 0 && !ops.Regex && ops.Role == "" {
+		fixHead, fixCount = recallErrorFixesBlock(dir, effectiveQ)
 	}
 	result, o, hits, policyHidden, cov := r.result, r.o, r.hits, r.policyHidden, r.cov
 	unread, about := r.unread, r.about
@@ -523,7 +557,7 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 		if fixHead != "" {
 			return strings.TrimSpace(fixHead), fixCount, 0, nil, nil, nil
 		}
-		return recallMissAnswer(dir, q, budget, cov, policyHidden)
+		return recallMissAnswer(dir, effectiveQ, budget, cov, policyHidden)
 	}
 	// Before the page is cut, not after: demoting inside the page is a no-op
 	// when every hit on it was rejected, and then the approaches the reader did
@@ -542,7 +576,7 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 			if result.Tier == search.TierRelevance {
 				what = "sessions ranked by wording"
 			}
-			return fmt.Sprintf("No more %s for %q: %s total, offset %d.", what, clampEcho(q), aboutCount(total, about), offset), 0, 0, nil, nil, nil
+			return fmt.Sprintf("No more %s for %q: %s total, offset %d.", what, clampEcho(effectiveQ), aboutCount(total, about), offset), 0, 0, nil, nil, nil
 		}
 		hits = hits[offset:]
 	}
@@ -554,7 +588,7 @@ func recallTextResultIn(dir, q, harness, project string, limit, offset, budget i
 		pageBudget = budget
 		fixHead = ""
 	}
-	out, served, raw, ids, projects := recallPage(dir, q, pageBudget, offset, limit, total, demoted, about, result, o, hits, twins, cov, r.added)
+	out, served, raw, ids, projects := recallPage(dir, effectiveQ, pageBudget, offset, limit, total, demoted, about, result, o, hits, twins, cov, r.added)
 	if fixHead != "" {
 		out = fixHead + out
 	}
@@ -623,7 +657,39 @@ type rankedRecall struct {
 // rankRecall runs the search recall serves from. context_search reads the
 // same ranking, so the two surfaces cannot disagree about what is relevant.
 func rankRecall(dir, q, harness, project string, window int) (rankedRecall, error) {
-	o := search.Options{Query: nfcfold.Compose(q), Harness: harness, All: true, RecallWorn: usage.WornSessions(dir), Window: window, Activation: policy.ActivationMCP, LoneWord: true}
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	effectiveQ := q
+	if ops.HasOps {
+		effectiveQ = ops.Query
+	}
+	effectiveHarness := strings.TrimSpace(harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
+		return rankedRecall{}, asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	o := search.Options{
+		Query:      nfcfold.Compose(effectiveQ),
+		Harness:    effectiveHarness,
+		Role:       ops.Role,
+		Since:      ops.Since,
+		Regex:      ops.Regex,
+		Session:    ops.Session,
+		All:        true,
+		RecallWorn: usage.WornSessions(dir),
+		Window:     window,
+		Activation: policy.ActivationMCP,
+		LoneWord:   true,
+	}
 	cov, err := index.EnsureForSearchCoverage(dir, o, mcpProgress())
 	if err != nil {
 		return rankedRecall{}, err
@@ -641,7 +707,7 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 	// machine scopes the way the cwd does: every worktree of the repo, matched
 	// by the rule the hooks use.
 	var pathScope []string
-	if p := strings.TrimSpace(project); filepath.IsAbs(p) {
+	if p := strings.TrimSpace(effectiveProject); p != "" && !search.IsGlobalProject(p) && filepath.IsAbs(p) {
 		if st, statErr := os.Stat(p); statErr == nil && st.IsDir() {
 			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: p, Activation: policy.ActivationMCP})
 			pathScope = dirScope.Projects
@@ -651,6 +717,15 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 	var scope []string
 	added := ""
 	switch {
+	case search.IsGlobalProject(effectiveProject):
+		globalScope, _ := resolveQueryScope(QueryScopeInput{
+			IndexDir:           dir,
+			AllProjects:        true,
+			IncludeLiveLineage: true,
+			Activation:         policy.ActivationMCP,
+		})
+		globalScope.ApplyToSearch(&o)
+		live = globalScope.ExcludeIDs
 	case len(pathScope) > 0:
 		baseScope, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
@@ -660,12 +735,12 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 		baseScope.ApplyToSearch(&o)
 		live = baseScope.ExcludeIDs
 		o.Projects = pathScope
-	case strings.TrimSpace(project) != "":
+	case strings.TrimSpace(effectiveProject) != "":
 		// Named by the caller: a filter, the way the tool describes it. It was
 		// accepted and then ignored.
 		explicitScope, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
-			Project:            project,
+			Project:            effectiveProject,
 			IncludeLiveLineage: true,
 			Activation:         policy.ActivationMCP,
 		})
@@ -690,7 +765,7 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 		scope = poolScope.Projects
 		o.PoolScope = scope
 	}
-	result, o2, hits, policyHidden, err := recallRankWithLive(dir, q, o, live, true)
+	result, o2, hits, policyHidden, err := recallRankWithLive(dir, effectiveQ, o, live, true)
 	if err != nil {
 		return rankedRecall{}, err
 	}
@@ -720,9 +795,9 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 		var phidden int
 		var perr error
 		if cut, ok := index.ScopedFrom(result, scope); ok {
-			pr, po2, ph, phidden, perr = recallRankFromWithLive(dir, q, po, cut, live, true)
+			pr, po2, ph, phidden, perr = recallRankFromWithLive(dir, effectiveQ, po, cut, live, true)
 		} else if index.AnyInScope(dir, scope) {
-			pr, po2, ph, phidden, perr = recallRankWithLive(dir, q, po, live, true)
+			pr, po2, ph, phidden, perr = recallRankWithLive(dir, effectiveQ, po, live, true)
 		}
 		// The index filter matches names as substrings; kept are the
 		// sessions the hooks call this project's, by the same rule, so a
@@ -765,7 +840,7 @@ func rankRecall(dir, q, harness, project string, window int) (rankedRecall, erro
 	// A fork quoting the turns its source holds said everything twice, the
 	// same as on the search screen (#5320, #5335).
 	hits = dropCopiedHits(dir, hits)
-	hits = diversifyUncoveredTerms(hits, quoteLoosenedQuery(q, result.Tier), result.TermIDF, added)
+	hits = diversifyUncoveredTerms(hits, quoteLoosenedQuery(effectiveQ, result.Tier), result.TermIDF, added)
 	return rankedRecall{result: result, o: o, hits: hits, policyHidden: policyHidden, unread: unread, about: about, cov: cov, added: added}, nil
 }
 

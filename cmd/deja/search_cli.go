@@ -114,6 +114,11 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	if rerr := checkRole(o.Role); rerr != nil {
 		return rerr
 	}
+	if o.Project != "" {
+		if err := checkCLIAccess(dir, "read", o.Project); err != nil {
+			return err
+		}
+	}
 	sinceRaw := sinceRawArg(filtered)
 	// Before the index build, so the reader who meant a command sees it first,
 	// and then the search runs as typed. On stderr like every other command

@@ -618,8 +618,33 @@ func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error)
 	if strings.TrimSpace(a.Query) == "" {
 		return "", argErrorf("query required")
 	}
-	if err := checkHarness(&a.Harness); err != nil {
+	ops := search.ParseQueryOps(a.Query, search.Options{}.Clock())
+	effectiveHarness := strings.TrimSpace(a.Harness)
+	if effectiveHarness == "" {
+		effectiveHarness = ops.Harness
+	}
+	if err := checkHarness(&effectiveHarness); err != nil {
 		return "", asArgError(err)
+	}
+	effectiveProject := strings.TrimSpace(a.Project)
+	if effectiveProject == "" {
+		if ops.AllProjects {
+			effectiveProject = "*"
+		} else if ops.Project != "" {
+			effectiveProject = ops.Project
+		}
+	}
+	// #6071: inline proj:<x> or proj:* parsed out of q must pass the exact same
+	// client-project access gate as the top-level JSON project parameter so
+	// neither proj:<other> nor proj:* can bypass AllowsClientProject.
+	if effectiveProject != "" && effectiveProject != strings.TrimSpace(a.Project) {
+		if err := checkMCPAccess(dir, "read", effectiveProject); err != nil {
+			return "", err
+		}
+	}
+	accessProject := effectiveProject
+	if search.IsGlobalProject(accessProject) {
+		accessProject = ""
 	}
 	if line := buildingNowForAgent(dir); line != "" {
 		return frameRecall(line), nil
@@ -629,12 +654,16 @@ func callMCPRecall(dir string, raw json.RawMessage, served *int) (string, error)
 	if line := manualIndexLine(dir); line != "" {
 		dated = line + "\n\n"
 	}
-	brief := liveRecallBriefScoped(dir, howCwd(), a.Project, int(a.Offset), a.Query)
+	briefQuery := a.Query
+	if ops.HasOps {
+		briefQuery = ops.Query
+	}
+	brief := liveRecallBriefScoped(dir, howCwd(), accessProject, int(a.Offset), briefQuery)
 	budget := recallMCPBudget - recallFrameOverhead - len(env) - len(dated)
 	if brief != "" {
 		budget -= len(brief) + 2
 	}
-	text, sessions, rawBytes, ids, projects, err := recallTextResultIn(dir, a.Query, a.Harness, a.Project, int(a.Limit), int(a.Offset), budget)
+	text, sessions, rawBytes, ids, projects, err := recallTextResultIn(dir, a.Query, effectiveHarness, effectiveProject, int(a.Limit), int(a.Offset), budget)
 	if err == nil {
 		if brief != "" {
 			text = brief + "\n\n" + text

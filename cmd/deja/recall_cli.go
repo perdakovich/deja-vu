@@ -103,6 +103,10 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 	if q == "" {
 		return errors.New("recall: what to recall? deja recall <words>")
 	}
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	if harness == "" && ops.Harness != "" {
+		harness = ops.Harness
+	}
 	if err := checkHarness(&harness); err != nil {
 		return err
 	}
@@ -110,7 +114,18 @@ func runRecall(dir string, args []string, stdout io.Writer) error {
 		_, err := fmt.Fprintln(stdout, frameRecall(line))
 		return err
 	}
-	brief := liveRecallBriefScoped(dir, howCwd(), project, offset, q)
+	briefProject := strings.TrimSpace(project)
+	if briefProject == "" && !ops.AllProjects {
+		briefProject = ops.Project
+	}
+	if search.IsGlobalProject(briefProject) {
+		briefProject = ""
+	}
+	briefQ := q
+	if ops.HasOps {
+		briefQ = ops.Query
+	}
+	brief := liveRecallBriefScoped(dir, howCwd(), briefProject, offset, briefQ)
 	budget := recallMCPBudget - recallFrameOverhead
 	if brief != "" {
 		budget -= len(brief) + 2

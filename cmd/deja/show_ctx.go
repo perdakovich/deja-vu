@@ -425,13 +425,46 @@ func cmdCtx(dir string, rest []string) error {
 		return idPrefixNeeded(dir, "ctx needs a query or an id-prefix",
 			"ctx needs query or id-prefix (see `deja last`)")
 	}
-	if !strings.Contains(q, " ") && len(q) >= 6 {
+	ops := search.ParseQueryOps(q, search.Options{}.Clock())
+	effectiveQ := q
+	if ops.HasOps {
+		effectiveQ = ops.Query
+	}
+	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
+		done, err := ctxFromIDPrefix(dir, ops.Session)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		return fmt.Errorf("no session matches %q%s", ops.Session, movedBucketHint(dir, ops.Session))
+	}
+	if !ops.HasOps && !strings.Contains(q, " ") && len(q) >= 6 {
 		done, err := ctxFromIDPrefix(dir, q)
 		if err != nil || done {
 			return err
 		}
 	}
-	o := search.Options{Query: nfcfold.Compose(q), All: true}
+	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" {
+		return idPrefixNeeded(dir, "ctx needs a query or an id-prefix",
+			"ctx needs query or id-prefix (see `deja last`)")
+	}
+	o := search.Options{
+		Query:   nfcfold.Compose(effectiveQ),
+		Harness: ops.Harness,
+		Role:    ops.Role,
+		Since:   ops.Since,
+		Regex:   ops.Regex,
+		Session: ops.Session,
+		All:     true,
+	}
+	if !ops.AllProjects && ops.Project != "" {
+		o.Project = ops.Project
+	}
+	if herr := checkHarness(&o.Harness); herr != nil {
+		return herr
+	}
 	if err := ensureForCLISearch(dir, o, false, os.Stderr); err != nil {
 		if !staleUnwritableIndex(dir, err) {
 			return err
@@ -483,12 +516,15 @@ func cmdCtx(dir string, rest []string) error {
 		fmt.Fprintln(os.Stderr, relevanceLead(result.Strict))
 		hits, _ = capTierHits(markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(o.Query, result), result.TermIDF), result), o)
 	} else if hits, err = search.Run(ss, o); err != nil {
+		if o.Regex {
+			return rePatternError(o.Query, err)
+		}
 		return err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationSearch, hits)
 	if len(hits) == 0 && policyHidden > 0 {
 		fmt.Fprint(os.Stderr, policyHiddenNote(policy.ActivationSearch, policyHidden))
-		return fmt.Errorf("no session matches %q", q)
+		return fmt.Errorf("no session matches %q", effectiveQ)
 	}
 	// The same order the search screen shows: ctx took the top hit off its own
 	// ranking, so a session the reader had rejected was handed to the agent as
@@ -500,7 +536,7 @@ func cmdCtx(dir string, rest []string) error {
 		// above, so a session `deja show` opens on the same argument was
 		// reported as no session at all (#1614). The query has already failed
 		// here, so there is no answer for the id to shadow.
-		if !strings.Contains(q, " ") && len(q) < 6 {
+		if !ops.HasOps && !strings.Contains(q, " ") && len(q) < 6 {
 			done, ferr := ctxFromIDPrefix(dir, q)
 			if ferr != nil {
 				return ferr
@@ -512,16 +548,16 @@ func cmdCtx(dir string, rest []string) error {
 		// Same as #834 in files and restore: an empty store is not a miss on
 		// the query.
 		if n, cerr := index.SessionCount(dir); cerr == nil && n == 0 {
-			return errors.New(strings.TrimPrefix(emptyIndexHint(fmt.Sprintf("no session matches %q", q)), "deja: "))
+			return errors.New(strings.TrimPrefix(emptyIndexHint(fmt.Sprintf("no session matches %q", effectiveQ)), "deja: "))
 		}
 		// The agent asking by a bucket id that moved got the dead end while
 		// the human on `show` got the way forward (#1043).
-		return fmt.Errorf("no session matches %q%s", q, movedBucketHint(dir, q))
+		return fmt.Errorf("no session matches %q%s", effectiveQ, movedBucketHint(dir, effectiveQ))
 	}
 	// A short selector never reaches the id branch above, so a forgotten
 	// session's note arrives as an ordinary hit — and the answer still has to
 	// say the session is gone (#971).
-	noteForgottenSource(hits[0].Session, q, false)
+	noteForgottenSource(hits[0].Session, effectiveQ, false)
 	// The hit carries the matching snippets, not the session: for a promoted
 	// note that meant the correction — which rarely repeats the words of the
 	// decision — was missing, and the command whose whole job is packaging
@@ -534,13 +570,13 @@ func cmdCtx(dir string, rest []string) error {
 	if line := clippedMessageNote(dir, whole); line != "" {
 		fmt.Fprintln(os.Stderr, line)
 	}
-	search.PrintContextStyled(cw, whole, q, search.ColorOK(os.Stdout), printableWidth(os.Stdout))
+	search.PrintContextStyled(cw, whole, effectiveQ, search.ColorOK(os.Stdout), printableWidth(os.Stdout))
 	tier := result.Tier
 	if tier == "" && len(hits) > 0 {
 		tier = hits[0].Tier
 	}
 	requireBind := tier != search.TierExact && (len(hits) == 0 || !hits[0].Strict)
-	if blk := changesBlockForSearch(whole, search.ContextBudget-cw.n, q, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)); blk != "" {
+	if blk := changesBlockForSearch(whole, search.ContextBudget-cw.n, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)); blk != "" {
 		fmt.Fprint(os.Stdout, "\n"+blk)
 	}
 	return nil
