@@ -198,10 +198,74 @@ func (c *Client) embed(ctx context.Context, texts []string, inputType string) ([
 	result, status, detail, err := c.doEmbed(ctx, httpClient, texts, inputType, withInputType)
 	if err != nil && status == http.StatusBadRequest && !withInputType && strings.Contains(strings.ToLower(detail), "input_type") {
 		c.sendInputType = true
-		res, _, _, retryErr := c.doEmbed(ctx, httpClient, texts, inputType, true)
-		return res, retryErr
+		result, status, detail, err = c.doEmbed(ctx, httpClient, texts, inputType, true)
+		withInputType = true
+	}
+	if err != nil && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge) && isContextLengthError(detail) {
+		if len(texts) > 1 {
+			mid := len(texts) / 2
+			left, lerr := c.embed(ctx, texts[:mid], inputType)
+			if lerr != nil {
+				return nil, lerr
+			}
+			right, rerr := c.embed(ctx, texts[mid:], inputType)
+			if rerr != nil {
+				return nil, rerr
+			}
+			return append(left, right...), nil
+		}
+		cur := texts[0]
+		for range 5 {
+			next, ok := shrinkForContextLimit(cur, c.PassagePrefix, c.QueryPrefix)
+			if !ok {
+				break
+			}
+			cur = next
+			res, st, det, rerr := c.doEmbed(ctx, httpClient, []string{cur}, inputType, withInputType)
+			if rerr == nil {
+				return res, nil
+			}
+			if (st != http.StatusBadRequest && st != http.StatusRequestEntityTooLarge) || !isContextLengthError(det) {
+				return nil, rerr
+			}
+		}
 	}
 	return result, err
+}
+
+func isContextLengthError(detail string) bool {
+	low := strings.ToLower(detail)
+	for _, needle := range []string{
+		"exceed_context_size",
+		"context size",
+		"context length",
+		"maximum context",
+		"too many tokens",
+		"input length",
+		"token limit",
+		"n_ctx",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func shrinkForContextLimit(s, passagePrefix, queryPrefix string) (string, bool) {
+	prefix := ""
+	switch {
+	case passagePrefix != "" && strings.HasPrefix(s, passagePrefix):
+		prefix = passagePrefix
+	case queryPrefix != "" && strings.HasPrefix(s, queryPrefix):
+		prefix = queryPrefix
+	}
+	body := []rune(s[len(prefix):])
+	if len(body) <= 64 {
+		return "", false
+	}
+	half := max(64, len(body)/2)
+	return prefix + string(body[:half]), true
 }
 
 func (c *Client) doEmbed(ctx context.Context, httpClient *http.Client, texts []string, inputType string, withInputType bool) ([][]float32, int, string, error) {

@@ -33,32 +33,47 @@ func RecordLogScans() int64 { return atomic.LoadInt64(&recordLogScans) }
 
 // ReadRecords reads every record in the log with its offset.
 func ReadRecords(dir string) ([]OffsetRecord, error) {
-	f, t, err := openRecordLog(dir)
+	var out []OffsetRecord
+	err := WalkRecords(dir, func(rec OffsetRecord) error {
+		out = append(out, rec)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// WalkRecords streams every live record in the log in offset order without
+// retaining the full decoded log in memory.
+func WalkRecords(dir string, fn func(OffsetRecord) error) error {
+	f, t, err := openRecordLog(dir)
+	if err != nil {
+		return err
+	}
 	defer func() { _ = f.Close() }()
 	atomic.AddInt64(&recordLogScans, 1)
-	var out []OffsetRecord
 	w := newLogWalk(f, t, 0)
 	for {
 		off, payload, err := w.next()
 		if errors.Is(err, io.EOF) {
-			return out, nil
+			return nil
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		r, err := decodeRecord(payload, t)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// A key the table does not name is a record a pass is still writing:
 		// not in this snapshot, and not to be embedded or sent anywhere.
 		if r.Key == "" {
 			continue
 		}
-		out = append(out, OffsetRecord{Offset: off, Record: r})
+		if err := fn(OffsetRecord{Offset: off, Record: r}); err != nil {
+			return err
+		}
 	}
 }
 

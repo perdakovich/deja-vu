@@ -256,32 +256,43 @@ func Path(dir string) string {
 	return strings.TrimSuffix(dir, string(os.PathSeparator)) + ".vectors.bin"
 }
 
+type embedRecMeta struct {
+	Offset   int64
+	Ident    uint64
+	IdentOld uint64
+	Key      string
+	TextHash [16]byte
+	NonEmpty bool
+}
+
+type embedRecRef struct {
+	Offset int64
+	Ident  uint64
+	Key    string
+}
+
 type pendingTextGroup struct {
-	hash    [16]byte
-	text    string
-	records []index.OffsetRecord
+	hash         [16]byte
+	sampleOffset int64
+	records      []embedRecRef
 }
 
 // EmbedIndex embeds the index's records through client and writes the sidecar.
 // keep decides which records are sent: it is how the caller keeps content the
 // trust policy withholds off the wire to an external endpoint. A nil keep
 // embeds every record.
+//
+// Records are streamed via index.WalkRecords so multi-hundred-MB record logs
+// never materialize all raw message strings simultaneously in the Go heap;
+// passage texts are fetched per batch via index.ReadRecordsAt.
 func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) { //nolint:revive // the name is used from cmd/deja
-	recs, err := index.ReadRecords(dir)
-	if err != nil {
-		return Sidecar{}, fmt.Errorf("read index records: %w", err)
-	}
-	if keep != nil {
-		kept := recs[:0:0]
-		for _, r := range recs {
-			if keep(r.Record) {
-				kept = append(kept, r)
-			}
-		}
-		recs = kept
-	}
 	gen, err := index.Generation(dir)
 	if err != nil {
+		// Match previous error behaviour on missing/corrupt record log by
+		// surfacing openRecordLog errors first if manifest is missing.
+		if walkErr := index.WalkRecords(dir, func(index.OffsetRecord) error { return nil }); walkErr != nil {
+			return Sidecar{}, fmt.Errorf("read index records: %w", walkErr)
+		}
 		return Sidecar{}, err
 	}
 	storedModel := client.storedModel()
@@ -291,44 +302,113 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		old = Sidecar{}
 		baseCar, baseErr = Sidecar{}, os.ErrNotExist
 	}
+	oldIdentFn := identOf(old.Version)
+	needV2Ident := old.Version == 2
+
+	var metas []embedRecMeta
+	if walkErr := index.WalkRecords(dir, func(r index.OffsetRecord) error {
+		if keep != nil && !keep(r.Record) {
+			return nil
+		}
+		id := RecordIdent(r.Record)
+		idOld := id
+		if needV2Ident {
+			idOld = oldIdentFn(r.Record)
+		}
+		nonEmpty := strings.TrimSpace(r.Record.Text) != ""
+		var th [16]byte
+		if nonEmpty {
+			th = textHash128(truncate(r.Record.Text))
+		}
+		// Copy Key only if it somehow aliases a transient buffer; recordTables
+		// already interns session keys, keeping len(metas) ~64 B/record.
+		metas = append(metas, embedRecMeta{
+			Offset:   r.Offset,
+			Ident:    id,
+			IdentOld: idOld,
+			Key:      strings.Clone(r.Record.Key),
+			TextHash: th,
+			NonEmpty: nonEmpty,
+		})
+		return nil
+	}); walkErr != nil {
+		return Sidecar{}, fmt.Errorf("read index records: %w", walkErr)
+	}
+
+	// Intern session keys across metas so 500k records hold only ~7k strings.
+	internKey := make(map[string]string, 1024)
+	for i := range metas {
+		if k, ok := internKey[metas[i].Key]; ok {
+			metas[i].Key = k
+		} else {
+			internKey[metas[i].Key] = metas[i].Key
+		}
+	}
+
 	// A vector is carried to the record it was made from, found by identity
 	// and given that record's offset now. Only the records the caller allows
 	// are looked in, so vectors the caller no longer allows go rather than
-	// being carried forward: a policy that tightens has to reach the sidecar
-	// too, since SemanticSearch reads this file directly and kept vectors bring
-	// the withheld sessions back as answers (#1311). A version 1 vector has no
-	// identity and is carried only while the layout it was made for holds; a
-	// version 2 one is found by the identity it was written with.
+	// being carried forward (#1311).
 	layoutSame := sameLayout(old.Generation, gen)
-	lookup := newRecordLookup(recs, layoutSame, identOf(old.Version))
+	byOffset := make(map[int64]int, len(metas))
+	for i, m := range metas {
+		byOffset[m.Offset] = i
+	}
+	var byIdent map[uint64]int
+	findMeta := func(v Vector) (embedRecMeta, bool) {
+		if idx, ok := byOffset[v.Offset]; ok && metas[idx].Key == v.Key {
+			if (v.Ident == 0 && layoutSame) || (v.Ident != 0 && metas[idx].IdentOld == v.Ident) {
+				return metas[idx], true
+			}
+		}
+		if v.Ident == 0 {
+			return embedRecMeta{}, false
+		}
+		if byIdent == nil {
+			byIdent = make(map[uint64]int, len(metas))
+			for i, m := range metas {
+				if _, dup := byIdent[m.IdentOld]; !dup {
+					byIdent[m.IdentOld] = i
+				}
+			}
+		}
+		idx, ok := byIdent[v.Ident]
+		if !ok || metas[idx].Key != v.Key {
+			return embedRecMeta{}, false
+		}
+		return metas[idx], true
+	}
+
 	covered := make(map[uint64]bool, len(old.Vectors))
 	vecByTextHash := make(map[[16]byte][]float32, len(old.Vectors))
 	kept := make([]Vector, 0, len(old.Vectors))
 	var zeroHash [16]byte
 	offsetsUnchanged := true
 	for _, v := range old.Vectors {
-		r, ok := lookup.find(v)
+		m, ok := findMeta(v)
 		if !ok {
 			offsetsUnchanged = false
 			continue
 		}
-		if r.Offset != v.Offset {
+		if m.Offset != v.Offset {
 			offsetsUnchanged = false
 		}
-		id := RecordIdent(r.Record)
+		id := m.Ident
 		if covered[id] {
 			continue
 		}
 		covered[id] = true
 		th := v.textHash
 		if th == zeroHash {
-			th = textHash128(truncate(r.Record.Text))
+			th = m.TextHash
 		}
 		if _, exists := vecByTextHash[th]; !exists && len(v.Values) > 0 {
 			vecByTextHash[th] = v.Values
 		}
-		kept = append(kept, Vector{Offset: r.Offset, Ident: id, Key: v.Key, Values: v.Values, textHash: th})
+		kept = append(kept, Vector{Offset: m.Offset, Ident: id, Key: m.Key, Values: v.Values, textHash: th})
 	}
+	byOffset = nil
+	byIdent = nil
 
 	canAppendWAL := baseErr == nil &&
 		baseCar.djv2 &&
@@ -344,7 +424,11 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	old.djv2 = true
 	old.Vectors = kept
 
-	dedupReused, uniqueGroups := planPendingByTextHash(recs, covered, vecByTextHash)
+	totalKeptRecords := len(metas)
+	dedupReused, uniqueGroups := planPendingMetaByTextHash(metas, covered, vecByTextHash)
+	metas = nil
+	covered = nil
+
 	var deltaForWAL []Vector
 	if len(dedupReused) > 0 {
 		old.Vectors = append(old.Vectors, dedupReused...)
@@ -394,9 +478,32 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	batches := 0
 	for len(uniqueGroups) > 0 {
 		n := min(len(uniqueGroups), batchSize())
+		batchGroups := uniqueGroups[:n]
+		sampleOffsets := make([]int64, n)
+		for i, g := range batchGroups {
+			sampleOffsets[i] = g.sampleOffset
+		}
+		loaded, rerr := index.ReadRecordsAt(dir, sampleOffsets)
+		if rerr != nil {
+			if len(old.Vectors) > 0 {
+				old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
+				if werr := flushWALDelta(len(old.Vectors)); werr != nil {
+					_ = write(dir, old)
+				}
+			}
+			return Sidecar{}, fmt.Errorf("read batch records: %w", rerr)
+		}
+		textByOff := make(map[int64]string, len(loaded))
+		for _, r := range loaded {
+			textByOff[r.Offset] = truncate(r.Record.Text)
+		}
 		texts := make([]string, n)
-		for i := range uniqueGroups[:n] {
-			texts[i] = client.PassagePrefix + uniqueGroups[i].text
+		for i, g := range batchGroups {
+			txt, ok := textByOff[g.sampleOffset]
+			if !ok {
+				return Sidecar{}, fmt.Errorf("missing record at offset %d during embed", g.sampleOffset)
+			}
+			texts[i] = client.PassagePrefix + txt
 		}
 		vectors, err := client.Embed(context.Background(), texts)
 		if err != nil {
@@ -416,13 +523,13 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			if len(values) != old.Dim {
 				return Sidecar{}, fmt.Errorf("embedding dimension changed from %d to %d", old.Dim, len(values))
 			}
-			grp := uniqueGroups[i]
+			grp := batchGroups[i]
 			vecByTextHash[grp.hash] = values
 			for _, rec := range grp.records {
 				v := Vector{
 					Offset:   rec.Offset,
-					Ident:    RecordIdent(rec.Record),
-					Key:      rec.Record.Key,
+					Ident:    rec.Ident,
+					Key:      rec.Key,
 					Values:   values,
 					textHash: grp.hash,
 				}
@@ -440,7 +547,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		}
 	}
 
-	old.Model, old.Generation, old.Covered = storedModel, gen, len(recs)
+	old.Model, old.Generation, old.Covered = storedModel, gen, totalKeptRecords
 
 	if canAppendWAL {
 		existingWALCount := len(old.Vectors) - len(baseCar.Vectors)
@@ -451,7 +558,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if baseCount > 0 && existingWALCount*walCompactRatio < baseCount {
 			// Append O(delta) batch to .vectors.wal without rewriting .vectors.bin!
 			if len(deltaForWAL) > 0 || old.Generation != baseCar.Generation || old.Covered != baseCar.Covered {
-				if err := appendWALBatch(dir, storedModel, gen, old.Dim, len(recs), deltaForWAL); err != nil {
+				if err := appendWALBatch(dir, storedModel, gen, old.Dim, totalKeptRecords, deltaForWAL); err != nil {
 					return Sidecar{}, err
 				}
 				invalidateReadMemo()
@@ -466,45 +573,43 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	return old, nil
 }
 
-// planPendingByTextHash partitions unembedded non-empty records into:
+// planPendingMetaByTextHash partitions unembedded non-empty record metadata into:
 //  1. reused: records whose truncated passage text SHA256_128 already exists in vecByTextHash
-//  2. groups: unique texts to embed once and fan out across duplicate records.
-func planPendingByTextHash(
-	recs []index.OffsetRecord,
+//  2. groups: unique text hashes (with one sample byte offset) to embed once and fan out.
+func planPendingMetaByTextHash(
+	metas []embedRecMeta,
 	covered map[uint64]bool,
 	vecByTextHash map[[16]byte][]float32,
 ) (reused []Vector, groups []pendingTextGroup) {
 	groupIdx := make(map[[16]byte]int)
-	for _, r := range recs {
-		if strings.TrimSpace(r.Record.Text) == "" {
+	for _, m := range metas {
+		if !m.NonEmpty {
 			continue
 		}
-		id := RecordIdent(r.Record)
-		if covered[id] {
+		if covered[m.Ident] {
 			continue
 		}
-		covered[id] = true
-		trunc := truncate(r.Record.Text)
-		th := textHash128(trunc)
-		if vals, ok := vecByTextHash[th]; ok {
+		covered[m.Ident] = true
+		if vals, ok := vecByTextHash[m.TextHash]; ok {
 			reused = append(reused, Vector{
-				Offset:   r.Offset,
-				Ident:    id,
-				Key:      r.Record.Key,
+				Offset:   m.Offset,
+				Ident:    m.Ident,
+				Key:      m.Key,
 				Values:   vals,
-				textHash: th,
+				textHash: m.TextHash,
 			})
 			continue
 		}
-		if idx, queued := groupIdx[th]; queued {
-			groups[idx].records = append(groups[idx].records, r)
+		ref := embedRecRef{Offset: m.Offset, Ident: m.Ident, Key: m.Key}
+		if idx, queued := groupIdx[m.TextHash]; queued {
+			groups[idx].records = append(groups[idx].records, ref)
 			continue
 		}
-		groupIdx[th] = len(groups)
+		groupIdx[m.TextHash] = len(groups)
 		groups = append(groups, pendingTextGroup{
-			hash:    th,
-			text:    trunc,
-			records: []index.OffsetRecord{r},
+			hash:         m.TextHash,
+			sampleOffset: m.Offset,
+			records:      []embedRecRef{ref},
 		})
 	}
 	return reused, groups
