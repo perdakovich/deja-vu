@@ -79,6 +79,11 @@ func NotesRepoRoot(startDir string) string {
 	homeInTmp := inTempDir(Home())
 	startInTmp := inTempDir(startDir)
 	for cur := filepath.Clean(startDir); ; {
+		if fi, err := os.Stat(filepath.Join(cur, ".git")); err == nil && fi.Mode().IsRegular() {
+			if mainRoot := resolveGitWorktreeMainRoot(cur); mainRoot != cur {
+				return mainRoot
+			}
+		}
 		if fi, err := os.Stat(filepath.Join(cur, ".deja")); err == nil && fi.IsDir() {
 			return cur
 		}
@@ -391,6 +396,8 @@ func AppendRepoNoteTagged(repoRoot, project, text string, tags []string, now tim
 	repoRoot = strings.TrimSpace(repoRoot)
 	if repoRoot == "" {
 		repoRoot = NotesRepoRoot("")
+	} else if fi, err := os.Stat(filepath.Join(repoRoot, ".git")); err == nil && fi.Mode().IsRegular() {
+		repoRoot = resolveGitWorktreeMainRoot(repoRoot)
 	}
 	if repoRoot == "" {
 		return 0, errors.New("not inside a git repository or .deja directory")
