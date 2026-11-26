@@ -176,7 +176,7 @@ func recallContextResultInFor(dir, q, harness, project, clientName string) (stri
 		Regex:      ops.Regex,
 		Session:    ops.Session,
 		All:        true,
-		RecallWorn: usage.WornSessions(dir),
+		RecallWorn: usage.WornSessionsForRanking(dir),
 		Window:     1,
 		Activation: policy.ActivationMCP,
 	}

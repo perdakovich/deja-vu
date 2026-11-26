@@ -135,7 +135,7 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 		}
 	}
 	o.SourceInstance = sourceInstance
-	o.RecallWorn = usage.WornSessions(dir)
+	o.RecallWorn = usage.WornSessionsForRanking(dir)
 	prepareFirstIndexGreeting(dir)
 	if err = withBuildProgress(func() error { return ensureForCLISearch(dir, o, force, os.Stderr) }); err != nil {
 		// A store that cannot be written still has an index that can be read:
@@ -311,6 +311,10 @@ func searchAfterRank(dir string, hits []search.Hit, o *search.Options) ([]search
 	// What the semantic tier and reranking brought in, uncapped: a fork's hit
 	// quoting its source again goes here too (#5320).
 	hits = dropCopiedHits(dir, hits)
+	if !o.Regex && o.Sort != search.SortDate {
+		hits = search.ViewAsOf(hits, o.Query, o.Clock())
+		search.LiftNotesAboveTheirSource(hits)
+	}
 	// Policy scoping, reranking and the semantic tier all run after the cap, so
 	// the pre-cap count can no longer describe what is being returned. When
 	// nothing was capped the honest total is simply what survived; when it was,

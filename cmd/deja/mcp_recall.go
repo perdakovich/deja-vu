@@ -701,7 +701,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		Regex:      ops.Regex,
 		Session:    ops.Session,
 		All:        true,
-		RecallWorn: usage.WornSessions(dir),
+		RecallWorn: usage.WornSessionsForRanking(dir),
 		Window:     window,
 		Activation: policy.ActivationMCP,
 		LoneWord:   true,

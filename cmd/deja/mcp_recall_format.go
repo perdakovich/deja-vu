@@ -987,6 +987,10 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
 	}
 	o.Semantic = semantic
+	if !o.Regex && o.Sort != search.SortDate {
+		hits = search.ViewAsOf(hits, o.Query, o.Clock())
+		search.LiftNotesAboveTheirSource(hits)
+	}
 	return result, o, hits, policyHidden, nil
 }
 
