@@ -124,3 +124,48 @@ func TestQueryOpsApplyToOptionsRespectsExplicitFlags(t *testing.T) {
 		t.Fatalf("ApplyToOptions clobbered explicit flags: %+v", o2)
 	}
 }
+
+func TestParseQueryOpsPreservesMultibyteUTF8Runes(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	// Multi-byte UTF-8 runes containing continuation bytes 0xA0 (U+00A0 NBSP) or
+	// 0x85 (U+0085 NEL) — e.g. Cyrillic 'Р' (D0 A0), 'Ѕ' (D0 85), Latin 'Å' (C3 85),
+	// 'à' (C3 A0), CJK '造' (E9 80 A0) — must decode as full runes and never split mid-rune.
+	cases := []struct {
+		raw      string
+		wantQ    string
+		wantRole string
+		wantAll  bool
+	}{
+		{
+			raw:      "role:command Работа над ошибкой",
+			wantQ:    "Работа над ошибкой",
+			wantRole: "command",
+		},
+		{
+			raw:      "Å role:user",
+			wantQ:    "Å",
+			wantRole: "user",
+		},
+		{
+			raw:   "Ångström à la carte Ѕ",
+			wantQ: "Ångström à la carte Ѕ",
+		},
+		{
+			raw:     "构造 proj:*",
+			wantQ:   "构造",
+			wantAll: true,
+		},
+		{
+			raw:      "role:edit\u00a0Работа",
+			wantQ:    "Работа",
+			wantRole: "edit",
+		},
+	}
+	for _, tc := range cases {
+		got := ParseQueryOps(tc.raw, now)
+		if got.Query != tc.wantQ || got.Role != tc.wantRole || got.AllProjects != tc.wantAll {
+			t.Errorf("ParseQueryOps(%q) = {Query:%q Role:%q AllProjects:%v}, want {Query:%q Role:%q AllProjects:%v}",
+				tc.raw, got.Query, got.Role, got.AllProjects, tc.wantQ, tc.wantRole, tc.wantAll)
+		}
+	}
+}

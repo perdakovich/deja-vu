@@ -65,6 +65,10 @@ const mcpIDPrefixMin = 6
 // is not an id, when it names nothing, or when this machine's policy withholds
 // what it names.
 func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
+	return contextByIDFor(dir, q, mcpActiveClientName(), harness...)
+}
+
+func contextByIDFor(dir, q, clientName string, harness ...string) (string, idContext, bool) {
 	if strings.ContainsAny(q, " \t\n") {
 		return "", idContext{}, false
 	}
@@ -80,7 +84,8 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 	if err != nil || !ok {
 		return "", idContext{}, false
 	}
-	if policy.Load().Ignored(s.Path, s.Project) {
+	pol := policy.Load()
+	if pol.Ignored(s.Path, s.Project) || !pol.AllowsClientProject(clientName, s.Project) {
 		return "", idContext{}, false
 	}
 	kept, _ := policyFilterSessionsCounted(policy.ActivationMCP, []model.Session{s})
@@ -112,6 +117,10 @@ func recallContextResultFrom(dir, q, harness string) (string, int, int64, []stri
 }
 
 func recallContextResultIn(dir, q, harness, project string) (string, int, int64, []string, []string, string, error) {
+	return recallContextResultInFor(dir, q, harness, project, mcpActiveClientName())
+}
+
+func recallContextResultInFor(dir, q, harness, project, clientName string) (string, int, int64, []string, []string, string, error) {
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -133,12 +142,12 @@ func recallContextResultIn(dir, q, harness, project string) (string, int, int64,
 		}
 	}
 	if effectiveProject != "" && effectiveProject != strings.TrimSpace(project) {
-		if err := checkMCPAccess(dir, "read", effectiveProject); err != nil {
+		if err := checkMCPAccessAs(dir, clientName, "read", effectiveProject); err != nil {
 			return "", 0, 0, nil, nil, "", err
 		}
 	}
 	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
-		if text, id, ok := contextByID(dir, ops.Session, effectiveHarness); ok {
+		if text, id, ok := contextByIDFor(dir, ops.Session, clientName, effectiveHarness); ok {
 			return text, 1, id.size, []string{id.session}, nil, id.note, nil
 		}
 		return emptyRecallAnswerPolicy(dir, ops.Session, 0), 0, 0, nil, nil, "", nil
@@ -155,7 +164,7 @@ func recallContextResultIn(dir, q, harness, project string) (string, int, int64,
 	// 96 answers were a different session, stated as confidently (#3717). The
 	// CLI has had this order since #1614; this is the surface an agent uses.
 	if !ops.HasOps && looksLikeSessionID(effectiveQ) {
-		if text, id, ok := contextByID(dir, effectiveQ, effectiveHarness); ok {
+		if text, id, ok := contextByIDFor(dir, effectiveQ, clientName, effectiveHarness); ok {
 			return text, 1, id.size, []string{id.session}, nil, id.note, nil
 		}
 	}
@@ -227,6 +236,11 @@ func recallContextResultIn(dir, q, harness, project string) (string, int, int64,
 		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
 	}
 	hits = dropCopiedHits(dir, hits)
+	if clientName != "" {
+		var clientHidden int
+		hits, clientHidden = filterHitsForClient(hits, clientName)
+		policyHidden += clientHidden
+	}
 	if len(hits) == 0 {
 		// The words found nothing, so try the string as an id. Every line deja
 		// prints carries one, and `deja ctx <id>` opens the session it names —
@@ -235,7 +249,7 @@ func recallContextResultIn(dir, q, harness, project string) (string, int, int64,
 		// After the search, like the CLI does since #1614: there is no answer
 		// left for the id to shadow.
 		if !ops.HasOps {
-			if text, id, ok := contextByID(dir, effectiveQ, effectiveHarness); ok {
+			if text, id, ok := contextByIDFor(dir, effectiveQ, clientName, effectiveHarness); ok {
 				return text, 1, id.size, []string{id.session}, nil, id.note, nil
 			}
 		}

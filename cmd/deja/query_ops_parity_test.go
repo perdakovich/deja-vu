@@ -187,9 +187,41 @@ func TestInlineProjectOperatorEnforcesClientPolicy6071(t *testing.T) {
 	if _, err := callMCPTool(dir, "deja", json.RawMessage(`{"mode":"context","q":"proj:work/beta zilchbuild"}`)); err == nil || !strings.Contains(err.Error(), "outside client scope") {
 		t.Errorf("context inline proj:work/beta bypassed #6071 client policy: err=%v", err)
 	}
-	// Allowed project work/alpha still succeeds.
+	// Allowed project work/alpha still succeeds on MCP.
 	out, err := callMCPTool(dir, "deja", json.RawMessage(`{"mode":"recall","q":"proj:work/alpha role:command strictmode42"}`))
 	if err != nil || !strings.Contains(out, "sess-cmd-1") {
 		t.Errorf("allowed inline proj:work/alpha failed: err=%v out=%s", err, out)
+	}
+
+	// #6071 MCP == CLI parity: CLI `recall` must deny unauthorized --project, --project "*",
+	// inline proj:work/beta, and inline proj:*, while allowing work/alpha.
+	for _, args := range [][]string{
+		{"recall", "--project", "work/beta", "strictmode42"},
+		{"recall", "--project", "*", "strictmode42"},
+		{"recall", "proj:work/beta strictmode42"},
+		{"recall", "proj:* strictmode42"},
+	} {
+		if _, err := captureRun(t, args...); err == nil || !strings.Contains(err.Error(), "outside client scope") {
+			t.Errorf("CLI %v bypassed #6071 client policy: err=%v", args, err)
+		}
+	}
+	if cliOK, err := captureRun(t, "recall", "proj:work/alpha role:command strictmode42"); err != nil || !strings.Contains(cliOK, "sess-cmd-1") {
+		t.Errorf("CLI allowed recall proj:work/alpha failed: err=%v out=%s", err, cliOK)
+	}
+
+	// #6071 MCP == CLI parity: CLI `search` must deny unauthorized --project, --project "*",
+	// inline proj:work/beta, and inline proj:*, while allowing work/alpha.
+	for _, args := range [][]string{
+		{"search", "--project", "work/beta", "strictmode42"},
+		{"search", "--project", "*", "strictmode42"},
+		{"search", "proj:work/beta strictmode42"},
+		{"search", "proj:* strictmode42"},
+	} {
+		if _, err := captureRun(t, args...); err == nil || !strings.Contains(err.Error(), "outside client scope") {
+			t.Errorf("CLI %v bypassed #6071 client policy: err=%v", args, err)
+		}
+	}
+	if cliSearchOK, err := captureRun(t, "search", "proj:work/alpha role:command strictmode42"); err != nil || !strings.Contains(cliSearchOK, "sess-cmd-1") {
+		t.Errorf("CLI allowed search proj:work/alpha failed: err=%v out=%s", err, cliSearchOK)
 	}
 }

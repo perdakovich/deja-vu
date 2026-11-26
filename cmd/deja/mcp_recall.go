@@ -487,10 +487,14 @@ func recallTextResultFrom(dir, q, harness string, limit, offset, budget int) (st
 // names one, keeps only that project's sessions; otherwise the project of the
 // directory the server runs in comes first, unless DEJA_RECALL_GLOBAL=1.
 func recallTextResultIn(dir, q, harness, project string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
-	return recallTextResultInCWD(dir, howCwd(), q, harness, project, limit, offset, budget)
+	return recallTextResultInFor(dir, howCwd(), q, harness, project, mcpActiveClientName(), limit, offset, budget)
 }
 
 func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
+	return recallTextResultInFor(dir, cwd, q, harness, project, cliClientName(), limit, offset, budget)
+}
+
+func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -515,7 +519,7 @@ func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, 
 		effectiveQ = ops.Query
 	}
 	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
-		if text, id, ok := contextByID(dir, ops.Session, effectiveHarness); ok {
+		if text, id, ok := contextByIDFor(dir, ops.Session, clientName, effectiveHarness); ok {
 			note := ""
 			if id.note != "" {
 				note = id.note + "\n"
@@ -534,7 +538,7 @@ func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, 
 	// answered about *other* sessions 77 times, named the right one 37 and
 	// said nothing 6 (#3717).
 	if !ops.HasOps && looksLikeSessionID(effectiveQ) {
-		if text, id, ok := contextByID(dir, effectiveQ, effectiveHarness); ok {
+		if text, id, ok := contextByIDFor(dir, effectiveQ, clientName, effectiveHarness); ok {
 			note := ""
 			if id.note != "" {
 				note = id.note + "\n"
@@ -546,7 +550,7 @@ func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, 
 			return text, 1, id.size, []string{id.session}, nil, nil
 		}
 	}
-	r, err := rankRecallInCWD(dir, cwd, q, effectiveHarness, effectiveProject, offset+limit)
+	r, err := rankRecallInFor(dir, cwd, q, effectiveHarness, effectiveProject, clientName, offset+limit)
 	if err != nil {
 		return "", 0, 0, nil, nil, err
 	}
@@ -561,7 +565,7 @@ func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, 
 		if fixHead != "" {
 			return strings.TrimSpace(fixHead), fixCount, 0, nil, nil, nil
 		}
-		return recallMissAnswer(dir, effectiveQ, budget, cov, policyHidden)
+		return recallMissAnswerFor(dir, effectiveQ, clientName, budget, cov, policyHidden)
 	}
 	// Before the page is cut, not after: demoting inside the page is a no-op
 	// when every hit on it was rejected, and then the approaches the reader did
@@ -661,10 +665,14 @@ type rankedRecall struct {
 // rankRecall runs the search recall serves from. context_search reads the
 // same ranking, so the two surfaces cannot disagree about what is relevant.
 func rankRecall(dir, q, harness, project string, window int) (rankedRecall, error) {
-	return rankRecallInCWD(dir, howCwd(), q, harness, project, window)
+	return rankRecallInFor(dir, howCwd(), q, harness, project, mcpActiveClientName(), window)
 }
 
 func rankRecallInCWD(dir, cwd, q, harness, project string, window int) (rankedRecall, error) {
+	return rankRecallInFor(dir, cwd, q, harness, project, cliClientName(), window)
+}
+
+func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window int) (rankedRecall, error) {
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -848,8 +856,27 @@ func rankRecallInCWD(dir, cwd, q, harness, project string, window int) (rankedRe
 	// A fork quoting the turns its source holds said everything twice, the
 	// same as on the search screen (#5320, #5335).
 	hits = dropCopiedHits(dir, hits)
+	if clientName != "" {
+		var clientHidden int
+		hits, clientHidden = filterHitsForClient(hits, clientName)
+		policyHidden += clientHidden
+	}
 	hits = diversifyUncoveredTerms(hits, quoteLoosenedQuery(effectiveQ, result.Tier), result.TermIDF, added)
 	return rankedRecall{result: result, o: o, hits: hits, policyHidden: policyHidden, unread: unread, about: about, cov: cov, added: added}, nil
+}
+
+func filterHitsForClient(hits []search.Hit, clientName string) ([]search.Hit, int) {
+	if clientName == "" || len(hits) == 0 {
+		return hits, 0
+	}
+	pol := policy.Load()
+	kept := make([]search.Hit, 0, len(hits))
+	for _, h := range hits {
+		if pol.AllowsClientProject(clientName, h.Session.Project) {
+			kept = append(kept, h)
+		}
+	}
+	return kept, len(hits) - len(kept)
 }
 
 // recallPage writes one page of ranked hits, already cut to the page.

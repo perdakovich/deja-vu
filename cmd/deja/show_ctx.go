@@ -423,11 +423,49 @@ func (o ctxOptions) wantsVerbatim() bool {
 // an id at all — below that a token is far likelier to be a word — so this also
 // runs after the text search comes up empty, where there is no answer left to
 // shadow (#1614).
-func ctxFromIDPrefix(dir, q string) (bool, error) {
-	return ctxFromIDPrefixIO(dir, q, ctxOptions{}, os.Stdout, os.Stderr)
+func writeAmbiguousPrefixNote(w io.Writer, dir, id, action string) {
+	if w == nil {
+		return
+	}
+	id = cliarg.CleanSelector(id)
+	pol := policy.Load()
+	n := index.PrefixMatchesAllowed(dir, id, func(project string) bool {
+		return pol.Allows(policy.ActivationSearch, project)
+	})
+	if n <= 1 {
+		return
+	}
+	if hs := index.PrefixHarnesses(dir, id); len(hs) > 1 {
+		forms := make([]string, len(hs))
+		for i, h := range hs {
+			forms[i] = h + ":" + id
+		}
+		fmt.Fprintf(w, "deja: %d sessions share the id %q — %s the most recent; name one as %s\n",
+			len(hs), id, action, strings.Join(forms, " or "))
+		return
+	}
+	advice := "use a longer prefix for another"
+	if strings.Contains(id, "…") {
+		advice = "the ids differ in the middle the line elides — `deja last` prints them whole"
+	}
+	fmt.Fprintf(w, "deja: %d sessions match %q — %s the most recent; %s\n", n, id, action, advice)
 }
 
-func ctxFromIDPrefixIO(dir, q string, opts ctxOptions, stdout, stderr io.Writer) (bool, error) {
+func writeForgottenSourceNote(w io.Writer, s model.Session, selector string, resolved bool) {
+	if w == nil {
+		return
+	}
+	if line := forgottenSourceNote(s, selector, resolved); line != "" {
+		fmt.Fprintf(w, "deja: %s\n", line)
+	}
+}
+
+func ctxFromIDPrefix(dir, q string) (bool, error) {
+	return ctxFromIDPrefixIO(dir, howCwd(), q, ctxOptions{}, os.Stdout, os.Stderr)
+}
+
+func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Writer) (bool, error) {
+	_ = cwd
 	s, ok, err := findByPrefix(dir, q)
 	if err != nil || !ok {
 		return false, err
@@ -455,7 +493,7 @@ func ctxFromIDPrefixIO(dir, q string, opts ctxOptions, stdout, stderr io.Writer)
 	// recall_context — answered from one of several sessions behind an elided
 	// id without saying it was a choice, while show, share, resume, promote,
 	// forget and handoff all said so (#923).
-	noteAmbiguousPrefix(dir, q, "answering from")
+	writeAmbiguousPrefixNote(stderr, dir, q, "answering from")
 	// A decision that was taken back must say so here too. The search screen and
 	// ctx's own query path both mark it; the id path handed an agent the whole
 	// transcript of a withdrawn decision, reading like current truth (#1643).
@@ -484,10 +522,10 @@ func cmdCtx(dir string, rest []string) error {
 	if handled, err := tryDaemonCLI(dir, howCwd(), "ctx", rest, "", os.Stdout, os.Stderr); handled {
 		return err
 	}
-	return runCtxIO(dir, rest, os.Stdout, os.Stderr)
+	return runCtxIO(dir, howCwd(), rest, os.Stdout, os.Stderr)
 }
 
-func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
+func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	if len(rest) < 1 {
 		return idPrefixNeeded(dir, "ctx needs a query or an id-prefix",
 			"ctx needs query or id-prefix (see `deja last`)")
@@ -519,7 +557,7 @@ func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if ops.HasOps && ops.Session != "" && strings.TrimSpace(effectiveQ) == "" {
-		done, err := ctxFromIDPrefixIO(dir, ops.Session, opts, stdout, stderr)
+		done, err := ctxFromIDPrefixIO(dir, cwd, ops.Session, opts, stdout, stderr)
 		if err != nil {
 			return err
 		}
@@ -529,7 +567,7 @@ func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("no session matches %q%s", ops.Session, movedBucketHint(dir, ops.Session))
 	}
 	if !ops.HasOps && !strings.Contains(q, " ") && len(q) >= 6 {
-		done, err := ctxFromIDPrefixIO(dir, q, opts, stdout, stderr)
+		done, err := ctxFromIDPrefixIO(dir, cwd, q, opts, stdout, stderr)
 		if err != nil || done {
 			return err
 		}
@@ -625,7 +663,7 @@ func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
 		// reported as no session at all (#1614). The query has already failed
 		// here, so there is no answer for the id to shadow.
 		if !ops.HasOps && !strings.Contains(q, " ") && len(q) < 6 {
-			done, ferr := ctxFromIDPrefixIO(dir, q, opts, stdout, stderr)
+			done, ferr := ctxFromIDPrefixIO(dir, cwd, q, opts, stdout, stderr)
 			if ferr != nil {
 				return ferr
 			}
@@ -645,7 +683,7 @@ func runCtxIO(dir string, rest []string, stdout, stderr io.Writer) error {
 	// A short selector never reaches the id branch above, so a forgotten
 	// session's note arrives as an ordinary hit — and the answer still has to
 	// say the session is gone (#971).
-	noteForgottenSource(hits[0].Session, effectiveQ, false)
+	writeForgottenSourceNote(stderr, hits[0].Session, effectiveQ, false)
 	// The hit carries the matching snippets, not the session: for a promoted
 	// note that meant the correction — which rarely repeats the words of the
 	// decision — was missing, and the command whose whole job is packaging

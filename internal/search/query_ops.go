@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // QueryOps holds structured inline key:value operators extracted from a query
@@ -183,8 +184,12 @@ func splitQueryOpTokens(raw string) []queryOpToken {
 	n := len(raw)
 	i := 0
 	for i < n {
-		for i < n && unicode.IsSpace(rune(raw[i])) {
-			i++
+		for i < n {
+			r, w := utf8.DecodeRuneInString(raw[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += w
 		}
 		if i >= n {
 			break
@@ -201,15 +206,18 @@ func splitQueryOpTokens(raw string) []queryOpToken {
 		// (e.g. re:"foo bar", proj:"my repo"). Backticks inside a token (like a Go
 		// struct tag) mark it non-operator by keeping the full token together.
 		sawQuote := false
-		for i < n && !unicode.IsSpace(rune(raw[i])) {
-			c := raw[i]
-			if c == '"' || c == '\'' || c == '`' {
+		for i < n {
+			r, w := utf8.DecodeRuneInString(raw[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			if w == 1 && (raw[i] == '"' || raw[i] == '\'' || raw[i] == '`') {
 				sawQuote = true
-				end := scanQuoted(raw, i, c)
+				end := scanQuoted(raw, i, raw[i])
 				i = end
 				continue
 			}
-			i++
+			i += w
 		}
 		tok := raw[start:i]
 		// Only treat a token as quoted/protected if it contains a backtick, or a

@@ -22,7 +22,13 @@ import (
 )
 
 func parseSearch(args []string) (search.Options, error) {
+	o, _, err := parseSearchWithAccess(args)
+	return o, err
+}
+
+func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 	o := search.Options{}
+	explicitGlobal := false
 	var preDash []string
 	var postDash []string
 	// --limit=100 used to fall through and be searched for as a query term,
@@ -49,7 +55,7 @@ func parseSearch(args []string) (search.Options, error) {
 			o.NoEmbed = true
 		case "--harness", "--project", "--since", "--role", "--limit", "--session", "--sort":
 			if i+1 >= len(args) {
-				return o, fmt.Errorf("%s needs value", a)
+				return o, false, fmt.Errorf("%s needs value", a)
 			}
 			i++
 			v := args[i]
@@ -59,13 +65,15 @@ func parseSearch(args []string) (search.Options, error) {
 			// the whole store (#1612). It is the same mistake as leaving the
 			// value off, so it gets the same sentence.
 			if strings.TrimSpace(v) == "" {
-				return o, fmt.Errorf("%s needs value", a)
+				return o, false, fmt.Errorf("%s needs value", a)
 			}
 			switch a {
 			case "--harness":
 				o.Harness = v
 			case "--project":
-				if !search.IsGlobalProject(v) {
+				if search.IsGlobalProject(v) {
+					explicitGlobal = true
+				} else {
 					o.Project = v
 				}
 			case "--role":
@@ -73,7 +81,7 @@ func parseSearch(args []string) (search.Options, error) {
 			case "--session":
 				sel, err := cliarg.ParseSelector(v)
 				if err != nil {
-					return o, fmt.Errorf("%s needs value", a)
+					return o, false, fmt.Errorf("%s needs value", a)
 				}
 				o.Session = sel.Clean
 			case "--sort":
@@ -83,18 +91,18 @@ func parseSearch(args []string) (search.Options, error) {
 				case search.SortRelevance:
 					o.Sort = search.SortRelevance
 				default:
-					return o, fmt.Errorf("--sort takes date or relevance, not %q", v)
+					return o, false, fmt.Errorf("--sort takes date or relevance, not %q", v)
 				}
 			case "--limit":
 				n, err := strconv.Atoi(v)
 				if err != nil || n < 1 || n > 100 {
-					return o, errors.New("--limit needs an integer from 1 to 100")
+					return o, false, errors.New("--limit needs an integer from 1 to 100")
 				}
 				o.Limit = n
 			default:
 				d, err := parseDur(v)
 				if err != nil {
-					return o, err
+					return o, false, err
 				}
 				o.Since = d
 			}
@@ -103,14 +111,14 @@ func parseSearch(args []string) (search.Options, error) {
 			// other commands before edit-distance guesses so short flags like
 			// --op or --to name their real command instead of suggesting --re (#2249).
 			if cmd := flagsOfOtherCommands[flagName(a)]; cmd != "" {
-				return o, fmt.Errorf("%s is a flag of `deja %s`, not of search — put it after `--` to search for the text", flagName(a), cmd)
+				return o, false, fmt.Errorf("%s is a flag of `deja %s`, not of search — put it after `--` to search for the text", flagName(a), cmd)
 			}
 			// A query may legitimately start with a dash — `deja search
 			// "--retry budget"` is a real search. A token one edit away from a
 			// real flag is not: folding `--limti` into the query turned a
 			// working search into "you have no such memory" (#755).
 			if nearestSearchFlag(a) != "" {
-				return o, unknownFlag("search", a, searchFlags)
+				return o, false, unknownFlag("search", a, searchFlags)
 			}
 			// A --word after the query is a flag deja does not have. Taken as
 			// a query term it turned `deja goroutines --bogus` into a search
@@ -118,7 +126,7 @@ func parseSearch(args []string) (search.Options, error) {
 			// hits. A query that starts with one (`--retry budget`), a phrase
 			// with a dash inside, or a single dash is still a query.
 			if len(preDash) > 0 && flagShaped(flagName(a)) {
-				return o, fmt.Errorf("search: unknown flag %q — `deja search --help` lists its flags; put it after `--` to search for the text", a)
+				return o, false, fmt.Errorf("search: unknown flag %q — `deja search --help` lists its flags; put it after `--` to search for the text", a)
 			}
 			preDash = append(preDash, a)
 		}
@@ -131,6 +139,9 @@ func parseSearch(args []string) (search.Options, error) {
 	if len(preDash) > 0 {
 		ops := search.ParseQueryOps(strings.Join(preDash, " "), o.Clock())
 		if ops.HasOps {
+			if ops.AllProjects && o.Project == "" {
+				explicitGlobal = true
+			}
 			ops.ApplyToOptions(&o)
 			if ops.Query != "" {
 				qParts = append(qParts, ops.Query)
@@ -147,9 +158,9 @@ func parseSearch(args []string) (search.Options, error) {
 	// while a real word was rescued by its word-forms and hid the gap.
 	o.Query = nfcfold.Compose(strings.TrimSpace(strings.Join(qParts, " ")))
 	if o.Query == "" {
-		return o, errors.New("query required")
+		return o, false, errors.New("query required")
 	}
-	return o, nil
+	return o, explicitGlobal, nil
 }
 
 // flagShaped reports whether a token reads as a long flag: two dashes, then

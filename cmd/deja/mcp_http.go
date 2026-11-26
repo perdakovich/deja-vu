@@ -148,7 +148,6 @@ type mcpHTTPReply struct {
 }
 
 func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler {
-	mcpConn.Store(newMCPConn())
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
 	canonDir := canonicalIndexDir(dir)
@@ -229,7 +228,7 @@ func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir st
 	case "orient":
 		runErr = runOrientIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
 	case "ctx":
-		runErr = runCtxIO(dir, req.Args, &outBuf, &errBuf)
+		runErr = runCtxIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
 	default:
 		http.Error(w, "unsupported command", http.StatusBadRequest)
 		return
@@ -309,10 +308,7 @@ func cleanMCPSessionID(raw string) string {
 func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 	sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id"))
 	if sessID != "" {
-		mcpConn.Store(sessID)
 		w.Header().Set("Mcp-Session-Id", sessID)
-	} else if mcpConnID() == "" {
-		mcpConn.Store(newMCPConn())
 	}
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxFrame+1))
@@ -365,15 +361,31 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 		writeMCPHTTPRefusal(w, r, req.ID, -32600, "request has no method")
 		return
 	}
-	if req.Method == "initialize" && sessID == "" {
-		sessID = newMCPConn()
-		if sessID != "" {
-			mcpConn.Store(sessID)
-			w.Header().Set("Mcp-Session-Id", sessID)
+	if req.Method == "initialize" {
+		if sessID == "" {
+			sessID = newMCPConn()
+			if sessID != "" {
+				w.Header().Set("Mcp-Session-Id", sessID)
+			}
+		}
+		var initParams struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		}
+		if json.Unmarshal(req.Params, &initParams) == nil && sessID != "" {
+			srv.setSessionClient(sessID, initParams.ClientInfo.Name)
 		}
 	}
+	req.fromHTTP = true
 	req.sessionID = sessID
 	req.anonymousHTTP = sessID == ""
+	if sessID != "" {
+		req.connID = sessID
+		req.clientName = srv.sessionClient(sessID)
+	} else {
+		req.connID = newMCPConn()
+	}
 
 	ch := make(chan mcpHTTPReply, 1)
 	p := srv.serveRequest(req, func(id any, result any, code int, msg string) { //nolint:contextcheck // mcpServer workers outlive individual requests to populate the late-answer cache

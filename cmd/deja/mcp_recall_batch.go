@@ -28,6 +28,10 @@ type batchSubQuery struct {
 // project access per sub-query, and recording usage per sub-query so every
 // usage event stays strictly within usage.EventRoom.
 func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *int) (string, error) {
+	return callMCPRecallBatchFor(dir, queries, a, served, mcpActiveClientName(), mcpConnID())
+}
+
+func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served *int, clientName, connID string) (string, error) {
 	now := search.Options{}.Clock()
 	topHarness := strings.TrimSpace(a.Harness)
 	topProject := strings.TrimSpace(a.Project)
@@ -52,7 +56,7 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 		}
 		// #6071: enforce client-project access for every sub-query's effective project.
 		if effProject != "" && effProject != topProject {
-			if err := checkMCPAccess(dir, "read", effProject); err != nil {
+			if err := checkMCPAccessAs(dir, clientName, "read", effProject); err != nil {
 				return "", err
 			}
 		}
@@ -85,7 +89,7 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 	for i := range subs {
 		sub := &subs[i]
 		if sub.ops.HasOps && sub.ops.Session != "" && strings.TrimSpace(sub.effectiveQ) == "" {
-			if text, id, ok := contextByID(dir, sub.ops.Session, sub.harness); ok {
+			if text, id, ok := contextByIDFor(dir, sub.ops.Session, clientName, sub.harness); ok {
 				sub.sessionID = id.session
 				sub.directText = text
 				sub.directSize = id.size
@@ -93,7 +97,7 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 			}
 			continue
 		}
-		r, err := rankRecall(dir, sub.raw, sub.harness, sub.project, offset+perLimit)
+		r, err := rankRecallInFor(dir, howCwd(), sub.raw, sub.harness, sub.project, clientName, offset+perLimit)
 		if err != nil {
 			return "", err
 		}
@@ -178,7 +182,7 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 	}
 	polDesc := policy.Load().Describe(policy.ActivationMCP)
 	for _, rec := range records {
-		usage.RecordServedFromInto(dir, usage.KindRecall, rec.text, mcpConnID(), rec.sessions, rec.rawBytes, rec.ids, rec.projects, polDesc)
+		usage.RecordServedFromInto(dir, usage.KindRecall, rec.text, connID, rec.sessions, rec.rawBytes, rec.ids, rec.projects, polDesc)
 	}
 	return framed, nil
 }

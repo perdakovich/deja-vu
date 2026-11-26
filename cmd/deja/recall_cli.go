@@ -128,6 +128,23 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	if err := checkHarness(&harness); err != nil {
 		return err
 	}
+	// #6071: enforce identical client-project access gating on CLI recall as MCP
+	// recall for --project <x>, --project "*", inline proj:<x>, and inline proj:*.
+	gateProject := strings.TrimSpace(project)
+	if gateProject == "" {
+		if ops.AllProjects {
+			gateProject = "*"
+		} else if ops.Project != "" {
+			gateProject = ops.Project
+		}
+	} else if search.IsGlobalProject(gateProject) {
+		gateProject = "*"
+	}
+	if gateProject != "" {
+		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
+			return err
+		}
+	}
 	if line := buildingNowForAgent(dir); line != "" {
 		_, err := fmt.Fprintln(stdout, frameRecall(line))
 		return err

@@ -77,7 +77,7 @@ func TestTwoStepVerbatimContextZoomMCPAndCLI(t *testing.T) {
 
 	// Step 2 on CLI (`deja ctx --offset --limit --filter`) matches verbatim output.
 	var cliOut, cliErr bytes.Buffer
-	if err := runCtxIO(dir, []string{"zoom-sess-01", "--offset", "1", "--limit", "4"}, &cliOut, &cliErr); err != nil {
+	if err := runCtxIO(dir, "", []string{"zoom-sess-01", "--offset", "1", "--limit", "4"}, &cliOut, &cliErr); err != nil {
 		t.Fatal(err)
 	}
 	if len(cliOut.String()) > verbatimContextBudget {
@@ -96,7 +96,7 @@ func TestTwoStepVerbatimContextZoomMCPAndCLI(t *testing.T) {
 		t.Errorf("MCP filter=\"p99\" did not isolate the table turn:\n%s", mcpFiltered)
 	}
 	var cliFiltered, cliFilteredErr bytes.Buffer
-	if err := runCtxIO(dir, []string{"zoom-sess-01", "--offset", "0", "--filter", "command"}, &cliFiltered, &cliFilteredErr); err != nil {
+	if err := runCtxIO(dir, "", []string{"zoom-sess-01", "--offset", "0", "--filter", "command"}, &cliFiltered, &cliFilteredErr); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(cliFiltered.String(), "go test -bench=BenchmarkHeliosCache") || strings.Contains(cliFiltered.String(), "| p99 |") {
@@ -209,7 +209,7 @@ func TestVerbatimContextEnforcesClientProjectScope6071(t *testing.T) {
 
 	// CLI verbatim zoom on beta-ctx-01 by bare ID MUST be denied!
 	var cliOut, cliErr bytes.Buffer
-	if err := runCtxIO(dir, []string{"beta-ctx-01", "--offset", "0"}, &cliOut, &cliErr); err == nil {
+	if err := runCtxIO(dir, "", []string{"beta-ctx-01", "--offset", "0"}, &cliOut, &cliErr); err == nil {
 		t.Fatalf("expected #6071 denial for CLI ctx --offset on forbidden project session, got: %s", cliOut.String())
 	}
 	if strings.Contains(cliOut.String(), "TOP_SECRET_BETA_PAYLOAD") {

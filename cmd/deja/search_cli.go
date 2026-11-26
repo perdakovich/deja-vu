@@ -103,7 +103,7 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 		}
 		filtered = append(filtered, a)
 	}
-	o, err := parseSearch(filtered)
+	o, explicitGlobal, err := parseSearchWithAccess(filtered)
 	if err != nil {
 		return err
 	}
@@ -114,8 +114,12 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	if rerr := checkRole(o.Role); rerr != nil {
 		return rerr
 	}
-	if o.Project != "" {
-		if err := checkCLIAccess(dir, "read", o.Project); err != nil {
+	gateProject := o.Project
+	if gateProject == "" && explicitGlobal {
+		gateProject = "*"
+	}
+	if gateProject != "" {
+		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
 			return err
 		}
 	}

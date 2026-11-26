@@ -34,6 +34,10 @@ func dejaPrompt() map[string]any {
 // costs a round trip to reach the same rows, and the point of typing the
 // command is that the answer is already there.
 func mcpPromptGet(dir string, params json.RawMessage) (any, int, string) {
+	return mcpPromptGetFor(dir, params, mcpActiveClientName(), mcpConnID())
+}
+
+func mcpPromptGetFor(dir string, params json.RawMessage, clientName, connID string) (any, int, string) {
 	var p struct {
 		Name      string            `json:"name"`
 		Arguments map[string]string `json:"arguments"`
@@ -48,14 +52,14 @@ func mcpPromptGet(dir string, params json.RawMessage) (any, int, string) {
 	if query == "" {
 		return nil, -32602, "query required"
 	}
-	if err := checkMCPAccess(dir, "read", ""); err != nil {
+	if err := checkMCPAccessAs(dir, clientName, "read", ""); err != nil {
 		return nil, -32602, err.Error()
 	}
 	args, err := json.Marshal(map[string]string{"query": query})
 	if err != nil {
 		return nil, -32603, err.Error()
 	}
-	text, err := callMCPTool(dir, "recall", args)
+	text, err := callMCPToolServedFor(dir, "recall", args, nil, clientName, connID)
 	if err != nil {
 		return nil, -32602, err.Error()
 	}

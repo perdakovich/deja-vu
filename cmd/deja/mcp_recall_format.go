@@ -63,13 +63,17 @@ func writeLeadLine(hb *strings.Builder, h search.Hit, i int, terms []string) {
 
 // recallMissAnswer answers a recall whose words matched nothing.
 func recallMissAnswer(dir, q string, budget int, cov index.Coverage, policyHidden int) (string, int, int64, []string, []string, error) {
+	return recallMissAnswerFor(dir, q, mcpActiveClientName(), budget, cov, policyHidden)
+}
+
+func recallMissAnswerFor(dir, q, clientName string, budget int, cov index.Coverage, policyHidden int) (string, int, int64, []string, []string, error) {
 	// The words found nothing, so try the string as an id, as
 	// recall_context does. The page sends a session too deep to quote back
 	// here by its id (#5579), and an id looksLikeSessionID turns away —
 	// a Devin subagent's carries a colon — would otherwise answer that
 	// nothing matched.
 	if !looksLikeSessionID(q) {
-		if text, id, ok := contextByID(dir, q); ok {
+		if text, id, ok := contextByIDFor(dir, q, clientName); ok {
 			note := ""
 			if id.note != "" {
 				note = id.note + "\n"

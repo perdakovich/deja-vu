@@ -91,6 +91,10 @@ func withContextMapMeta(printed, dir string, s model.Session, activation string)
 // resolves the target session, enforces #6071 client-project scope, and returns
 // an unclipped verbatim turn window strictly <= 8 KB framed.
 func callMCPContextVerbatim(dir string, a mcpContextArgs, served *int) (string, error) {
+	return callMCPContextVerbatimFor(dir, a, served, mcpActiveClientName(), mcpConnID())
+}
+
+func callMCPContextVerbatimFor(dir string, a mcpContextArgs, served *int, clientName, connID string) (string, error) {
 	offset := 0
 	if a.Offset != nil {
 		offset = int(*a.Offset)
@@ -103,28 +107,28 @@ func callMCPContextVerbatim(dir string, a mcpContextArgs, served *int) (string, 
 		limit = verbatimContextMaxLimit
 	}
 
-	whole, effectiveQ, note, policyHidden, found, err := resolveContextSessionMCP(dir, a.Query, a.Harness, a.Project)
+	whole, effectiveQ, note, policyHidden, found, err := resolveContextSessionMCPFor(dir, a.Query, a.Harness, a.Project, clientName)
 	if err != nil {
 		return "", err
 	}
 	if !found {
 		out := frameRecall(emptyRecallAnswerPolicy(dir, effectiveQ, policyHidden))
-		usage.RecordServedFromInto(dir, usage.KindContext, out, mcpConnID(), 0, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
+		usage.RecordServedFromInto(dir, usage.KindContext, out, connID, 0, 0, nil, nil, policy.Load().Describe(policy.ActivationMCP))
 		return out, nil
 	}
 
 	// #6071: enforce AllowsClientProject explicitly on the resolved session's
 	// project before emitting verbatim turns (even when opened by bare session ID).
 	pol := policy.Load()
-	if !pol.AllowsClientProject(mcpActiveClientName(), whole.Project) {
-		if err := checkMCPAccess(dir, "read", whole.Project); err != nil {
+	if !pol.AllowsClientProject(clientName, whole.Project) {
+		if err := checkMCPAccessAs(dir, clientName, "read", whole.Project); err != nil {
 			return "", err
 		}
 		return "", fmt.Errorf("client not permitted to read project %q", whole.Project)
 	}
 	if pol.Ignored(whole.Path, whole.Project) || !pol.Allows(policy.ActivationMCP, whole.Project) {
 		out := frameRecall(emptyRecallAnswerPolicy(dir, effectiveQ, 1))
-		usage.RecordServedFromInto(dir, usage.KindContext, out, mcpConnID(), 0, 0, nil, nil, pol.Describe(policy.ActivationMCP))
+		usage.RecordServedFromInto(dir, usage.KindContext, out, connID, 0, 0, nil, nil, pol.Describe(policy.ActivationMCP))
 		return out, nil
 	}
 
@@ -152,7 +156,7 @@ func callMCPContextVerbatim(dir string, a mcpContextArgs, served *int) (string, 
 	if served != nil {
 		*served = 1
 	}
-	usage.RecordServedFromInto(dir, usage.KindContext, framed, mcpConnID(), 1, rawSize([]model.Session{whole}), []string{whole.ID}, projectsOf(whole), pol.Describe(policy.ActivationMCP))
+	usage.RecordServedFromInto(dir, usage.KindContext, framed, connID, 1, rawSize([]model.Session{whole}), []string{whole.ID}, projectsOf(whole), pol.Describe(policy.ActivationMCP))
 	return framed, nil
 }
 
@@ -160,6 +164,10 @@ func callMCPContextVerbatim(dir string, a mcpContextArgs, served *int) (string, 
 // search + inline query operators, returning the unredacted session and
 // forgotten note without blocking on index rebuilds.
 func resolveContextSessionMCP(dir, q, harness, project string) (model.Session, string, string, int, bool, error) {
+	return resolveContextSessionMCPFor(dir, q, harness, project, mcpActiveClientName())
+}
+
+func resolveContextSessionMCPFor(dir, q, harness, project, clientName string) (model.Session, string, string, int, bool, error) {
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -181,7 +189,7 @@ func resolveContextSessionMCP(dir, q, harness, project string) (model.Session, s
 		}
 	}
 	if effectiveProject != "" && effectiveProject != strings.TrimSpace(project) {
-		if err := checkMCPAccess(dir, "read", effectiveProject); err != nil {
+		if err := checkMCPAccessAs(dir, clientName, "read", effectiveProject); err != nil {
 			return model.Session{}, effectiveQ, "", 0, false, err
 		}
 	}
@@ -276,6 +284,11 @@ func resolveContextSessionMCP(dir, q, harness, project string) (model.Session, s
 		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
 	}
 	hits = dropCopiedHits(dir, hits)
+	if clientName != "" {
+		var clientHidden int
+		hits, clientHidden = filterHitsForClient(hits, clientName)
+		policyHidden += clientHidden
+	}
 	if len(hits) == 0 {
 		if !ops.HasOps {
 			if s, note, ok := lookupByID(effectiveQ); ok {

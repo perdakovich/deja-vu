@@ -73,11 +73,12 @@ type mcpServer struct {
 	contextOnly bool
 	handler     func(string, rpcRequest) (any, int, string)
 
-	mu      sync.Mutex
-	werr    error
-	pending map[string]*mcpPending // by request id
-	running map[string]*mcpWork    // by call key
-	late    map[string]mcpLate     // by call key
+	mu             sync.Mutex
+	werr           error
+	pending        map[string]*mcpPending // by session+request id
+	running        map[string]*mcpWork    // by call key
+	late           map[string]mcpLate     // by call key
+	sessionClients map[string]string      // by HTTP Mcp-Session-Id -> clientInfo.name
 }
 
 type mcpPending struct {
@@ -110,14 +111,33 @@ type mcpLate struct {
 
 func newMCPServer(dir string, enc *json.Encoder) *mcpServer {
 	return &mcpServer{
-		dir:     dir,
-		enc:     enc,
-		slots:   make(chan struct{}, mcpWorkers),
-		handler: mcpHandler,
-		pending: map[string]*mcpPending{},
-		running: map[string]*mcpWork{},
-		late:    map[string]mcpLate{},
+		dir:            dir,
+		enc:            enc,
+		slots:          make(chan struct{}, mcpWorkers),
+		handler:        mcpHandler,
+		pending:        map[string]*mcpPending{},
+		running:        map[string]*mcpWork{},
+		late:           map[string]mcpLate{},
+		sessionClients: map[string]string{},
 	}
+}
+
+func (s *mcpServer) setSessionClient(sessionID, clientName string) {
+	if sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	s.sessionClients[sessionID] = clientName
+	s.mu.Unlock()
+}
+
+func (s *mcpServer) sessionClient(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionClients[sessionID]
 }
 
 // writeErr is the first failed write, which ends the session.
@@ -356,13 +376,14 @@ func (s *mcpServer) cancelForSession(sessionID string, params json.RawMessage) {
 	s.answerLocked(p)
 }
 
-// dropSession purges cached late answers for an ended HTTP Mcp-Session-Id.
+// dropSession purges cached late answers and client identity for an ended HTTP Mcp-Session-Id.
 func (s *mcpServer) dropSession(sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.sessionClients, sessionID)
 	for k, l := range s.late {
 		if l.sessionID == sessionID {
 			delete(s.late, k)

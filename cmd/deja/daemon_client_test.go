@@ -308,3 +308,124 @@ func TestCLIFallbackNonBlockingStaleAndBlockingFirstBuild(t *testing.T) {
 		t.Errorf("stale fix missing remedy:\n%s", out.String())
 	}
 }
+
+func TestDaemonHTTPDoesNotBleedMCPClientIdentityIntoCLIAndCapturesCtxStderr(t *testing.T) {
+	hermeticEnv(t)
+	alpha := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-alpha")
+	beta := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-beta")
+	if err := os.MkdirAll(alpha, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Two sessions sharing a 6-char prefix ("ambig0") so ctx triggers an ambiguous-prefix warning,
+	// plus a work/beta session that a restricted MCP client must NOT bleed onto CLI.
+	writeClaudeFixture(t, filepath.Join(alpha, "ambig001.jsonl"), "ambig001", []string{
+		`{"type":"user","sessionId":"ambig001","cwd":"/work/alpha","timestamp":"2026-10-10T10:00:00Z","message":{"role":"user","content":"alpha ambig session one"}}`,
+	})
+	writeClaudeFixture(t, filepath.Join(alpha, "ambig002.jsonl"), "ambig002", []string{
+		`{"type":"user","sessionId":"ambig002","cwd":"/work/alpha","timestamp":"2026-10-11T10:00:00Z","message":{"role":"user","content":"alpha ambig session two"}}`,
+	})
+	writeClaudeFixture(t, filepath.Join(beta, "beta-only-99.jsonl"), "beta-only-99", []string{
+		`{"type":"user","sessionId":"beta-only-99","cwd":"/work/beta","timestamp":"2026-10-12T10:00:00Z","message":{"role":"user","content":"betaonlymarker visible to cli"}}`,
+	})
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Policy restricts MCP client "restricted-mcp" to work/alpha ONLY, while "cli" can read all projects.
+	polFile := filepath.Join(t.TempDir(), "policy.json")
+	polJSON := `{"clients":{"restricted-mcp":{"read":true,"projects":["work/alpha"]},"cli":{"read":true,"projects":["*"]}}}`
+	if err := os.WriteFile(polFile, []byte(polJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Start the shared HTTP daemon handler under this policy.
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	setMCPClient("")
+	t.Cleanup(func() { setMCPClient("") })
+
+	ts := httptest.NewServer(newMCPHTTPHandler(dir, false, ""))
+	defer ts.Close()
+
+	// 1. An MCP client initializes over HTTP as "restricted-mcp".
+	initReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"restricted-mcp"}}}`))
+	initReq.Header.Set("Content-Type", "application/json")
+	initResp, err := ts.Client().Do(initReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID := initResp.Header.Get("Mcp-Session-Id")
+	_ = initResp.Body.Close()
+	if sessID == "" {
+		t.Fatal("HTTP initialize did not return Mcp-Session-Id")
+	}
+	// Process-global mcpClient MUST remain empty so POST /cli never inherits "restricted-mcp"!
+	if got := mcpClientName(); got != "" {
+		t.Fatalf("HTTP initialize polluted global mcpClient = %q, want empty", got)
+	}
+
+	// 2. The restricted MCP HTTP session MUST be denied work/beta under its per-session identity.
+	mcpReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deja","arguments":{"mode":"recall","q":"proj:work/beta betaonlymarker"}}}`))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Mcp-Session-Id", sessID)
+	mcpResp, err := ts.Client().Do(mcpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mcpBody bytes.Buffer
+	_, _ = mcpBody.ReadFrom(mcpResp.Body)
+	_ = mcpResp.Body.Close()
+	if !strings.Contains(mcpBody.String(), "outside client scope") {
+		t.Fatalf("restricted HTTP MCP session should be denied work/beta, got:\n%s", mcpBody.String())
+	}
+
+	// 2b. Even WITHOUT explicit proj:, the restricted HTTP MCP session MUST NOT see work/beta!
+	mcpUnscopedReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deja","arguments":{"mode":"recall","q":"betaonlymarker"}}}`))
+	mcpUnscopedReq.Header.Set("Content-Type", "application/json")
+	mcpUnscopedReq.Header.Set("Mcp-Session-Id", sessID)
+	mcpUnscopedResp, err := ts.Client().Do(mcpUnscopedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mcpUnscopedBody bytes.Buffer
+	_, _ = mcpUnscopedBody.ReadFrom(mcpUnscopedResp.Body)
+	_ = mcpUnscopedResp.Body.Close()
+	if strings.Contains(mcpUnscopedBody.String(), "beta-only-99") {
+		t.Fatalf("restricted HTTP MCP session leaked work/beta on unscoped recall:\n%s", mcpUnscopedBody.String())
+	}
+
+	// 3. Direct POST /cli on the SAME daemon MUST evaluate as "cli" (NOT "restricted-mcp")
+	// and read work/beta cleanly!
+	cliBody := `{"command":"recall","args":["--project","work/beta","betaonlymarker"],"cwd":"/work/beta","index_dir":` + quoteJSON(canonicalIndexDir(dir)) + `}`
+	cliReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/cli", strings.NewReader(cliBody))
+	cliReq.Header.Set("Content-Type", "application/json")
+	cliReq.Header.Set(headerDejaIndexDir, canonicalIndexDir(dir))
+	cliResp, err := ts.Client().Do(cliReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cliRaw bytes.Buffer
+	_, _ = cliRaw.ReadFrom(cliResp.Body)
+	_ = cliResp.Body.Close()
+	if cliResp.StatusCode != http.StatusOK || !strings.Contains(cliRaw.String(), "beta-only-99") {
+		t.Fatalf("POST /cli inherited restricted MCP client or failed: status=%d body=%s", cliResp.StatusCode, cliRaw.String())
+	}
+
+	// 4. POST /cli `ctx` on ambiguous prefix "ambig0" MUST return the warning in response stderr!
+	ctxBody := `{"command":"ctx","args":["ambig0"],"cwd":"/work/alpha","index_dir":` + quoteJSON(canonicalIndexDir(dir)) + `}`
+	ctxReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/cli", strings.NewReader(ctxBody))
+	ctxReq.Header.Set("Content-Type", "application/json")
+	ctxReq.Header.Set(headerDejaIndexDir, canonicalIndexDir(dir))
+	ctxResp, err := ts.Client().Do(ctxReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ctxRaw bytes.Buffer
+	_, _ = ctxRaw.ReadFrom(ctxResp.Body)
+	_ = ctxResp.Body.Close()
+	if ctxResp.StatusCode != http.StatusOK || !strings.Contains(ctxRaw.String(), "sessions match") {
+		t.Fatalf("POST /cli ctx did not capture ambiguous-prefix warning in response stderr: status=%d body=%s", ctxResp.StatusCode, ctxRaw.String())
+	}
+}
