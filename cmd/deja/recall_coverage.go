@@ -62,9 +62,19 @@ func bestCoverage(hits []search.Hit, q string, idf map[string]float64) recallCov
 // Only for a query of four words or more. In a shorter one the word nothing
 // holds is a third of the question or more, and most likely its subject:
 // "pgbouncer pool quasar" is a question about quasar.
+//
+// An identifier the store has never seen is the subject too. A query naming
+// `frobnicate_widget` and a file path is about that function; when no session
+// anywhere holds the name, a session that holds the path does not answer it,
+// and the page used to read as answered because the path matched. A flag is
+// the exception, by the Chesterton's fence above: "--new-flag" is the one
+// about to be added, which no session can hold yet.
 func (c recallCoverage) aboutIt() bool {
 	k, n := len(c.held), len(c.terms)
 	if c.at < 0 || n < 4 || k < 2 || 2*k < n {
+		return false
+	}
+	if c.namesAnUnknownIdentifier() {
 		return false
 	}
 	known, rare := 0.0, false
@@ -87,6 +97,28 @@ func (c recallCoverage) aboutIt() bool {
 		}
 	}
 	return !named
+}
+
+// namesAnUnknownIdentifier reports whether the query names a non-flag
+// identifier that no session on the store holds (df == 0). Only when the
+// store's idf is known: an empty table says nothing about any word.
+func (c recallCoverage) namesAnUnknownIdentifier() bool {
+	if len(c.idf) == 0 {
+		return false
+	}
+	for _, t := range c.terms {
+		if strings.HasPrefix(t, "-") || !symbolShaped(t) || !hasLetter(t) {
+			continue
+		}
+		if df, known := c.idf[t]; known && df > 0 {
+			continue
+		}
+		if slices.Contains(c.held, t) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func hasLetter(s string) bool {

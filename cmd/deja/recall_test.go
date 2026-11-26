@@ -2663,3 +2663,32 @@ func TestRecallFilePathPrependsCausalHistoryInCLIAndMCP(t *testing.T) {
 		t.Errorf("CLI and MCP recall disagree.\ncli:\n%s\nmcp:\n%s", cliOut.String(), mcpOut)
 	}
 }
+
+// An identifier the store has never seen is the subject of the query: a
+// session holding the path beside it does not answer it. A flag is exempt —
+// "--new-flag" is the one about to be added, which nothing can hold yet.
+func TestCoverageRefusesAnUnknownIdentifierButNotAFlag(t *testing.T) {
+	idf := map[string]float64{"docs/guide.md": 4, "feed": 4, "page": 2, "frobnicate_widget": 0}
+	for _, tc := range []struct {
+		held, terms []string
+		want        bool
+	}{
+		{[]string{"docs/guide.md", "feed", "page"}, []string{"docs/guide.md", "feed", "page", "frobnicate_widget"}, false},
+		{[]string{"docs/guide.md", "feed", "page"}, []string{"docs/guide.md", "feed", "page", "--new-flag"}, true},
+		{[]string{"docs/guide.md", "feed", "page"}, []string{"docs/guide.md", "feed", "page", "missing_name_x"}, false},
+		{[]string{"docs/guide.md", "feed", "page"}, []string{"docs/guide.md", "feed", "page", "plainword"}, true},
+	} {
+		c := recallCoverage{at: 0, held: tc.held, terms: tc.terms, idf: idf}
+		for _, t := range tc.held {
+			c.weight += idf[t]
+		}
+		if got := c.aboutIt(); got != tc.want {
+			t.Errorf("terms %v: aboutIt = %v, want %v", tc.terms, got, tc.want)
+		}
+	}
+	// No idf table says nothing about any word.
+	c := recallCoverage{at: 0, held: []string{"a_b", "c_d"}, terms: []string{"a_b", "c_d", "e_f", "g"}}
+	if c.namesAnUnknownIdentifier() {
+		t.Fatal("an empty idf table refused the page")
+	}
+}
