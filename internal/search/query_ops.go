@@ -2,6 +2,7 @@ package search
 
 import (
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -130,13 +131,26 @@ func ParseQueryOps(raw string, now time.Time) QueryOps {
 	}
 
 	if ops.Regex {
+		rx := regexes[0]
+		if len(regexes) > 1 {
+			wrapped := make([]string, len(regexes))
+			for i, r := range regexes {
+				wrapped[i] = "(?:" + r + ")"
+			}
+			rx = strings.Join(wrapped, "|")
+		}
 		if len(plain) == 0 {
-			ops.Query = strings.Join(regexes, "|")
+			ops.Query = rx
 		} else {
-			parts := make([]string, 0, len(plain)+len(regexes))
-			parts = append(parts, plain...)
-			parts = append(parts, regexes...)
-			ops.Query = strings.Join(parts, " ")
+			// Combine plain terms + re: without breaking | precedence or forcing
+			// adjacent single-space order: require the plain sequence and regex
+			// in either order across lines, preserving plain literals for prefiltering.
+			quotedPlain := make([]string, len(plain))
+			for i, p := range plain {
+				quotedPlain[i] = regexp.QuoteMeta(p)
+			}
+			pSeq := strings.Join(quotedPlain, `[\s\S]*?`)
+			ops.Query = `(?s)(?:` + pSeq + `[\s\S]*?(?:` + rx + `)|(?:` + rx + `)[\s\S]*?` + pSeq + `)`
 		}
 	} else {
 		ops.Query = strings.TrimSpace(strings.Join(plain, " "))

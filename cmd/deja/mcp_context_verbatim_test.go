@@ -25,6 +25,7 @@ func TestTwoStepVerbatimContextZoomMCPAndCLI(t *testing.T) {
 		`{"type":"assistant","sessionId":"zoom-sess-01","cwd":"/work/alpha","timestamp":"2026-10-12T10:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"go test -bench=BenchmarkHeliosCache ./pkg/cache"}}]}}`,
 		`{"type":"user","sessionId":"zoom-sess-01","cwd":"/work/alpha","timestamp":"2026-10-12T10:01:10Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":false,"content":"BenchmarkHeliosCache-8   100000   18240 ns/op   0 allocs/op"}]}}`,
 		fmt.Sprintf(`{"type":"assistant","sessionId":"zoom-sess-01","cwd":"/work/alpha","timestamp":"2026-10-12T10:02:00Z","message":{"role":"assistant","content":%q}}`, "Measured helioscache results:\n"+mdTable),
+		`{"type":"user","sessionId":"zoom-sess-01","cwd":"/work/alpha","timestamp":"2026-10-12T10:03:00Z","message":{"role":"user","content":"Lock in the helioscache rewrite and tag v0.4"}}`,
 	}
 	writeClaudeFixture(t, filepath.Join(proj, "zoom-sess-01.jsonl"), "zoom-sess-01", lines)
 	dir := index.DefaultDir()

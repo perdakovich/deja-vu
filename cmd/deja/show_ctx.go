@@ -499,10 +499,17 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 	// transcript of a withdrawn decision, reading like current truth (#1643).
 	hits := []search.Hit{{Session: s}}
 	attachLifecycles(dir, hits)
-	if line := lifecycleLine(hits[0]); line != "" {
-		fmt.Fprintln(stdout, line)
+	const cliNonTTYContextBudget = 9000
+	var outBuf strings.Builder
+	var target io.Writer = stdout
+	capForPipe := !search.ColorOK(stdout)
+	if capForPipe {
+		target = &outBuf
 	}
-	cw := &countingWriter{w: stdout}
+	if line := lifecycleLine(hits[0]); line != "" {
+		fmt.Fprintln(target, line)
+	}
+	cw := &countingWriter{w: target}
 	// The digest marks its own cuts; a message the index stored short is a
 	// cut made before it, and `deja show` says so the same way (#5392).
 	if line := clippedMessageNote(dir, s); line != "" {
@@ -510,10 +517,17 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 	}
 	search.PrintContextStyled(cw, s, "", search.ColorOK(stdout), printableWidth(stdout))
 	if blk := changesBlock(s, search.ContextBudget-cw.n); blk != "" {
-		fmt.Fprint(stdout, "\n"+blk)
+		fmt.Fprint(target, "\n"+blk)
 	}
 	if lineage := contextLineageLine(dir, s, policy.ActivationSearch); lineage != "" {
-		fmt.Fprintln(stdout, "\n"+lineage)
+		fmt.Fprintln(target, "\n"+lineage)
+	}
+	if capForPipe {
+		rendered := outBuf.String()
+		if len(rendered) > cliNonTTYContextBudget {
+			rendered = fitContextDigest(rendered, q, s.ID, cliNonTTYContextBudget) + "\n"
+		}
+		fmt.Fprint(stdout, rendered)
 	}
 	return true, nil
 }
@@ -704,7 +718,14 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 		fmt.Fprint(stdout, renderVerbatimContextWindow(dir, whole, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch))
 		return nil
 	}
-	cw := &countingWriter{w: stdout}
+	const cliNonTTYContextBudget = 9000
+	var outBuf strings.Builder
+	var target io.Writer = stdout
+	capForPipe := !search.ColorOK(stdout)
+	if capForPipe {
+		target = &outBuf
+	}
+	cw := &countingWriter{w: target}
 	if line := clippedMessageNote(dir, whole); line != "" {
 		fmt.Fprintln(stderr, line)
 	}
@@ -715,10 +736,17 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	}
 	requireBind := tier != search.TierExact && (len(hits) == 0 || !hits[0].Strict)
 	if blk := changesBlockForSearch(whole, search.ContextBudget-cw.n, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)); blk != "" {
-		fmt.Fprint(stdout, "\n"+blk)
+		fmt.Fprint(target, "\n"+blk)
 	}
 	if lineage := contextLineageLine(dir, whole, policy.ActivationSearch); lineage != "" {
-		fmt.Fprintln(stdout, "\n"+lineage)
+		fmt.Fprintln(target, "\n"+lineage)
+	}
+	if capForPipe {
+		rendered := outBuf.String()
+		if len(rendered) > cliNonTTYContextBudget {
+			rendered = fitContextDigest(rendered, effectiveQ, whole.ID, cliNonTTYContextBudget) + "\n"
+		}
+		fmt.Fprint(stdout, rendered)
 	}
 	return nil
 }

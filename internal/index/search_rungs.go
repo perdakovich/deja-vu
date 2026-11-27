@@ -244,37 +244,134 @@ const (
 )
 
 // regexPrefilterSearch narrows a --re query using mandatory literal word runs
-// extracted from regexp/syntax, intersecting existing posting buckets before
-// reading records.bin. Whenever no safe mandatory literal exists (or when the
-// query asks for edit/tool-only unindexed spans), it returns (nil, nil) so
-// SearchDetailed falls back to the full record scan unchanged.
+// extracted from regexp/syntax (including bounded disjunctive foo|bar branches),
+// intersecting/unioning existing posting buckets before reading records.bin.
+// Whenever no safe mandatory literal exists (or when the query asks for
+// edit/tool-only unindexed spans), it returns (nil, nil) so SearchDetailed
+// falls back to the full record scan unchanged.
 func regexPrefilterSearch(dir string, m Manifest, o query.Options) (*SearchResult, error) {
-	if o.All || o.Role == roleEdit || o.Role == roleWrote || o.Role == "tool" || o.Role == roleToolOutput {
+	if (o.All && o.Activation != "mcp") || o.Role == roleEdit || o.Role == roleWrote || o.Role == "tool" || o.Role == roleToolOutput {
 		return nil, nil
 	}
-	bare := regexMandatoryWordLiterals(o.Query)
-	if len(bare) == 0 {
+	branches := regexPrefilterBranches(o.Query)
+	if len(branches) == 0 {
 		return nil, nil
-	}
-	posts, _, err := intersectSubstringPostingsDetailed(dir, bare)
-	if err != nil {
-		return nil, fmt.Errorf("regex prefilter postings: %w", err)
 	}
 	metaByOrd := sessionMetaByOrd(m)
-	filtered := make([]posting, 0, len(posts))
-	for _, p := range posts {
-		if meta, ok := metaAt(metaByOrd, p.Sid); ok && sessionMetaMatches(meta, o) {
-			filtered = append(filtered, p)
+	var filtered []posting
+	for _, bare := range branches {
+		posts, _, err := intersectSubstringPostingsDetailed(dir, bare)
+		if err != nil {
+			return nil, fmt.Errorf("regex prefilter postings: %w", err)
+		}
+		for _, p := range posts {
+			if meta, ok := metaAt(metaByOrd, p.Sid); ok && sessionMetaMatches(meta, o) {
+				filtered = append(filtered, p)
+			}
 		}
 	}
 	if len(filtered) == 0 {
 		return &SearchResult{Tier: query.TierExact}, nil
 	}
-	ss, err := scanRecords(dir, m, o, postingOffsets(filtered))
+	ss, err := scanRecords(dir, m, o, sortedUniqueOffsets(postingOffsets(filtered)))
 	if err != nil {
 		return nil, err
 	}
 	return &SearchResult{Sessions: ss, Tier: query.TierExact}, nil
+}
+
+const regexMaxPrefilterBranches = 8
+
+// regexPrefilterBranches returns up to regexMaxPrefilterBranches conjunctive
+// literal token clauses whose union covers 100% of matches of q. If any
+// alternation branch lacks a >=3-rune safe literal, nil is returned so the
+// caller falls back to a full record scan with zero false negatives.
+func regexPrefilterBranches(q string) [][]string {
+	if single := regexMandatoryWordLiterals(q); len(single) > 0 {
+		return [][]string{single}
+	}
+	if q == "" {
+		return nil
+	}
+	re, err := syntax.Parse("(?im)"+q, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	re = re.Simplify()
+	dnf, ok := extractRegexDNF(re, regexMaxPrefilterBranches)
+	if !ok || len(dnf) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(dnf))
+	out := make([][]string, 0, len(dnf))
+	for _, rawMust := range dnf {
+		runs := selectRegexWordRuns(rawMust)
+		if len(runs) == 0 {
+			return nil
+		}
+		key := strings.Join(runs, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, runs)
+	}
+	return out
+}
+
+func extractRegexDNF(re *syntax.Regexp, maxBranches int) ([][]string, bool) {
+	switch re.Op { //nolint:exhaustive // all other ops yield a single empty-literal clause
+	case syntax.OpEmptyMatch:
+		return [][]string{nil}, true
+	case syntax.OpLiteral, syntax.OpCharClass, syntax.OpPlus, syntax.OpRepeat:
+		lits := extractRegexLiterals(re)
+		return [][]string{lits.must}, true
+	case syntax.OpCapture:
+		if len(re.Sub) == 1 {
+			return extractRegexDNF(re.Sub[0], maxBranches)
+		}
+		return [][]string{nil}, true
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return nil, false
+		}
+		var union [][]string
+		for _, sub := range re.Sub {
+			subDNF, ok := extractRegexDNF(sub, maxBranches)
+			if !ok {
+				return nil, false
+			}
+			if len(union)+len(subDNF) > maxBranches {
+				return nil, false
+			}
+			union = append(union, subDNF...)
+		}
+		return union, true
+	case syntax.OpConcat:
+		// First check if standard concat already yields a strong shared literal;
+		// only expand DNF cross-products when needed for alternations inside concat.
+		cur := [][]string{nil}
+		for _, sub := range re.Sub {
+			part, ok := extractRegexDNF(sub, maxBranches)
+			if !ok || len(cur)*len(part) > maxBranches {
+				lits := extractRegexLiterals(re)
+				return [][]string{lits.must}, true
+			}
+			next := make([][]string, 0, len(cur)*len(part))
+			for _, a := range cur {
+				for _, b := range part {
+					merged := make([]string, 0, len(a)+len(b))
+					merged = append(merged, a...)
+					merged = append(merged, b...)
+					next = append(next, merged)
+				}
+			}
+			cur = next
+		}
+		return cur, true
+	default:
+		return [][]string{nil}, true
+	}
 }
 
 type regexLits struct {
