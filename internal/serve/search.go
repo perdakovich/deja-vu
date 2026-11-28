@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ import (
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
 )
+
+var trailingShardSuffixRE = regexp.MustCompile(`(?:\s*(?:\(\d+\)|#\d+|\[part\s*\d+\]))+$`)
 
 const (
 	defaultSearchLimit = 30
@@ -61,53 +64,185 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	pq := ParseQuery(req.Query, now, snap.rules)
 	includeSpawned := req.IncludeSpawned || hasExplicitSpawnedFacet(pq.ActiveFacets)
 
-	// Step 1: When free text is present, pull cached full-text hits (and their
-	// precomputed message score buckets) from the on-disk index (read-only) and
-	// blend them with an instant full-catalog scan and optional DJV2 mmap vectors.
-	var textHits map[string]model.Session
-	var msgHits map[string]messageScoreHits
-	var semHits map[string]semanticHit
-	if pq.FreeText != "" {
-		var searchWG sync.WaitGroup
-		searchWG.Go(func() {
-			textHits, msgHits = e.lookupTextHits(snap.stamp, pq)
-		})
-		searchWG.Go(func() {
-			semHits = e.lookupSemanticHits(snap, pq)
-		})
-		searchWG.Wait()
+	// Step 0: Fast in-memory facet & time pre-filter (~0.1 ms). If zero catalog
+	// entries match the active facets/since filter, skip all disk & embedding I/O.
+	hasFilters := len(pq.ActiveFacets) > 0 || !pq.SinceTime.IsZero()
+	eligibleEntries := snap.entries
+	var visibleEligibleByKey map[string]*catalogEntry
+	if hasFilters {
+		eligibleEntries = make([]*catalogEntry, 0, 64)
+		visibleEligibleByKey = make(map[string]*catalogEntry, 64)
+		for _, ent := range snap.entries {
+			if !matchesFacetAndTimeFilters(ent, pq) {
+				continue
+			}
+			eligibleEntries = append(eligibleEntries, ent)
+			if includeSpawned || !ent.isSpawned {
+				visibleEligibleByKey[ent.key] = ent
+			}
+		}
+		if len(eligibleEntries) == 0 {
+			elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
+			return SearchResponse{
+				Query:            pq.Raw,
+				FreeText:         pq.FreeText,
+				Terms:            pq.Terms,
+				ActiveFacets:     pq.ActiveFacets,
+				Since:            pq.SinceRaw,
+				Sort:             sortMode,
+				IncludeSpawned:   includeSpawned,
+				ElapsedMs:        elapsedMs,
+				Total:            0,
+				TotalUncollapsed: 0,
+				PolicyWithheld:   snap.policyWithheld,
+				PolicyRule:       snap.policyRule,
+				Topic:            snap.matchTopic(pq),
+				Facets:           computeFacetBuckets(nil, pq.ActiveFacets),
+				Episodes:         []EpisodeSummary{},
+			}
+		}
+	} else if !includeSpawned {
+		visibleEligibleByKey = make(map[string]*catalogEntry, snap.visibleCount)
+		for _, ent := range snap.entries {
+			if !ent.isSpawned {
+				visibleEligibleByKey[ent.key] = ent
+			}
+		}
+	} else {
+		visibleEligibleByKey = snap.byKey
 	}
 
-	allMatched := make([]scoredEpisode, 0, 64)
-	visibleMatched := make([]scoredEpisode, 0, 64)
-	visibleIdxByKey := make(map[string]int, 64)
-	parentBoost := make(map[string]float64)
-
-	for _, ent := range snap.entries {
-		if !matchesFacetAndTimeFilters(ent, pq) {
-			continue
-		}
-		if pq.FreeText == "" {
+	if pq.FreeText == "" {
+		allMatched := make([]scoredEpisode, 0, len(eligibleEntries))
+		visibleMatched := make([]scoredEpisode, 0, len(eligibleEntries))
+		for _, ent := range eligibleEntries {
 			se := scoredEpisode{entry: ent, reasons: []string{}}
 			allMatched = append(allMatched, se)
 			if includeSpawned || !ent.isSpawned {
-				visibleIdxByKey[ent.key] = len(visibleMatched)
 				visibleMatched = append(visibleMatched, se)
 			}
-			continue
 		}
+		slices.SortFunc(visibleMatched, func(a, b scoredEpisode) int {
+			if index.NewestFirstMeta(a.entry.meta, b.entry.meta) {
+				return -1
+			}
+			if index.NewestFirstMeta(b.entry.meta, a.entry.meta) {
+				return 1
+			}
+			return 0
+		})
+		facetCounts := computeFacetBuckets(visibleMatched, pq.ActiveFacets)
+		topicCard := snap.matchTopic(pq)
+		pageStart := min(offset, len(visibleMatched))
+		pageEnd := min(pageStart+limit, len(visibleMatched))
+		episodes := e.buildEpisodePage(snap, visibleMatched[pageStart:pageEnd], pq, now)
+		elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
+		return SearchResponse{
+			Query:            pq.Raw,
+			FreeText:         pq.FreeText,
+			Terms:            pq.Terms,
+			ActiveFacets:     pq.ActiveFacets,
+			Since:            pq.SinceRaw,
+			Sort:             sortMode,
+			IncludeSpawned:   includeSpawned,
+			ElapsedMs:        elapsedMs,
+			Total:            len(visibleMatched),
+			TotalUncollapsed: len(allMatched),
+			PolicyWithheld:   snap.policyWithheld,
+			PolicyRule:       snap.policyRule,
+			Topic:            topicCard,
+			Facets:           facetCounts,
+			Episodes:         episodes,
+		}
+	}
+
+	// Step 1: Run trigram-safe full-text lookup + warm catalog scoring FIRST so
+	// crisp code/identifier queries never block on cold :8090 GPU batches while
+	// conceptual/cross-lingual queries with weak lexical hits get a full rescue budget.
+	textHits, msgHits := e.lookupTextHits(snap.stamp, pq)
+
+	var termCatalogDF map[string]int
+	if len(pq.Terms) >= 3 {
+		termCatalogDF = countCatalogTermDF(snap.entries, pq.Terms)
+	}
+
+	type preScored struct {
+		lexScore      float64
+		lexReasons    []string
+		matchedCount  int
+		phraseMatched bool
+		loneTerm      string
+		loneAction    bool
+		loaded        *model.Session
+	}
+	lexPre := make([]preScored, len(eligibleEntries))
+	substantiveLexCount := 0
+	topLexScore := 0.0
+
+	for i, ent := range eligibleEntries {
 		var loadedPtr *model.Session
-		if s, ok := textHits[ent.key]; ok {
-			sCopy := s
-			loadedPtr = &sCopy
+		if len(textHits) > 0 {
+			if s, ok := textHits[ent.key]; ok {
+				sCopy := s
+				loadedPtr = &sCopy
+			}
 		}
 		var preHits *messageScoreHits
 		if mh, ok := msgHits[ent.key]; ok {
 			mhCopy := mh
 			preHits = &mhCopy
 		}
-		score, reasons := scoreEntryWithPrecomputed(ent, preHits, pq, now)
-		if sh, hasSem := semHits[ent.key]; hasSem {
+		det := scoreEntryDetailed(ent, preHits, pq, now)
+		lexPre[i] = preScored{
+			lexScore:      det.score,
+			lexReasons:    det.reasons,
+			matchedCount:  det.matchedCount,
+			phraseMatched: det.phraseMatched,
+			loneTerm:      det.loneTerm,
+			loneAction:    det.loneAction,
+			loaded:        loadedPtr,
+		}
+		if det.score > 0 && (includeSpawned || !ent.isSpawned) && hasSubstantiveReason(det.reasons) {
+			if len(pq.Terms) < 3 || det.phraseMatched || det.matchedCount >= 2 || (det.loneAction && termCatalogDF[det.loneTerm] <= 5) {
+				substantiveLexCount++
+				if det.score > topLexScore {
+					topLexScore = det.score
+				}
+			}
+		}
+	}
+
+	strongLexical := substantiveLexCount >= 5 && topLexScore >= 22.0
+	cacheOnly := len(pq.Terms) == 1 && len(pq.Phrases) == 0 && isCodeSymbolQuery(pq.Terms[0], pq.Raw) && substantiveLexCount > 0
+	semHits := e.lookupSemanticHits(snap, pq, visibleEligibleByKey, strongLexical, cacheOnly)
+
+	allMatched := make([]scoredEpisode, 0, 64)
+	visibleMatched := make([]scoredEpisode, 0, 64)
+	visibleIdxByKey := make(map[string]int, 64)
+	parentBoost := make(map[string]float64)
+
+	for i, ent := range eligibleEntries {
+		lp := lexPre[i]
+		score := lp.lexScore
+		reasons := lp.lexReasons
+		sh, hasSem := semHits[ent.key]
+
+		// Multi-word 1-of-N lexical dilution filter: on >=3 terms without phrase
+		// match or semantic support, drop single-word collisions ("architecture",
+		// "sleep") unless that lone word is a rare action anchor in the catalog.
+		if score > 0 && len(pq.Terms) >= 3 && !lp.phraseMatched && !hasSem && lp.matchedCount == 1 {
+			if !lp.loneAction || termCatalogDF[lp.loneTerm] > 5 {
+				score = 0
+				reasons = nil
+			}
+		}
+
+		if hasSem {
+			// Under sort=date, when genuine lexical matches exist, do not mix in
+			// zero-keyword semantic neighbors ahead of actual keyword matches.
+			if sortMode == "date" && substantiveLexCount > 0 && score <= 0 {
+				continue
+			}
 			score, reasons = fuseLexicalAndSemantic(ent, score, reasons, sh, now)
 		}
 		if score <= 0 {
@@ -117,41 +252,44 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			entry:   ent,
 			score:   score,
 			reasons: reasons,
-			loaded:  loadedPtr,
+			loaded:  lp.loaded,
 		}
 		allMatched = append(allMatched, se)
 		if includeSpawned || !ent.isSpawned {
 			visibleIdxByKey[ent.key] = len(visibleMatched)
 			visibleMatched = append(visibleMatched, se)
-		} else if ent.collapsedUnder != "" && score >= 4.0 && hasSubstantiveReason(reasons) && (len(reasons) > 1 || reasons[0] != "semantic" || score >= 6.5) {
-			boost := min(6.0, math.Round(score*0.35*10.0)/10.0)
+		} else if ent.collapsedUnder != "" && lp.lexScore >= 4.0 && hasSubstantiveReason(lp.lexReasons) {
+			boost := min(6.0, math.Round(lp.lexScore*0.35*10.0)/10.0)
 			if boost > parentBoost[ent.collapsedUnder] {
 				parentBoost[ent.collapsedUnder] = boost
 			}
 		}
 	}
 
-	// Propagate bounded boost from substantive collapsed child matches to their
-	// visible root parent episode so /swarm findings surface their parent cleanly.
+	// Propagate bounded boost from substantive lexical collapsed child matches to
+	// their visible root parent episode (never injecting unmatched parents in sort=date).
 	for rootKey, boost := range parentBoost {
 		if idx, ok := visibleIdxByKey[rootKey]; ok {
 			visibleMatched[idx].score = math.Round((visibleMatched[idx].score+boost)*10.0) / 10.0
 			if !slices.Contains(visibleMatched[idx].reasons, "swarm") {
 				visibleMatched[idx].reasons = append(visibleMatched[idx].reasons, "swarm")
 			}
-		} else if rootEnt, ok := snap.byKey[rootKey]; ok && !rootEnt.isSpawned && matchesFacetAndTimeFilters(rootEnt, pq) {
-			visibleIdxByKey[rootKey] = len(visibleMatched)
-			visibleMatched = append(visibleMatched, scoredEpisode{
-				entry:   rootEnt,
-				score:   boost,
-				reasons: []string{"swarm"},
-			})
+		} else if sortMode != "date" {
+			if rootEnt, ok := snap.byKey[rootKey]; ok && !rootEnt.isSpawned && matchesFacetAndTimeFilters(rootEnt, pq) {
+				visibleIdxByKey[rootKey] = len(visibleMatched)
+				visibleMatched = append(visibleMatched, scoredEpisode{
+					entry:   rootEnt,
+					score:   boost,
+					reasons: []string{"swarm"},
+				})
+			}
 		}
 	}
 
-	// Sort visible episodes by Action-Authority score (or newest first when
-	// browsing / sort=date).
-	if pq.FreeText != "" && sortMode == "relevance" {
+	// Sort visible episodes by Action-Authority score (with thread-duplicate
+	// diversity decay so branched/shard clones never monopolize Top 5) or newest first.
+	if sortMode == "relevance" {
+		applyThreadDiversityDecay(visibleMatched)
 		slices.SortFunc(visibleMatched, func(a, b scoredEpisode) int {
 			if c := cmp.Compare(b.score, a.score); c != 0 {
 				return c
@@ -206,11 +344,13 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 }
 
 func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery, now time.Time) []EpisodeSummary {
+	if len(pageSlice) == 0 {
+		return []EpisodeSummary{}
+	}
+	e.batchHydratePageSessions(snap, pageSlice, pq)
 	episodes := make([]EpisodeSummary, len(pageSlice))
-	if len(pageSlice) <= 1 {
-		for i, se := range pageSlice {
-			episodes[i] = e.buildEpisodeSummary(snap, se, pq, now)
-		}
+	if len(pageSlice) == 1 {
+		episodes[0] = e.buildEpisodeSummary(snap, pageSlice[0], pq, now)
 		return episodes
 	}
 	workers := min(4, len(pageSlice))
@@ -231,6 +371,57 @@ func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpiso
 	return episodes
 }
 
+func (e *Engine) batchHydratePageSessions(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery) {
+	normFree := strings.ToLower(strings.TrimSpace(pq.FreeText))
+	wantIDs := make([]index.Identity, 0, len(pageSlice))
+	wantIdxByKey := make(map[string][]int, len(pageSlice))
+
+	for i := range pageSlice {
+		se := &pageSlice[i]
+		ent := se.entry
+		needsHydrate := pq.FreeText != "" || isWeakTitle(ent.rawTitle) || strings.TrimSpace(ent.meta.Settled) == ""
+		if !needsHydrate || (se.loaded != nil && len(se.loaded.Messages) > 0) {
+			continue
+		}
+		snipKey := snap.stamp + "\x00" + normFree + "\x00" + ent.key
+		if _, ok := e.getSnippetCache(snipKey); ok {
+			continue
+		}
+		sessKey := snap.stamp + "\x00" + ent.meta.Harness + ":" + ent.meta.ID
+		if cachedSess, ok, hit := e.getSessionCache(sessKey); hit && ok && len(cachedSess.Messages) > 0 {
+			sCopy := cachedSess
+			se.loaded = &sCopy
+			continue
+		}
+		if ent.meta.Harness == "" || ent.meta.ID == "" {
+			continue
+		}
+		if _, seen := wantIdxByKey[ent.key]; !seen {
+			wantIDs = append(wantIDs, index.Identity{Harness: ent.meta.Harness, ID: ent.meta.ID})
+		}
+		wantIdxByKey[ent.key] = append(wantIdxByKey[ent.key], i)
+	}
+	if len(wantIDs) == 0 {
+		return
+	}
+	loadedList, err := index.FindManyByIdentity(e.cfg.IndexDir, wantIDs)
+	if err != nil {
+		return
+	}
+	for _, s := range loadedList {
+		if len(s.Messages) == 0 {
+			continue
+		}
+		k := s.Key()
+		sessCacheKey := snap.stamp + "\x00" + s.Harness + ":" + s.ID
+		e.putSessionCache(sessCacheKey, s, true)
+		for _, pageIdx := range wantIdxByKey[k] {
+			sCopy := s
+			pageSlice[pageIdx].loaded = &sCopy
+		}
+	}
+}
+
 func hasSubstantiveReason(reasons []string) bool {
 	for _, r := range reasons {
 		if r != "tool" {
@@ -240,31 +431,156 @@ func hasSubstantiveReason(reasons []string) bool {
 	return false
 }
 
+// lexicalIndexQuery builds a trigram-safe query string for index.SearchDetailed
+// by keeping only tokens/phrases with >= 3 UTF-8 bytes and dropping high-DF
+// prepositions/function words so 1-char keystrokes and Russian/English
+// prepositions ("в", "с", "и", "in", "of") never trigger full records.bin scans.
+func lexicalIndexQuery(pq ParsedQuery) string {
+	parts := make([]string, 0, len(pq.Phrases)+len(pq.Terms))
+	for _, p := range pq.Phrases {
+		p = strings.TrimSpace(p)
+		if len(p) >= 3 {
+			parts = append(parts, `"`+p+`"`)
+		}
+	}
+	for _, t := range pq.Terms {
+		if queryStopWords[t] || len(t) < 3 {
+			continue
+		}
+		parts = append(parts, t)
+	}
+	return strings.Join(parts, " ")
+}
+
+func isCodeSymbolQuery(term, rawQuery string) bool {
+	if strings.ContainsAny(term, "_/\\.:") {
+		return true
+	}
+	trimmed := strings.TrimSpace(rawQuery)
+	hasUpper := false
+	hasLower := false
+	for _, r := range trimmed {
+		if unicode.IsUpper(r) {
+			hasUpper = true
+		} else if unicode.IsLower(r) {
+			hasLower = true
+		}
+	}
+	return hasUpper && !hasLower && len(trimmed) >= 3
+}
+
+func countCatalogTermDF(entries []*catalogEntry, terms []string) map[string]int {
+	df := make(map[string]int, len(terms))
+	for _, ent := range entries {
+		if ent.isSpawned {
+			continue
+		}
+		for _, term := range terms {
+			if containsTermFold(ent.titleLow, term) || containsTermFold(ent.settledLow, term) || containsTermFold(ent.projectLow, term) {
+				df[term]++
+				continue
+			}
+			hit := false
+			for _, p := range ent.touchedLow {
+				if containsTermFold(p, term) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				for _, c := range ent.cmdsLow {
+					if containsTermFold(c, term) {
+						hit = true
+						break
+					}
+				}
+			}
+			if hit {
+				df[term]++
+			}
+		}
+	}
+	return df
+}
+
+func applyThreadDiversityDecay(episodes []scoredEpisode) {
+	if len(episodes) < 2 {
+		return
+	}
+	type groupMember struct {
+		idx   int
+		score float64
+	}
+	groups := make(map[string][]groupMember)
+	for i := range episodes {
+		gk := canonicalThreadDedupKey(episodes[i].entry)
+		if gk == "" {
+			continue
+		}
+		groups[gk] = append(groups[gk], groupMember{idx: i, score: episodes[i].score})
+	}
+	for _, members := range groups {
+		if len(members) < 2 {
+			continue
+		}
+		slices.SortFunc(members, func(a, b groupMember) int {
+			if c := cmp.Compare(b.score, a.score); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+		for rank := 1; rank < len(members); rank++ {
+			mult := 0.35
+			if rank >= 2 {
+				mult = 0.20
+			}
+			idx := members[rank].idx
+			episodes[idx].score = math.Round(episodes[idx].score*mult*10.0) / 10.0
+		}
+	}
+}
+
+func canonicalThreadDedupKey(ent *catalogEntry) string {
+	base := stripRepeatedBranchPrefix(ent.titleLow)
+	base = trailingShardSuffixRE.ReplaceAllString(base, "")
+	base = strings.Trim(base, `"'.,;!?()[]{}:«»-–— `)
+	base = strings.Join(strings.Fields(base), " ")
+	if utf8.RuneCountInString(base) < 8 || strings.HasPrefix(base, "session ") || strings.HasPrefix(base, "edit ") || strings.HasPrefix(base, "run ") {
+		return ""
+	}
+	return ent.meta.Harness + "\x00" + ent.projectLow + "\x00" + base
+}
+
 func (e *Engine) lookupTextHits(stamp string, pq ParsedQuery) (map[string]model.Session, map[string]messageScoreHits) {
-	norm := strings.ToLower(strings.TrimSpace(pq.FreeText))
-	cacheKey := stamp + "\x00" + norm
-	if cached, mh, ok := e.getSearchCache(cacheKey); ok {
-		return cached, mh
+	lexQuery := lexicalIndexQuery(pq)
+	if lexQuery == "" {
+		return nil, nil
+	}
+	cacheKey := stamp + "\x00" + lexQuery + "\x00" + strings.Join(pq.Terms, "\x1f") + "\x00" + strings.Join(pq.Phrases, "\x1f")
+	if mh, ok := e.getSearchCache(cacheKey); ok {
+		return nil, mh
 	}
 	res, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
-		Query:      pq.FreeText,
+		Query:      lexQuery,
 		All:        true,
 		Window:     searchPoolWindow,
 		Activation: policy.ActivationSearch,
 	})
-	hits := make(map[string]model.Session, len(res.Sessions))
+	hits := make(map[string]model.Session, min(len(res.Sessions), 64))
 	mhMap := make(map[string]messageScoreHits, len(res.Sessions))
 	if err == nil {
-		for _, s := range res.Sessions {
+		for i, s := range res.Sessions {
 			k := s.Key()
-			hits[k] = s
+			if i < 64 {
+				hits[k] = s
+			}
 			mt := make(map[string]bool, len(pq.Terms))
 			mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, mt)
 			mh.matchedTerms = mt
 			mhMap[k] = mh
 		}
 	}
-	e.putSearchCache(cacheKey, hits, mhMap)
+	e.putSearchCache(cacheKey, mhMap)
 	return hits, mhMap
 }
 
@@ -309,12 +625,27 @@ func scoreEntry(ent *catalogEntry, loaded *model.Session, pq ParsedQuery, now ti
 	return scoreEntryWithPrecomputed(ent, pre, pq, now)
 }
 
+type entryScoreDetails struct {
+	score         float64
+	reasons       []string
+	matchedCount  int
+	phraseMatched bool
+	loneTerm      string
+	loneAction    bool
+}
+
 func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery, now time.Time) (float64, []string) {
+	det := scoreEntryDetailed(ent, pre, pq, now)
+	return det.score, det.reasons
+}
+
+func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery, now time.Time) entryScoreDetails {
 	terms := pq.Terms
-	if len(terms) == 0 {
-		return 0, nil
+	if len(terms) == 0 && len(pq.Phrases) == 0 {
+		return entryScoreDetails{}
 	}
 	matchedTerms := make(map[string]bool, len(terms))
+	actionTerms := make(map[string]bool, len(terms))
 	reasonSet := make(map[string]bool, 6)
 	addReason := func(r string) { reasonSet[r] = true }
 
@@ -341,6 +672,7 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		}
 		if fileHit {
 			matchedTerms[term] = true
+			actionTerms[term] = true
 			addReason("file")
 			fileScore += 10.0
 			if baseHit {
@@ -352,6 +684,7 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		for _, c := range ent.cmdsLow {
 			if containsTermFold(c, term) {
 				matchedTerms[term] = true
+				actionTerms[term] = true
 				addReason("cmd")
 				cmdScore += 8.0
 				break
@@ -362,6 +695,7 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		if containsTermFold(ent.titleLow, term) || containsTermFold(ent.rawTitleLow, term) ||
 			containsTermFold(ent.settledLow, term) || containsTermFold(ent.noteLow, term) {
 			matchedTerms[term] = true
+			actionTerms[term] = true
 			if ent.isNote {
 				addReason("note")
 			} else {
@@ -373,8 +707,24 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		// 4. Project name (5x).
 		if containsTermFold(ent.projectLow, term) {
 			matchedTerms[term] = true
+			actionTerms[term] = true
 			addReason("project")
 			projectScore += 5.0
+		}
+	}
+
+	// Check quoted phrases against warm catalog fields even when SearchDetailed was skipped.
+	for _, phrase := range pq.Phrases {
+		if containsTermFold(ent.titleLow, phrase) || containsTermFold(ent.settledLow, phrase) || containsTermFold(ent.noteLow, phrase) {
+			phraseMatched = true
+			if ent.isNote {
+				addReason("note")
+			} else {
+				addReason("title")
+			}
+			if titleScore == 0 {
+				titleScore = 8.0
+			}
 		}
 	}
 
@@ -383,7 +733,9 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		for term := range pre.matchedTerms {
 			matchedTerms[term] = true
 		}
-		phraseMatched = pre.phraseMatched
+		if pre.phraseMatched {
+			phraseMatched = true
+		}
 		if pre.cmdHits > 0 && cmdScore == 0 {
 			addReason("cmd")
 			cmdScore += min(24.0, 8.0*float64(pre.cmdHits))
@@ -411,7 +763,7 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 	}
 
 	if len(matchedTerms) == 0 && !phraseMatched {
-		return 0, nil
+		return entryScoreDetails{}
 	}
 
 	fileScore = min(fileScore, 30.0)
@@ -424,7 +776,7 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 
 	rawScore := fileScore + cmdScore + titleScore + projectScore + userScore + assistantScore + toolScore
 	if rawScore <= 0 {
-		return 0, nil
+		return entryScoreDetails{}
 	}
 
 	// Enforce phrase bonus when quoted phrases matched in high-signal text.
@@ -433,9 +785,9 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 	}
 
 	// Multi-term coverage multiplier rewards sessions matching all query terms.
-	coverage := float64(len(matchedTerms)) / float64(len(terms))
-	if coverage > 1.0 {
-		coverage = 1.0
+	coverage := 1.0
+	if len(terms) > 0 {
+		coverage = min(float64(len(matchedTerms))/float64(len(terms)), 1.0)
 	}
 	rawScore *= 0.4 + 0.6*coverage
 
@@ -454,7 +806,22 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 			orderedReasons = append(orderedReasons, r)
 		}
 	}
-	return finalScore, orderedReasons
+	loneTerm := ""
+	loneAction := false
+	if len(matchedTerms) == 1 {
+		for k := range matchedTerms {
+			loneTerm = k
+			loneAction = actionTerms[k]
+		}
+	}
+	return entryScoreDetails{
+		score:         finalScore,
+		reasons:       orderedReasons,
+		matchedCount:  len(matchedTerms),
+		phraseMatched: phraseMatched,
+		loneTerm:      loneTerm,
+		loneAction:    loneAction,
+	}
 }
 
 // fuseLexicalAndSemantic blends calibrated DJV2 cosine tail evidence and
@@ -463,9 +830,9 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 // RU<->EN queries rescue high-cosine episodes with zero verbatim token overlap.
 func fuseLexicalAndSemantic(ent *catalogEntry, lexScore float64, lexReasons []string, sh semanticHit, now time.Time) (float64, []string) {
 	if lexScore > 0 {
-		boost := 3.5*sh.ev + 2.5*sh.rrf
+		boost := 4.5*sh.ev + 3.0*sh.rrf
 		if !hasSubstantiveReason(lexReasons) {
-			boost *= 0.20
+			boost *= 0.15
 		}
 		outReasons := lexReasons
 		if !slices.Contains(outReasons, "semantic") {
@@ -481,7 +848,10 @@ func fuseLexicalAndSemantic(ent *catalogEntry, lexScore float64, lexReasons []st
 		ageDays = now.Sub(ent.meta.Updated).Hours() / 24.0
 	}
 	recency := 1.0 + 0.25/(1.0+ageDays/14.0)
-	rawRescue := 2.5 + 5.0*sh.ev + 2.0*sh.rrf
+	rawRescue := 4.0 + 13.5*sh.ev + 4.5*sh.rrf
+	if sh.rank <= 3 && sh.ev >= 0.75 && sh.z >= 3.2 {
+		rawRescue += 3.0
+	}
 	return math.Round(rawRescue*recency*10.0) / 10.0, []string{"semantic"}
 }
 
@@ -624,17 +994,15 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			toolMatchCount = cached.toolMatchCount
 		} else {
 			var msgs []model.Message
-			if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
+			if se.loaded != nil && len(se.loaded.Messages) > 0 {
+				msgs = se.loaded.Messages
+				totalTurns = max(totalTurns, se.loaded.Held, len(msgs))
+				if se.loaded.Held <= len(msgs) {
+					e.putSessionCache(snap.stamp+"\x00"+ent.meta.Harness+":"+ent.meta.ID, *se.loaded, true)
+				}
+			} else if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
 				msgs = full.Messages
 				totalTurns = len(msgs)
-			} else if se.loaded != nil {
-				msgs = se.loaded.Messages
-				if se.loaded.Held > totalTurns {
-					totalTurns = se.loaded.Held
-				}
-				if len(msgs) > totalTurns {
-					totalTurns = len(msgs)
-				}
 			}
 			if len(msgs) > 0 {
 				title = refineTitleFromMessages(title, ent.rawTitle, msgs)
@@ -643,7 +1011,11 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 				}
 			}
 			if pq.FreeText == "" || len(snippets) == 0 {
-				conclusion = extractConclusion(ent.meta.Settled, stripCarveEnvelopeForConclusion(ent.meta.Harness, msgs), title)
+				strippedMsgs := stripCarveEnvelopeForConclusion(ent.meta.Harness, msgs)
+				conclusion = extractConclusion(ent.meta.Settled, strippedMsgs, title)
+				if conclusion == "" && pq.FreeText != "" {
+					conclusion = extractUserFallbackConclusion(strippedMsgs, title)
+				}
 			}
 			e.putSnippetCache(snipKey, snippetCacheValue{
 				title:          title,
@@ -1286,6 +1658,12 @@ func computeFacetBuckets(episodes []scoredEpisode, active []ActiveFacet) map[str
 // Session returns a policy-checked, redacted full transcript with UTF-16
 // highlights and matched turn indices for GET /api/session.
 func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
+	return e.SessionWithFocus(harness, id, q, -1)
+}
+
+// SessionWithFocus is Session retaining an optional target focusTurn (and ±1
+// adjacent turns) at Priority 0 when capping marathon transcripts.
+func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (SessionResponse, bool, error) {
 	snap := e.snapshot()
 	harness = strings.TrimSpace(harness)
 	id = strings.TrimSpace(id)
@@ -1329,7 +1707,7 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 		}
 		isWork := model.IsWorkRole(m.Role) || isSelfRecallOrEcho(m.Role, m.Text)
 		isWorkFlags[i] = isWork
-		safeBody := clipMessageBody(safeText(m.Text), 16000)
+		safeBody := clipMessageBodyForHarness(ent.meta.Harness, safeText(m.Text), 16000)
 		redactedBodies[i] = safeBody
 		if pq.FreeText != "" && countTermMatches(safeBody, pq.Terms, pq.Phrases) > 0 {
 			matchedSet[i] = true
@@ -1341,7 +1719,7 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 		}
 	}
 
-	selectedIdx, capped := selectSessionMessageIndices(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages)
+	selectedIdx, capped := selectSessionMessageIndicesWithFocus(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages, focusTurn)
 	msgs := make([]SessionMessage, 0, len(selectedIdx))
 	matchedTurns := make([]int, 0, min(len(dialogueMatched)+len(workMatched), len(selectedIdx)))
 	dialogueMatchedOut := make([]int, 0, min(len(dialogueMatched), len(selectedIdx)))
@@ -1451,6 +1829,10 @@ func findCatalogEntry(snap *catalogSnapshot, harness, id string) *catalogEntry {
 // (2) opening turns (0..10) + final concluding dialogue turns, (3) workMatched,
 // (4) remaining chronological turns.
 func selectSessionMessageIndices(total int, isWork []bool, dialogueMatched, workMatched []int, capN int) ([]int, bool) {
+	return selectSessionMessageIndicesWithFocus(total, isWork, dialogueMatched, workMatched, capN, -1)
+}
+
+func selectSessionMessageIndicesWithFocus(total int, isWork []bool, dialogueMatched, workMatched []int, capN, focusTurn int) ([]int, bool) {
 	if total <= capN {
 		out := make([]int, total)
 		for i := range total {
@@ -1466,6 +1848,13 @@ func selectSessionMessageIndices(total int, isWork []bool, dialogueMatched, work
 	}
 	isDialogueAt := func(i int) bool {
 		return i >= 0 && i < len(isWork) && !isWork[i]
+	}
+
+	// 0. Explicit focusTurn (e.g. sparkline tick click on a marathon session) + ±1 neighbors.
+	if focusTurn >= 0 && focusTurn < total {
+		addIdx(focusTurn)
+		addIdx(focusTurn - 1)
+		addIdx(focusTurn + 1)
 	}
 
 	// 1. All dialogue matches + ±1 adjacent dialogue context turns.
@@ -1523,4 +1912,35 @@ func clipMessageBody(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut] + "\n… [truncated]"
+}
+
+func clipMessageBodyForHarness(harness, s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if IsWebHarness(harness) {
+		if prose, sourcesTail, ok := strings.Cut(s, "\n\nSources:\n"); ok {
+			tail := "\n\nSources:\n" + clipUTF8Prefix(sourcesTail, min(6000, maxBytes/3))
+			if len(sourcesTail) > min(6000, maxBytes/3) {
+				tail += "\n… [truncated]"
+			}
+			proseBudget := max(1024, maxBytes-len(tail)-20)
+			if len(prose) > proseBudget {
+				return clipUTF8Prefix(prose, proseBudget) + "\n… [truncated]" + tail
+			}
+			return prose + tail
+		}
+	}
+	return clipMessageBody(s, maxBytes)
+}
+
+func clipUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

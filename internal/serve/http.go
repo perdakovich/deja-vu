@@ -53,7 +53,12 @@ func NewHandler(e *Engine, token string) http.Handler {
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			if strings.HasPrefix(p, "/api/") {
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed", r.Method == http.MethodHead)
+			} else {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
 			return
 		}
 		if !allowedRequest(w, r, tok) {
@@ -142,22 +147,32 @@ func setSecurityHeaders(w http.ResponseWriter) {
 }
 
 func allowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
+	isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+	isHead := r.Method == http.MethodHead
+	respondErr := func(status int, msg string) {
+		if isAPI {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSONError(w, status, msg, isHead)
+		} else {
+			http.Error(w, msg, status)
+		}
+	}
 	if token != "" {
 		got, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
 		got = strings.TrimSpace(got)
 		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			respondErr(http.StatusUnauthorized, "unauthorized")
 			return false
 		}
 	} else if !isLoopbackHost(hostFromHostPort(r.Host)) {
-		http.Error(w, "forbidden host", http.StatusForbidden)
+		respondErr(http.StatusForbidden, "forbidden host")
 		return false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackHost(u.Hostname()) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
+			respondErr(http.StatusForbidden, "forbidden origin")
 			return false
 		}
 	}
@@ -189,7 +204,8 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			writeJSONError(w, http.StatusBadRequest, "missing id parameter", isHead)
 			return
 		}
-		sess, ok, err := e.Session(q.Get("harness"), id, q.Get("q"))
+		focusTurn := parseOptionalTurnIndex(q.Get("focus"))
+		sess, ok, err := e.SessionWithFocus(q.Get("harness"), id, q.Get("q"), focusTurn)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "session read failed", isHead)
 			return
@@ -249,6 +265,18 @@ func parseQueryInt(s string) int {
 	n, err := strconv.Atoi(strings.TrimSpace(s))
 	if err != nil {
 		return 0
+	}
+	return n
+}
+
+func parseOptionalTurnIndex(s string) int {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return -1
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return -1
 	}
 	return n
 }

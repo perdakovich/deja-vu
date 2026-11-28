@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,13 +21,14 @@ import (
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 	"github.com/vshulcz/deja-vu/internal/userconfig"
-	"net/http"
 )
 
 const (
-	searchCacheCap  = 64
-	sessionCacheCap = 128
-	snippetCacheCap = 256
+	searchCacheCap        = 64
+	sessionCacheCap       = 64
+	snippetCacheCap       = 256
+	maxCachedSessionBytes = 2 << 20  // 2 MiB max single cached transcript
+	maxSessionCacheBytes  = 48 << 20 // 48 MiB total sessionCache cap
 )
 
 type catalogEntry struct {
@@ -83,15 +86,15 @@ type catalogSnapshot struct {
 }
 
 type searchCacheEntry struct {
-	key      string
-	sessions map[string]model.Session
-	msgHits  map[string]messageScoreHits
+	key     string
+	msgHits map[string]messageScoreHits
 }
 
 type sessionCacheEntry struct {
-	key     string
-	session model.Session
-	ok      bool
+	key         string
+	session     model.Session
+	ok          bool
+	approxBytes int64
 }
 
 type snippetCacheValue struct {
@@ -114,37 +117,53 @@ type snippetCacheEntry struct {
 type Engine struct {
 	cfg Config
 
-	mu   sync.RWMutex
-	snap *catalogSnapshot
+	mu     sync.RWMutex
+	snap   *catalogSnapshot
+	closed bool
 
-	cacheMu      sync.Mutex
-	searchCache  []searchCacheEntry
-	sessionCache []sessionCacheEntry
-	snippetCache []snippetCacheEntry
+	cacheMu           sync.Mutex
+	searchCache       []searchCacheEntry
+	sessionCache      []sessionCacheEntry
+	sessionCacheBytes int64
+	snippetCache      []snippetCacheEntry
 
-	semMu         sync.Mutex
-	queryVecCache []queryVecCacheEntry
-	breakerURL    string
-	breakerUntil  time.Time
-	cfgFileStamp  string
-	cachedUserCfg userconfig.Config
-	embedHTTP     *http.Client
+	semMu          sync.Mutex
+	queryVecCache  []queryVecCacheEntry
+	semCosineCache []semCosineCacheEntry
+	breakerURL     string
+	breakerUntil   time.Time
+	cfgFileStamp   string
+	cachedUserCfg  userconfig.Config
+	embedHTTP      *http.Client
+
+	bgWG     sync.WaitGroup
+	semBgSem chan struct{}
 }
 
 // Close releases any open mmap-backed DJV2 vector sidecar and idle HTTP
 // connections held by Engine. It is safe to call multiple times.
 func (e *Engine) Close() error {
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closed = true
 	var prevVec *sidecarHandle
 	if e.snap != nil {
 		prevVec = e.snap.vec
+		shallow := *e.snap
+		shallow.vec = nil
+		e.snap = &shallow
 	}
 	e.mu.Unlock()
 
+	e.bgWG.Wait()
 	e.clearCaches()
 
 	e.semMu.Lock()
 	e.queryVecCache = nil
+	e.semCosineCache = nil
 	httpClient := e.embedHTTP
 	e.semMu.Unlock()
 	if httpClient != nil {
@@ -171,7 +190,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	e := &Engine{cfg: cfg}
+	e := &Engine{
+		cfg:      cfg,
+		semBgSem: make(chan struct{}, 1),
+	}
 	snap, err := e.loadSnapshot()
 	if err != nil {
 		return nil, err
@@ -182,6 +204,11 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 func (e *Engine) now() time.Time {
 	return e.cfg.Now()
+}
+
+func baseVecStamp(s string) string {
+	base, _, _ := strings.Cut(s, "|wal:")
+	return base
 }
 
 // ReloadIfStale checks the index manifest, topics directory, policy file, and
@@ -195,32 +222,39 @@ func (e *Engine) ReloadIfStale() error {
 
 	e.mu.RLock()
 	cur := e.snap
+	isClosed := e.closed
 	e.mu.RUnlock()
+	if isClosed {
+		return nil
+	}
 	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
 		return nil
 	}
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
 	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp && e.snap.vecStamp == vecStamp {
 		e.mu.Unlock()
 		return nil
 	}
-	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp {
+	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp &&
+		e.snap.vec != nil && baseVecStamp(e.snap.vecStamp) == baseVecStamp(vecStamp) && baseVecStamp(vecStamp) != "" {
 		nextVec := openSidecarHandle(e.cfg.IndexDir)
-		nextVecStamp := vecStamp
 		if nextVec != nil {
-			nextVecStamp = nextVec.stamp
+			prevVec := e.snap.vec
+			shallow := *e.snap
+			shallow.vec = nextVec
+			shallow.vecStamp = nextVec.stamp
+			e.snap = &shallow
+			e.mu.Unlock()
+			if prevVec != nil {
+				_ = prevVec.retire()
+			}
+			return nil
 		}
-		prevVec := e.snap.vec
-		shallow := *e.snap
-		shallow.vec = nextVec
-		shallow.vecStamp = nextVecStamp
-		e.snap = &shallow
-		e.mu.Unlock()
-		if prevVec != nil {
-			_ = prevVec.retire()
-		}
-		return nil
 	}
 	next, err := e.loadSnapshot()
 	if err != nil {
@@ -228,7 +262,7 @@ func (e *Engine) ReloadIfStale() error {
 		return err
 	}
 	prev := e.snap
-	indexOrPolicyChanged := prev == nil || prev.stamp != next.stamp || prev.policyStamp != next.policyStamp || prev.vecStamp != next.vecStamp
+	indexOrPolicyChanged := prev == nil || prev.stamp != next.stamp || prev.policyStamp != next.policyStamp
 	e.snap = next
 	if indexOrPolicyChanged {
 		e.clearCaches()
@@ -252,6 +286,7 @@ func (e *Engine) clearCaches() {
 	e.cacheMu.Lock()
 	e.searchCache = nil
 	e.sessionCache = nil
+	e.sessionCacheBytes = 0
 	e.snippetCache = nil
 	e.cacheMu.Unlock()
 }
@@ -481,7 +516,7 @@ func isPreservedFile(meta index.SessionMeta) bool {
 		return false
 	}
 	low := strings.ToLower(p)
-	if !strings.HasSuffix(low, ".jsonl") && !strings.HasSuffix(low, ".jsonl.zst") && !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".crv") {
+	if !strings.HasSuffix(low, ".jsonl") && !strings.HasSuffix(low, ".jsonl.zst") && !strings.HasSuffix(low, ".jsonl.zstd") && !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".crv") {
 		return false
 	}
 	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
@@ -490,6 +525,13 @@ func isPreservedFile(meta index.SessionMeta) bool {
 	if meta.Harness == "codex" && strings.HasSuffix(low, ".jsonl") {
 		if _, err := os.Stat(p + ".zst"); err == nil {
 			return false
+		}
+	}
+	if meta.Harness == "deepseek" {
+		if dir := filepath.Dir(p); dir != "" && dir != "." {
+			if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+				return false
+			}
 		}
 	}
 	return true
@@ -535,7 +577,7 @@ func policyFileStamp() string {
 	return p + ":" + fi.ModTime().UTC().Format(time.RFC3339Nano) + ":" + strconv.FormatInt(fi.Size(), 10) + ":" + envFlag
 }
 
-func (e *Engine) getSearchCache(key string) (map[string]model.Session, map[string]messageScoreHits, bool) {
+func (e *Engine) getSearchCache(key string) (map[string]messageScoreHits, bool) {
 	e.cacheMu.Lock()
 	defer e.cacheMu.Unlock()
 	for i := range e.searchCache {
@@ -543,18 +585,17 @@ func (e *Engine) getSearchCache(key string) (map[string]model.Session, map[strin
 			hit := e.searchCache[i]
 			copy(e.searchCache[i:], e.searchCache[i+1:])
 			e.searchCache[len(e.searchCache)-1] = hit
-			return hit.sessions, hit.msgHits, true
+			return hit.msgHits, true
 		}
 	}
-	return nil, nil, false
+	return nil, false
 }
 
-func (e *Engine) putSearchCache(key string, sessions map[string]model.Session, msgHits map[string]messageScoreHits) {
+func (e *Engine) putSearchCache(key string, msgHits map[string]messageScoreHits) {
 	e.cacheMu.Lock()
 	defer e.cacheMu.Unlock()
 	for i := range e.searchCache {
 		if e.searchCache[i].key == key {
-			e.searchCache[i].sessions = sessions
 			e.searchCache[i].msgHits = msgHits
 			return
 		}
@@ -563,7 +604,7 @@ func (e *Engine) putSearchCache(key string, sessions map[string]model.Session, m
 		copy(e.searchCache, e.searchCache[1:])
 		e.searchCache = e.searchCache[:len(e.searchCache)-1]
 	}
-	e.searchCache = append(e.searchCache, searchCacheEntry{key: key, sessions: sessions, msgHits: msgHits})
+	e.searchCache = append(e.searchCache, searchCacheEntry{key: key, msgHits: msgHits})
 }
 
 func (e *Engine) getSnippetCache(key string) (snippetCacheValue, bool) {
@@ -596,19 +637,66 @@ func (e *Engine) putSnippetCache(key string, val snippetCacheValue) {
 	e.snippetCache = append(e.snippetCache, snippetCacheEntry{key: key, val: val})
 }
 
-func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model.Session, bool, error) {
-	cacheKey := stamp + "\x00" + harness + ":" + id
+func sessionApproxBytes(s model.Session) int64 {
+	total := int64(256 + len(s.ID) + len(s.Title) + len(s.Project) + len(s.Path))
+	for _, m := range s.Messages {
+		total += int64(64 + len(m.Role) + len(m.Text))
+	}
+	return total
+}
+
+func (e *Engine) getSessionCache(cacheKey string) (model.Session, bool, bool) {
 	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
 	for i := range e.sessionCache {
 		if e.sessionCache[i].key == cacheKey {
 			hit := e.sessionCache[i]
 			copy(e.sessionCache[i:], e.sessionCache[i+1:])
 			e.sessionCache[len(e.sessionCache)-1] = hit
-			e.cacheMu.Unlock()
-			return hit.session, hit.ok, nil
+			return hit.session, hit.ok, true
 		}
 	}
-	e.cacheMu.Unlock()
+	return model.Session{}, false, false
+}
+
+func (e *Engine) putSessionCache(cacheKey string, s model.Session, ok bool) {
+	sz := sessionApproxBytes(s)
+	if sz > maxCachedSessionBytes {
+		return
+	}
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.sessionCache {
+		if e.sessionCache[i].key == cacheKey {
+			e.sessionCacheBytes += sz - e.sessionCache[i].approxBytes
+			e.sessionCache[i].session = s
+			e.sessionCache[i].ok = ok
+			e.sessionCache[i].approxBytes = sz
+			return
+		}
+	}
+	for len(e.sessionCache) > 0 && (len(e.sessionCache) >= sessionCacheCap || e.sessionCacheBytes+sz > maxSessionCacheBytes) {
+		e.sessionCacheBytes -= e.sessionCache[0].approxBytes
+		copy(e.sessionCache, e.sessionCache[1:])
+		e.sessionCache = e.sessionCache[:len(e.sessionCache)-1]
+	}
+	if e.sessionCacheBytes < 0 {
+		e.sessionCacheBytes = 0
+	}
+	e.sessionCache = append(e.sessionCache, sessionCacheEntry{
+		key:         cacheKey,
+		session:     s,
+		ok:          ok,
+		approxBytes: sz,
+	})
+	e.sessionCacheBytes += sz
+}
+
+func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model.Session, bool, error) {
+	cacheKey := stamp + "\x00" + harness + ":" + id
+	if s, ok, hit := e.getSessionCache(cacheKey); hit {
+		return s, ok, nil
+	}
 
 	var (
 		s   model.Session
@@ -628,13 +716,7 @@ func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model
 	if err != nil {
 		return model.Session{}, false, err
 	}
-	e.cacheMu.Lock()
-	if len(e.sessionCache) >= sessionCacheCap {
-		copy(e.sessionCache, e.sessionCache[1:])
-		e.sessionCache = e.sessionCache[:len(e.sessionCache)-1]
-	}
-	e.sessionCache = append(e.sessionCache, sessionCacheEntry{key: cacheKey, session: s, ok: ok})
-	e.cacheMu.Unlock()
+	e.putSessionCache(cacheKey, s, ok)
 	return s, ok, nil
 }
 

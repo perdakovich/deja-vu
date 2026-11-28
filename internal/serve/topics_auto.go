@@ -65,7 +65,7 @@ type topicCandidate struct {
 }
 
 var (
-	branchPrefixRE  = regexp.MustCompile(`(?i)^(?:\[artifact\]\s*|(?:branch|ветвь)\s*[•·:\-]\s*|branched\s+)`)
+	branchPrefixRE  = regexp.MustCompile(`(?i)^(?:\[artifact\]\s*|(?:branch|ветвь)\s*[•·:\-]\s*|branched\s+)+`)
 	bracketDateRE   = regexp.MustCompile(`\[\d{1,2}/\d{1,2}/\d{2,4}\]`)
 	urlStripRE      = regexp.MustCompile(`https?://\S+`)
 	siteOpRE        = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
@@ -117,14 +117,41 @@ var topicBoilerplateSubstrings = []string{
 	"send button test",
 	"начать исследование",
 	"greeting and offer",
+	"reply with",
+	"single word",
+	"exact word",
+	"word: pong",
 	"new tab",
 	"untitled",
+}
+
+// weakTopicUnigrams are generic nouns/modifiers that may participate in specific
+// 2-word research bigrams ("caveman mode", "gemini flash", "page size", "red light")
+// but must never mint standalone 1-word emergent topics (#mode, #effect, #app).
+var weakTopicUnigrams = map[string]bool{
+	"mode": true, "modes": true, "effect": true, "effects": true,
+	"page": true, "pages": true, "frame": true, "frames": true,
+	"light": true, "app": true, "apps": true, "window": true, "windows": true,
+	"part": true, "parts": true, "type": true, "types": true,
+	"form": true, "forms": true, "line": true, "lines": true,
+	"case": true, "cases": true, "point": true, "state": true,
+	"model": true, "models": true, "flash": true, "pro": true,
+	"arch": true, "linux": true, "gemini": true, "claude": true,
+	"архитектура": true, "модель": true, "модели": true, "режим": true,
+	"эффект": true, "эффекты": true, "окно": true, "окна": true,
+}
+
+var broadCrossAttachBlock = map[string]bool{
+	"gemini": true, "claude": true, "deepseek": true, "openai": true,
+	"linux": true, "windows": true, "android": true, "python": true,
+	"architecture": true, "gemini flash": true, "gemini pro": true,
 }
 
 var topicStopWords = map[string]bool{
 	// English functional & meta-query stopwords
 	"the": true, "and": true, "for": true, "with": true, "that": true, "this": true,
-	"from": true, "have": true, "are": true, "was": true, "were": true, "been": true,
+	"from": true, "have": true, "has": true, "had": true, "having": true,
+	"are": true, "was": true, "were": true, "been": true,
 	"being": true, "into": true, "over": true, "under": true, "about": true, "after": true,
 	"before": true, "between": true, "through": true, "during": true, "without": true,
 	"within": true, "your": true, "their": true, "there": true, "where": true, "which": true,
@@ -140,7 +167,11 @@ var topicStopWords = map[string]bool{
 	"look": true, "good": true, "best": true, "better": true, "new": true, "old": true,
 	"high": true, "low": true, "one": true, "two": true, "first": true, "last": true,
 	"still": true, "well": true, "even": true, "much": true, "many": true, "way": true,
-	"thing": true, "things": true, "time": true, "work": true, "working": true,
+	"thing": true, "things": true, "something": true, "anything": true, "nothing": true, "everything": true,
+	"someone": true, "anyone": true, "everyone": true, "people": true, "person": true,
+	"word": true, "words": true, "mean": true, "means": true, "meaning": true, "called": true,
+	"branch": true, "branched": true,
+	"time": true, "work": true, "working": true,
 	"alternatives": true, "alternative": true, "similar": true, "opinion": true,
 	"explained": true, "explain": true, "research": true, "bleeding": true, "edge": true,
 	"deep": true, "dive": true, "successful": true, "dont": true, "dude": true, "shit": true,
@@ -180,6 +211,10 @@ var topicStopWords = map[string]bool{
 	"никогда": true, "ничего": true, "почти": true, "лишь": true, "будто": true, "словно": true,
 	"раз": true, "два": true, "три": true, "лет": true, "год": true, "года": true, "день": true,
 	"нужен": true, "нужна": true, "хочу": true, "знаю": true, "думаю": true, "скажи": true,
+	"говорит": true, "говорить": true, "сказать": true, "сказал": true,
+	"англ": true, "английский": true, "английском": true, "английски": true,
+	"русский": true, "русском": true, "перевод": true,
+	"хочешь": true, "скучно": true, "чате": true, "чат": true, "споры": true,
 	"объясни": true, "расскажи": true, "подскажи": true, "помоги": true, "напиши": true,
 	"переведи": true, "сравни": true, "проверь": true, "найди": true, "дай": true, "мне": true,
 	"меня": true, "тебе": true, "себе": true, "вам": true, "нам": true, "них": true, "ним": true,
@@ -460,12 +495,16 @@ func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, 
 	// Compute c-TF-IDF signature terms across all topics in one pass.
 	sigTermsByTopic := computeClassTFIDF(docs, allCands)
 
-	// Materialize TopicSummary list, stamp topic:<slug> facets, and compute coverage.
+	// Materialize TopicSummary list in specificity order (tighter topics claim
+	// their exemplar Settled conclusions before mega-umbrella repos like beanp),
+	// stamp topic:<slug> facets, and compute coverage.
 	covered := make([]bool, len(docs))
-	summaries := make([]TopicSummary, 0, len(allCands))
-	bySlug := make(map[string]TopicSummary, len(allCands))
-
-	for idx, c := range allCands {
+	docTopicCount := make([]int, len(docs))
+	for _, c := range allCands {
+		for _, docIdx := range c.docIndices {
+			docTopicCount[docIdx]++
+			covered[docIdx] = true
+		}
 		if stampFacets {
 			tok := "topic:" + c.slug
 			for _, docIdx := range c.docIndices {
@@ -476,12 +515,39 @@ func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, 
 				ent.facetSet[tok] = true
 			}
 		}
-		for _, docIdx := range c.docIndices {
-			covered[docIdx] = true
+	}
+
+	matOrder := make([]int, len(allCands))
+	for i := range matOrder {
+		matOrder[i] = i
+	}
+	slices.SortFunc(matOrder, func(a, b int) int {
+		ca, cb := allCands[a], allCands[b]
+		// Umbrella repos (>25 episodes or slug == "beanp") materialize after specific sub-topics.
+		ua := ca.slug == "beanp" || len(ca.docIndices) > 35
+		ub := cb.slug == "beanp" || len(cb.docIndices) > 35
+		if ua != ub {
+			if ua {
+				return 1
+			}
+			return -1
 		}
-		subsumed := computeSubsumedTags(c, entityIndex)
-		ts := materializeTopicSummary(docs, c, globalBins, len(docs), sigTermsByTopic[idx], subsumed, now)
-		summaries = append(summaries, ts)
+		if c := cmp.Compare(len(ca.docIndices), len(cb.docIndices)); c != 0 {
+			return c
+		}
+		return strings.Compare(ca.slug, cb.slug)
+	})
+
+	usedSummaries := make(map[string]bool, len(allCands))
+	usedConclusions := make(map[string]bool, len(allCands))
+	summaries := make([]TopicSummary, len(allCands))
+	bySlug := make(map[string]TopicSummary, len(allCands))
+
+	for _, idx := range matOrder {
+		c := allCands[idx]
+		subsumed := computeSubsumedTags(docs, c, entityIndex)
+		ts := materializeTopicSummary(docs, c, globalBins, len(docs), sigTermsByTopic[idx], subsumed, docTopicCount, usedSummaries, usedConclusions, now)
+		summaries[idx] = ts
 		bySlug[ts.Slug] = ts
 	}
 
@@ -894,6 +960,9 @@ func mineHotLexicalTerms(docs []topicDoc, pool, repPool []int, totalUniqueThread
 
 	hotUni := make(map[string]*lexicalTermStats, 64)
 	for key, df := range uniDF {
+		if weakTopicUnigrams[key] {
+			continue
+		}
 		if df >= 6 && df <= maxUniDF {
 			hotUni[key] = &lexicalTermStats{
 				phrase:      key,
@@ -905,6 +974,10 @@ func mineHotLexicalTerms(docs []topicDoc, pool, repPool []int, totalUniqueThread
 	}
 	hotBi := make(map[string]*lexicalTermStats, 128)
 	for key, df := range biDF {
+		a, b, ok := strings.Cut(key, " ")
+		if !ok || (weakTopicUnigrams[a] && weakTopicUnigrams[b]) {
+			continue
+		}
 		if df >= 4 && df <= maxBiDF {
 			hotBi[key] = &lexicalTermStats{
 				phrase:      key,
@@ -1026,7 +1099,18 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		}
 		merged := false
 		for _, existing := range accepted {
-			if overlapCoeff(existing.docSet, docSet) >= 0.55 {
+			inter := intersectionCount(existing.docSet, docSet)
+			if inter == 0 {
+				continue
+			}
+			covNew := float64(inter) / float64(len(docSet))
+			covExist := float64(inter) / float64(len(existing.docSet))
+			jaccard := float64(inter) / float64(len(existing.docSet)+len(docSet)-inter)
+
+			// Only merge incoming docSet into existing when it is a genuine synonym
+			// or narrow sub-phrase — NEVER union a 5x-50x broader constituent unigram
+			// ("linux", "mode", "flash") into a specific bigram ("arch linux", "caveman mode").
+			if jaccard >= 0.45 || (covNew >= 0.65 && len(docSet) <= max(len(existing.docSet)*3/2, len(existing.docSet)+3)) {
 				for _, idx := range rt.docIndices {
 					existing.docSet[idx] = true
 				}
@@ -1035,6 +1119,21 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 				}
 				merged = true
 				break
+			}
+			// If an incoming broad unigram is merely a constituent parent of an
+			// already-accepted specific bigram and leaves <6 residual threads outside
+			// existing, drop the redundant super-unigram without polluting existing.
+			if !rt.isBigram && strings.Contains(existing.title, " ") && covExist >= 0.75 && len(docSet) > len(existing.docSet) {
+				residual := make(map[int]bool, len(docSet)-inter)
+				for idx := range docSet {
+					if !existing.docSet[idx] {
+						residual[idx] = true
+					}
+				}
+				if countUniqueThreads(docs, residual) < 6 {
+					merged = true
+					break
+				}
 			}
 		}
 		if merged || len(accepted) >= preMergeCap {
@@ -1058,24 +1157,37 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		accepted = accepted[:topicMaxEmergentResearch]
 	}
 
-	// Soft cross-attachment: attach non-boilerplate CLI episodes whose cleaned
-	// title or settled conclusion explicitly contains an accepted research phrase.
+	// Soft cross-attachment: attach non-boilerplate CLI episodes only on specific
+	// multi-word research phrases (or rare >=7-rune domain terms), never broad
+	// model/OS tokens or raw substring collisions.
 	for _, cand := range accepted {
 		phrases := make([]string, 0, 1+len(cand.mergedTitles))
-		phrases = append(phrases, strings.ToLower(cand.title))
-		for _, mt := range cand.mergedTitles {
-			if low := strings.ToLower(mt); low != "" && !slices.Contains(phrases, low) {
-				phrases = append(phrases, low)
+		addPhrase := func(raw string) {
+			low := strings.ToLower(strings.TrimSpace(raw))
+			if low == "" || broadCrossAttachBlock[low] || slices.Contains(phrases, low) {
+				return
 			}
+			isMulti := strings.Contains(low, " ")
+			if !isMulti && (utf8.RuneCountInString(low) < 7 || cand.uniqueCount > 25) {
+				return
+			}
+			phrases = append(phrases, low)
 		}
-		for i, doc := range docs {
-			if doc.isWebChat || doc.isBoilerplate || cand.docSet[i] {
-				continue
-			}
-			for _, phrase := range phrases {
-				if matchTopicAlias(doc.entry.titleLow, phrase) || matchTopicAlias(doc.entry.settledLow, phrase) {
-					cand.docSet[i] = true
-					break
+		addPhrase(cand.title)
+		for _, mt := range cand.mergedTitles {
+			addPhrase(mt)
+		}
+		if len(phrases) > 0 {
+			for i, doc := range docs {
+				if doc.isWebChat || doc.isBoilerplate || cand.docSet[i] {
+					continue
+				}
+				for _, phrase := range phrases {
+					if matchTopicAlias(doc.cleanTitleLow, phrase) ||
+						(strings.Contains(phrase, " ") && matchTopicAlias(doc.entry.settledLow, phrase)) {
+						cand.docSet[i] = true
+						break
+					}
 				}
 			}
 		}
@@ -1083,6 +1195,15 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		cand.uniqueCount = countUniqueThreads(docs, cand.docSet)
 	}
 	return accepted
+}
+
+func containsCyrillicRune(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Cyrillic) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeCrossLingualTopicCandidates(docs []topicDoc, cands []*topicCandidate, indexDir string) []*topicCandidate {
@@ -1098,42 +1219,134 @@ func mergeCrossLingualTopicCandidates(docs []topicDoc, cands []*topicCandidate, 
 	}
 
 	centroids := make([][]float32, len(cands))
+	isCyr := make([]bool, len(cands))
+	validCount := 0
+	dim := 0
 	for i, c := range cands {
+		isCyr[i] = containsCyrillicRune(c.title)
 		centroids[i] = computeCandidateCentroid(docs, c, sessionVecs)
+		if len(centroids[i]) > 0 {
+			if dim == 0 {
+				dim = len(centroids[i])
+			}
+			if len(centroids[i]) == dim {
+				validCount++
+			} else {
+				centroids[i] = nil
+			}
+		}
+	}
+	if validCount < 2 || dim == 0 {
+		return cands
 	}
 
-	out := slices.Clone(cands)
-	for i := 0; i < len(out); i++ {
-		if centroids[i] == nil {
-			continue
-		}
-		for j := i + 1; j < len(out); {
-			if centroids[j] == nil || embed.Cosine(centroids[i], centroids[j]) < crossLingualTopicCosine {
-				j++
+	// Mean-center centroids across active candidates to remove the shared
+	// omni-small-retrieval anisotropic cone so unrelated multi-doc topics cannot
+	// exceed 0.84 and chain-merge.
+	var centered [][]float32
+	if validCount >= 3 {
+		mean := make([]float64, dim)
+		for _, v := range centroids {
+			if v == nil {
 				continue
 			}
-			other := out[j]
-			for idx := range other.docSet {
-				out[i].docSet[idx] = true
+			for d, x := range v {
+				mean[d] += float64(x)
 			}
-			if other.title != "" && other.title != out[i].title {
-				if !slices.Contains(out[i].mergedTitles, other.title) {
-					out[i].mergedTitles = append(out[i].mergedTitles, other.title)
+		}
+		invM := 1.0 / float64(validCount)
+		for d := range mean {
+			mean[d] *= invM
+		}
+		centered = make([][]float32, len(cands))
+		for i, v := range centroids {
+			if v == nil {
+				continue
+			}
+			var normSq float64
+			diff := make([]float64, dim)
+			for d, x := range v {
+				dv := float64(x) - mean[d]
+				diff[d] = dv
+				normSq += dv * dv
+			}
+			if normSq > 1e-12 {
+				inv := 1.0 / math.Sqrt(normSq)
+				cv := make([]float32, dim)
+				for d, dv := range diff {
+					cv[d] = float32(dv * inv)
 				}
-				if !slices.Contains(out[i].extraTerms, other.title) {
-					out[i].extraTerms = append(out[i].extraTerms, other.title)
+				centered[i] = cv
+			}
+		}
+	}
+
+	pairOK := func(i, j int) (float64, bool) {
+		if centroids[i] == nil || centroids[j] == nil || isCyr[i] == isCyr[j] {
+			return 0, false
+		}
+		rawCos := embed.Cosine(centroids[i], centroids[j])
+		if rawCos < crossLingualTopicCosine {
+			return 0, false
+		}
+		na, nb := max(1, len(cands[i].docSet)), max(1, len(cands[j].docSet))
+		if max(na, nb) > 4*min(na, nb) && rawCos < 0.90 {
+			return 0, false
+		}
+		if centered != nil && centered[i] != nil && centered[j] != nil {
+			if embed.Cosine(centered[i], centered[j]) < 0.55 {
+				return 0, false
+			}
+		}
+		return rawCos, true
+	}
+
+	// Find mutual best cross-script partners without in-loop centroid mutation.
+	bestPartner := make([]int, len(cands))
+	for i := range bestPartner {
+		bestPartner[i] = -1
+		bestCos := -1.0
+		for j := range cands {
+			if i == j {
+				continue
+			}
+			if cos, ok := pairOK(i, j); ok && cos > bestCos {
+				bestCos = cos
+				bestPartner[i] = j
+			}
+		}
+	}
+
+	absorbed := make([]bool, len(cands))
+	out := make([]*topicCandidate, 0, len(cands))
+	for i := range cands {
+		if absorbed[i] {
+			continue
+		}
+		j := bestPartner[i]
+		if j > i && !absorbed[j] && bestPartner[j] == i {
+			absorbed[j] = true
+			dst := cands[i]
+			other := cands[j]
+			for idx := range other.docSet {
+				dst.docSet[idx] = true
+			}
+			if other.title != "" && other.title != dst.title {
+				if !slices.Contains(dst.mergedTitles, other.title) {
+					dst.mergedTitles = append(dst.mergedTitles, other.title)
+				}
+				if !slices.Contains(dst.extraTerms, other.title) {
+					dst.extraTerms = append(dst.extraTerms, other.title)
 				}
 			}
 			for _, et := range other.extraTerms {
-				if et != out[i].title && !slices.Contains(out[i].extraTerms, et) {
-					out[i].extraTerms = append(out[i].extraTerms, et)
+				if et != dst.title && !slices.Contains(dst.extraTerms, et) {
+					dst.extraTerms = append(dst.extraTerms, et)
 				}
 			}
-			out[i].uniqueCount = countUniqueThreads(docs, out[i].docSet)
-			centroids[i] = computeCandidateCentroid(docs, out[i], sessionVecs)
-			out = slices.Delete(out, j, j+1)
-			centroids = slices.Delete(centroids, j, j+1)
+			dst.uniqueCount = countUniqueThreads(docs, dst.docSet)
 		}
+		out = append(out, cands[i])
 	}
 	return out
 }
@@ -1327,14 +1540,30 @@ func buildEntityTagIndex(docs []topicDoc) map[string]map[int]bool {
 	return index
 }
 
+func topicMajorityCLI(docs []topicDoc, cand *topicCandidate) bool {
+	if cand.domain != "research" {
+		return true
+	}
+	if len(cand.docSet) == 0 {
+		return false
+	}
+	cliCount := 0
+	for idx := range cand.docSet {
+		if idx >= 0 && idx < len(docs) && !docs[idx].isWebChat {
+			cliCount++
+		}
+	}
+	return float64(cliCount)/float64(len(cand.docSet)) >= 0.40
+}
+
 // computeSubsumedTags applies hardened Sanderson & Croft (1999) + Schmitz (2006)
 // subsumption over entity tags ONLY (repo:*, host:*, dir:* — never lang:*/kind:*):
 //
 //	support(X ∩ y) >= 3 (or >= 2 for host:*) && P(X | y) >= 0.80 && |E_X| > |E_y|
 //
 // followed by transitive reduction so only tightest direct child tags remain.
-func computeSubsumedTags(topic *topicCandidate, entityIndex map[string]map[int]bool) []string {
-	if len(topic.docSet) == 0 || len(entityIndex) == 0 {
+func computeSubsumedTags(docs []topicDoc, topic *topicCandidate, entityIndex map[string]map[int]bool) []string {
+	if len(topic.docSet) == 0 || len(entityIndex) == 0 || !topicMajorityCLI(docs, topic) {
 		return []string{}
 	}
 	type subCand struct {
@@ -1516,6 +1745,9 @@ func materializeTopicSummary(
 	totalVisible int,
 	sigTerms []string,
 	subsumed []string,
+	docTopicCount []int,
+	usedSummaries map[string]bool,
+	usedConclusions map[string]bool,
 	now time.Time,
 ) TopicSummary {
 	bins := make([]int, topicSparkBins)
@@ -1534,9 +1766,7 @@ func materializeTopicSummary(
 	seenThreads := make(map[int]bool, cand.uniqueCount)
 	hawkes := 0.0
 	var driftEntries []*catalogEntry
-	latestConclusion := ""
-	latestDriftConclusion := ""
-	bestRepTitle := ""
+	allowCLIMeta := topicMajorityCLI(docs, cand)
 
 	// docs is ordered newest-first (inherited from entries).
 	for _, dIdx := range cand.docIndices {
@@ -1565,56 +1795,44 @@ func materializeTopicSummary(
 			}
 		}
 
-		isDrift := cand.curated != nil && !cand.curated.updatedTime.IsZero() && ts.After(cand.curated.updatedTime)
+		isDrift := cand.curated != nil && isCuratedDriftEpisode(ent, *cand.curated)
 		if isDrift {
 			driftEntries = append(driftEntries, ent)
-		}
-		if latestConclusion == "" && strings.TrimSpace(ent.meta.Settled) != "" {
-			if c := extractConclusion(ent.meta.Settled, nil, ""); c != "" {
-				latestConclusion = c
-			}
-		}
-		if isDrift && latestDriftConclusion == "" && strings.TrimSpace(ent.meta.Settled) != "" {
-			if c := extractConclusion(ent.meta.Settled, nil, ""); c != "" {
-				latestDriftConclusion = c
-			}
-		}
-		if bestRepTitle == "" && !isWeakTitle(ent.title) && !doc.isBoilerplate {
-			bestRepTitle = ent.title
 		}
 
 		if ent.meta.Harness != "" {
 			harnessCounts[ent.meta.Harness]++
 		}
-		for f := range ent.facetSet {
-			ns, val, ok := strings.Cut(f, ":")
-			if !ok || val == "" {
-				continue
+		if allowCLIMeta || doc.isWebChat {
+			for f := range ent.facetSet {
+				ns, val, ok := strings.Cut(f, ":")
+				if !ok || val == "" {
+					continue
+				}
+				if ns == "repo" && !isBlockedEmergentRepo(val) {
+					repoCounts[val]++
+				} else if ns == "host" {
+					hostCounts[val]++
+				}
 			}
-			if ns == "repo" && !isBlockedEmergentRepo(val) {
-				repoCounts[val]++
-			} else if ns == "host" {
-				hostCounts[val]++
+			for _, p := range ent.touchedSafe {
+				if sp := shortTouchedPath(p); sp != "" {
+					fileCounts[sp]++
+				}
 			}
-		}
-		for _, p := range ent.touchedSafe {
-			if sp := shortTouchedPath(p); sp != "" {
-				fileCounts[sp]++
-			}
-		}
-		if len(rawCmds) < 24 && len(ent.commands) > 0 {
-			for _, cmd := range ent.commands {
-				rawCmds = append(rawCmds, cmd)
-				if len(rawCmds) >= 24 {
-					break
+			if len(rawCmds) < 24 && len(ent.commands) > 0 {
+				for _, cmd := range ent.commands {
+					rawCmds = append(rawCmds, cmd)
+					if len(rawCmds) >= 24 {
+						break
+					}
 				}
 			}
 		}
 	}
 
-	if latestDriftConclusion != "" {
-		latestConclusion = latestDriftConclusion
-	}
+	summary, latestConclusion := pickTopicExemplars(docs, cand, sigTerms, docTopicCount, usedSummaries, usedConclusions, now)
+
 	burstLevel := kleinbergBurstLevel(bins, globalBins, len(cand.docIndices), totalVisible)
 	driftCount := len(driftEntries)
 	uniqThreads := len(seenThreads)
@@ -1625,21 +1843,9 @@ func materializeTopicSummary(
 		0.8*math.Log1p(float64(uniqThreads))
 	activityScore = math.Round(activityScore*10.0) / 10.0
 
-	var summary string
 	curatedUpdated := ""
 	if cand.curated != nil {
 		curatedUpdated = cand.curated.updatedStr
-		if s := safeLine(cand.curated.c1Summary); s != "" {
-			summary = clipRunes(s, 180)
-		} else {
-			summary = latestConclusion
-		}
-	} else {
-		if latestConclusion != "" {
-			summary = latestConclusion
-		} else {
-			summary = clipRunes(safeLine(bestRepTitle), 180)
-		}
 	}
 
 	var driftEps []DriftEpisode
@@ -1692,6 +1898,200 @@ func materializeTopicSummary(
 		TopCommands:      rankDisplayCommands(rawCmds, nil, nil, topicMaxTopCommands),
 		DriftEpisodes:    driftEps,
 	}
+}
+
+func pickTopicExemplars(
+	docs []topicDoc,
+	cand *topicCandidate,
+	sigTerms []string,
+	docTopicCount []int,
+	usedSummaries map[string]bool,
+	usedConclusions map[string]bool,
+	now time.Time,
+) (summary, latestConclusion string) {
+	titleLow := strings.ToLower(strings.TrimSpace(cand.title))
+	slugLow := strings.ToLower(strings.TrimSpace(cand.slug))
+	hasWebDocs := false
+	for _, dIdx := range cand.docIndices {
+		if docs[dIdx].isWebChat {
+			hasWebDocs = true
+			break
+		}
+	}
+
+	matchesTopicText := func(text string) bool {
+		if slugLow != "" && containsFoldFast(text, slugLow) {
+			return true
+		}
+		if titleLow != "" && titleLow != slugLow && containsFoldFast(text, titleLow) {
+			return true
+		}
+		for _, mt := range cand.mergedTitles {
+			if mt != "" && containsFoldFast(text, strings.ToLower(mt)) {
+				return true
+			}
+		}
+		return false
+	}
+	matchesSigTerm := func(text string) bool {
+		for _, st := range sigTerms {
+			if len(st) >= 3 && containsFoldFast(text, strings.ToLower(st)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	type exemplarCand struct {
+		text    string
+		norm    string
+		score   float64
+		isDrift bool
+	}
+	var cands []exemplarCand
+	var bestTitle string
+	bestTitleScore := -1e9
+	seenThreads := make(map[int]bool, min(len(cand.docIndices), 64))
+
+	for _, dIdx := range cand.docIndices {
+		doc := docs[dIdx]
+		if doc.isBoilerplate || seenThreads[doc.threadID] {
+			continue
+		}
+		seenThreads[doc.threadID] = true
+		ent := doc.entry
+
+		// Do not let cross-attached CLI marathons supply research topic exemplars
+		// when real web research threads exist.
+		domainMismatch := cand.domain == "research" && hasWebDocs && !doc.isWebChat
+
+		ageDays := 0.0
+		if !ent.meta.Updated.IsZero() && now.After(ent.meta.Updated) {
+			ageDays = now.Sub(ent.meta.Updated).Hours() / 24.0
+		}
+		recency := 2.5 * math.Exp(-ageDays/21.0)
+
+		repTitle := doc.cleanTitle
+		if repTitle == "" {
+			repTitle = stripRepeatedBranchPrefix(ent.title)
+		}
+		if repTitle != "" && !isWeakTitle(repTitle) && !domainMismatch {
+			tNorm := normalizeHeadlineCompare(repTitle)
+			tScore := recency
+			if matchesTopicText(repTitle) {
+				tScore += 5.0
+			}
+			if usedSummaries[tNorm] {
+				tScore -= 12.0
+			}
+			if tScore > bestTitleScore {
+				bestTitleScore = tScore
+				bestTitle = repTitle
+			}
+		}
+
+		if domainMismatch || strings.TrimSpace(ent.meta.Settled) == "" {
+			if len(seenThreads) >= 64 {
+				break
+			}
+			continue
+		}
+		concl := extractConclusion(ent.meta.Settled, nil, "")
+		if concl == "" {
+			if len(seenThreads) >= 64 {
+				break
+			}
+			continue
+		}
+		norm := normalizeHeadlineCompare(concl)
+		if norm == "" {
+			continue
+		}
+
+		sc := recency
+		textMatches := matchesTopicText(concl) || matchesTopicText(doc.cleanTitleLow)
+		if textMatches {
+			sc += 6.0
+		} else if matchesSigTerm(concl) || matchesSigTerm(doc.cleanTitleLow) {
+			sc += 3.5
+		}
+		if ent.primaryRepo == cand.slug ||
+			(cand.domain == "code" && slices.Contains(doc.dirStems, cand.slug) && len(doc.dirStems) <= 2) ||
+			(cand.domain == "infra" && ent.facetSet["host:"+cand.slug]) {
+			sc += 5.0
+		}
+		if (cand.domain == "research") == doc.isWebChat {
+			sc += 3.0
+		}
+		if dIdx < len(docTopicCount) && docTopicCount[dIdx] >= 4 && !matchesTopicText(concl) {
+			sc -= 9.0
+		}
+		isDrift := cand.curated != nil && isCuratedDriftEpisode(ent, *cand.curated)
+		if isDrift {
+			sc += 1.5
+		}
+		cands = append(cands, exemplarCand{text: concl, norm: norm, score: sc, isDrift: isDrift})
+		if len(seenThreads) >= 64 {
+			break
+		}
+	}
+
+	pickBest := func(used map[string]bool) (string, string) {
+		bestIdx := -1
+		bestVal := -1e9
+		for i, ec := range cands {
+			val := ec.score
+			if used[ec.norm] {
+				val -= 20.0
+			}
+			if val > bestVal {
+				bestVal = val
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			return "", ""
+		}
+		// Never reuse an already-claimed conclusion from another topic when its
+		// penalized score is negative and doesn't explicitly name this topic.
+		if used[cands[bestIdx].norm] && !matchesTopicText(cands[bestIdx].text) {
+			return "", ""
+		}
+		return cands[bestIdx].text, cands[bestIdx].norm
+	}
+
+	bestConcl, bestConclNorm := pickBest(usedConclusions)
+	if bestConclNorm != "" {
+		usedConclusions[bestConclNorm] = true
+		latestConclusion = bestConcl
+	}
+
+	if cand.curated != nil {
+		if s := safeLine(cand.curated.c1Summary); s != "" {
+			summary = clipRunesCleanCode(s, 180)
+			if norm := normalizeHeadlineCompare(summary); norm != "" {
+				usedSummaries[norm] = true
+			}
+			return summary, latestConclusion
+		}
+	}
+
+	bestSum, bestSumNorm := pickBest(usedSummaries)
+	if bestSum != "" {
+		summary = bestSum
+		usedSummaries[bestSumNorm] = true
+		if latestConclusion == "" {
+			latestConclusion = bestSum
+		}
+		return summary, latestConclusion
+	}
+	if bestTitle != "" {
+		summary = clipRunesCleanCode(safeLine(bestTitle), 180)
+		if norm := normalizeHeadlineCompare(summary); norm != "" {
+			usedSummaries[norm] = true
+		}
+	}
+	return summary, latestConclusion
 }
 
 // kleinbergBurstLevel runs Kleinberg's (KDD 2002) 3-state discrete binomial
@@ -1805,7 +2205,7 @@ func cleanTitleForTopics(raw string) (string, []string) {
 		s = siteOpRE.ReplaceAllString(s, " ")
 		modified = true
 	}
-	if len(s) >= 6 && (s[0] == 'B' || s[0] == 'b' || strings.HasPrefix(s, "Ветвь") || strings.HasPrefix(s, "ветвь")) {
+	if len(s) >= 6 && (s[0] == '[' || s[0] == 'B' || s[0] == 'b' || strings.HasPrefix(s, "Ветвь") || strings.HasPrefix(s, "ветвь")) {
 		next := branchPrefixRE.ReplaceAllString(s, "")
 		if next != s {
 			s = next

@@ -97,13 +97,25 @@ func isWeakTitle(raw string) bool {
 	return false
 }
 
+// stripRepeatedBranchPrefix removes repeated leading "Branch • ", "Ветвь • ",
+// "Branched ", or "[artifact] " prefixes from web and artifact titles.
+func stripRepeatedBranchPrefix(s string) string {
+	cur := strings.TrimSpace(s)
+	if cur == "" {
+		return ""
+	}
+	next := branchPrefixRE.ReplaceAllString(cur, "")
+	return strings.TrimSpace(next)
+}
+
 // synthesizeTitle produces a clean human-readable title from metadata without
 // reading records.bin, falling back to Settled summary, Touched files, Commands,
 // or project name when the raw title is weak.
 func synthesizeTitle(meta index.SessionMeta, cmds []string) (title, rawTitle string) {
 	rawTitle = safeLine(meta.Title)
-	if !isWeakTitle(meta.Title) && rawTitle != "" {
-		return clipRunes(rawTitle, 110), rawTitle
+	cleanedRaw := stripRepeatedBranchPrefix(rawTitle)
+	if !isWeakTitle(meta.Title) && !isWeakTitle(cleanedRaw) && cleanedRaw != "" {
+		return clipRunes(cleanedRaw, 110), rawTitle
 	}
 	if settled := cleanSettledTitle(meta.Settled); settled != "" {
 		return settled, rawTitle
@@ -174,12 +186,42 @@ func firstSentence(s string) string {
 	if s == "" {
 		return ""
 	}
-	for _, sep := range []string{". ", "! ", "? ", "\n"} {
-		if idx := strings.Index(s, sep); idx >= 18 && idx < 110 {
-			return strings.TrimSpace(s[:idx+1])
+	limit := min(len(s), 140)
+	for i := 18; i < limit; i++ {
+		c := s[i]
+		if c == '\n' {
+			return strings.TrimSpace(s[:i])
+		}
+		if (c == '!' || c == '?') && i+1 < len(s) && s[i+1] == ' ' {
+			return strings.TrimSpace(s[:i+1])
+		}
+		if c == '.' && i+1 < len(s) && s[i+1] == ' ' && !isListOrAbbrevPeriod(s, i) {
+			return strings.TrimSpace(s[:i+1])
 		}
 	}
 	return s
+}
+
+func isListOrAbbrevPeriod(s string, dotIdx int) bool {
+	if dotIdx <= 0 || dotIdx >= len(s) {
+		return false
+	}
+	prev := s[dotIdx-1]
+	// Never split right after numbered list markers ("1. ", "2. ") or version decimals.
+	if prev >= '0' && prev <= '9' {
+		return true
+	}
+	// Find start of word immediately before '.'.
+	ws := dotIdx - 1
+	for ws > 0 && ((s[ws-1] >= 'a' && s[ws-1] <= 'z') || (s[ws-1] >= 'A' && s[ws-1] <= 'Z') || s[ws-1] == '.') {
+		ws--
+	}
+	word := strings.ToLower(s[ws:dotIdx])
+	switch word {
+	case "e.g", "i.e", "vs", "cf", "etc", "mr", "mrs", "dr", "st", "fig", "no", "vol":
+		return true
+	}
+	return len(word) == 1 && word[0] >= 'a' && word[0] <= 'z'
 }
 
 func titleFromTouched(touched []string, bareProj string) string {

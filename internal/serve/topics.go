@@ -413,7 +413,7 @@ func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 			continue
 		}
 		episodeCount++
-		if !t.updatedTime.IsZero() && e.meta.Updated.After(t.updatedTime) {
+		if isCuratedDriftEpisode(e, t) {
 			drift = append(drift, e)
 		}
 	}
@@ -452,6 +452,34 @@ func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 	}
 }
 
+func isCuratedDriftEpisode(e *catalogEntry, t parsedTopic) bool {
+	if t.updatedTime.IsZero() || !e.meta.Updated.After(t.updatedTime) {
+		return false
+	}
+	if strings.EqualFold(t.domain, "research") {
+		return true
+	}
+	if IsWebHarness(e.meta.Harness) {
+		return t.slug == e.meta.Harness
+	}
+	if e.facetSet["repo:"+t.slug] || e.facetSet["host:"+t.slug] || e.primaryRepo == t.slug || slices.Contains(t.c4Repos, e.primaryRepo) {
+		return true
+	}
+	return e.facetSet["kind:edits"] || len(e.commands) > 0
+}
+
+func isVaultOrTopicCardPath(lowPath, topicSlug string) bool {
+	if strings.Contains(lowPath, "/wiki/topics/") {
+		return true
+	}
+	if topicSlug != "carve" && strings.HasSuffix(lowPath, ".crv") {
+		return true
+	}
+	return strings.Contains(lowPath, "/gorge/gemini/") ||
+		strings.Contains(lowPath, "/gorge/ai-mode/") ||
+		strings.Contains(lowPath, "/documents/notes/gorge/")
+}
+
 func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 	isWebChat := e.meta.Harness == "gemini-web" || e.meta.Harness == "ai-mode"
 	// Prevent the 2,418-episode harness-repo false positive: imported Carve web
@@ -483,6 +511,12 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 	if len(aliases) == 0 && t.slug != "" {
 		aliases = []string{t.slug}
 	}
+	foreignConcreteRepo := e.primaryRepo != "" &&
+		!isBlockedEmergentRepo(e.primaryRepo) &&
+		e.primaryRepo != "beanp" &&
+		e.primaryRepo != t.slug &&
+		!slices.Contains(t.c4Repos, e.primaryRepo)
+
 	for _, alias := range aliases {
 		if !isWebChat && matchTopicAlias(e.projectLow, alias) {
 			return true
@@ -491,9 +525,17 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 			return true
 		}
 		for _, p := range e.touchedLow {
+			if isVaultOrTopicCardPath(p, t.slug) {
+				continue
+			}
 			if matchTopicAlias(p, alias) {
 				return true
 			}
+		}
+		// Do not pull sessions owned by another concrete repository into a tooling
+		// topic solely because they invoked a short helper CLI (e.g. `gb` during QA).
+		if foreignConcreteRepo && utf8.RuneCountInString(alias) <= 4 {
+			continue
 		}
 		for _, cmd := range e.cmdsLow {
 			if matchTopicAlias(cmd, alias) {
@@ -504,37 +546,44 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 	return false
 }
 
-// matchTopicAlias matches alias inside already-lowercased text, enforcing
-// non-alphanumeric word boundaries for short aliases (<5 runes) so "gb" never
-// matches "rgb" and "ltg" never matches "altg".
+// matchTopicAlias matches alias inside already-lowercased text, enforcing word
+// boundaries for single-word ASCII tokens (so "gb" never matches "rgb" and
+// "effect" never matches "effectively") and left word boundaries for longer
+// bilingual stems/phrases.
 func matchTopicAlias(haystack, alias string) bool {
 	if haystack == "" || alias == "" {
 		return false
 	}
-	if utf8.RuneCountInString(alias) >= 5 {
-		return strings.Contains(haystack, alias)
+	runeLen := utf8.RuneCountInString(alias)
+	if runeLen < 5 || (isASCII(alias) && runeLen <= 14 && !strings.ContainsAny(alias, " /._-")) {
+		return containsBoundedPhrase(haystack, alias, true)
 	}
-	return containsWordToken(haystack, alias)
+	return containsBoundedPhrase(haystack, alias, false)
 }
 
-func containsWordToken(haystack, token string) bool {
-	if haystack == "" || token == "" {
+func containsBoundedPhrase(haystack, alias string, requireRight bool) bool {
+	if haystack == "" || alias == "" {
 		return false
 	}
+	firstRune, _ := utf8.DecodeRuneInString(alias)
+	lastRune, _ := utf8.DecodeLastRuneInString(alias)
+	checkLeft := isAlphaNumRune(firstRune)
+	checkRight := requireRight && isAlphaNumRune(lastRune)
+
 	start := 0
 	for {
-		idx := strings.Index(haystack[start:], token)
+		idx := strings.Index(haystack[start:], alias)
 		if idx < 0 {
 			return false
 		}
 		pos := start + idx
-		end := pos + len(token)
-		leftOK := pos == 0
+		end := pos + len(alias)
+		leftOK := !checkLeft || pos == 0
 		if !leftOK {
 			r, _ := utf8.DecodeLastRuneInString(haystack[:pos])
 			leftOK = !isAlphaNumRune(r)
 		}
-		rightOK := end == len(haystack)
+		rightOK := !checkRight || end == len(haystack)
 		if !rightOK {
 			r, _ := utf8.DecodeRuneInString(haystack[end:])
 			rightOK = !isAlphaNumRune(r)

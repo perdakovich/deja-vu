@@ -27,25 +27,27 @@ import (
 )
 
 const (
-	queryVecCacheCap          = 64
-	defaultSemanticEmbedLimit = 800 * time.Millisecond
-	semanticBreakerCooldown   = 15 * time.Second
-	semanticTimeoutCooldown   = 3 * time.Second
-	maxSemanticQueryRunes     = 1024
-	maxSemanticRescue         = 32
-	semanticSampleCap         = 512
-	semanticMinSample         = 5
-	semanticMADToSigma        = 1.4826
-	semanticFallbackSlope     = 0.085
-	semanticFallbackFloor     = 0.015
-	semanticTailOnset         = 0.75
-	semanticTailRamp          = 0.375
-	semanticMinCosine         = 0.28
-	semanticRescueMinCosine   = 0.30
-	semanticRescueTauShare    = 0.82
-	semanticRescueZFloor      = 2.2
-	crossLingualTopicCosine   = 0.84
-	djv2AlignBytes            = 64
+	queryVecCacheCap           = 64
+	semCosineCacheCap          = 64
+	defaultSemanticProbeLimit  = 150 * time.Millisecond
+	defaultSemanticRescueLimit = 4500 * time.Millisecond
+	semanticBreakerCooldown    = 15 * time.Second
+	semanticTimeoutCooldown    = 3 * time.Second
+	maxSemanticQueryRunes      = 1024
+	maxSemanticRescue          = 20
+	semanticSampleCap          = 512
+	semanticMinSample          = 5
+	semanticMADToSigma         = 1.4826
+	semanticFallbackSlope      = 0.085
+	semanticFallbackFloor      = 0.015
+	semanticTailOnset          = 0.75
+	semanticTailRamp           = 0.375
+	semanticMinCosine          = 0.28
+	semanticRescueMinCosine    = 0.31
+	semanticRescueTauShare     = 0.82
+	semanticRescueZFloor       = 2.45
+	crossLingualTopicCosine    = 0.84
+	djv2AlignBytes             = 64
 )
 
 var (
@@ -57,6 +59,20 @@ var (
 type queryVecCacheEntry struct {
 	key string
 	vec []float32
+}
+
+type semRawCand struct {
+	key    string
+	cos    float64
+	z      float64
+	excess float64
+}
+
+type semCosineCacheEntry struct {
+	key       string
+	tau       float64
+	maxExcess float64
+	cands     []semRawCand
 }
 
 type semanticHit struct {
@@ -101,13 +117,16 @@ type djv2HeaderMeta struct {
 	storedModel string
 }
 
-func semanticEmbedTimeout() time.Duration {
+func semanticEmbedTimeoutFor(strongLexical bool) (time.Duration, bool) {
 	if raw := strings.TrimSpace(os.Getenv("DEJA_SERVE_EMBED_TIMEOUT_MS")); raw != "" {
 		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 && ms <= 10000 {
-			return time.Duration(ms) * time.Millisecond
+			return time.Duration(ms) * time.Millisecond, true
 		}
 	}
-	return defaultSemanticEmbedLimit
+	if strongLexical {
+		return defaultSemanticProbeLimit, false
+	}
+	return defaultSemanticRescueLimit, true
 }
 
 func newEmbedHTTPClient() *http.Client {
@@ -185,31 +204,43 @@ func readDJV2Header(path string) (djv2HeaderMeta, bool) {
 }
 
 func openSidecarHandle(dir string) *sidecarHandle {
-	stamp := vectorsSidecarStamp(dir)
-	if stamp == "" {
-		return nil
+	for range 2 {
+		stamp := vectorsSidecarStamp(dir)
+		if stamp == "" {
+			return nil
+		}
+		hdr, ok := readDJV2Header(embed.Path(dir))
+		if !ok {
+			return nil
+		}
+		mm, err := embed.OpenMmap(dir)
+		if err != nil {
+			return nil
+		}
+		postStamp := vectorsSidecarStamp(dir)
+		if postStamp == "" {
+			_ = mm.Close()
+			return nil
+		}
+		if postStamp != stamp {
+			_ = mm.Close()
+			continue
+		}
+		baseModel, docPrefix, _ := strings.Cut(hdr.storedModel, "|")
+		return &sidecarHandle{
+			refs:        1,
+			mmap:        mm,
+			stamp:       postStamp,
+			storedModel: hdr.storedModel,
+			baseModel:   strings.TrimSpace(baseModel),
+			docPrefix:   docPrefix,
+			dim:         hdr.dim,
+			corpusSigma: mm.CorpusSigma(),
+			count:       mm.Count(),
+			uniqueCount: mm.UniqueCount(),
+		}
 	}
-	hdr, ok := readDJV2Header(embed.Path(dir))
-	if !ok {
-		return nil
-	}
-	mm, err := embed.OpenMmap(dir)
-	if err != nil {
-		return nil
-	}
-	baseModel, docPrefix, _ := strings.Cut(hdr.storedModel, "|")
-	return &sidecarHandle{
-		refs:        1,
-		mmap:        mm,
-		stamp:       stamp,
-		storedModel: hdr.storedModel,
-		baseModel:   strings.TrimSpace(baseModel),
-		docPrefix:   docPrefix,
-		dim:         hdr.dim,
-		corpusSigma: mm.CorpusSigma(),
-		count:       mm.Count(),
-		uniqueCount: mm.UniqueCount(),
-	}
+	return nil
 }
 
 func (h *sidecarHandle) acquire() bool {
@@ -498,6 +529,36 @@ func clipSemanticQuery(raw string) string {
 	return strings.TrimSpace(string(rs[:maxSemanticQueryRunes]))
 }
 
+func (e *Engine) getSemCosineCache(key string) (semCosineCacheEntry, bool) {
+	e.semMu.Lock()
+	defer e.semMu.Unlock()
+	for i := range e.semCosineCache {
+		if e.semCosineCache[i].key == key {
+			hit := e.semCosineCache[i]
+			copy(e.semCosineCache[i:], e.semCosineCache[i+1:])
+			e.semCosineCache[len(e.semCosineCache)-1] = hit
+			return hit, true
+		}
+	}
+	return semCosineCacheEntry{}, false
+}
+
+func (e *Engine) putSemCosineCache(entry semCosineCacheEntry) {
+	e.semMu.Lock()
+	defer e.semMu.Unlock()
+	for i := range e.semCosineCache {
+		if e.semCosineCache[i].key == entry.key {
+			e.semCosineCache[i] = entry
+			return
+		}
+	}
+	if len(e.semCosineCache) >= semCosineCacheCap {
+		copy(e.semCosineCache, e.semCosineCache[1:])
+		e.semCosineCache = e.semCosineCache[:len(e.semCosineCache)-1]
+	}
+	e.semCosineCache = append(e.semCosineCache, entry)
+}
+
 func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, bool) {
 	if h == nil || !isMultiCharSemanticQuery(pq) {
 		return nil, false
@@ -511,17 +572,26 @@ func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, 
 		return nil, false
 	}
 	cacheKey := settings.url + "\x00" + settings.model + "\x00" + settings.queryPrefix + "\x00" + normQuery
+	return e.fetchQueryVectorResolved(h, settings, normQuery, cacheKey, false, false)
+}
+
+func (e *Engine) fetchQueryVectorResolved(h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly bool) ([]float32, bool) {
 	if cached, hit := e.getQueryVecCache(cacheKey); hit && len(cached) == h.dim {
 		return cached, true
 	}
-	if e.isBreakerOpen(settings.url) {
+	if cacheOnly || e.isBreakerOpen(settings.url) {
 		return nil, false
 	}
 
-	vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery)
+	timeout, tripOnTimeout := semanticEmbedTimeoutFor(strongLexical)
+	vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery, timeout)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			e.tripBreaker(settings.url, semanticTimeoutCooldown)
+			if tripOnTimeout {
+				e.tripBreaker(settings.url, semanticTimeoutCooldown)
+			} else {
+				e.maybeWarmQueryVectorAsync(h.dim, settings, normQuery, cacheKey)
+			}
 		} else if status == 0 || status >= 500 || status == http.StatusTooManyRequests {
 			e.tripBreaker(settings.url, semanticBreakerCooldown)
 		}
@@ -535,7 +605,44 @@ func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, 
 	return vec, true
 }
 
-func (e *Engine) requestQueryEmbedding(settings embedSettings, input string) ([]float32, int, error) {
+func (e *Engine) maybeWarmQueryVectorAsync(dim int, settings embedSettings, normQuery, cacheKey string) {
+	if strings.TrimSpace(os.Getenv("DEJA_SERVE_EMBED_TIMEOUT_MS")) != "" || e.semBgSem == nil {
+		return
+	}
+	e.mu.RLock()
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed {
+		return
+	}
+	select {
+	case e.semBgSem <- struct{}{}:
+	default:
+		return
+	}
+	e.bgWG.Go(func() {
+		defer func() { <-e.semBgSem }()
+		e.mu.RLock()
+		isClosed := e.closed
+		e.mu.RUnlock()
+		if isClosed || e.isBreakerOpen(settings.url) {
+			return
+		}
+		vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery, defaultSemanticRescueLimit)
+		if err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) && (status == 0 || status >= 500 || status == http.StatusTooManyRequests) {
+				e.tripBreaker(settings.url, semanticBreakerCooldown)
+			}
+			return
+		}
+		if len(vec) == dim && isValidVector(vec) {
+			e.clearBreaker(settings.url)
+			e.putQueryVecCache(cacheKey, vec)
+		}
+	})
+}
+
+func (e *Engine) requestQueryEmbedding(settings embedSettings, input string, timeout time.Duration) ([]float32, int, error) {
 	payload := map[string]any{
 		"model": settings.model,
 		"input": []string{input},
@@ -548,7 +655,7 @@ func (e *Engine) requestQueryEmbedding(settings embedSettings, input string) ([]
 		return nil, 0, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), semanticEmbedTimeout())
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, settings.url, bytes.NewReader(body))
@@ -601,31 +708,53 @@ func isValidVector(v []float32) bool {
 	return normSq > 0 && !math.IsInf(normSq, 0)
 }
 
-func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery) map[string]semanticHit {
-	if snap == nil || snap.vec == nil || snap.vec.count == 0 {
+func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
+	if snap == nil || snap.vec == nil || snap.vec.count == 0 || !isMultiCharSemanticQuery(pq) {
 		return nil
 	}
-	qVec, ok := e.fetchQueryVector(snap.vec, pq)
+	settings, ok := e.resolveEmbedSettings(snap.vec)
+	if !ok {
+		return nil
+	}
+	normQuery := clipSemanticQuery(pq.FreeText)
+	if normQuery == "" {
+		return nil
+	}
+	vecCacheKey := settings.url + "\x00" + settings.model + "\x00" + settings.queryPrefix + "\x00" + normQuery
+	cosineCacheKey := snap.vec.stamp + "\x00" + vecCacheKey
+	if cachedEntry, hit := e.getSemCosineCache(cosineCacheKey); hit {
+		return materializeSemanticHits(cachedEntry, eligibleByKey)
+	}
+
+	qVec, ok := e.fetchQueryVectorResolved(snap.vec, settings, normQuery, vecCacheKey, strongLexical, cacheOnly)
 	if !ok {
 		return nil
 	}
 	if !snap.vec.acquire() {
 		return nil
 	}
-	rawCosines := snap.vec.mmap.MaxSessionCosines(qVec, nil)
+	var rawCosines map[string]float64
 	corpusSigma := snap.vec.corpusSigma
-	_ = snap.vec.release()
+	func() {
+		defer func() { _ = snap.vec.release() }()
+		rawCosines = snap.vec.mmap.MaxSessionCosines(qVec, nil)
+	}()
 
 	if len(rawCosines) == 0 {
 		return nil
 	}
-	return calibrateSemanticCosines(rawCosines, corpusSigma, snap.byKey)
+	entry, valid := buildSemCosineCacheEntry(cosineCacheKey, rawCosines, corpusSigma, snap.byKey)
+	if !valid {
+		return nil
+	}
+	e.putSemCosineCache(entry)
+	return materializeSemanticHits(entry, eligibleByKey)
 }
 
-func calibrateSemanticCosines(rawCosines map[string]float64, corpusSigma float64, visibleByKey map[string]*catalogEntry) map[string]semanticHit {
+func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, corpusSigma float64, catalogByKey map[string]*catalogEntry) (semCosineCacheEntry, bool) {
 	n := len(rawCosines)
 	if n == 0 {
-		return nil
+		return semCosineCacheEntry{}, false
 	}
 	keys := make([]string, 0, n)
 	for k, c := range rawCosines {
@@ -634,7 +763,7 @@ func calibrateSemanticCosines(rawCosines map[string]float64, corpusSigma float64
 		}
 	}
 	if len(keys) == 0 {
-		return nil
+		return semCosineCacheEntry{}, false
 	}
 	slices.Sort(keys)
 
@@ -663,19 +792,13 @@ func calibrateSemanticCosines(rawCosines map[string]float64, corpusSigma float64
 	sigma := math.Sqrt(mad*mad + sigmaC*sigmaC)
 	tau := math.Sqrt(2.0 * math.Log(float64(max(len(keys), 2))))
 	if sigma <= 0 || tau <= 0 {
-		return nil
+		return semCosineCacheEntry{}, false
 	}
 
-	type rawCand struct {
-		key    string
-		cos    float64
-		z      float64
-		excess float64
-	}
-	cands := make([]rawCand, 0, 32)
+	cands := make([]semRawCand, 0, 32)
 	maxExcess := 0.0
 	for _, k := range keys {
-		if len(visibleByKey) > 0 && visibleByKey[k] == nil {
+		if len(catalogByKey) > 0 && catalogByKey[k] == nil {
 			continue
 		}
 		cos := rawCosines[k]
@@ -690,35 +813,52 @@ func calibrateSemanticCosines(rawCosines map[string]float64, corpusSigma float64
 		if excess > maxExcess {
 			maxExcess = excess
 		}
-		cands = append(cands, rawCand{key: k, cos: cos, z: z, excess: excess})
-	}
-	if len(cands) == 0 {
-		return nil
+		cands = append(cands, semRawCand{key: k, cos: cos, z: z, excess: excess})
 	}
 
-	slices.SortFunc(cands, func(a, b rawCand) int {
+	slices.SortFunc(cands, func(a, b semRawCand) int {
 		if c := cmp.Compare(b.cos, a.cos); c != 0 {
 			return c
 		}
 		return strings.Compare(a.key, b.key)
 	})
 
-	ramp := max(semanticTailRamp*tau, maxExcess)
-	zRescueFloor := max(semanticRescueTauShare*tau, semanticRescueZFloor)
-	out := make(map[string]semanticHit, len(cands))
-	for i, c := range cands {
-		rank := i + 1
+	return semCosineCacheEntry{
+		key:       cacheKey,
+		tau:       tau,
+		maxExcess: maxExcess,
+		cands:     cands,
+	}, true
+}
+
+func materializeSemanticHits(entry semCosineCacheEntry, eligibleByKey map[string]*catalogEntry) map[string]semanticHit {
+	if len(entry.cands) == 0 {
+		return nil
+	}
+	ramp := max(semanticTailRamp*entry.tau, entry.maxExcess)
+	zRescueFloor := max(semanticRescueTauShare*entry.tau, semanticRescueZFloor)
+	out := make(map[string]semanticHit, min(len(entry.cands), 64))
+	eligibleRank := 0
+	for i, c := range entry.cands {
+		if len(eligibleByKey) > 0 && eligibleByKey[c.key] == nil {
+			continue
+		}
+		eligibleRank++
+		globalRank := i + 1
 		ev := min(c.excess/ramp, 1.0)
-		rrf := 60.0 / (60.0 + float64(rank))
-		canRescue := rank <= maxSemanticRescue && c.cos >= semanticRescueMinCosine && c.z >= zRescueFloor
+		rrf := 60.0 / (60.0 + float64(globalRank))
+		canRescue := eligibleRank <= maxSemanticRescue && c.cos >= semanticRescueMinCosine && c.z >= zRescueFloor
 		out[c.key] = semanticHit{
 			cos:       c.cos,
 			z:         c.z,
 			ev:        ev,
 			rrf:       rrf,
-			rank:      rank,
+			rank:      eligibleRank,
 			canRescue: canRescue,
 		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

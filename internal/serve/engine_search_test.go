@@ -439,10 +439,10 @@ func TestCacheEvictionPreservedAndScoringEdges(t *testing.T) {
 	// Fill search & snippet caches past capacity to verify LRU eviction & update-in-place.
 	for i := range searchCacheCap + 5 {
 		k := "k" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
-		eng.putSearchCache(k, map[string]model.Session{}, map[string]messageScoreHits{})
+		eng.putSearchCache(k, map[string]messageScoreHits{})
 	}
-	eng.putSearchCache("ka0", map[string]model.Session{"x": {ID: "x"}}, map[string]messageScoreHits{})
-	if _, _, ok := eng.getSearchCache("ka0"); !ok {
+	eng.putSearchCache("ka0", map[string]messageScoreHits{"x": {userHits: 2}})
+	if _, ok := eng.getSearchCache("ka0"); !ok {
 		t.Fatal("expected updated search cache key hit")
 	}
 	for i := range snippetCacheCap + 5 {

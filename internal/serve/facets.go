@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/sources"
@@ -405,12 +407,45 @@ func parseSinceToken(tok string, now time.Time) (string, time.Time, bool) {
 	return "", time.Time{}, false
 }
 
+var queryStopWords = map[string]bool{
+	// English prepositions, articles, auxiliaries, and question framing words
+	"a": true, "an": true, "the": true, "in": true, "of": true, "to": true,
+	"on": true, "at": true, "by": true, "or": true, "is": true, "it": true,
+	"as": true, "be": true, "if": true, "so": true, "do": true, "no": true,
+	"up": true, "we": true, "he": true, "me": true, "my": true, "for": true,
+	"and": true, "with": true, "from": true, "into": true, "when": true,
+	"what": true, "where": true, "which": true, "that": true, "this": true,
+	"how": true, "why": true, "who": true, "are": true, "was": true,
+	"were": true, "been": true, "have": true, "has": true, "had": true,
+	"can": true, "will": true, "about": true, "after": true, "before": true,
+	// Russian prepositions, conjunctions, particles, and question words
+	"в": true, "во": true, "с": true, "со": true, "и": true, "к": true,
+	"ко": true, "о": true, "об": true, "обо": true, "у": true, "а": true,
+	"но": true, "да": true, "не": true, "ни": true, "же": true, "ли": true,
+	"бы": true, "на": true, "по": true, "из": true, "за": true, "от": true,
+	"до": true, "при": true, "про": true, "без": true, "под": true, "над": true,
+	"для": true, "или": true, "как": true, "что": true, "это": true,
+	"где": true, "когда": true, "чтобы": true, "если": true, "через": true,
+	"между": true,
+}
+
+func isSubstantiveQueryTerm(t string) bool {
+	if t == "" || queryStopWords[t] {
+		return false
+	}
+	if utf8.RuneCountInString(t) >= 2 {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(t)
+	return r != utf8.RuneError && cjkfold.Unspaced(r)
+}
+
 func extractQueryTerms(freeText string, phrases []string) []string {
 	if strings.TrimSpace(freeText) == "" {
 		return []string{}
 	}
 	seen := make(map[string]bool)
-	out := make([]string, 0, 8)
+	rawOut := make([]string, 0, 8)
 	add := func(t string) {
 		t = strings.ToLower(strings.TrimSpace(t))
 		t = strings.Trim(t, `"'.,;!?()[]{}`)
@@ -418,7 +453,7 @@ func extractQueryTerms(freeText string, phrases []string) []string {
 			return
 		}
 		seen[t] = true
-		out = append(out, t)
+		rawOut = append(rawOut, t)
 	}
 	qTerms, qPhrases := query.QueryParts(freeText)
 	for _, p := range phrases {
@@ -434,12 +469,21 @@ func extractQueryTerms(freeText string, phrases []string) []string {
 	for _, t := range qTerms {
 		add(t)
 	}
-	if len(out) == 0 {
+	if len(rawOut) == 0 {
 		for w := range strings.FieldsSeq(freeText) {
 			add(w)
 		}
 	}
-	return out
+	substantive := make([]string, 0, len(rawOut))
+	for _, t := range rawOut {
+		if isSubstantiveQueryTerm(t) {
+			substantive = append(substantive, t)
+		}
+	}
+	if len(substantive) > 0 {
+		return substantive
+	}
+	return rawOut
 }
 
 // extractSessionFacets deterministically derives repo:, host:, harness:, lang:,
@@ -473,7 +517,8 @@ func extractSessionFacets(meta index.SessionMeta, cmds []string, isSpawned, isPr
 			primaryRepo = v
 		}
 	}
-	if projRepo := repoSlugFromProject(meta.BareProject()); projRepo != "" {
+	if projRepo := repoSlugFromProject(meta.BareProject()); projRepo != "" &&
+		!(IsWebHarness(meta.Harness) && (strings.EqualFold(projRepo, meta.Harness) || IsWebHarness(projRepo))) {
 		// Keep a non-generic project slug first unless touched paths already
 		// pinpointed concrete project repos from a scratch dir like tmp/ai.
 		if isScratchProject(meta.BareProject()) {

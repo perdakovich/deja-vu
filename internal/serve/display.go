@@ -35,11 +35,20 @@ var buildTestVCSVerbs = map[string]bool{
 }
 
 var (
-	mdLinkRE        = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
-	mdHeadingRE     = regexp.MustCompile(`^#{1,6}\s+`)
-	mdQuoteBulletRE = regexp.MustCompile(`^(?:>\s*|(?:[-*•])\s+)`)
-	leadingCDRE     = regexp.MustCompile(`^cd\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+)\s*(?:&&|;)\s*`)
+	mdLinkRE          = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
+	mdHeadingRE       = regexp.MustCompile(`^#{1,6}\s+`)
+	mdQuoteBulletRE   = regexp.MustCompile(`^(?:>\s*|(?:[-*•])\s+)`)
+	leadingCDRE       = regexp.MustCompile(`^cd\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+)\s*(?:&&|;)\s*`)
+	leadingGitCRE     = regexp.MustCompile(`^git\s+-C\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+)\s+`)
+	cliffhangerHeadRE = regexp.MustCompile(`(?i)^(?:why the earlier\b|what the logs showed\b|final status\b|summary(?:\s+of\b|$)|conclusion$|(?:full\s+)?verification$|changes made$|root cause$|статус и проверка\b|итог(?:и)?\s+проверки\b)`)
+	smokePromptEchoRE = regexp.MustCompile(`(?i)^(?:reply with\b|вот теперь ты попал\b|готово,\s*брат)`)
+	inlineHorizRuleRE = regexp.MustCompile(`(?:^|\s)---+(?:\s|$)`)
 )
+
+var dejaReadOnlySubcmds = map[string]bool{
+	"search": true, "show": true, "sources": true, "last": true,
+	"recall": true, "status": true, "statusline": true, "help": true, "version": true,
+}
 
 // rankDisplayCommands unwraps leading `cd <dir> &&`, drops navigation/inspection
 // noise commands, ranks query-matching > remote/infra > build/test/VCS > other,
@@ -64,7 +73,14 @@ func rankDisplayCommands(rawCmds, terms, phrases []string, maxN int) []string {
 		if verb == "" || noiseCommandVerbs[verb] {
 			continue
 		}
+		hasQueryMatch := (len(terms) > 0 || len(phrases) > 0) && countTermMatches(raw, terms, phrases) > 0
+		if verb == "deja" && dejaReadOnlySubcmds[target] && !hasQueryMatch {
+			continue
+		}
 		tier := commandSignalTier(cleaned, verb, terms, phrases)
+		if hasQueryMatch && tier < 10 {
+			tier = 10
+		}
 		sig := verb + "\x00" + target
 		cand := rankedCmd{
 			text: clipRunes(cleaned, 90),
@@ -109,6 +125,9 @@ func unwrapLeadingCD(cmd string) string {
 			break
 		}
 		cur = strings.TrimSpace(cur[loc[1]:])
+	}
+	if loc := leadingGitCRE.FindStringIndex(cur); loc != nil {
+		cur = "git " + strings.TrimSpace(cur[loc[1]:])
 	}
 	return cur
 }
@@ -314,9 +333,7 @@ func normalizeHeadlineCompare(s string) string {
 // the last substantive non-echo assistant message, deduplicated against title.
 func extractConclusion(settled string, msgs []model.Message, title string) string {
 	if s := strings.TrimSpace(settled); s != "" {
-		cleaned := firstSentence(cleanSnippetMarkdown(safeText(s), nil, nil))
-		cleaned = clipRunes(cleaned, 140)
-		if utf8.RuneCountInString(cleaned) >= 12 && !isWeakTitle(cleaned) && !repeatsHeadline(title, cleaned) {
+		if cleaned := cleanConclusionText(s, title); cleaned != "" {
 			return cleaned
 		}
 	}
@@ -331,11 +348,92 @@ func extractConclusion(settled string, msgs []model.Message, title string) strin
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
-		cleaned := firstSentence(cleanSnippetMarkdown(safeText(body), nil, nil))
-		cleaned = clipRunes(cleaned, 140)
-		if utf8.RuneCountInString(cleaned) >= 12 && !isWeakTitle(cleaned) && !repeatsHeadline(title, cleaned) {
+		if cleaned := cleanConclusionText(body, title); cleaned != "" {
 			return cleaned
 		}
 	}
 	return ""
+}
+
+func extractUserFallbackConclusion(msgs []model.Message, title string) string {
+	for _, m := range msgs {
+		if m.Role != model.RoleUser || strings.TrimSpace(m.Text) == "" || isSelfRecallOrEcho(m.Role, m.Text) {
+			continue
+		}
+		if cleaned := cleanConclusionText(m.Text, title); utf8.RuneCountInString(cleaned) >= 16 {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func cleanConclusionText(raw, title string) string {
+	safe := safeText(raw)
+	if strings.TrimSpace(safe) == "" {
+		return ""
+	}
+	var keptLines []string
+	inFence := false
+	for rawLine := range strings.SplitSeq(strings.ReplaceAll(safe, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || line == "" || line == "---" || line == "***" || line == "___" {
+			continue
+		}
+		// Skip Markdown section headings when looking for an informative conclusion sentence.
+		if mdHeadingRE.MatchString(line) {
+			continue
+		}
+		line = strings.TrimSpace(inlineHorizRuleRE.ReplaceAllString(line, " "))
+		line = stripRepeatedBranchPrefix(line)
+		if line == "" {
+			continue
+		}
+		plainLine := strings.Trim(cleanSnippetMarkdown(line, nil, nil), " ")
+		if plainLine == "" {
+			continue
+		}
+		if strings.HasSuffix(plainLine, ":") && utf8.RuneCountInString(plainLine) < 72 {
+			continue
+		}
+		trimmedNoDot := strings.TrimRight(plainLine, ".:!? ")
+		if cliffhangerHeadRE.MatchString(trimmedNoDot) || smokePromptEchoRE.MatchString(plainLine) {
+			continue
+		}
+		keptLines = append(keptLines, line)
+		if len(keptLines) >= 4 {
+			break
+		}
+	}
+	if len(keptLines) == 0 {
+		return ""
+	}
+	cleaned := cleanSnippetMarkdown(strings.Join(keptLines, "\n"), nil, nil)
+	cleaned = strings.TrimSpace(inlineHorizRuleRE.ReplaceAllString(cleaned, " "))
+	cleaned = firstSentence(cleaned)
+	cleaned = clipRunesCleanCode(cleaned, 140)
+	trimmedCheck := strings.TrimRight(cleaned, ".:!?… ")
+	if utf8.RuneCountInString(cleaned) < 12 || isWeakTitle(cleaned) ||
+		cliffhangerHeadRE.MatchString(trimmedCheck) || smokePromptEchoRE.MatchString(cleaned) ||
+		repeatsHeadline(title, cleaned) {
+		return ""
+	}
+	return cleaned
+}
+
+func clipRunesCleanCode(s string, maxRunes int) string {
+	out := clipRunes(s, maxRunes)
+	if strings.Count(out, "`")%2 == 1 {
+		if before, ok := strings.CutSuffix(out, "…"); ok {
+			if idx := strings.LastIndexByte(before, '`'); idx >= 0 {
+				out = strings.TrimSpace(before[:idx]+" "+before[idx+1:]) + "…"
+			}
+		} else {
+			out = strings.ReplaceAll(out, "`", "")
+		}
+	}
+	return out
 }

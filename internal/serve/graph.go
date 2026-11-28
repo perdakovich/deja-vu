@@ -40,9 +40,9 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 
 	var textHits map[string]bool
 	if pq.FreeText != "" {
-		hits, _ := e.lookupTextHits(snap.stamp, pq)
-		textHits = make(map[string]bool, len(hits))
-		for k := range hits {
+		_, mh := e.lookupTextHits(snap.stamp, pq)
+		textHits = make(map[string]bool, len(mh))
+		for k := range mh {
 			textHits[k] = true
 		}
 	}
@@ -236,12 +236,36 @@ func selectGraphNodes(inLanes []*catalogEntry, laneIDs []string, entryLane map[s
 }
 
 // laneIDForEntry resolves strictly repo:<primaryRepo> -> topic:<slug> ->
-// repo:unscoped and never emits harness:* lanes.
+// repo:unscoped and never emits harness:* or catch-all scratch lanes.
 func laneIDForEntry(ent *catalogEntry, snap *catalogSnapshot) string {
-	if ent.primaryRepo != "" {
+	if ent.primaryRepo != "" && !isBlockedEmergentRepo(ent.primaryRepo) {
 		return "repo:" + ent.primaryRepo
 	}
 	if snap != nil {
+		if snap.autoTopics != nil && len(ent.facetSet) > 0 {
+			bestSlug := ""
+			bestCurated := false
+			bestCount := int(^uint(0) >> 1)
+			for f := range ent.facetSet {
+				slug, ok := strings.CutPrefix(f, "topic:")
+				if !ok || slug == "" {
+					continue
+				}
+				ts, exists := snap.autoTopics.bySlug[slug]
+				if !exists {
+					continue
+				}
+				isCur := ts.Kind == "curated"
+				if bestSlug == "" || (isCur && !bestCurated) || (isCur == bestCurated && (ts.EpisodeCount < bestCount || (ts.EpisodeCount == bestCount && slug < bestSlug))) {
+					bestSlug = slug
+					bestCurated = isCur
+					bestCount = ts.EpisodeCount
+				}
+			}
+			if bestSlug != "" {
+				return "topic:" + bestSlug
+			}
+		}
 		for i := range snap.topics {
 			if entryMatchesTopic(ent, snap.topics[i]) {
 				return "topic:" + snap.topics[i].slug

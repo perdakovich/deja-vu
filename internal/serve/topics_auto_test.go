@@ -512,7 +512,7 @@ func TestKleinbergBurstHawkesRankingAndTransitiveReduction(t *testing.T) {
 		"dir:child":  {0: true, 1: true, 2: true, 3: true},
 		"host:box":   {6: true, 7: true},
 	}
-	got := computeSubsumedTags(topic, entIdx)
+	got := computeSubsumedTags(nil, topic, entIdx)
 	if !slices.Contains(got, "dir:parent") || !slices.Contains(got, "host:box") {
 		t.Fatalf("computeSubsumedTags = %v, want dir:parent and host:box", got)
 	}
