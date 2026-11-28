@@ -32,6 +32,8 @@ const (
 	terminalHoldScript = `"$@"; rc=$?; if [ "$rc" -ne 0 ]; then printf '\n[deja: exited %d — press Enter to close] ' "$rc"; read -r _; fi; exit "$rc"`
 
 	carveFrontmatterMaxBytes = 8192
+	defaultDSHWebURL         = "http://127.0.0.1:3080"
+	envDSHWebURL             = "DEJA_DSH_URL"
 	gbDialTimeout            = 1500 * time.Millisecond
 	gbHTTPTimeout            = 3 * time.Second
 )
@@ -370,6 +372,67 @@ func IsWebHarness(harness string) bool {
 	}
 }
 
+// NormalizeDSHSessionID strips the optional "session-" directory prefix used by
+// DeepSeek Harness on disk and verifies the result matches safeIDPattern.
+func NormalizeDSHSessionID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" || !safeIDPattern.MatchString(id) {
+		return ""
+	}
+	dsID := strings.TrimPrefix(id, "session-")
+	if dsID == "" || !safeIDPattern.MatchString(dsID) {
+		return ""
+	}
+	return dsID
+}
+
+func isDisabledOpenSetting(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "none", "0", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveDSHWebURL builds the deterministic DSH Web deep-link URL
+// (http://127.0.0.1:3080/?session=<id> by default, overridable via DEJA_DSH_URL)
+// consumed by the dsh-deeplink browser plugin.
+func ResolveDSHWebURL(id string) string {
+	dsID := NormalizeDSHSessionID(id)
+	if dsID == "" {
+		return ""
+	}
+	base := defaultDSHWebURL
+	if raw, ok := os.LookupEnv(envDSHWebURL); ok {
+		if isDisabledOpenSetting(raw) {
+			return ""
+		}
+		if trimmed := strings.TrimRight(strings.TrimSpace(raw), "/"); trimmed != "" {
+			base = trimmed
+		}
+	}
+	if !IsSafeHTTPURL(base) {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	q := u.Query()
+	q.Set("session", dsID)
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	out := u.String()
+	if !IsSafeHTTPURL(out) {
+		return ""
+	}
+	return out
+}
+
 // DefaultOpenResolver builds OpenInfo using built-in per-harness rules when
 // Config.Open is not supplied by the CLI layer.
 func DefaultOpenResolver(harness, id, path string) OpenInfo {
@@ -393,6 +456,19 @@ func DefaultOpenResolver(harness, id, path string) OpenInfo {
 
 	if id == "" || !safeIDPattern.MatchString(id) {
 		return OpenInfo{ErrReason: "session id contains unsupported characters"}
+	}
+
+	if h == "deepseek" {
+		webURL := ResolveDSHWebURL(id)
+		if webURL == "" {
+			return OpenInfo{ErrReason: "deepseek session has no resolvable DSH web URL"}
+		}
+		return OpenInfo{
+			OpenKind:  "browser",
+			OpenLabel: "Firefox · dsh",
+			ResumeCmd: BrowserResumeCommand(runtime.GOOS, webURL),
+			WebURL:    webURL,
+		}
 	}
 
 	var argv []string
@@ -1039,6 +1115,15 @@ func matchOpenBrowserTab(tabs []gbTab, spec LaunchSpec, targetURL *url.URL) (gbT
 			if (host == "127.0.0.1" || host == "localhost") && u.Port() == "41997" && u.Query().Get("cascadeId") == spec.ID {
 				matched = true
 			}
+		case strings.EqualFold(spec.Harness, "deepseek"):
+			dsID := NormalizeDSHSessionID(spec.ID)
+			if dsID != "" && sameOriginOrLoopbackPort(u, targetURL) {
+				if tabSession := NormalizeDSHSessionID(u.Query().Get("session")); tabSession != "" && tabSession == dsID {
+					matched = true
+				} else if fragID := extractDSHFragmentSessionID(u.Fragment); fragID != "" && fragID == dsID {
+					matched = true
+				}
+			}
 		case strings.EqualFold(spec.Harness, "gemini-web"):
 			if strings.HasSuffix(strings.ToLower(u.Hostname()), "gemini.google.com") && chatID != "" {
 				p := strings.TrimSuffix(u.Path, "/")
@@ -1081,4 +1166,51 @@ func matchOpenBrowserTab(tabs []gbTab, spec LaunchSpec, targetURL *url.URL) (gbT
 func stripURLFragment(raw string) string {
 	before, _, _ := strings.Cut(raw, "#")
 	return before
+}
+
+func sameOriginOrLoopbackPort(a, b *url.URL) bool {
+	if a == nil || b == nil || !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if urlEffectivePort(a) != urlEffectivePort(b) {
+		return false
+	}
+	ha := strings.ToLower(a.Hostname())
+	hb := strings.ToLower(b.Hostname())
+	return ha == hb || (isLoopbackHostname(ha) && isLoopbackHostname(hb))
+}
+
+func urlEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isLoopbackHostname(h string) bool {
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func extractDSHFragmentSessionID(frag string) string {
+	frag = strings.TrimSpace(frag)
+	if frag == "" {
+		return ""
+	}
+	for _, prefix := range []string{"conversation://", "session="} {
+		if _, rest, ok := strings.Cut(frag, prefix); ok {
+			cand := rest
+			if i := strings.IndexAny(cand, "#&?"); i >= 0 {
+				cand = cand[:i]
+			}
+			return NormalizeDSHSessionID(cand)
+		}
+	}
+	return ""
 }

@@ -389,6 +389,46 @@ func TestDesktopLauncherBrowserViaGBSocketAndFallback(t *testing.T) {
 		t.Errorf("agy-web switched tab = %v, want 303", lastSwitch["tab_id"])
 	}
 
+	// Case 3b: deepseek DSH Web matches existing tab on :3080 (including session- prefix, token query, or #turn hash) while ignoring :8071 or other sessions.
+	openTabs = []gbTab{
+		{ID: 401, URL: "http://127.0.0.1:8071/?s=deepseek:ds-99"},
+		{ID: 402, URL: "http://127.0.0.1:3080/?session=other-session"},
+		{ID: 403, URL: "http://127.0.0.1:3080/?token=tok1&session=session-ds-99#turn-4"},
+	}
+	lastSwitch = nil
+	resp, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "deepseek",
+		ID:      "ds-99",
+		ShortID: "ds-99",
+		Target:  "browser",
+		WebURL:  "http://127.0.0.1:3080/?session=ds-99",
+	})
+	if err != nil || resp.Action != "focused" || resp.Target != "browser" || resp.Label != "focused Firefox tab" {
+		t.Fatalf("deepseek DSH focus resp=%+v err=%v", resp, err)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 403 {
+		t.Errorf("deepseek DSH switched tab = %v, want 403", lastSwitch["tab_id"])
+	}
+
+	// Case 3c: deepseek DSH Web also matches #conversation://<uuid>#turn-2 hash routing.
+	openTabs = []gbTab{
+		{ID: 404, URL: "http://localhost:3080/#conversation://ds-hash-1#turn-2"},
+	}
+	lastSwitch = nil
+	resp, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "deepseek",
+		ID:      "session-ds-hash-1",
+		ShortID: "ds-hash-",
+		Target:  "browser",
+		WebURL:  "http://127.0.0.1:3080/?session=ds-hash-1",
+	})
+	if err != nil || resp.Action != "focused" {
+		t.Fatalf("deepseek hash focus resp=%+v err=%v", resp, err)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 404 {
+		t.Errorf("deepseek hash switched tab = %v, want 404", lastSwitch["tab_id"])
+	}
+
 	// Case 4: Socket unavailable -> OS xdg-open / open / rundll32 fallback.
 	for goos, wantBin := range map[string]string{
 		"linux":   "xdg-open",
@@ -456,6 +496,7 @@ func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
 	}
 	addSynthetic(index.SessionMeta{ID: "ag-99", Harness: "antigravity", Project: "Projects/apinet", Updated: now})
 	addSynthetic(index.SessionMeta{ID: "ds-1", Harness: "deepseek", Project: "Projects/apinet", Updated: now})
+	addSynthetic(index.SessionMeta{ID: "zed-1", Harness: "zed", Project: "Projects/apinet", Updated: now})
 	addSynthetic(index.SessionMeta{ID: "imp-1", Harness: "claude", Project: "imported:peer/apinet", Updated: now})
 
 	ts := httptest.NewServer(NewHandler(eng, ""))
@@ -543,9 +584,9 @@ func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
 		t.Fatalf("unknown session status=%d, want 404", resp.StatusCode)
 	}
 
-	// 7. Non-openable sessions (deepseek, imported, agy-web on claude) -> 422.
+	// 7. Non-openable sessions (zed, imported, agy-web on claude, deepseek when DEJA_DSH_URL=off) -> 422.
 	for _, body := range []string{
-		`{"harness":"deepseek","id":"ds-1"}`,
+		`{"harness":"zed","id":"zed-1"}`,
 		`{"harness":"claude","id":"imp-1"}`,
 		`{"harness":"claude","id":"s-open-1","target":"agy-web"}`,
 	} {
@@ -554,6 +595,12 @@ func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
 			t.Errorf("non-openable %s status=%d, want 422", body, resp.StatusCode)
 		}
 	}
+	t.Setenv("DEJA_DSH_URL", "off")
+	resp, _ = doOpen(http.MethodPost, `{"harness":"deepseek","id":"ds-1"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("disabled deepseek status=%d, want 422", resp.StatusCode)
+	}
+	t.Setenv("DEJA_DSH_URL", "")
 
 	// 8. Valid POST /api/open in ReadOnly mode -> 200 and dispatches to mockLauncher.
 	resp, body := doOpen(http.MethodPost, `{"harness":"claude","id":"s-open-1","target":"auto"}`, validHdrs, "")
@@ -569,6 +616,20 @@ func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
 	}
 	if len(mock.specs) != 1 || mock.specs[0].Target != "terminal" || !slices.Equal(mock.specs[0].Argv, []string{"claude", "--resume", "s-open-1"}) {
 		t.Fatalf("dispatched spec = %+v", mock.specs)
+	}
+
+	// 8b. DeepSeek session dispatches as browser target to DSH Web :3080/?session=ds-1.
+	mock.resp = OpenResponse{OK: true, Action: "opened", Target: "browser", Label: "opened in Firefox"}
+	resp, body = doOpen(http.MethodPost, `{"harness":"deepseek","id":"ds-1","target":"auto"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("deepseek POST /api/open status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var dsResp OpenResponse
+	if err := json.Unmarshal(body, &dsResp); err != nil {
+		t.Fatal(err)
+	}
+	if dsResp.WebURL != "http://127.0.0.1:3080/?session=ds-1" || dsResp.Target != "browser" {
+		t.Fatalf("unexpected dsResp: %+v", dsResp)
 	}
 
 	// 9. Secondary antigravity target "agy-web" -> 200 with cascadeId URL.
@@ -681,8 +742,27 @@ func TestDefaultOpenResolverAndDesktopEdgeCases(t *testing.T) {
 		}
 	}
 
-	if info := DefaultOpenResolver("deepseek", "ds-1", ""); info.OpenKind != "" || info.ErrReason == "" {
+	if info := DefaultOpenResolver("deepseek", "session-0098dd24-0035-45c7-bb8c-2b3e0f3836a1", ""); info.OpenKind != "browser" || info.OpenLabel != "Firefox · dsh" || info.WebURL != "http://127.0.0.1:3080/?session=0098dd24-0035-45c7-bb8c-2b3e0f3836a1" {
 		t.Errorf("deepseek DefaultOpenResolver = %+v", info)
+	}
+	t.Setenv("DEJA_DSH_URL", "http://127.0.0.1:13080/")
+	if info := DefaultOpenResolver("deepseek", "ds-1", ""); info.OpenKind != "browser" || info.WebURL != "http://127.0.0.1:13080/?session=ds-1" {
+		t.Errorf("deepseek custom DEJA_DSH_URL = %+v", info)
+	}
+	t.Setenv("DEJA_DSH_URL", "javascript:alert(1)")
+	if info := DefaultOpenResolver("deepseek", "ds-1", ""); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("deepseek unsafe DEJA_DSH_URL should fail, got %+v", info)
+	}
+	t.Setenv("DEJA_DSH_URL", "off")
+	if info := DefaultOpenResolver("deepseek", "ds-1", ""); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("deepseek disabled DEJA_DSH_URL should fail, got %+v", info)
+	}
+	t.Setenv("DEJA_DSH_URL", "")
+	if NormalizeDSHSessionID("session-") != "" || NormalizeDSHSessionID("bad;id") != "" {
+		t.Error("NormalizeDSHSessionID accepted invalid ID")
+	}
+	if info := DefaultOpenResolver("zed", "z-1", ""); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("zed DefaultOpenResolver = %+v", info)
 	}
 	if info := DefaultOpenResolver("claude", "bad;id", ""); info.OpenKind != "" || info.ErrReason == "" {
 		t.Errorf("bad id DefaultOpenResolver = %+v", info)
