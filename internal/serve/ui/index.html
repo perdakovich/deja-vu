@@ -55,6 +55,15 @@
         type="button"
         class="view-tab"
         role="tab"
+        id="tab-btn-topics"
+        aria-selected="false"
+        aria-controls="view-topics"
+        data-view="topics"
+      >Topics</button>
+      <button
+        type="button"
+        class="view-tab"
+        role="tab"
         id="tab-btn-graph"
         aria-selected="false"
         aria-controls="view-graph"
@@ -118,7 +127,31 @@
       </main>
     </div>
 
-    <!-- VIEW 2: TIMELINE -->
+    <!-- VIEW 2: TOPICS -->
+    <section id="view-topics" class="topics-layout" role="tabpanel" aria-labelledby="tab-btn-topics" hidden>
+      <div class="topics-toolbar">
+        <div class="topics-toolbar-left">
+          <h1 class="pane-heading">Topics</h1>
+          <span id="topics-summary" class="pane-sub"></span>
+        </div>
+        <div class="topics-toolbar-right">
+          <div class="seg-group" id="topics-kind-filter" role="group" aria-label="Filter topics by kind">
+            <button type="button" class="seg-btn is-active" data-topic-kind="all">All</button>
+            <button type="button" class="seg-btn" data-topic-kind="emergent">Emergent</button>
+            <button type="button" class="seg-btn" data-topic-kind="drifted">Drifted</button>
+            <button type="button" class="seg-btn" data-topic-kind="curated">Curated 5C</button>
+          </div>
+          <div class="seg-group" id="topics-sort-group" role="group" aria-label="Sort topics">
+            <button type="button" class="seg-btn is-active" data-topic-sort="activity">Active</button>
+            <button type="button" class="seg-btn" data-topic-sort="count">Most sessions</button>
+            <button type="button" class="seg-btn" data-topic-sort="drift">Drift</button>
+          </div>
+        </div>
+      </div>
+      <div id="topics-stream" class="topics-stream" role="list" aria-label="Topics directory"></div>
+    </section>
+
+    <!-- VIEW 3: TIMELINE -->
     <section id="view-graph" class="graph-layout" role="tabpanel" aria-labelledby="tab-btn-graph" hidden>
       <div class="graph-toolbar">
         <div class="graph-toolbar-left">
@@ -183,7 +216,9 @@
               <button type="button" id="reader-next-match" class="ghost-btn" title="Next hit (n)">↓</button>
             </div>
             <button type="button" id="reader-fold-work" class="ctrl-btn is-active" aria-pressed="true" title="Toggle tool steps (t)">Fold tools</button>
-            <a id="reader-web-link" class="ctrl-btn ctrl-accent" target="_blank" rel="noopener noreferrer" hidden>agy-web ↗</a>
+            <span id="reader-open-status" class="open-status-slot" aria-live="polite"></span>
+            <button type="button" id="reader-open-btn" class="ctrl-btn ctrl-accent" title="Open session (o)" hidden>Open ↗</button>
+            <button type="button" id="reader-web-link" class="ctrl-btn" title="Open in agy-web" hidden>agy-web ↗</button>
             <button type="button" id="reader-copy-resume" class="ctrl-btn">Copy resume</button>
             <button type="button" id="reader-copy-id" class="ghost-btn">ID</button>
           </div>
@@ -203,6 +238,7 @@
       <span class="keycap-item"><kbd>n</kbd><kbd>p</kbd> hits</span>
       <span class="keycap-item"><kbd>f</kbd> facets</span>
       <span class="keycap-item"><kbd>t</kbd> tools</span>
+      <span class="keycap-item"><kbd>o</kbd> open</span>
       <span class="keycap-item"><kbd>c</kbd> resume</span>
       <span class="keycap-item"><kbd>?</kbd> keys</span>
     </span>
@@ -227,14 +263,16 @@
           <div><dt><kbd>n</kbd> / <kbd>p</kbd> (<kbd>N</kbd>)</dt><dd>Next / previous matched turn in reader</dd></div>
           <div><dt><kbd>t</kbd></dt><dd>Toggle folded tool steps in reader</dd></div>
           <div><dt><kbd>f</kbd></dt><dd>Toggle facet rail or split-reader facet drawer</dd></div>
+          <div><dt><kbd>o</kbd></dt><dd>Open selected or active session in st / Firefox</dd></div>
           <div><dt><kbd>c</kbd></dt><dd>Copy resume command for selected session</dd></div>
-          <div><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>Switch Sessions · Timeline · Notes</dd></div>
+          <div><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd></dt><dd>Switch Sessions · Topics · Timeline · Notes</dd></div>
           <div><dt><kbd>Esc</kbd></dt><dd>Blur input or close reader / dialog</dd></div>
         </dl>
       </div>
       <div class="dialog-block">
         <h3 class="dialog-sub">Filters</h3>
         <dl class="key-list">
+          <div><dt><code>+topic:apinet</code></dt><dd>Filter to curated 5C or emergent topic</dd></div>
           <div><dt><code>+repo:apinet</code></dt><dd>Require repository or project</dd></div>
           <div><dt><code>+host:jenkem</code></dt><dd>Require remote target host</dd></div>
           <div><dt><code>-harness:claude</code></dt><dd>Exclude agent (<code>Alt+Click</code> or <code>−</code>)</dd></div>

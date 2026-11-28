@@ -38,6 +38,8 @@
     view: 'episodes',
     graphDays: 90,
     noteState: 'all',
+    topicKind: 'all',
+    topicSort: 'activity',
     facetsCollapsed: false,
     facetsOverlay: false,
     facetExpanded: {},
@@ -56,7 +58,11 @@
     meta: {
       harness_colors: {},
       topics_available: [],
+      topics_rail: [],
     },
+    topicsData: null,
+    topicsCacheKey: '',
+    selectedTopicIndex: -1,
     graphData: null,
     notesData: null,
     reader: {
@@ -76,15 +82,19 @@
 
   const sparkMetaBySvg = new WeakMap();
   const workGroupControllers = new Map();
+  const inFlightOpenKeys = new Set();
 
   let searchTimer = null;
   let searchAbort = null;
   let readerAbort = null;
+  let topicsAbort = null;
   let graphAbort = null;
   let notesAbort = null;
   let toastTimer = null;
+  let readerOpenStatusTimer = null;
   let searchSeq = 0;
   let readerSeq = 0;
+  let topicsSeq = 0;
   let activeScrubLine = null;
   let kbLockOriginX = null;
   let kbLockOriginY = null;
@@ -728,6 +738,147 @@
     }
   }
 
+  /* ── DSH-Style 1-Click Native Open (POST /api/open + X-Deja-Action) ── */
+
+  function isOpenable(item) {
+    if (!item || !item.id) return false;
+    return item.open_kind === 'terminal' || item.open_kind === 'browser';
+  }
+
+  function openTooltip(item, target) {
+    if (target === 'agy-web') {
+      return 'Open in agy-web (Firefox)';
+    }
+    if (item && item.open_label) {
+      return `Open (${item.open_label}) · key: o`;
+    }
+    if (item && item.open_kind === 'browser') {
+      return 'Open in Firefox · key: o';
+    }
+    if (item && item.open_kind === 'terminal') {
+      return 'Open in st · key: o';
+    }
+    return 'Open session · key: o';
+  }
+
+  function showReaderOpenStatus(msg, tone) {
+    const slot = document.getElementById('reader-open-status');
+    if (!slot) return;
+    slot.textContent = msg || '';
+    if (tone) {
+      slot.dataset.tone = tone;
+    } else {
+      delete slot.dataset.tone;
+    }
+    if (readerOpenStatusTimer) clearTimeout(readerOpenStatusTimer);
+    if (msg) {
+      readerOpenStatusTimer = setTimeout(() => {
+        slot.textContent = '';
+        delete slot.dataset.tone;
+      }, 2800);
+    }
+  }
+
+  async function triggerOpenSession(item, target, btn) {
+    if (!item || !item.id) return;
+    const resolvedTarget = target || 'auto';
+    const harness = String(item.harness || '');
+    const id = String(item.id || '');
+    const lockKey = `${harness}:${id}:${resolvedTarget}`;
+    if (inFlightOpenKeys.has(lockKey)) return;
+    inFlightOpenKeys.add(lockKey);
+
+    const safeWeb = safeExternalURL(item.web_url);
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.dataset.state = 'busy';
+    }
+
+    try {
+      const res = await fetch('/api/open', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Deja-Action': 'open',
+        },
+        body: JSON.stringify({ harness, id, target: resolvedTarget }),
+      });
+
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch (_parseErr) {
+        payload = null;
+      }
+
+      if (!res.ok) {
+        if (resolvedTarget === 'agy-web' && safeWeb) {
+          window.open(safeWeb, '_blank', 'noopener,noreferrer');
+          showStatus('opened agy-web', 'ok');
+          if (state.reader.open && state.reader.id === id) {
+            showReaderOpenStatus('opened agy-web', 'ok');
+          }
+          return;
+        }
+        const errMsg = (payload && payload.error) || `HTTP ${res.status}`;
+        if (btn) {
+          btn.dataset.state = 'error';
+          setTimeout(() => {
+            if (btn.dataset.state === 'error') delete btn.dataset.state;
+          }, 2000);
+        }
+        showStatus(`Open failed: ${errMsg}`, 'error');
+        if (state.reader.open && state.reader.id === id) {
+          showReaderOpenStatus(errMsg, 'error');
+        }
+        return;
+      }
+
+      const label =
+        (payload && payload.label) ||
+        (resolvedTarget === 'agy-web' || item.open_kind === 'browser' ? 'opened in Firefox' : 'opened in st');
+      if (btn) {
+        btn.dataset.state = 'opened';
+        setTimeout(() => {
+          if (btn.dataset.state === 'opened') delete btn.dataset.state;
+        }, 1800);
+      }
+      showStatus(label, 'ok');
+      if (state.reader.open && state.reader.id === id) {
+        showReaderOpenStatus(label, 'ok');
+      }
+    } catch (err) {
+      if (resolvedTarget === 'agy-web' && safeWeb) {
+        window.open(safeWeb, '_blank', 'noopener,noreferrer');
+        showStatus('opened agy-web', 'ok');
+        if (state.reader.open && state.reader.id === id) {
+          showReaderOpenStatus('opened agy-web', 'ok');
+        }
+        return;
+      }
+      const errMsg = (err && err.message) || 'network error';
+      if (btn) {
+        btn.dataset.state = 'error';
+        setTimeout(() => {
+          if (btn.dataset.state === 'error') delete btn.dataset.state;
+        }, 2000);
+      }
+      showStatus(`Open failed: ${errMsg}`, 'error');
+      if (state.reader.open && state.reader.id === id) {
+        showReaderOpenStatus(errMsg, 'error');
+      }
+    } finally {
+      inFlightOpenKeys.delete(lockKey);
+      if (btn) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        if (btn.dataset.state === 'busy') delete btn.dataset.state;
+      }
+    }
+  }
+
   /* ── URL State Sync (pushState on Discrete Commits, replaceState on Typing, 0ms popstate) ── */
 
   function parseSessionParam(raw) {
@@ -771,13 +922,21 @@
     return buildAppURL({ view: 'episodes', s: sVal });
   }
 
+  function buildTopicHref(topic) {
+    const query = (topic && topic.query) || (topic && topic.slug ? `+topic:${topic.slug}` : '');
+    return buildAppURL({ view: 'episodes', q: query, s: '' });
+  }
+
   function parseURLState() {
     const params = new URLSearchParams(window.location.search);
     const q = params.get('q') || '';
     const sort = params.get('sort') === 'date' ? 'date' : 'relevance';
     const includeSpawned = params.get('spawned') === '1';
     const rawView = params.get('view') || window.location.hash.replace(/^#/, '');
-    const view = rawView === 'graph' || rawView === 'notes' || rawView === 'episodes' ? rawView : 'episodes';
+    const view =
+      rawView === 'topics' || rawView === 'graph' || rawView === 'notes' || rawView === 'episodes'
+        ? rawView
+        : 'episodes';
     const sParam = params.get('s') || '';
     return { q, sort, includeSpawned, view, sParam };
   }
@@ -869,9 +1028,11 @@
     });
 
     const viewEpisodes = document.getElementById('view-episodes');
+    const viewTopics = document.getElementById('view-topics');
     const viewGraph = document.getElementById('view-graph');
     const viewNotes = document.getElementById('view-notes');
     if (viewEpisodes) viewEpisodes.hidden = state.view !== 'episodes';
+    if (viewTopics) viewTopics.hidden = state.view !== 'topics';
     if (viewGraph) viewGraph.hidden = state.view !== 'graph';
     if (viewNotes) viewNotes.hidden = state.view !== 'notes';
 
@@ -955,7 +1116,9 @@
 
     const fire = () => {
       runSearch(true);
-      if (state.view === 'graph') {
+      if (state.view === 'topics') {
+        loadTopics();
+      } else if (state.view === 'graph') {
         loadGraph();
       }
     };
@@ -1219,37 +1382,100 @@
     }
     container.appendChild(sinceGroup);
 
-    // Living 5C Topics quick-pins
-    const topics = Array.isArray(state.meta && state.meta.topics_available) ? state.meta.topics_available : [];
-    if (topics.length > 0) {
+    // Self-organizing + Curated 5C Topics in Facet Rail
+    const rawRail = Array.isArray(state.meta && state.meta.topics_rail) ? state.meta.topics_rail : [];
+    const fallbackTopics = Array.isArray(state.meta && state.meta.topics_available) ? state.meta.topics_available : [];
+    const railTopics = rawRail.length > 0
+      ? rawRail
+      : fallbackTopics.map((slug) => ({ slug, kind: 'curated', count: 0, drift_count: 0, burst_level: 0 }));
+
+    if (railTopics.length > 0) {
       const topicGroup = el(
         'div',
         { className: 'facet-group', dataset: { ns: 'topic' } },
-        el('div', { className: 'facet-group-title' }, 'Topics')
-      );
-      const showAllTopics = Boolean(state.facetExpanded.topic);
-      const visibleTopics = showAllTopics ? topics.slice(0, 16) : topics.slice(0, FACET_TOP_DEFAULT);
-      for (const slug of visibleTopics) {
-        const isCurrent = Boolean(state.topic && state.topic.slug === slug);
-        topicGroup.appendChild(
+        el(
+          'div',
+          { className: 'facet-group-head' },
+          el('div', { className: 'facet-group-title' }, 'Topics'),
           el(
-            'div',
-            { className: isCurrent ? 'facet-row is-active' : 'facet-row' },
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'facet-main-btn',
-                onClick: () => applyQueryChange(isCurrent && state.q.trim() === slug ? '' : slug, true),
-              },
-              el('span', { className: 'facet-dot', 'aria-hidden': 'true' }),
-              el('span', { className: 'facet-name' }, `#${slug}`),
-              el('span', { className: 'facet-count' }, '')
-            )
+            'button',
+            {
+              type: 'button',
+              className: 'facet-group-link',
+              title: 'Open Topics directory (2)',
+              onClick: () => setActiveView('topics', true),
+            },
+            'All →'
           )
+        )
+      );
+
+      const normalizedTopicItems = railTopics.map((it) => ({
+        value: String(it.slug || ''),
+        slug: String(it.slug || ''),
+        kind: String(it.kind || 'curated'),
+        count: Number(it.count || 0),
+        drift_count: Number(it.drift_count || 0),
+        burst_level: Number(it.burst_level || 0),
+        active: activeMap.get(`topic:${String(it.slug || '').toLowerCase()}`) === 'pos',
+        negated: activeMap.get(`topic:${String(it.slug || '').toLowerCase()}`) === 'neg',
+      })).filter((it) => it.slug);
+
+      const { shown: visibleTopics, hiddenCount: hiddenTopics, canCollapse: canCollapseTopics } =
+        selectVisibleFacetItems(normalizedTopicItems, 'topic', activeMap);
+
+      for (const tItem of visibleTopics) {
+        const slug = tItem.slug;
+        const localPolarity = activeMap.get(`topic:${slug.toLowerCase()}`);
+        const isNeg = localPolarity === 'neg';
+        const isPos = !isNeg && (localPolarity === 'pos' || Boolean(state.topic && state.topic.slug === slug));
+
+        const rowClass = ['facet-row', isPos ? 'is-active' : '', isNeg ? 'is-negated' : '']
+          .filter(Boolean)
+          .join(' ');
+
+        const negBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'facet-neg-btn',
+            title: `Exclude -topic:${slug} (Alt+Click)`,
+            'aria-label': `Exclude topic:${slug}`,
+            onClick: (ev) => {
+              ev.stopPropagation();
+              applyQueryChange(toggleFacetToken(state.q, 'topic', slug, true), true);
+            },
+          },
+          '−'
         );
+
+        const displayName = `${isPos ? '+' : isNeg ? '−' : ''}#${slug}`;
+        const badgeNode = tItem.drift_count > 0
+          ? el('span', { className: 'facet-badge-drift', title: `${fmtNum(tItem.drift_count)} newer unmerged sessions` }, '▲')
+          : tItem.kind === 'emergent'
+          ? el('span', { className: 'facet-badge-auto', title: 'Emergent auto-discovered topic' }, 'auto')
+          : null;
+
+        const mainBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'facet-main-btn',
+            title: `Click +topic:${slug} · Alt+Click -topic:${slug}${tItem.kind === 'emergent' ? ' (auto)' : ' (5C)'}`,
+            onClick: (ev) => {
+              applyQueryChange(toggleFacetToken(state.q, 'topic', slug, ev.altKey), true);
+            },
+          },
+          el('span', { className: 'facet-dot', 'aria-hidden': 'true' }),
+          el('span', { className: 'facet-name' }, displayName),
+          badgeNode,
+          el('span', { className: 'facet-count' }, tItem.count > 0 ? fmtNum(tItem.count) : '')
+        );
+
+        topicGroup.appendChild(el('div', { className: rowClass }, negBtn, mainBtn));
       }
-      if (topics.length > FACET_TOP_DEFAULT) {
+
+      if (hiddenTopics > 0 || canCollapseTopics) {
         topicGroup.appendChild(
           el(
             'button',
@@ -1261,7 +1487,7 @@
                 renderFacets();
               },
             },
-            showAllTopics ? 'Show fewer' : `+${fmtNum(topics.length - FACET_TOP_DEFAULT)} more`
+            hiddenTopics > 0 ? `+${fmtNum(hiddenTopics)} more` : 'Show fewer'
           )
         );
       }
@@ -1374,6 +1600,7 @@
     section.classList.toggle('is-collapsed', isCollapsed);
     section.classList.toggle('is-expanded', isExpanded);
 
+    const isEmergent = t.kind === 'emergent';
     const driftEps = Array.isArray(t.drift_episodes) ? t.drift_episodes : [];
     const driftInline = driftCount > 0
       ? el(
@@ -1393,27 +1620,35 @@
             )
           )
         )
+      : isEmergent
+      ? el('span', { className: 'topic-sync-ok' }, t.episode_count ? `${fmtNum(t.episode_count)} sessions` : 'auto')
       : el('span', { className: 'topic-sync-ok' }, 'in sync');
 
-    const cycleBtn = el(
-      'button',
-      {
-        type: 'button',
-        className: 'topic-toggle-btn',
-        'aria-expanded': isExpanded ? 'true' : 'false',
-        onClick: () => {
-          if (isCollapsed) {
-            state.topicModeBySlug[t.slug] = state.reader.open ? 'expanded' : 'compact';
-          } else if (isCompact) {
-            state.topicModeBySlug[t.slug] = 'expanded';
-          } else {
-            state.topicModeBySlug[t.slug] = state.reader.open ? 'collapsed' : 'compact';
-          }
-          renderTopicBanner();
-        },
-      },
-      isCollapsed ? 'Expand ▾' : isExpanded ? 'Compact ▴' : 'Full 5C ▾'
-    );
+    const invariants = Array.isArray(t.c3_invariants) ? t.c3_invariants : [];
+    const pointers = Array.isArray(t.c4_pointers) ? t.c4_pointers : [];
+    const hasDetails = invariants.length > 0 || pointers.length > 0;
+
+    const cycleBtn = hasDetails || isCollapsed
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'topic-toggle-btn',
+            'aria-expanded': isExpanded ? 'true' : 'false',
+            onClick: () => {
+              if (isCollapsed) {
+                state.topicModeBySlug[t.slug] = state.reader.open ? 'expanded' : 'compact';
+              } else if (isCompact) {
+                state.topicModeBySlug[t.slug] = 'expanded';
+              } else {
+                state.topicModeBySlug[t.slug] = state.reader.open ? 'collapsed' : 'compact';
+              }
+              renderTopicBanner();
+            },
+          },
+          isCollapsed ? 'Expand ▾' : isExpanded ? 'Compact ▴' : isEmergent ? 'Details ▾' : 'Full 5C ▾'
+        )
+      : null;
 
     const closeBtn = el(
       'button',
@@ -1437,6 +1672,7 @@
         'div',
         { className: 'topic-title-wrap' },
         el('span', { className: 'topic-slug' }, `#${t.slug}`),
+        el('span', { className: 'topic-kind-tag', dataset: { kind: isEmergent ? 'emergent' : 'curated' } }, isEmergent ? 'auto' : '5C'),
         t.domain ? el('span', { className: 'topic-domain' }, t.domain) : null,
         t.updated ? el('span', { className: 'topic-updated' }, fmtTime(t.updated)) : null
       ),
@@ -1453,8 +1689,11 @@
       body.appendChild(c1);
     }
 
-    const invariants = Array.isArray(t.c3_invariants) ? t.c3_invariants : [];
-    const pointers = Array.isArray(t.c4_pointers) ? t.c4_pointers : [];
+    const subsumedTags = Array.isArray(t.subsumed_tags) ? t.subsumed_tags : [];
+    if (!hasDetails && subsumedTags.length > 0) {
+      body.appendChild(el('div', { className: 'topic-row-meta' }, subsumedTags.slice(0, 6).join(' · ')));
+    }
+
     const shownInvariants = isCompact ? invariants.slice(0, 2) : invariants;
     const shownPointers = isCompact ? pointers.slice(0, 2) : pointers;
 
@@ -1962,15 +2201,64 @@
 
     const safeWebURL = safeExternalURL(ep.web_url);
     const resumeCmd = safeResumeCommand(ep);
+    const canOpen = isOpenable(ep);
+    const showAgyWeb = ep.harness === 'antigravity' && Boolean(safeWebURL);
+    const showFallbackWeb = !canOpen && !showAgyWeb && Boolean(safeWebURL);
 
     const rowActions = el(
       'div',
       { className: 'ep-row-actions' },
+      canOpen
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-primary row-act-open',
+              title: openTooltip(ep, 'auto'),
+              'aria-label': openTooltip(ep, 'auto'),
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                triggerOpenSession(ep, 'auto', ev.currentTarget);
+              },
+            },
+            'Open ↗'
+          )
+        : null,
+      showAgyWeb
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act',
+              title: openTooltip(ep, 'agy-web'),
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                triggerOpenSession(ep, 'agy-web', ev.currentTarget);
+              },
+            },
+            'agy-web ↗'
+          )
+        : null,
+      showFallbackWeb
+        ? el(
+            'a',
+            {
+              className: 'row-act',
+              href: safeWebURL,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              onClick: (ev) => ev.stopPropagation(),
+            },
+            'web ↗'
+          )
+        : null,
       el(
         'button',
         {
           type: 'button',
-          className: 'row-act row-act-primary',
+          className: canOpen ? 'row-act' : 'row-act row-act-primary',
           onClick: (ev) => {
             ev.stopPropagation();
             selectEpisode(index, false);
@@ -1991,20 +2279,7 @@
                 copyText(resumeCmd, ev.currentTarget, 'Copied resume');
               },
             },
-            'Copy resume'
-          )
-        : null,
-      safeWebURL
-        ? el(
-            'a',
-            {
-              className: 'row-act',
-              href: safeWebURL,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              onClick: (ev) => ev.stopPropagation(),
-            },
-            'agy-web ↗'
+            'Copy'
           )
         : null,
       el(
@@ -2545,10 +2820,36 @@
       metaEl.textContent = bits.join(' · ');
     }
 
+    const openBtn = document.getElementById('reader-open-btn');
+    const canOpen = isOpenable(sess);
+    showReaderOpenStatus('', '');
+    if (openBtn) {
+      delete openBtn.dataset.state;
+      openBtn.disabled = false;
+      openBtn.removeAttribute('aria-busy');
+      if (canOpen) {
+        openBtn.hidden = false;
+        openBtn.title = openTooltip(sess, 'auto');
+        openBtn.setAttribute('aria-label', openTooltip(sess, 'auto'));
+      } else {
+        openBtn.hidden = true;
+      }
+    }
+
     if (webLink) {
+      delete webLink.dataset.state;
+      webLink.disabled = false;
+      webLink.removeAttribute('aria-busy');
       const safeURL = safeExternalURL(sess.web_url);
-      if (safeURL) {
-        webLink.setAttribute('href', safeURL);
+      const isAgyWeb = sess.harness === 'antigravity' && Boolean(safeURL);
+      const isFallbackWeb = !canOpen && !isAgyWeb && Boolean(safeURL);
+      if (isAgyWeb) {
+        webLink.textContent = 'agy-web ↗';
+        webLink.title = openTooltip(sess, 'agy-web');
+        webLink.hidden = false;
+      } else if (isFallbackWeb) {
+        webLink.textContent = 'web ↗';
+        webLink.title = safeURL;
         webLink.hidden = false;
       } else {
         webLink.hidden = true;
@@ -2741,6 +3042,311 @@
     }
     const target = state.reader.matchCursor >= 0 ? state.reader.matchedTurns[state.reader.matchCursor] : null;
     renderSessionReader(target);
+  }
+
+  /* ── Self-Organizing Topics Directory (/api/topics) ── */
+
+  function currentTopicsCacheKey() {
+    return `${state.q}\u0000${state.topicKind}\u0000${state.topicSort}\u0000${state.includeSpawned ? '1' : '0'}`;
+  }
+
+  async function loadTopics() {
+    if (topicsAbort) topicsAbort.abort();
+    topicsAbort = new AbortController();
+    const mySeq = ++topicsSeq;
+    const reqKey = currentTopicsCacheKey();
+
+    const params = new URLSearchParams({
+      q: state.q || '',
+      kind: state.topicKind || 'all',
+      sort: state.topicSort || 'activity',
+      include_spawned: state.includeSpawned ? '1' : '0',
+    });
+
+    try {
+      const data = await fetchJSON(`/api/topics?${params.toString()}`, topicsAbort.signal);
+      if (mySeq !== topicsSeq) return;
+      state.topicsData = data;
+      state.topicsCacheKey = reqKey;
+      state.selectedTopicIndex = -1;
+      renderTopics();
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      showStatus(`Topics load failed: ${err.message || 'error'}`, 'error');
+    }
+  }
+
+  function buildTopicSparklineSVG(rawBins, burstLevel) {
+    const bins = Array.isArray(rawBins) && rawBins.length > 0 ? rawBins.slice(0, 12) : new Array(12).fill(0);
+    while (bins.length < 12) bins.unshift(0);
+    let maxVal = 0;
+    for (let i = 0; i < bins.length; i++) {
+      const v = Number(bins[i] || 0);
+      if (v > maxVal) maxVal = v;
+    }
+
+    const svg = svgEl(
+      'svg',
+      {
+        class: 'topic-spark-svg',
+        width: '88',
+        height: '12',
+        viewBox: '0 0 88 12',
+        'shape-rendering': 'crispEdges',
+        role: 'img',
+        'aria-label': `12-week activity sparkline (${bins.join(', ')})`,
+      },
+      svgEl('line', { x1: '0', y1: '10.5', x2: '88', y2: '10.5', class: 'spark-baseline' })
+    );
+
+    if (maxVal <= 0) return svg;
+
+    for (let b = 0; b < 12; b++) {
+      const v = Number(bins[b] || 0);
+      if (v <= 0) continue;
+      const barH = Math.max(1, Math.round((v / maxVal) * 9));
+      const y = 10 - barH;
+      const isHot = Number(burstLevel || 0) >= 2 && b >= 10;
+      svg.appendChild(
+        svgEl('rect', {
+          x: String(b * 7 + 2),
+          y: String(y),
+          width: '5',
+          height: String(barH),
+          class: isHot ? 'topic-spark-bar-hot' : 'topic-spark-bar',
+        })
+      );
+    }
+    return svg;
+  }
+
+  function topicTitleDistinctFromSlug(title, slug) {
+    const normT = String(title || '').toLowerCase().replace(/[\s_-]+/g, '').trim();
+    const normS = String(slug || '').toLowerCase().replace(/[\s_-]+/g, '').trim();
+    return Boolean(normT && normT !== normS);
+  }
+
+  function navigateToTopic(topic) {
+    if (!topic || !topic.slug) return;
+    const targetQ = topic.query || `+topic:${topic.slug}`;
+    if (state.reader.open) {
+      closeSessionReader({ pushHistory: false });
+    }
+    state.view = 'episodes';
+    state.q = targetQ;
+    const input = document.getElementById('search-input');
+    if (input) input.value = targetQ;
+    updateControlStates();
+    syncURL(true);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    runSearch(true);
+  }
+
+  function createTopicRow(t, index) {
+    const isEmergent = t.kind === 'emergent';
+    const driftCount = Number(t.drift_count || 0);
+    const burstLevel = Number(t.burst_level || 0);
+    const isSelected = index === state.selectedTopicIndex;
+    const showDistinctTitle = topicTitleDistinctFromSlug(t.title, t.slug);
+
+    const link = el(
+      'a',
+      {
+        className: 'topic-row-link',
+        href: buildTopicHref(t),
+        onClick: (ev) => {
+          if (!isPlainLeftClick(ev)) {
+            ev.stopPropagation();
+            return;
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+          navigateToTopic(t);
+        },
+      },
+      `#${t.slug}`,
+      showDistinctTitle ? el('span', { className: 'topic-row-title' }, t.title) : null
+    );
+
+    const left = el(
+      'div',
+      { className: 'topic-row-left' },
+      link,
+      el('span', { className: 'topic-kind-tag', dataset: { kind: isEmergent ? 'emergent' : 'curated' } }, isEmergent ? 'auto' : '5C'),
+      t.domain ? el('span', { className: 'topic-row-domain' }, t.domain) : null,
+      driftCount > 0
+        ? el('span', { className: 'topic-drift-tag', title: `${fmtNum(driftCount)} newer sessions since 5C update` }, `▲ ${fmtNum(driftCount)} drift`)
+        : burstLevel >= 2
+        ? el('span', { className: 'topic-burst-tag', title: 'Recent burst of activity' }, '▲ surge')
+        : null
+    );
+
+    const countTooltip = [
+      `${fmtNum(t.episode_count || 0)} sessions`,
+      t.unique_threads ? `${fmtNum(t.unique_threads)} unique threads` : '',
+      t.recent_7d ? `${fmtNum(t.recent_7d)} in 7d` : '',
+      t.recent_30d ? `${fmtNum(t.recent_30d)} in 30d` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const right = el(
+      'div',
+      { className: 'topic-row-right' },
+      buildTopicSparklineSVG(t.bins, burstLevel),
+      el('span', { className: 'topic-row-count', title: countTooltip }, `${fmtNum(t.episode_count || 0)}`),
+      el('span', { className: 'ep-sep', 'aria-hidden': 'true' }, '·'),
+      el(
+        'time',
+        { className: 'ep-time', datetime: t.last_active || '', title: fmtTime(t.last_active) },
+        t.relative_time || fmtTime(t.last_active) || ''
+      )
+    );
+
+    const headRow = el('div', { className: 'topic-row-head' }, left, right);
+
+    const summaryText = String(t.summary || t.latest_conclusion || '').trim();
+    let summaryNode = null;
+    if (summaryText) {
+      summaryNode = el('div', { className: 'topic-row-summary' });
+      renderRichInline(summaryNode, summaryText);
+    }
+
+    const metaTokens = [];
+    const seenMeta = new Set();
+    const addMetaToken = (raw) => {
+      const clean = String(raw || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seenMeta.has(key)) return;
+      seenMeta.add(key);
+      metaTokens.push(clean);
+    };
+
+    (Array.isArray(t.subsumed_tags) ? t.subsumed_tags : []).slice(0, 4).forEach(addMetaToken);
+    (Array.isArray(t.repos) ? t.repos : []).slice(0, 3).forEach((r) => {
+      if (!seenMeta.has(`repo:${String(r).toLowerCase()}`)) addMetaToken(`repo:${r}`);
+    });
+    (Array.isArray(t.hosts) ? t.hosts : []).slice(0, 2).forEach((h) => {
+      if (!seenMeta.has(`host:${String(h).toLowerCase()}`)) addMetaToken(`ssh ${h}`);
+    });
+    (Array.isArray(t.top_files) ? t.top_files : []).slice(0, 2).forEach((f) => addMetaToken(leafName(f)));
+    (Array.isArray(t.top_commands) ? t.top_commands : []).slice(0, 1).forEach((c) => {
+      const cleanCmd = cleanCommandDisplay(c) || c;
+      addMetaToken(cleanCmd);
+    });
+    if (metaTokens.length < 3 && Array.isArray(t.signature_terms)) {
+      t.signature_terms.slice(0, 4).forEach(addMetaToken);
+    }
+
+    let metaRow = null;
+    if (metaTokens.length > 0) {
+      metaRow = el('div', { className: 'topic-row-meta' });
+      metaTokens.slice(0, 7).forEach((tok, i) => {
+        if (i > 0) metaRow.appendChild(el('span', { className: 'ep-sep', 'aria-hidden': 'true' }, '·'));
+        metaRow.appendChild(el('span', { className: 'ep-meta-item' }, tok));
+      });
+    }
+
+    const rowClasses = ['topic-row', driftCount > 0 ? 'has-drift' : '', isSelected ? 'is-selected' : '']
+      .filter(Boolean)
+      .join(' ');
+
+    return el(
+      'article',
+      {
+        className: rowClasses,
+        role: 'listitem',
+        tabindex: '0',
+        dataset: { topicIndex: index },
+        onClick: () => navigateToTopic(t),
+        onKeydown: (ev) => {
+          if (ev.key === 'Enter') {
+            if (ev.target instanceof Element && ev.target.closest('button, a')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            navigateToTopic(t);
+          }
+        },
+      },
+      headRow,
+      summaryNode,
+      metaRow
+    );
+  }
+
+  function renderTopics() {
+    const stream = document.getElementById('topics-stream');
+    const summaryEl = document.getElementById('topics-summary');
+    if (!stream) return;
+    clear(stream);
+
+    const data = state.topicsData || {};
+    const items = Array.isArray(data.topics) ? data.topics : [];
+    const curatedCount = Number(data.curated_count || 0);
+    const emergentCount = Number(data.emergent_count || 0);
+    const driftedCount = Number(data.drifted_count || 0);
+    const allCount = curatedCount + emergentCount > 0 ? curatedCount + emergentCount : Number(data.total || items.length);
+
+    document.querySelectorAll('[data-topic-kind]').forEach((btn) => {
+      const k = btn.dataset.topicKind;
+      btn.classList.toggle('is-active', k === state.topicKind);
+      if (k === 'all') btn.textContent = `All (${fmtNum(allCount)})`;
+      else if (k === 'emergent') btn.textContent = `Emergent (${fmtNum(emergentCount)})`;
+      else if (k === 'drifted') btn.textContent = `Drifted (${fmtNum(driftedCount)})`;
+      else if (k === 'curated') btn.textContent = `Curated 5C (${fmtNum(curatedCount)})`;
+    });
+
+    document.querySelectorAll('[data-topic-sort]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.topicSort === state.topicSort);
+    });
+
+    if (summaryEl) {
+      const ms = typeof data.elapsed_ms === 'number' ? data.elapsed_ms.toFixed(1) : '0.0';
+      const covBits = [
+        `${fmtNum(data.total ?? items.length)} topics`,
+        data.visible_episodes ? `${fmtNum(data.covered_episodes || 0)} / ${fmtNum(data.visible_episodes)} sessions` : '',
+        `${ms} ms`,
+      ].filter(Boolean);
+      summaryEl.textContent = covBits.join(' · ');
+    }
+
+    if (!items.length) {
+      stream.appendChild(
+        el(
+          'div',
+          { className: 'empty-state' },
+          cloneMoodCat('tpl-mark-nothing'),
+          el('p', { className: 'empty-title' }, 'no topics match'),
+          el('p', { className: 'empty-sub' }, 'try switching to All or clearing the search query')
+        )
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    items.forEach((t, idx) => {
+      frag.appendChild(createTopicRow(t, idx));
+    });
+    stream.appendChild(frag);
+  }
+
+  function selectTopicRow(nextIdx, scrollRow) {
+    const items = Array.isArray(state.topicsData && state.topicsData.topics) ? state.topicsData.topics : [];
+    if (!items.length) {
+      state.selectedTopicIndex = -1;
+      return;
+    }
+    const clamped = Math.max(0, Math.min(items.length - 1, nextIdx));
+    state.selectedTopicIndex = clamped;
+    const rows = document.querySelectorAll('.topic-row');
+    rows.forEach((r, idx) => {
+      const active = idx === clamped;
+      r.classList.toggle('is-selected', active);
+      if (active && scrollRow) {
+        r.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      }
+    });
   }
 
   /* ── Tufte / Marey High-Precision Non-Overlapping Swimlane SVG (/api/graph) ── */
@@ -3415,7 +4021,13 @@
     state.view = nextView;
     updateControlStates();
     syncURL(Boolean(pushHistory));
-    if (nextView === 'graph') {
+    if (nextView === 'topics') {
+      if (state.topicsData && state.topicsCacheKey === currentTopicsCacheKey()) {
+        renderTopics();
+      } else {
+        loadTopics();
+      }
+    } else if (nextView === 'graph') {
       loadGraph();
     } else if (nextView === 'notes') {
       if (!state.notesData) {
@@ -3435,6 +4047,9 @@
   function activeEpisodeForCopy() {
     if (state.reader.open && state.reader.session) {
       return state.reader.session;
+    }
+    if (state.view !== 'episodes') {
+      return null;
     }
     if (state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
       return state.episodes[state.selectedIndex];
@@ -3471,6 +4086,13 @@
 
     if (searchChanged || !state.episodes.length) {
       runSearch(true);
+    }
+    if (state.view === 'topics') {
+      if (state.topicsData && state.topicsCacheKey === currentTopicsCacheKey()) {
+        renderTopics();
+      } else {
+        loadTopics();
+      }
     }
     if (state.view === 'graph' && (viewChanged || searchChanged || !state.graphData)) {
       loadGraph();
@@ -3511,6 +4133,17 @@
           input.blur();
           engageKeyboardNav();
           selectEpisode(state.selectedIndex < 0 ? 0 : state.selectedIndex, true);
+        } else if (
+          ev.key === 'ArrowDown' &&
+          state.view === 'topics' &&
+          state.topicsData &&
+          Array.isArray(state.topicsData.topics) &&
+          state.topicsData.topics.length > 0
+        ) {
+          ev.preventDefault();
+          input.blur();
+          engageKeyboardNav();
+          selectTopicRow(state.selectedTopicIndex < 0 ? 0 : state.selectedTopicIndex, true);
         }
       });
     }
@@ -3557,6 +4190,26 @@
       tab.addEventListener('click', () => setActiveView(tab.dataset.view, true));
     });
 
+    document.querySelectorAll('[data-topic-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextKind = btn.dataset.topicKind || 'all';
+        if (state.topicKind === nextKind) return;
+        state.topicKind = nextKind;
+        document.querySelectorAll('[data-topic-kind]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        loadTopics();
+      });
+    });
+
+    document.querySelectorAll('[data-topic-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextSort = btn.dataset.topicSort || 'activity';
+        if (state.topicSort === nextSort) return;
+        state.topicSort = nextSort;
+        document.querySelectorAll('[data-topic-sort]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        loadTopics();
+      });
+    });
+
     document.querySelectorAll('[data-days]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const d = Number(btn.dataset.days) || 90;
@@ -3588,6 +4241,8 @@
     const prevBtn = document.getElementById('reader-prev-match');
     const nextBtn = document.getElementById('reader-next-match');
     const foldBtn = document.getElementById('reader-fold-work');
+    const openBtn = document.getElementById('reader-open-btn');
+    const webBtn = document.getElementById('reader-web-link');
     const copyResumeBtn = document.getElementById('reader-copy-resume');
     const copyIdBtn = document.getElementById('reader-copy-id');
 
@@ -3595,6 +4250,24 @@
     if (prevBtn) prevBtn.addEventListener('click', () => stepReaderMatch(-1));
     if (nextBtn) nextBtn.addEventListener('click', () => stepReaderMatch(1));
     if (foldBtn) foldBtn.addEventListener('click', toggleReaderFoldWork);
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && isOpenable(s)) triggerOpenSession(s, 'auto', openBtn);
+      });
+    }
+    if (webBtn) {
+      webBtn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (!s) return;
+        if (s.harness === 'antigravity') {
+          triggerOpenSession(s, 'agy-web', webBtn);
+        } else {
+          const safeURL = safeExternalURL(s.web_url);
+          if (safeURL) window.open(safeURL, '_blank', 'noopener,noreferrer');
+        }
+      });
+    }
     if (copyResumeBtn) {
       copyResumeBtn.addEventListener('click', () => {
         const cmd = safeResumeCommand(state.reader.session);
@@ -3672,10 +4345,14 @@
         return;
       }
       if (ev.key === '2') {
-        setActiveView('graph', true);
+        setActiveView('topics', true);
         return;
       }
       if (ev.key === '3') {
+        setActiveView('graph', true);
+        return;
+      }
+      if (ev.key === '4') {
         setActiveView('notes', true);
         return;
       }
@@ -3708,11 +4385,44 @@
         return;
       }
 
+      if (ev.key === 'o' || ev.code === 'KeyO') {
+        const target = activeEpisodeForCopy();
+        if (target && isOpenable(target)) {
+          ev.preventDefault();
+          const btn = state.reader.open ? document.getElementById('reader-open-btn') : null;
+          triggerOpenSession(target, 'auto', btn);
+        } else if (target) {
+          ev.preventDefault();
+          showStatus('Session cannot be opened directly (press c to copy)', 'error');
+        }
+        return;
+      }
+
       if (ev.key === 'c' || ev.code === 'KeyC') {
         const cmd = safeResumeCommand(activeEpisodeForCopy());
         if (cmd) {
           ev.preventDefault();
           copyText(cmd, null, 'Copied resume');
+        }
+        return;
+      }
+
+      if (state.view === 'topics') {
+        const topicsList = Array.isArray(state.topicsData && state.topicsData.topics) ? state.topicsData.topics : [];
+        if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          engageKeyboardNav();
+          selectTopicRow(state.selectedTopicIndex + 1, true);
+        } else if (ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          engageKeyboardNav();
+          selectTopicRow(state.selectedTopicIndex <= 0 ? 0 : state.selectedTopicIndex - 1, true);
+        } else if (ev.key === 'Enter' && state.selectedTopicIndex >= 0 && topicsList[state.selectedTopicIndex]) {
+          if (ev.target instanceof Element && ev.target.closest('button, a, summary, [role="button"]')) {
+            return;
+          }
+          ev.preventDefault();
+          navigateToTopic(topicsList[state.selectedTopicIndex]);
         }
         return;
       }
@@ -3747,6 +4457,7 @@
     bindEvents();
     loadMeta();
     runSearch(true);
+    if (state.view === 'topics') loadTopics();
     if (state.view === 'graph') loadGraph();
     if (state.view === 'notes') loadNotes();
     if (initial.sParam) {

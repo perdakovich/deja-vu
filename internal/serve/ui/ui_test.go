@@ -231,9 +231,32 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 	if !strings.Contains(cleanCSS, "data-kb-nav") {
 		t.Error("app.css missing data-kb-nav keyboard hover-lock selector")
 	}
-	for _, requiredJS := range []string{"data-kb-nav", "pushState", "popstate"} {
+	for _, requiredHTML := range []string{
+		"tab-btn-topics",
+		"view-topics",
+		"topics-stream",
+		"reader-open-btn",
+		"reader-open-status",
+		"open-status-slot",
+	} {
+		if !strings.Contains(html, requiredHTML) {
+			t.Errorf("index.html missing required Wave-3 element/class %q", requiredHTML)
+		}
+	}
+	if !strings.Contains(cleanCSS, ".open-status-slot") {
+		t.Error("app.css missing .open-status-slot selector")
+	}
+	for _, requiredJS := range []string{
+		"data-kb-nav",
+		"pushState",
+		"popstate",
+		"X-Deja-Action",
+		"/api/open",
+		"/api/topics",
+		"topics_rail",
+	} {
 		if !strings.Contains(js, requiredJS) {
-			t.Errorf("app.js missing required interaction primitive %q", requiredJS)
+			t.Errorf("app.js missing required interaction/API primitive %q", requiredJS)
 		}
 	}
 	for _, sharedClass := range []string{
@@ -242,16 +265,23 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"spark-baseline",
 		"spark-tick-hot",
 		"row-act",
+		"row-act-open",
 		"ep-subagents-drawer",
 		"turn-work-group",
 		"svg-node-dot",
 		"svg-node-hollow",
+		"topic-row",
+		"topic-spark-svg",
+		"topic-kind-tag",
+		"topic-drift-tag",
+		"facet-badge-auto",
+		"facet-badge-drift",
 	} {
 		if !strings.Contains(cleanCSS, "."+sharedClass) {
-			t.Errorf("app.css missing shared v2 selector .%s", sharedClass)
+			t.Errorf("app.css missing shared v2/v3 selector .%s", sharedClass)
 		}
 		if !strings.Contains(js, sharedClass) {
-			t.Errorf("app.js missing shared v2 class %q", sharedClass)
+			t.Errorf("app.js missing shared v2/v3 class %q", sharedClass)
 		}
 	}
 }
