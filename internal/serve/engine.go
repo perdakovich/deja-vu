@@ -205,6 +205,23 @@ func (e *Engine) ReloadIfStale() error {
 		e.mu.Unlock()
 		return nil
 	}
+	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp {
+		nextVec := openSidecarHandle(e.cfg.IndexDir)
+		nextVecStamp := vecStamp
+		if nextVec != nil {
+			nextVecStamp = nextVec.stamp
+		}
+		prevVec := e.snap.vec
+		shallow := *e.snap
+		shallow.vec = nextVec
+		shallow.vecStamp = nextVecStamp
+		e.snap = &shallow
+		e.mu.Unlock()
+		if prevVec != nil {
+			_ = prevVec.retire()
+		}
+		return nil
+	}
 	next, err := e.loadSnapshot()
 	if err != nil {
 		e.mu.Unlock()

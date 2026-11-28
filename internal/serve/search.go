@@ -68,8 +68,14 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	var msgHits map[string]messageScoreHits
 	var semHits map[string]semanticHit
 	if pq.FreeText != "" {
-		textHits, msgHits = e.lookupTextHits(snap.stamp, pq)
-		semHits = e.lookupSemanticHits(snap, pq)
+		var searchWG sync.WaitGroup
+		searchWG.Go(func() {
+			textHits, msgHits = e.lookupTextHits(snap.stamp, pq)
+		})
+		searchWG.Go(func() {
+			semHits = e.lookupSemanticHits(snap, pq)
+		})
+		searchWG.Wait()
 	}
 
 	allMatched := make([]scoredEpisode, 0, 64)

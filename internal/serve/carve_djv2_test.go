@@ -524,6 +524,7 @@ created_at: "2026-11-25T20:00:00Z"
 	}))
 	defer slowSrv.Close()
 
+	t.Setenv("DEJA_SERVE_EMBED_TIMEOUT_MS", "120")
 	t.Setenv("DEJA_EMBED_URL", slowSrv.URL)
 	t0 := time.Now()
 	lexFallback := eng.Search(SearchRequest{Query: "OpenMmap timeout check"})
@@ -534,7 +535,7 @@ created_at: "2026-11-25T20:00:00Z"
 	if dt > 280*time.Millisecond {
 		t.Fatalf("slow embed server stalled search for %v, want <= ~120ms timeout", dt)
 	}
-	// Immediate follow-up search MUST hit the 15s circuit breaker in ~0ms without touching slowSrv!
+	// Immediate follow-up search MUST hit the circuit breaker in ~0ms without touching slowSrv!
 	hitsAfterTimeout := slowHits.Load()
 	t1 := time.Now()
 	_ = eng.Search(SearchRequest{Query: "second query while breaker open"})
@@ -542,6 +543,7 @@ created_at: "2026-11-25T20:00:00Z"
 		t.Fatalf("circuit breaker did not short-circuit follow-up search (hits %d->%d, dt=%v)",
 			hitsAfterTimeout, slowHits.Load(), time.Since(t1))
 	}
+	t.Setenv("DEJA_SERVE_EMBED_TIMEOUT_MS", "")
 
 	// Closed loopback port (connection refused) + clock advance past 15s cooldown -> recovers!
 	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -624,6 +626,25 @@ created_at: "2026-11-25T20:00:00Z"
 	if h2 == nil || h2 == h1 || h2.isClosed() {
 		t.Fatalf("expected fresh open sidecarHandle h2 after reload, got %#v", h2)
 	}
+	// Verify WAL-only ReloadIfStale fast-path swaps sidecarHandle cleanly without rebuilding entries.
+	entriesPtrBefore := &eng.snapshot().entries[0]
+	if err := os.WriteFile(embed.WALPath(indexDir), []byte("DJW2\x01\x00\x10\x00\x01\x00\x00\x00\x00\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ReloadIfStale(); err != nil {
+		t.Fatalf("WAL-only ReloadIfStale: %v", err)
+	}
+	if !h2.isClosed() {
+		t.Fatal("expected h2 to retire on WAL-only ReloadIfStale")
+	}
+	h3 := eng.snapshot().vec
+	if h3 == nil || h3 == h2 || h3.isClosed() {
+		t.Fatalf("expected fresh h3 after WAL-only reload, got %#v", h3)
+	}
+	if &eng.snapshot().entries[0] != entriesPtrBefore {
+		t.Fatal("expected WAL-only ReloadIfStale to preserve warm catalog entries slice")
+	}
+	h2 = h3
 
 	// Verify ReadOnly never mutated initial manifest/vectors prior to explicit test Ensure/EmbedIndex,
 	// and verify Engine.Close() unmaps h2 completely (idempotent double Close).

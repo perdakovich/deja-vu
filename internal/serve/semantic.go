@@ -27,24 +27,25 @@ import (
 )
 
 const (
-	queryVecCacheCap        = 64
-	semanticEmbedTimeout    = 120 * time.Millisecond
-	semanticBreakerCooldown = 15 * time.Second
-	maxSemanticQueryRunes   = 1024
-	maxSemanticRescue       = 32
-	semanticSampleCap       = 512
-	semanticMinSample       = 5
-	semanticMADToSigma      = 1.4826
-	semanticFallbackSlope   = 0.085
-	semanticFallbackFloor   = 0.015
-	semanticTailOnset       = 0.75
-	semanticTailRamp        = 0.375
-	semanticMinCosine       = 0.28
-	semanticRescueMinCosine = 0.30
-	semanticRescueTauShare  = 0.82
-	semanticRescueZFloor    = 2.2
-	crossLingualTopicCosine = 0.84
-	djv2AlignBytes          = 64
+	queryVecCacheCap          = 64
+	defaultSemanticEmbedLimit = 800 * time.Millisecond
+	semanticBreakerCooldown   = 15 * time.Second
+	semanticTimeoutCooldown   = 3 * time.Second
+	maxSemanticQueryRunes     = 1024
+	maxSemanticRescue         = 32
+	semanticSampleCap         = 512
+	semanticMinSample         = 5
+	semanticMADToSigma        = 1.4826
+	semanticFallbackSlope     = 0.085
+	semanticFallbackFloor     = 0.015
+	semanticTailOnset         = 0.75
+	semanticTailRamp          = 0.375
+	semanticMinCosine         = 0.28
+	semanticRescueMinCosine   = 0.30
+	semanticRescueTauShare    = 0.82
+	semanticRescueZFloor      = 2.2
+	crossLingualTopicCosine   = 0.84
+	djv2AlignBytes            = 64
 )
 
 var (
@@ -100,9 +101,18 @@ type djv2HeaderMeta struct {
 	storedModel string
 }
 
+func semanticEmbedTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("DEJA_SERVE_EMBED_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 && ms <= 10000 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return defaultSemanticEmbedLimit
+}
+
 func newEmbedHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: semanticEmbedTimeout,
+		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
 			Proxy:               nil, // strict loopback/direct --noproxy
 			MaxIdleConns:        8,
@@ -449,8 +459,8 @@ func (e *Engine) isBreakerOpen(endpoint string) bool {
 	return open
 }
 
-func (e *Engine) tripBreaker(endpoint string) {
-	until := e.now().Add(semanticBreakerCooldown)
+func (e *Engine) tripBreaker(endpoint string, d time.Duration) {
+	until := e.now().Add(d)
 	e.semMu.Lock()
 	e.breakerURL = endpoint
 	e.breakerUntil = until
@@ -510,8 +520,10 @@ func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, 
 
 	vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery)
 	if err != nil {
-		if status == 0 || status >= 500 || status == http.StatusTooManyRequests {
-			e.tripBreaker(settings.url)
+		if errors.Is(err, context.DeadlineExceeded) {
+			e.tripBreaker(settings.url, semanticTimeoutCooldown)
+		} else if status == 0 || status >= 500 || status == http.StatusTooManyRequests {
+			e.tripBreaker(settings.url, semanticBreakerCooldown)
 		}
 		return nil, false
 	}
@@ -536,7 +548,7 @@ func (e *Engine) requestQueryEmbedding(settings embedSettings, input string) ([]
 		return nil, 0, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), semanticEmbedTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), semanticEmbedTimeout())
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, settings.url, bytes.NewReader(body))
