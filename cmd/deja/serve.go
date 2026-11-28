@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ const (
 
 type serveOptions struct {
 	addr         string
+	addrSet      bool
 	noOpen       bool
 	readOnly     bool
 	topicsDir    string
@@ -44,13 +46,14 @@ type serveRuntime struct {
 }
 
 var (
+	serveDefaultAddr   = defaultServeAddr
 	serveInteractive   = func() bool { return briefWanted(os.Stdout) }
 	serveBrowserOpener = openInBrowser
 	serveBuilder       = buildDefaultServeRuntime
 )
 
 func parseServeFlags(args []string) (serveOptions, error) {
-	opts := serveOptions{addr: defaultServeAddr}
+	opts := serveOptions{addr: serveDefaultAddr}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -68,6 +71,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 				return serveOptions{}, errors.New("serve: --addr requires a listen address (for example 127.0.0.1:8071)")
 			}
 			opts.addr = v
+			opts.addrSet = true
 		case strings.HasPrefix(a, "--addr="), strings.HasPrefix(a, "-addr="):
 			_, raw, _ := strings.Cut(a, "=")
 			v := strings.TrimSpace(raw)
@@ -75,6 +79,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 				return serveOptions{}, errors.New("serve: --addr requires a listen address (for example 127.0.0.1:8071)")
 			}
 			opts.addr = v
+			opts.addrSet = true
 		case a == "--topics-dir", a == "-topics-dir":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				return serveOptions{}, errors.New("serve: --topics-dir needs a path")
@@ -235,6 +240,62 @@ func formatServeBanner(sessions int, listenURL string) string {
 		sessions, pluralS(sessions), listenURL)
 }
 
+func probeRunningDejaServe(addr, token string) (int, string, bool) {
+	baseURL := serveListenURL(addr, addr)
+	client := &http.Client{
+		Timeout:   350 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/meta", nil)
+	if err != nil {
+		return 0, "", false
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Deja-Serve") != "1" {
+		return 0, "", false
+	}
+	var meta serve.MetaResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&meta); err != nil {
+		return 0, "", false
+	}
+	return meta.TotalSessions, baseURL, true
+}
+
+func listenServeWithFallback(addr string, allowFallback bool) (net.Listener, bool, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
+	if err == nil || !allowFallback {
+		return ln, false, err
+	}
+	host, portStr, splitErr := net.SplitHostPort(strings.TrimSpace(addr))
+	basePort, perr := strconv.Atoi(portStr)
+	if splitErr != nil || perr != nil || basePort <= 0 {
+		return nil, false, err
+	}
+	for delta := 1; delta <= 18; delta++ {
+		nextPort := basePort + delta
+		if nextPort > 65535 {
+			break
+		}
+		cand := net.JoinHostPort(host, strconv.Itoa(nextPort))
+		if candLn, cerr := lc.Listen(context.Background(), "tcp", cand); cerr == nil {
+			return candLn, true, nil
+		}
+	}
+	candLn, cerr := lc.Listen(context.Background(), "tcp", net.JoinHostPort(host, "0"))
+	if cerr != nil {
+		return nil, false, err
+	}
+	return candLn, true, nil
+}
+
 func runServe(dir string, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -249,6 +310,19 @@ func serveUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{
 	token := strings.TrimSpace(os.Getenv(envServeToken))
 	if err := validateServeBind(opts.addr, token); err != nil {
 		return err
+	}
+	if !opts.addrSet {
+		if sessions, existingURL, ok := probeRunningDejaServe(opts.addr, token); ok {
+			fmt.Fprintf(stdout, "deja: already serving %d session%s at %s\n",
+				sessions, pluralS(sessions), existingURL)
+			if onListen != nil {
+				onListen(existingURL)
+			}
+			if !opts.noOpen && serveInteractive() {
+				serveBrowserOpener(existingURL)
+			}
+			return nil
+		}
 	}
 	if dir == "" {
 		dir = index.DefaultDir()
@@ -272,14 +346,16 @@ func serveUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{
 		return err
 	}
 
-	var lc net.ListenConfig
-	ln, err := lc.Listen(context.Background(), "tcp", opts.addr)
+	ln, hopped, err := listenServeWithFallback(opts.addr, !opts.addrSet)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ln.Close() }()
 
 	listenURL := serveListenURL(ln.Addr().String(), opts.addr)
+	if hopped {
+		fmt.Fprintf(stdout, "deja: %s in use, switching to %s\n", opts.addr, listenURL)
+	}
 	fmt.Fprint(stdout, formatServeBanner(rt.sessions, listenURL))
 	if onListen != nil {
 		onListen(listenURL)

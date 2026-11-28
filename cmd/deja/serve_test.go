@@ -519,3 +519,89 @@ func TestServeAutoOpenAndErrorPaths(t *testing.T) {
 		t.Errorf("expected browser opener called with http://127.0.0.1:*, got %q", opened)
 	}
 }
+
+func TestServeDefaultPortReuseAndFallback(t *testing.T) {
+	hermeticEnv(t)
+	dir := os.Getenv("DEJA_INDEX_DIR")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	origDefault := serveDefaultAddr
+	origInteractive := serveInteractive
+	origOpener := serveBrowserOpener
+	t.Cleanup(func() {
+		serveDefaultAddr = origDefault
+		serveInteractive = origInteractive
+		serveBrowserOpener = origOpener
+	})
+
+	// Case 1: default port occupied by a non-deja process -> auto-hops to next free port.
+	var lc net.ListenConfig
+	foreignLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = foreignLn.Close() }()
+	foreignSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("foreign server"))
+		}),
+		ReadHeaderTimeout: time.Second,
+	}
+	go func() { _ = foreignSrv.Serve(foreignLn) }()
+	t.Cleanup(func() { _ = foreignSrv.Close() })
+
+	serveDefaultAddr = foreignLn.Addr().String()
+	var hoppedURL string
+	var hopBuf bytes.Buffer
+	stopHop := make(chan struct{})
+	hopErrCh := make(chan error, 1)
+	go func() {
+		hopErrCh <- serveUntil(dir, []string{"--no-open", "--read-only"}, &hopBuf, stopHop, func(u string) {
+			hoppedURL = u
+			close(stopHop)
+		})
+	}()
+	if hopErr := <-hopErrCh; hopErr != nil {
+		t.Fatalf("expected auto-fallback when default port busy, got error: %v", hopErr)
+	}
+	if hoppedURL == "" || hoppedURL == "http://"+foreignLn.Addr().String() {
+		t.Fatalf("expected hopped URL distinct from %s, got %q", foreignLn.Addr().String(), hoppedURL)
+	}
+	if !strings.Contains(hopBuf.String(), "in use, switching to "+hoppedURL) {
+		t.Errorf("missing fallback notice in output: %q", hopBuf.String())
+	}
+
+	// Case 2: default port already serving deja -> reuses existing URL and opens browser without rebinding.
+	stopPrimary := make(chan struct{})
+	primaryListen := make(chan string, 1)
+	primaryErr := make(chan error, 1)
+	go func() {
+		primaryErr <- serveUntil(dir, []string{"--addr", "127.0.0.1:0", "--no-open", "--read-only"}, io.Discard, stopPrimary, func(u string) {
+			primaryListen <- u
+		})
+	}()
+	primaryURL := <-primaryListen
+	serveDefaultAddr = strings.TrimPrefix(primaryURL, "http://")
+
+	var reusedOpened string
+	serveInteractive = func() bool { return true }
+	serveBrowserOpener = func(u string) { reusedOpened = u }
+	var reuseBuf bytes.Buffer
+	if reuseErr := serveUntil(dir, []string{"--read-only"}, &reuseBuf, make(chan struct{}), nil); reuseErr != nil {
+		t.Fatalf("expected reuse of running deja serve, got %v", reuseErr)
+	}
+	if reusedOpened != primaryURL {
+		t.Errorf("browser opener = %q, want %q", reusedOpened, primaryURL)
+	}
+	if !strings.Contains(reuseBuf.String(), "already serving") {
+		t.Errorf("missing reuse notice: %q", reuseBuf.String())
+	}
+
+	close(stopPrimary)
+	if pErr := <-primaryErr; pErr != nil {
+		t.Fatalf("primary shutdown: %v", pErr)
+	}
+}
