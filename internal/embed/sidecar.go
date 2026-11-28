@@ -186,6 +186,7 @@ type Sidecar struct {
 	// its vectors hold. Zero means current.
 	Version     uint16
 	djv2        bool
+	djv3        bool
 	corpusSigma float32
 	canaryIdent uint64
 	canaryHash  [16]byte
@@ -394,6 +395,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		return metas[idx], true
 	}
 
+	upgradingLegacy := baseErr == nil && !baseCar.djv3 && old.Dim >= 128
 	covered := make(map[uint64]bool, len(old.Vectors))
 	vecByTextHash := make(map[[16]byte][]float32, len(old.Vectors))
 	kept := make([]Vector, 0, len(old.Vectors))
@@ -404,6 +406,12 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if !ok {
 			offsetsUnchanged = false
 			continue
+		}
+		if upgradingLegacy {
+			if !m.NonEmpty || (v.textHash != zeroHash && v.textHash != m.TextHash) {
+				offsetsUnchanged = false
+				continue
+			}
 		}
 		if m.Offset != v.Offset {
 			offsetsUnchanged = false
@@ -426,7 +434,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	byIdent = nil
 
 	canAppendWAL := baseErr == nil &&
-		baseCar.djv2 &&
+		baseCar.djv3 &&
 		baseCar.Version == sidecarVersion &&
 		baseCar.Model == storedModel &&
 		baseCar.Dim > 0 &&
@@ -437,6 +445,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 
 	old.Version = sidecarVersion
 	old.djv2 = true
+	old.djv3 = true
 	old.Vectors = kept
 
 	totalKeptRecords := len(metas)
@@ -445,7 +454,32 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	// Canary subspace verification: detect silent model/quant/pooling changes
 	// under the same model string (e.g. vid <= 15,050 schism) without extra
 	// HTTP calls on toy unit tests (dim < 128 unless client.VerifyCanary is true).
-	if len(kept) > 0 && (client.VerifyCanary || (len(uniqueGroups) > 0 && old.Dim >= 128)) {
+	if len(kept) > 0 && (client.VerifyCanary || ((len(uniqueGroups) > 0 || upgradingLegacy) && old.Dim >= 128)) {
+		probeKeptAt := func(kv Vector, ref []float32) (tested bool, match bool, fresh []float32, perr error) {
+			if len(ref) != old.Dim || vecNormSq(ref) == 0 {
+				return false, false, nil, nil
+			}
+			loaded, cerr := snap.ReadRecordsAt([]int64{kv.Offset})
+			if cerr != nil {
+				return false, false, nil, fmt.Errorf("read canary record: %w", cerr)
+			}
+			if len(loaded) != 1 || RecordIdent(loaded[0].Record) != kv.Ident {
+				return false, false, nil, nil
+			}
+			cTxt, ok := prepareEmbedText(loaded[0].Record.Text)
+			if !ok {
+				return false, false, nil, nil
+			}
+			cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
+			if eerr != nil {
+				return false, false, nil, eerr
+			}
+			if len(cVecs) != 1 || len(cVecs[0]) != old.Dim {
+				return true, false, nil, nil
+			}
+			return true, Cosine(cVecs[0], ref) >= canaryMinCosine, cVecs[0], nil
+		}
+
 		var canaryRec Vector
 		var storedCanary []float32
 		foundCanary := false
@@ -474,31 +508,115 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			}
 		}
 		if foundCanary && vecNormSq(storedCanary) > 0 {
-			loaded, cerr := snap.ReadRecordsAt([]int64{canaryRec.Offset})
-			if cerr != nil {
-				return Sidecar{}, fmt.Errorf("read canary record: %w", cerr)
+			tested, match, freshHead, perr := probeKeptAt(canaryRec, storedCanary)
+			if perr != nil {
+				return Sidecar{}, perr
 			}
-			if len(loaded) == 1 && RecordIdent(loaded[0].Record) == canaryRec.Ident {
-				if cTxt, ok := prepareEmbedText(loaded[0].Record.Text); ok {
-					cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
-					if eerr != nil {
-						return Sidecar{}, eerr
-					}
-					if len(cVecs) != 1 || len(cVecs[0]) != old.Dim || Cosine(cVecs[0], storedCanary) < canaryMinCosine {
-						// Subspace schism detected: discard stale vectors and re-embed cleanly.
-						kept = nil
-						canAppendWAL = false
-						baseErr = os.ErrNotExist
-						newDim := 0
-						vecByTextHash = make(map[[16]byte][]float32, len(metas))
-						if len(cVecs) == 1 && len(cVecs[0]) > 0 {
-							newDim = len(cVecs[0])
-							vecByTextHash[canaryRec.textHash] = cVecs[0]
+			if tested && !match {
+				// Before discarding the entire store, check whether only an early
+				// monotonic prefix came from an older subspace while the current
+				// suffix matches live embeddings (e.g. legacy DJV2 vid <= 15,050).
+				recoveredSuffix := false
+				freshCache := make(map[[16]byte][]float32)
+				if len(freshHead) == old.Dim {
+					freshCache[canaryRec.textHash] = freshHead
+				}
+				if upgradingLegacy && len(kept) >= 64 {
+					tailIdx := -1
+					for idx := len(kept) - 1; idx >= 0; idx-- {
+						if len(kept[idx].Values) == old.Dim && vecNormSq(kept[idx].Values) > 0 {
+							tailIdx = idx
+							break
 						}
-						old = Sidecar{Version: sidecarVersion, djv2: true, Dim: newDim}
-						covered = make(map[uint64]bool, len(metas))
-						dedupReused, uniqueGroups = planPendingMetaByTextHash(metas, covered, vecByTextHash)
 					}
+					if tailIdx >= 32 {
+						tTested, tMatch, tFresh, terr := probeKeptAt(kept[tailIdx], kept[tailIdx].Values)
+						if terr != nil {
+							return Sidecar{}, terr
+						}
+						if len(tFresh) == old.Dim {
+							freshCache[kept[tailIdx].textHash] = tFresh
+						}
+						if tTested && tMatch {
+							lo, hi := 0, tailIdx
+							aborted := false
+							for lo < hi {
+								mid := lo + (hi-lo)/2
+								mTested, mMatch, mFresh, merr := probeKeptAt(kept[mid], kept[mid].Values)
+								if merr != nil {
+									return Sidecar{}, merr
+								}
+								if len(mFresh) == old.Dim {
+									freshCache[kept[mid].textHash] = mFresh
+								}
+								if !mTested {
+									aborted = true
+									break
+								}
+								if mMatch {
+									hi = mid
+								} else {
+									lo = mid + 1
+								}
+							}
+							margin := min(256, (tailIdx-hi)/8)
+							cut := min(tailIdx, hi+margin)
+							if !aborted && cut < tailIdx {
+								allValid := true
+								span := tailIdx - cut
+								for _, num := range []int{1, 2, 3} {
+									chk := cut + (span*num)/4
+									cTested, cMatch, cFresh, cerr := probeKeptAt(kept[chk], kept[chk].Values)
+									if cerr != nil {
+										return Sidecar{}, cerr
+									}
+									if len(cFresh) == old.Dim {
+										freshCache[kept[chk].textHash] = cFresh
+									}
+									if !cTested || !cMatch {
+										allValid = false
+										break
+									}
+								}
+								if allValid {
+									kept = append([]Vector(nil), kept[cut:]...)
+									canAppendWAL = false
+									baseErr = os.ErrNotExist
+									covered = make(map[uint64]bool, len(metas))
+									vecByTextHash = make(map[[16]byte][]float32, len(kept)+len(freshCache))
+									for k, fv := range freshCache {
+										vecByTextHash[k] = fv
+									}
+									for _, kv := range kept {
+										covered[kv.Ident] = true
+										if kv.textHash != zeroHash && len(kv.Values) == old.Dim {
+											if _, exists := vecByTextHash[kv.textHash]; !exists {
+												vecByTextHash[kv.textHash] = kv.Values
+											}
+										}
+									}
+									old.Vectors = kept
+									dedupReused, uniqueGroups = planPendingMetaByTextHash(metas, covered, vecByTextHash)
+									recoveredSuffix = true
+								}
+							}
+						}
+					}
+				}
+				if !recoveredSuffix {
+					// Full subspace schism detected: discard stale vectors and re-embed cleanly.
+					kept = nil
+					canAppendWAL = false
+					baseErr = os.ErrNotExist
+					newDim := 0
+					vecByTextHash = make(map[[16]byte][]float32, len(metas))
+					if len(freshHead) > 0 {
+						newDim = len(freshHead)
+						vecByTextHash[canaryRec.textHash] = freshHead
+					}
+					old = Sidecar{Version: sidecarVersion, djv2: true, djv3: true, Dim: newDim}
+					covered = make(map[uint64]bool, len(metas))
+					dedupReused, uniqueGroups = planPendingMetaByTextHash(metas, covered, vecByTextHash)
 				}
 			}
 		}
@@ -518,7 +636,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if canAppendWAL || wroteBaseStub {
 			return nil
 		}
-		if baseErr == nil && baseCar.djv2 && len(baseCar.Vectors) == 0 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
+		if baseErr == nil && baseCar.djv3 && len(baseCar.Vectors) == 0 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
 			wroteBaseStub = true
 			return nil
 		}
@@ -528,6 +646,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			Dim:        old.Dim,
 			Version:    sidecarVersion,
 			djv2:       true,
+			djv3:       true,
 			Vectors:    kept,
 			Covered:    len(kept),
 		}
@@ -1055,6 +1174,7 @@ func readDJV1Body(r io.Reader) (Sidecar, error) {
 func write(dir string, s Sidecar) error {
 	invalidateReadMemo()
 	s.djv2 = true
+	s.djv3 = true
 	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
 		return writeDJV3Stream(w, s)
 	}); err != nil {

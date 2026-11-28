@@ -522,7 +522,11 @@ func TestPod4SemanticPassageNullSidakAndZeroSyscallMeanVectors(t *testing.T) {
 	}
 	defer func() { _ = h.release() }()
 
-	if len(h.passageSample) == 0 || len(h.sessionMeans) < 2 {
+	if h.isDJV3 {
+		if h.mmap == nil || h.uniqueCount < 2 || len(h.sessionUniqueVecs) < 2 {
+			t.Fatalf("DJV3 mmap sidecar handle missing unique counts: unique=%d sessUniq=%d", h.uniqueCount, len(h.sessionUniqueVecs))
+		}
+	} else if len(h.passageSample) == 0 || len(h.sessionMeans) < 2 {
 		t.Fatalf("single-pass view missing sample/means: passage=%d means=%d", len(h.passageSample), len(h.sessionMeans))
 	}
 

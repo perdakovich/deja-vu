@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -176,7 +177,8 @@ func recallContextResultInFor(dir, q, harness, project, clientName string) (stri
 		Regex:      ops.Regex,
 		Session:    ops.Session,
 		All:        true,
-		RecallWorn: usage.WornSessionsForRanking(dir),
+		RecallWorn:    usage.WornSessionsForRanking(dir),
+		RecallUtility: usage.ACTRUtility(dir, time.Now()),
 		Window:     1,
 		Activation: policy.ActivationMCP,
 	}

@@ -406,7 +406,7 @@ func runScoredWithCorpus(ss []model.Session, o Options, explicitStats *CorpusSta
 			}
 		}
 	}
-	hits := scoreBM25At(documents, scoreDF, scoreCorpusDocs, scoreAvgLength, len(qtoks), o.RecallWorn, now)
+	hits := scoreBM25AtWithUtility(documents, scoreDF, scoreCorpusDocs, scoreAvgLength, len(qtoks), o.RecallWorn, o.RecallUtility, now)
 	// markEarlierAttempts reads the quoted text of the top 50, so those are
 	// rendered here; everything below them waits for the cap.
 	renderSnippets(hits, o, earlierAttemptWindow)

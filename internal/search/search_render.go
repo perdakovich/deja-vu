@@ -19,6 +19,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/termwidth"
+	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
 func mergeSessions(in []model.Session) []model.Session {
@@ -731,10 +732,14 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 		}
 		hits[rank] = hit
 	})
-	rawQ, now, ok := lookupQueryContext(ss)
+	rawQ, now, indexDir, ok := lookupQueryContextWithDir(ss)
 	if !ok {
 		rawQ = strings.Join(terms, " ")
 		now = (Options{}).Clock()
+	}
+	var coOpens []usage.CoOpenEdge
+	if indexDir != "" {
+		coOpens = usage.CoOpenEdges(indexDir, now)
 	}
 	out := liftedNotes(hits)
 	markEarlierAttemptsAt(out, now)
@@ -743,7 +748,7 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 	// knowledge updates in place; scores are re-stamped so a caller that
 	// re-sorts reads the same order back.
 	out = CausalSurvival(out, cwdRepo())
-	out = RareBridge(out, terms, weight)
+	out = RareBridgeWithCoOpen(out, terms, weight, coOpens)
 	out = ViewAsOf(out, rawQ, now)
 	LiftNotesAboveTheirSource(out)
 	for i := range out {

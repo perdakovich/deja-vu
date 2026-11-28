@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
@@ -701,7 +702,8 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		Regex:      ops.Regex,
 		Session:    ops.Session,
 		All:        true,
-		RecallWorn: usage.WornSessionsForRanking(dir),
+		RecallWorn:    usage.WornSessionsForRanking(dir),
+		RecallUtility: usage.ACTRUtility(dir, time.Now()),
 		Window:     window,
 		Activation: policy.ActivationMCP,
 		LoneWord:   true,

@@ -66,7 +66,7 @@ func registerSearchContext(dir string, o query.Options, r SearchResult) SearchRe
 		dir = DefaultDir()
 	}
 	if r.Tier == query.TierRelevance {
-		search.RegisterQueryContext(r.Sessions, o.Query, o.Clock())
+		search.RegisterQueryContextWithDir(r.Sessions, o.Query, o.Clock(), dir)
 		return r
 	}
 	if !o.Regex && r.Tier != query.TierError {

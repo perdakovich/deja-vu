@@ -40,6 +40,7 @@ type queryContextEntry struct {
 	sessionKeys map[string]time.Time
 	rawQuery    string
 	now         time.Time
+	indexDir    string
 	storedAt    time.Time
 }
 
@@ -140,6 +141,12 @@ func lookupCorpusStats(query string, ss []model.Session) (CorpusStats, bool) {
 // retrieved session set so RelevanceHits / RelevanceHitsWeighted can run
 // ViewAsOf with exact temporal intent and clock context.
 func RegisterQueryContext(ss []model.Session, rawQuery string, now time.Time) {
+	RegisterQueryContextWithDir(ss, rawQuery, now, "")
+}
+
+// RegisterQueryContextWithDir extends RegisterQueryContext with the index
+// directory so RelevanceHitsWeighted can incorporate Memex co-open edges.
+func RegisterQueryContextWithDir(ss []model.Session, rawQuery string, now time.Time, indexDir string) {
 	if len(ss) == 0 {
 		return
 	}
@@ -147,6 +154,7 @@ func RegisterQueryContext(ss []model.Session, rawQuery string, now time.Time) {
 		sessionKeys: sessionFingerprint(ss),
 		rawQuery:    rawQuery,
 		now:         now,
+		indexDir:    indexDir,
 		storedAt:    time.Now(),
 	}
 	queryContextRingMu.Lock()
@@ -156,8 +164,13 @@ func RegisterQueryContext(ss []model.Session, rawQuery string, now time.Time) {
 }
 
 func lookupQueryContext(ss []model.Session) (rawQuery string, now time.Time, ok bool) {
+	rawQuery, now, _, ok = lookupQueryContextWithDir(ss)
+	return rawQuery, now, ok
+}
+
+func lookupQueryContextWithDir(ss []model.Session) (rawQuery string, now time.Time, indexDir string, ok bool) {
 	if len(ss) == 0 {
-		return "", time.Time{}, false
+		return "", time.Time{}, "", false
 	}
 	wall := time.Now()
 	queryContextRingMu.Lock()
@@ -169,10 +182,10 @@ func lookupQueryContext(ss []model.Session) (rawQuery string, now time.Time, ok 
 			continue
 		}
 		if matchesSessionSet(ss, e.sessionKeys) {
-			return e.rawQuery, e.now, true
+			return e.rawQuery, e.now, e.indexDir, true
 		}
 	}
-	return "", time.Time{}, false
+	return "", time.Time{}, "", false
 }
 
 // bm25PlusDelta is the BM25+ lower-bound floor (Lv & Zhai, CIKM 2011) so
@@ -181,6 +194,10 @@ func lookupQueryContext(ss []model.Session) (rawQuery string, now time.Time, ok 
 const bm25PlusDelta = 0.5
 
 func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLength float64, queryTokenCount int, worn map[string]int, now time.Time) []Hit {
+	return scoreBM25AtWithUtility(documents, df, corpusDocuments, avgLength, queryTokenCount, worn, nil, now)
+}
+
+func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments int, avgLength float64, queryTokenCount int, worn map[string]int, utility map[string]float64, now time.Time) []Hit {
 	emptyQuery := queryTokenCount == 0
 	hits := make([]Hit, 0, len(documents))
 	for _, doc := range documents {
@@ -223,9 +240,15 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 		// By the id as a log holds it: the counts come from .usage.jsonl, and
 		// a byte that is not valid UTF-8 is U+FFFD there and itself here, so
 		// the two never met (#2199).
-		if n := worn[model.LoggedID(doc.hit.Session.ID)]; n > 0 {
+		loggedID := model.LoggedID(doc.hit.Session.ID)
+		if n := worn[loggedID]; n > 0 {
 			doc.hit.Reused = n
 			score *= wornBoost(n)
+			if u, ok := utility[loggedID]; ok && u > 0 && u < 1.0 {
+				score *= u
+			}
+		} else if u, ok := utility[loggedID]; ok && u > 0 {
+			score *= u
 		}
 		// Curated notes are distilled truth with provenance; they outrank the
 		// raw transcripts they were promoted from.

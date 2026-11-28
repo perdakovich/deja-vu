@@ -445,7 +445,7 @@ var (
 	ruPassAssignRE    = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])парол(?:ь|я|ю|ем|ём|е)\s*[:=—-]\s*)([^\s,;]+(?:\s*/\s*[^\s,;]+)?)`)
 	enCredAssignRE    = regexp.MustCompile(`(?i)(\b(?:password|passwd|passcode|api[_-]?key|client[_-]?secret|access[_-]?secret|secret[_-]?key|secret)\s*[:=]\s*)([^\s,;]+)`)
 	enLoginPassPairRE = regexp.MustCompile(`(?i)(\b(?:login|user(?:name)?)\s*[:=]\s*\S+\s+pass(?:word|wd|code)?\s*[:=]\s*)([^\s,;]+)`)
-	loginSlashPairRE  = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])(?:вход|login|logins|cred(?:ential)?s?|auth(?:entication)?|учетк\p{L}*|учётк\p{L}*)[^\n:=\[]{0,36}[:=—-]\s*)([A-Za-z0-9._@+-]{2,40}\s*/\s*[^\s,;]+)`)
+	loginSlashPairRE  = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])(?:вход|login|logins|cred(?:ential)?s?|auth(?:entication)?|учетк\p{L}*|учётк\p{L}*)[^\n:=\[]{0,36}[:=—-]\s*)((?:[A-Za-z0-9._@+-]{2,40}|\[redacted[^\]]*\])\s*/\s*[^\s,;]+)`)
 	spacedSecretTokRE = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])(?:токен\p{L}*|парол(?:ь|я|ю|ем|ём|е)|секрет\p{L}*|token|password|passwd|secret)\s+)([A-Za-z0-9/+=._-]{10,})`)
 	urlUserPassRE     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:)([^/\s@]{1,128})(@)`)
 )
@@ -505,7 +505,16 @@ func DefaultResumeResolver(harness, id, _ string) (cliCmd, webURL string) {
 
 func isAlreadyRedactedValue(val string) bool {
 	low := strings.ToLower(strings.TrimSpace(val))
-	return strings.HasPrefix(low, "[redacted") || strings.HasPrefix(low, "<redacted")
+	low = strings.TrimRight(low, ".,;:!?)")
+	if strings.HasPrefix(low, "[redacted") {
+		end := strings.IndexByte(low, ']')
+		return end >= 0 && strings.TrimSpace(low[end+1:]) == ""
+	}
+	if strings.HasPrefix(low, "<redacted") {
+		end := strings.IndexByte(low, '>')
+		return end >= 0 && strings.TrimSpace(low[end+1:]) == ""
+	}
+	return false
 }
 
 func scrubRegexSecretValue(re *regexp.Regexp, s string, allowBenign bool) string {

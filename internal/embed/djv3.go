@@ -840,6 +840,7 @@ func readDJV3File(path string) (Sidecar, error) {
 		Version:     p.version,
 		Vectors:     make([]Vector, p.count),
 		djv2:        true,
+		djv3:        true,
 		corpusSigma: p.corpusSigma,
 		canaryIdent: p.canaryIdent,
 		canaryHash:  p.canaryHash,

@@ -155,8 +155,14 @@ func poolScores(cands []PoolCandidate, o Options, share float64) (score, est []f
 			s += (bm25K1 + 1) / (tf + bm25K1*norm) * (userRoleBoost - 1)
 		}
 		s *= titleBoost(titleHits, len(qtoks))
-		if w := o.RecallWorn[model.LoggedID(c.Session.ID)]; w > 0 {
+		loggedID := model.LoggedID(c.Session.ID)
+		if w := o.RecallWorn[loggedID]; w > 0 {
 			s *= wornBoost(w)
+			if u, ok := o.RecallUtility[loggedID]; ok && u > 0 && u < 1.0 {
+				s *= u
+			}
+		} else if u, ok := o.RecallUtility[loggedID]; ok && u > 0 {
+			s *= u
 		}
 		if c.Session.Harness == notesHarness {
 			s *= promotedNoteBoost

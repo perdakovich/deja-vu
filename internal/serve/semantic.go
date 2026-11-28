@@ -604,21 +604,37 @@ func openSidecarHandle(dir string) *sidecarHandle {
 			_ = mm.Close()
 			continue
 		}
-		baseModel, docPrefix, _ := strings.Cut(view.meta.storedModel, "|")
+		if mm.Format() == "DJV1" {
+			_ = mm.Close()
+			return nil
+		}
+		storedModel := view.meta.storedModel
+		if storedModel == "" {
+			storedModel = mm.Model()
+		}
+		dim := view.meta.dim
+		if dim == 0 {
+			dim = mm.Dim()
+		}
+		sessionUniqueVecs := view.sessionUniqueVecs
+		if len(sessionUniqueVecs) == 0 {
+			sessionUniqueVecs = mm.SessionUniqueCounts()
+		}
+		baseModel, docPrefix, _ := strings.Cut(storedModel, "|")
 		return &sidecarHandle{
 			refs:              1,
 			mmap:              mm,
 			stamp:             postStamp,
-			storedModel:       view.meta.storedModel,
+			storedModel:       storedModel,
 			baseModel:         strings.TrimSpace(baseModel),
 			docPrefix:         docPrefix,
-			dim:               view.meta.dim,
-			isDJV3:            view.meta.isDJV3,
+			dim:               dim,
+			isDJV3:            view.meta.isDJV3 || mm.Format() == "DJV3",
 			corpusSigma:       mm.CorpusSigma(),
 			count:             mm.Count(),
 			uniqueCount:       mm.UniqueCount(),
 			passageSample:     view.passageSample,
-			sessionUniqueVecs: view.sessionUniqueVecs,
+			sessionUniqueVecs: sessionUniqueVecs,
 			sessionMeans:      view.sessionMeans,
 		}
 	}
@@ -1201,20 +1217,26 @@ func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligi
 	}
 	var rawCosines map[string]float64
 	var passageSample []float64
-	// MERGE-HOOK(pod1): switch to mm.CorpusSigma() directly (already 1.4826-scaled in Pod 1) + mm.QueryBackground / mm.SessionUniqueCounts / mm.SessionMeanVectors
+	var bgMed, bgSigma float64
+	var hasMmapBG bool
 	corpusSigma := snap.vec.corpusSigma
 	isDJV3 := snap.vec.isDJV3
 	sessionUniqueVecs := snap.vec.sessionUniqueVecs
 	func() {
 		defer func() { _ = snap.vec.release() }()
 		rawCosines = snap.vec.mmap.MaxSessionCosines(qVec, nil)
-		passageSample = snap.vec.passageCosineSample(qVec)
+		if len(snap.vec.passageSample) > 0 {
+			passageSample = snap.vec.passageCosineSample(qVec)
+		} else {
+			bgMed, bgSigma, _ = snap.vec.mmap.QueryBackground(qVec)
+			hasMmapBG = bgSigma > 0 && !math.IsNaN(bgSigma) && !math.IsInf(bgSigma, 0)
+		}
 	}()
 
 	if len(rawCosines) == 0 {
 		return nil
 	}
-	entry, valid := buildSemCosineCacheEntry(cosineCacheKey, rawCosines, passageSample, corpusSigma, sessionUniqueVecs, isDJV3, snap.byKey)
+	entry, valid := buildSemCosineCacheEntryWithBG(cosineCacheKey, rawCosines, passageSample, corpusSigma, sessionUniqueVecs, isDJV3, snap.byKey, bgMed, bgSigma, hasMmapBG)
 	if !valid {
 		return nil
 	}
@@ -1223,6 +1245,11 @@ func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligi
 }
 
 func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, passageSample []float64, corpusSigma float64, sessionUniqueVecs map[string]int, isDJV3 bool, catalogByKey map[string]*catalogEntry) (semCosineCacheEntry, bool) {
+	return buildSemCosineCacheEntryWithBG(cacheKey, rawCosines, passageSample, corpusSigma, sessionUniqueVecs, isDJV3, catalogByKey, 0, 0, false)
+}
+
+func buildSemCosineCacheEntryWithBG(cacheKey string, rawCosines map[string]float64, passageSample []float64, corpusSigma float64, sessionUniqueVecs map[string]int, isDJV3 bool, catalogByKey map[string]*catalogEntry, bgMed, bgSigma float64, hasMmapBG bool) (semCosineCacheEntry, bool) {
+	_ = isDJV3
 	n := len(rawCosines)
 	if n == 0 {
 		return semCosineCacheEntry{}, false
@@ -1238,51 +1265,56 @@ func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, pa
 	}
 	slices.Sort(keys)
 
-	// Measure background null over unique passages when available, falling back
-	// to rawCosines only if passageSample is empty (e.g. pre-merge DJV3 or toy tests).
-	sample := passageSample
-	if len(sample) < semanticMinSample && len(keys) >= semanticMinSample {
-		stride := max(1, len(keys)/semanticSampleCap)
-		sample = make([]float64, 0, min(len(keys), semanticSampleCap))
-		for i := 0; i < len(keys) && len(sample) < semanticSampleCap; i += stride {
-			sample = append(sample, rawCosines[keys[i]])
+	var med, sigmaEB float64
+	if hasMmapBG {
+		med = bgMed
+		sigmaEB = bgSigma
+		if math.IsNaN(med) || math.IsInf(med, 0) {
+			med = 0
 		}
-	}
-
-	med, sigmaQ := 0.0, 0.0
-	nSample := len(sample)
-	if nSample >= semanticMinSample {
-		med = medianFloat64(sample)
-		devs := make([]float64, nSample)
-		for i, c := range sample {
-			devs[i] = math.Abs(c - med)
+	} else {
+		// Measure background null over unique passages when available, falling back
+		// to rawCosines only if passageSample is empty (e.g. toy unit tests).
+		sample := passageSample
+		if len(sample) < semanticMinSample && len(keys) >= semanticMinSample {
+			stride := max(1, len(keys)/semanticSampleCap)
+			sample = make([]float64, 0, min(len(keys), semanticSampleCap))
+			for i := 0; i < len(keys) && len(sample) < semanticSampleCap; i += stride {
+				sample = append(sample, rawCosines[keys[i]])
+			}
 		}
-		sigmaQ = semanticMADToSigma * medianFloat64(devs)
-	}
-	if math.IsNaN(med) || math.IsInf(med, 0) {
-		med = 0
-	}
-	if math.IsNaN(sigmaQ) || math.IsInf(sigmaQ, 0) {
-		sigmaQ = 0
-	}
 
-	// Consistent SD units: DJV2 records raw MAD (~0.052025 -> ~0.07713 SD),
-	// whereas DJV3 (and Pod 1 post-merge CorpusSigma) writes SD directly.
-	sigmaPrior := corpusSigma
-	if !isDJV3 && sigmaPrior > 0 {
-		// MERGE-HOOK(pod1): Pre-merge DJV2 raw MAD -> SD; drop * semanticMADToSigma once Pod 1 merges!
-		sigmaPrior *= semanticMADToSigma
-	}
-	if !(sigmaPrior > 0) || math.IsNaN(sigmaPrior) || math.IsInf(sigmaPrior, 0) {
-		sigmaPrior = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
-	}
+		sigmaQ := 0.0
+		nSample := len(sample)
+		if nSample >= semanticMinSample {
+			med = medianFloat64(sample)
+			devs := make([]float64, nSample)
+			for i, c := range sample {
+				devs[i] = math.Abs(c - med)
+			}
+			sigmaQ = semanticMADToSigma * medianFloat64(devs)
+		}
+		if math.IsNaN(med) || math.IsInf(med, 0) {
+			med = 0
+		}
+		if math.IsNaN(sigmaQ) || math.IsInf(sigmaQ, 0) {
+			sigmaQ = 0
+		}
 
-	// Empirical-Bayes convex variance shrinkage (never quadrature sum!).
-	w := 0.0
-	if nSample >= semanticMinSample {
-		w = float64(nSample) / float64(nSample+64)
+		// Consistent SD units: MmapSidecar.CorpusSigma() returns SD units (1.4826 * MAD)
+		// across both DJV2 and DJV3.
+		sigmaPrior := corpusSigma
+		if !(sigmaPrior > 0) || math.IsNaN(sigmaPrior) || math.IsInf(sigmaPrior, 0) {
+			sigmaPrior = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
+		}
+
+		// Empirical-Bayes convex variance shrinkage (never quadrature sum!).
+		w := 0.0
+		if nSample >= semanticMinSample {
+			w = float64(nSample) / float64(nSample+64)
+		}
+		sigmaEB = math.Sqrt(w*sigmaQ*sigmaQ + (1.0-w)*sigmaPrior*sigmaPrior)
 	}
-	sigmaEB := math.Sqrt(w*sigmaQ*sigmaQ + (1.0-w)*sigmaPrior*sigmaPrior)
 	if !(sigmaEB > 0) || math.IsNaN(sigmaEB) || math.IsInf(sigmaEB, 0) {
 		sigmaEB = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
 	}
@@ -1407,8 +1439,45 @@ func (h *sidecarHandle) sessionMeanVectors(dir string, wantedKeys map[string]boo
 	}
 	if len(means) == 0 {
 		if isDJV3 {
-			// MERGE-HOOK(pod1): switch to mm.SessionMeanVectors(wantedKeys) once Pod 1 merges!
-			return nil
+			if !h.acquire() {
+				return nil
+			}
+			defer func() { _ = h.release() }()
+			h.meanVecMu.Lock()
+			if h.meanVecCache == nil {
+				h.meanVecCache = make(map[string][]float32, min(len(wantedKeys), 256))
+			}
+			out := make(map[string][]float32, len(wantedKeys))
+			var missing map[string]bool
+			for k, want := range wantedKeys {
+				if !want {
+					continue
+				}
+				if vec, ok := h.meanVecCache[k]; ok {
+					out[k] = vec
+					continue
+				}
+				if missing == nil {
+					missing = make(map[string]bool)
+				}
+				missing[k] = true
+			}
+			h.meanVecMu.Unlock()
+			if len(missing) > 0 {
+				computed := h.mmap.SessionMeanVectors(missing)
+				if len(computed) > 0 {
+					h.meanVecMu.Lock()
+					for k, vec := range computed {
+						h.meanVecCache[k] = vec
+						out[k] = vec
+					}
+					h.meanVecMu.Unlock()
+				}
+			}
+			if len(out) == 0 {
+				return nil
+			}
+			return out
 		}
 		return nil
 	}
@@ -1465,7 +1534,23 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 
 	br := bufio.NewReaderSize(f, 256<<10)
 	var hdr [14]byte
-	if _, err := io.ReadFull(br, hdr[:]); err != nil || [4]byte(hdr[:4]) != djv2FileMagic {
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return nil
+	}
+	magic := [4]byte(hdr[:4])
+	if magic == djv3FileMagic {
+		_ = f.Close()
+		mm, err := embed.OpenMmap(dir)
+		if err != nil {
+			return nil
+		}
+		defer func() { _ = mm.Close() }()
+		if mm.Format() == "DJV1" {
+			return nil
+		}
+		return mm.SessionMeanVectors(wantedKeys)
+	}
+	if magic != djv2FileMagic {
 		return nil
 	}
 	ver := binary.LittleEndian.Uint16(hdr[4:6])

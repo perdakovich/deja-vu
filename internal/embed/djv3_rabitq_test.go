@@ -1031,3 +1031,149 @@ func BenchmarkDJV2Mmap(b *testing.B) {
 		}
 	}
 }
+
+func TestDJV2ToDJV3MigrationPurgesPrefixSchismHubsAndUpgradesMagic(t *testing.T) {
+	tmp := t.TempDir()
+	proj := filepath.Join(tmp, "claude", "-work-mig")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"HOME": tmp, "USERPROFILE": tmp, "DEJA_CLAUDE_ROOT": filepath.Join(tmp, "claude"),
+		"DEJA_CODEX_ROOT": filepath.Join(tmp, "codex"), "DEJA_OPENCODE_DB": filepath.Join(tmp, "open.db"),
+		"DEJA_AIDER_ROOTS": filepath.Join(tmp, "aider"), "DEJA_GEMINI_ROOT": filepath.Join(tmp, "gemini"),
+		"DEJA_CURSOR_ROOT": filepath.Join(tmp, "cursor"), "DEJA_CURSOR_CLI_ROOT": filepath.Join(tmp, "cursor-cli"),
+		"DEJA_ANTIGRAVITY_ROOT": filepath.Join(tmp, "antigravity"), "DEJA_GROK_ROOT": filepath.Join(tmp, "grok"),
+		"DEJA_QWEN_ROOT": filepath.Join(tmp, "qwen"),
+	} {
+		t.Setenv(k, v)
+	}
+
+	const totalSess = 120
+	const stalePrefix = 20
+	const dim = 128
+
+	for i := range totalSess {
+		txt := fmt.Sprintf("migration session %03d detailed technical debugging analysis", i)
+		if i == 5 {
+			txt = "ра" // degenerate 2-rune hub stored in legacy DJV2
+		} else if i == 50 {
+			txt = "[Thinking]\n" + strings.Repeat("thought chain word ", 120) + "\n\nREAL_ANSWER_50"
+		}
+		line := fmt.Sprintf(`{"type":"user","sessionId":"mig-%03d","timestamp":"2026-04-01T00:00:00Z","message":{"role":"user","content":%q}}`+"\n", i, txt)
+		if err := os.WriteFile(filepath.Join(proj, fmt.Sprintf("mig-%03d.jsonl", i)), []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "claude", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := index.ReadRecords(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, err := index.Generation(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	embedSubspace := func(s string, sub int) []float32 {
+		h := textHash128(s)
+		seed := int64(binary.LittleEndian.Uint64(h[:8]))
+		rng := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic
+		vec := make([]float32, dim)
+		start := 0
+		if sub == 1 {
+			start = 64
+		}
+		var sq float64
+		for d := range 64 {
+			x := rng.NormFloat64()
+			vec[start+d] = float32(x)
+			sq += x * x
+		}
+		inv := float32(1.0 / math.Sqrt(sq))
+		for d := range 64 {
+			vec[start+d] *= inv
+		}
+		return vec
+	}
+
+	// Build a legacy DJV2 sidecar where records 0..19 have Subspace 0, record 5 is "ра",
+	// record 50 has pre-strip textHash, and records 20..119 have Subspace 1.
+	legacyVecs := make([]Vector, 0, len(recs))
+	for i, r := range recs {
+		rawTrunc := truncate(strings.TrimSpace(r.Record.Text))
+		th := textHash128(rawTrunc)
+		sub := 1
+		if i < stalePrefix {
+			sub = 0
+		}
+		legacyVecs = append(legacyVecs, Vector{
+			Offset:   r.Offset,
+			Ident:    RecordIdent(r.Record),
+			Key:      r.Record.Key,
+			Values:   embedSubspace("Document: "+rawTrunc, sub),
+			textHash: th,
+		})
+	}
+	if err := writeDJV2(dir, Sidecar{
+		Model:      "omni-small-retrieval|Document: ",
+		Generation: gen,
+		Dim:        dim,
+		Covered:    len(recs),
+		Version:    sidecarVersion,
+		Vectors:    legacyVecs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var embeddedInputs atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		embeddedInputs.Add(int64(len(body.Input)))
+		out := make([][]float32, len(body.Input))
+		for i, s := range body.Input {
+			out[i] = embedSubspace(s, 1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": out})
+	}))
+	defer ts.Close()
+
+	client := &Client{URL: ts.URL, Model: "omni-small-retrieval", PassagePrefix: "Document: ", HTTP: ts.Client()}
+	migrated, err := EmbedIndex(dir, client, nil)
+	if err != nil {
+		t.Fatalf("EmbedIndex DJV2->DJV3 migration: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawBytes[:4]) != "DJV3" {
+		t.Fatalf("on-disk magic after EmbedIndex = %q, want DJV3", string(rawBytes[:4]))
+	}
+	// 120 sessions minus 1 purged "ра" hub = 119 vectors.
+	if len(migrated.Vectors) != totalSess-1 {
+		t.Fatalf("migrated vector count = %d, want %d (purging 'ра')", len(migrated.Vectors), totalSess-1)
+	}
+	// Suffix reuse must avoid re-embedding the majority of valid Subspace-1 vectors!
+	if got := embeddedInputs.Load(); got > 60 {
+		t.Fatalf("prefix binary-search migration embedded %d texts, want <= 60 (reusing valid suffix)", got)
+	}
+	// Every surviving vector must sit in Subspace 1 (dims 64..127), zero Subspace 0 survivors.
+	for _, v := range migrated.Vectors {
+		var e0, e1 float64
+		for d := range 64 {
+			e0 += float64(v.Values[d]) * float64(v.Values[d])
+			e1 += float64(v.Values[64+d]) * float64(v.Values[64+d])
+		}
+		if e1 < 0.95 || e0 > 0.05 {
+			t.Fatalf("stale Subspace 0 vector survived migration: key=%s e0=%.3f e1=%.3f", v.Key, e0, e1)
+		}
+	}
+}
