@@ -169,7 +169,7 @@ var helpEntries = []helpEntry{
 	{name: "resume", group: groupAsk,
 		usage:    []string{"deja resume <id-prefix> [--write-back] [--exec] [--app]"},
 		desc:     "the command that reopens a session in its agent",
-		more:     "--exec runs it. --write-back first restores a transcript the agent has since deleted. --app opens a Codex session in the ChatGPT app.",
+		more:     "--exec runs it (or opens web sessions in the browser). --write-back first restores a transcript the agent has since deleted. --app opens a Codex session in the ChatGPT app.",
 		examples: []string{"deja resume 01a00feb", "deja resume 01a00feb --exec"}},
 	{name: "restore", group: groupAsk,
 		usage:    []string{"deja restore <path> [--span n] [-o|--out file] [--force] [--all]"},

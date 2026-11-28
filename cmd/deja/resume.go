@@ -16,12 +16,18 @@ import (
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/proc"
+	"github.com/vshulcz/deja-vu/internal/serve"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
+// resumeLauncher is the browser launcher used by `deja resume --exec` on
+// web/Carve sessions (gemini-web, ai-mode, carve). Swapped in tests so unit
+// tests never spawn real browser windows.
+var resumeLauncher serve.Launcher = serve.NewDesktopLauncher()
+
 // runResume turns a found session into the command that reopens it in its
 // native harness. Prints the command by default; --exec runs it with the
-// terminal attached.
+// terminal attached (or focuses/opens the browser tab for web/Carve sessions).
 func runResume(dir string, args []string, stdout io.Writer) error {
 	if len(args) < 1 {
 		return idPrefixNeeded(dir, "resume needs an id prefix", "resume needs an id prefix (see `deja last`)")
@@ -96,19 +102,26 @@ func runResume(dir string, args []string, stdout io.Writer) error {
 		dir, cmdline, err = resumeCommand(s)
 	}
 	if err != nil {
-		if gone := resumeGoneError(s); gone != nil && !writeBack && !s.IsImported() {
-			return gone
+		if !serve.IsWebHarness(s.Harness) {
+			if gone := resumeGoneError(s); gone != nil && !writeBack && !s.IsImported() {
+				return gone
+			}
 		}
 		return err
 	}
-	if goneErr := resumeGoneError(s); goneErr != nil {
-		return goneErr
+	if !serve.IsWebHarness(s.Harness) {
+		if goneErr := resumeGoneError(s); goneErr != nil {
+			return goneErr
+		}
 	}
 	if note := resumeDirGoneNote(s, dir); note != "" {
 		fmt.Fprintf(os.Stderr, "deja: %s\n", note)
 	}
 	if s.Harness == "openclaw" && strings.HasPrefix(cmdline, "openclaw chat ") {
 		fmt.Fprintf(os.Stderr, "deja: %s\n", openclawLocalOnlyNote())
+	}
+	if doExec && serve.IsWebHarness(s.Harness) {
+		return openWebResumeSession(s)
 	}
 	if !doExec {
 		if note := resumeCaveats[s.Harness]; note != "" {
@@ -138,6 +151,34 @@ func runResume(dir string, args []string, stdout io.Writer) error {
 	}
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return c.Run()
+}
+
+func openWebResumeSession(s model.Session) error {
+	webURL, container := serve.ResolveWebSession(s.Harness, s.ID, s.Path)
+	if webURL == "" {
+		return fmt.Errorf("%s session %s has no resolvable web URL", s.Harness, digest.Short(s.ID))
+	}
+	launcher := resumeLauncher
+	if launcher == nil {
+		launcher = serve.NewDesktopLauncher()
+	}
+	resp, err := launcher.Launch(context.Background(), serve.LaunchSpec{
+		Harness:   s.Harness,
+		ID:        s.ID,
+		ShortID:   digest.Short(s.ID),
+		Target:    "browser",
+		WebURL:    webURL,
+		Container: container,
+	})
+	if err != nil {
+		return err
+	}
+	label := resp.Label
+	if label == "" {
+		label = "opened"
+	}
+	fmt.Fprintf(os.Stderr, "deja: %s (%s)\n", label, digest.Short(s.ID))
+	return nil
 }
 
 // openInCodexApp opens a Codex session in the ChatGPT desktop app, which
@@ -357,7 +398,11 @@ func resumeCommand(s model.Session) (string, string, error) {
 	if s.IsImported() {
 		return "", "", fmt.Errorf("session %s was synced from another machine — resume it there", digest.Short(s.ID))
 	}
-	if !resumeIDPattern.MatchString(s.ID) {
+	idCheck := s.ID
+	if serve.IsWebHarness(s.Harness) {
+		idCheck = serve.NormalizeWebChatID(s.Harness, s.ID)
+	}
+	if !resumeIDPattern.MatchString(idCheck) {
 		return "", "", fmt.Errorf("session id %q contains characters deja will not place in a command", digest.Short(s.ID))
 	}
 	// A CodeBuddy, Qwen or Kimi sub-agent log is a session in deja by default
@@ -433,7 +478,7 @@ func resumeHarnessCommand(s model.Session) (string, string, error) {
 		// printed as a cd that fails (#4201).
 		return existingDir(s.Path), "opencode -s " + s.ID, nil
 	case "antigravity":
-		return "", "agy --conversation " + s.ID, nil
+		return "", "agy --conversation " + serve.NormalizeAntigravityID(s.ID), nil
 	case "kilocode":
 		// `kilo -s <id>` — "session id to continue" in Kilo's own CLI options
 		// (packages/opencode/src/cli/cmd/tui.ts). That is the CLI half of the
@@ -806,6 +851,12 @@ func resumeHarnessCommand(s model.Session) (string, string, error) {
 			return "", "", fmt.Errorf("copilot-chat sessions reopen in VS Code: open the workspace (code %s), then Chat: Show Chats", shellQuoteIfNeeded(dir))
 		}
 		return "", "", errors.New("copilot-chat sessions reopen from Chat: Show Chats, not the terminal")
+	case "gemini-web", "ai-mode", "carve":
+		webURL, _ := serve.ResolveWebSession(s.Harness, s.ID, s.Path)
+		if webURL == "" {
+			return "", "", fmt.Errorf("%s session %s has no resolvable web URL — `deja show %s` has the conversation", s.Harness, digest.Short(s.ID), digest.Short(s.ID))
+		}
+		return "", serve.BrowserResumeCommand(runtime.GOOS, webURL), nil
 	default:
 		return "", "", fmt.Errorf("don't know how to resume %q sessions", s.Harness)
 	}

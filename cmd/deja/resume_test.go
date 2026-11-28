@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5" //nolint:gosec // Cursor names its chat folder by this hash
 	"encoding/hex"
 	"encoding/json"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/serve"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"io"
 	"net/url"
@@ -3039,5 +3041,57 @@ func TestWriteBackRefusalSaysWhatIsMissing(t *testing.T) {
 	err = writeBackSession(index.DefaultDir(), s, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "deja show") {
 		t.Fatalf("an unsupported harness: %v", err)
+	}
+}
+
+type fakeResumeLauncher struct {
+	specs []serve.LaunchSpec
+	resp  serve.OpenResponse
+	err   error
+}
+
+func (f *fakeResumeLauncher) Launch(_ context.Context, spec serve.LaunchSpec) (serve.OpenResponse, error) {
+	f.specs = append(f.specs, spec)
+	if f.err != nil {
+		return serve.OpenResponse{}, f.err
+	}
+	return f.resp, nil
+}
+
+func TestResumeWebHarnessesAndExecBrowser(t *testing.T) {
+	tmp := hermeticEnv(t)
+
+	// 1. Web harness resumeCommand resolution (gemini-web fallback, ai-mode .crv, carve missing URL).
+	gemDir, gemCmd, err := resumeCommand(model.Session{Harness: "gemini-web", ID: "002dde103f4dc54a"})
+	if err != nil || gemDir != "" || !strings.Contains(gemCmd, "https://gemini.google.com/app/002dde103f4dc54a") {
+		t.Fatalf("gemini-web resumeCommand = (%q, %q, %v)", gemDir, gemCmd, err)
+	}
+	aiCRV := filepath.Join(tmp, "ai.crv")
+	aiURL := "https://www.google.com/?udm=50&mstk=tok99&q=hello%20world"
+	writeResumeFile(t, aiCRV, "---yaml\ncanonical_url: \""+aiURL+"\"\n---\n")
+	_, aiCmd, err := resumeCommand(model.Session{Harness: "ai-mode", ID: "ai-mode:002c4ee901eeb9a6", Path: aiCRV})
+	if err != nil || !strings.Contains(aiCmd, aiURL) {
+		t.Fatalf("ai-mode resumeCommand = (%q, %v)", aiCmd, err)
+	}
+	if _, _, err := resumeCommand(model.Session{Harness: "carve", ID: "empty123", Path: filepath.Join(tmp, "none.crv")}); err == nil {
+		t.Fatal("expected error for carve session without URL")
+	}
+
+	// 2. --open is NOT a valid resume flag (minimal CLI surface).
+	if err := runResume(os.Getenv("DEJA_INDEX_DIR"), []string{"s1", "--open"}, io.Discard); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("expected --open rejected as unknown flag, got: %v", err)
+	}
+
+	// 3. openWebResumeSession (--exec on web/Carve sessions) routes through mock browser launcher.
+	fake := &fakeResumeLauncher{resp: serve.OpenResponse{OK: true, Action: "focused", Target: "browser", Label: "focused Firefox tab"}}
+	origLauncher := resumeLauncher
+	resumeLauncher = fake
+	t.Cleanup(func() { resumeLauncher = origLauncher })
+
+	if err := openWebResumeSession(model.Session{Harness: "ai-mode", ID: "ai-mode:002c4ee901eeb9a6", Path: aiCRV}); err != nil {
+		t.Fatalf("openWebResumeSession: %v", err)
+	}
+	if len(fake.specs) != 1 || fake.specs[0].Target != "browser" || fake.specs[0].WebURL != aiURL {
+		t.Fatalf("launched web specs = %+v", fake.specs)
 	}
 }
