@@ -903,10 +903,7 @@ func finishPromptArm(arm *promptArmReport, terms []int) {
 		arm.FireRate = float64(arm.Fired) / float64(arm.Cases)
 	}
 	if arm.Fired > 0 {
-		tp := min(arm.Correct, arm.Fired-arm.FalseFires)
-		if tp < 0 {
-			tp = 0
-		}
+		tp := max(min(arm.Correct, arm.Fired-arm.FalseFires), 0)
 		arm.Precision = float64(tp) / float64(arm.Fired)
 	}
 	if len(terms) > 0 {

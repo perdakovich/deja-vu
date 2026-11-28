@@ -114,10 +114,7 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 	}
 
 	renderBatch := func(frameOver int) (string, string, int, []batchUsageRecord) {
-		bodyBudget := recallMCPBudget - frameOver - len(env) - len(dated)
-		if bodyBudget < 200 {
-			bodyBudget = 200
-		}
+		bodyBudget := max(recallMCPBudget-frameOver-len(env)-len(dated), 200)
 		var out strings.Builder
 		seen := make(map[string]int, len(subs)*perLimit)
 		records := make([]batchUsageRecord, 0, len(subs))
