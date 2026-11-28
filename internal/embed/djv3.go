@@ -267,9 +267,11 @@ func writeDJV3Stream(w io.Writer, s Sidecar) error {
 	var canaryVec []float32
 	if len(uniqueVecs) > 0 && dim > 0 {
 		flags |= djv3FlagHasCanary
-		canaryVec = uniqueVecs[0]
-		for i, v := range s.Vectors {
-			if len(v.Values) == dim && prep.vecIDs[i] == 0 {
+		lastVID := uint32(len(uniqueVecs) - 1) //nolint:gosec // len(uniqueVecs) >= 1
+		canaryVec = uniqueVecs[lastVID]
+		for i := len(s.Vectors) - 1; i >= 0; i-- {
+			v := s.Vectors[i]
+			if len(v.Values) == dim && prep.vecIDs[i] == lastVID {
 				canaryIdent = v.Ident
 				canaryHash = prep.hashes[i]
 				break

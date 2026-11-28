@@ -644,7 +644,7 @@ func TestDJV3CanaryDetectsSubspaceSchismAndReEmbedsCleanly(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": out})
 	}))
 	defer ts.Close()
-	client := &Client{URL: ts.URL, Model: "omni-small-retrieval", PassagePrefix: "Document: ", HTTP: ts.Client()}
+	client := &Client{URL: ts.URL, Model: "omni-small-retrieval", PassagePrefix: "Document: ", HTTP: ts.Client(), VerifyCanary: true}
 
 	if _, err := EmbedIndex(dir, client, nil); err != nil {
 		t.Fatalf("initial EmbedIndex: %v", err)
@@ -1144,7 +1144,7 @@ func TestDJV2ToDJV3MigrationPurgesPrefixSchismHubsAndUpgradesMagic(t *testing.T)
 	}))
 	defer ts.Close()
 
-	client := &Client{URL: ts.URL, Model: "omni-small-retrieval", PassagePrefix: "Document: ", HTTP: ts.Client()}
+	client := &Client{URL: ts.URL, Model: "omni-small-retrieval", PassagePrefix: "Document: ", HTTP: ts.Client(), VerifyCanary: true}
 	migrated, err := EmbedIndex(dir, client, nil)
 	if err != nil {
 		t.Fatalf("EmbedIndex DJV2->DJV3 migration: %v", err)

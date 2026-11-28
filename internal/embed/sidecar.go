@@ -304,6 +304,9 @@ func vecNormSq(v []float32) float64 {
 // Records are streamed via index.RecordSnapshot (os.OpenRoot + pinned records.bin
 // descriptor) so concurrent index swaps cannot shift batch offsets mid-run.
 func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) { //nolint:revive // the name is used from cmd/deja
+	if releaseLock, locked, _ := atomicfile.TakeAdvisoryLock(Path(dir)+".lock", true); locked {
+		defer releaseLock()
+	}
 	snap, err := index.OpenRecordSnapshot(dir)
 	if err != nil {
 		return Sidecar{}, fmt.Errorf("read index records: %w", err)
@@ -396,6 +399,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	}
 
 	upgradingLegacy := baseErr == nil && !baseCar.djv3 && old.Dim >= 128
+	verifyLegacy := os.Getenv("DEJA_EMBED_VERIFY_LEGACY") == "1" || client.VerifyCanary
 	covered := make(map[uint64]bool, len(old.Vectors))
 	vecByTextHash := make(map[[16]byte][]float32, len(old.Vectors))
 	kept := make([]Vector, 0, len(old.Vectors))
@@ -408,7 +412,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			continue
 		}
 		if upgradingLegacy {
-			if !m.NonEmpty || (v.textHash != zeroHash && v.textHash != m.TextHash) {
+			if !m.NonEmpty || (verifyLegacy && v.textHash != zeroHash && v.textHash != m.TextHash) {
 				offsetsUnchanged = false
 				continue
 			}
@@ -452,9 +456,11 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	dedupReused, uniqueGroups := planPendingMetaByTextHash(metas, covered, vecByTextHash)
 
 	// Canary subspace verification: detect silent model/quant/pooling changes
-	// under the same model string (e.g. vid <= 15,050 schism) without extra
-	// HTTP calls on toy unit tests (dim < 128 unless client.VerifyCanary is true).
-	if len(kept) > 0 && (client.VerifyCanary || ((len(uniqueGroups) > 0 || upgradingLegacy) && old.Dim >= 128)) {
+	// under the same model string without extra HTTP calls on toy unit tests
+	// (dim < 128 unless client.VerifyCanary is true). Legacy DJV2 files carry no
+	// authoritative header canary, so upgrading DJV2 -> DJV3 converts existing
+	// vectors in-memory immediately unless DEJA_EMBED_VERIFY_LEGACY=1 or VerifyCanary.
+	if len(kept) > 0 && (client.VerifyCanary || (old.Dim >= 128 && ((baseCar.djv3 && len(uniqueGroups) > 0) || (upgradingLegacy && verifyLegacy)))) {
 		probeKeptAt := func(kv Vector, ref []float32) (tested bool, match bool, fresh []float32, perr error) {
 			if len(ref) != old.Dim || vecNormSq(ref) == 0 {
 				return false, false, nil, nil
