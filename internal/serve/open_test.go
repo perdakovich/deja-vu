@@ -372,8 +372,11 @@ func TestDesktopLauncherBrowserViaGBSocketAndFallback(t *testing.T) {
 		t.Errorf("post-navigate switch payload = %#v, want tab_id=777 focus=true", lastSwitch)
 	}
 
-	// Case 3: agy-web matches existing tab on 127.0.0.1:41997/?cascadeId=<id>.
-	openTabs = []gbTab{{ID: 303, URL: "https://127.0.0.1:41997/?cascadeId=ag-123"}}
+	// Case 3: agy-web matches existing tab on 127.0.0.1:41997/?cascadeId=<id> (including artifact-<uuid>-<slug> IDs).
+	openTabs = []gbTab{
+		{ID: 303, URL: "https://127.0.0.1:41997/?cascadeId=ag-123"},
+		{ID: 304, URL: "https://127.0.0.1:41997/?cascadeId=83f04dd3-793a-4252-8991-8b596ac67a46"},
+	}
 	lastSwitch = nil
 	resp, err = launcher.Launch(t.Context(), LaunchSpec{
 		Harness: "antigravity",
@@ -387,6 +390,21 @@ func TestDesktopLauncherBrowserViaGBSocketAndFallback(t *testing.T) {
 	}
 	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 303 {
 		t.Errorf("agy-web switched tab = %v, want 303", lastSwitch["tab_id"])
+	}
+
+	lastSwitch = nil
+	resp, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "antigravity",
+		ID:      "artifact-83f04dd3-793a-4252-8991-8b596ac67a46-implementation-plan",
+		ShortID: "artifact",
+		Target:  "agy-web",
+		WebURL:  "https://127.0.0.1:41997/?cascadeId=83f04dd3-793a-4252-8991-8b596ac67a46",
+	})
+	if err != nil || resp.Action != "focused" || resp.Target != "agy-web" {
+		t.Fatalf("agy-web artifact focus resp=%+v err=%v", resp, err)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 304 {
+		t.Errorf("agy-web artifact switched tab = %v, want 304", lastSwitch["tab_id"])
 	}
 
 	// Case 3b: deepseek DSH Web matches existing tab on :3080 (including session- prefix, token query, or #turn hash) while ignoring :8071 or other sessions.

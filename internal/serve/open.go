@@ -1111,8 +1111,9 @@ func matchOpenBrowserTab(tabs []gbTab, spec LaunchSpec, targetURL *url.URL) (gbT
 		matched := false
 		switch {
 		case spec.Target == "agy-web":
+			convID := NormalizeAntigravityID(spec.ID)
 			host := strings.ToLower(u.Hostname())
-			if (host == "127.0.0.1" || host == "localhost") && u.Port() == "41997" && u.Query().Get("cascadeId") == spec.ID {
+			if convID != "" && (host == "127.0.0.1" || host == "localhost") && u.Port() == "41997" && u.Query().Get("cascadeId") == convID {
 				matched = true
 			}
 		case strings.EqualFold(spec.Harness, "deepseek"):
