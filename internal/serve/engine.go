@@ -128,6 +128,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.Resume == nil {
 		cfg.Resume = DefaultResumeResolver
 	}
+	if cfg.Open == nil {
+		cfg.Open = DefaultOpenResolver
+	}
+	if cfg.Launcher == nil {
+		cfg.Launcher = NewDesktopLauncher()
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}

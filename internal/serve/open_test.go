@@ -1,0 +1,811 @@
+package serve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/policy"
+)
+
+type mockLauncher struct {
+	specs []LaunchSpec
+	resp  OpenResponse
+	err   error
+}
+
+func (m *mockLauncher) Launch(_ context.Context, spec LaunchSpec) (OpenResponse, error) {
+	m.specs = append(m.specs, spec)
+	if m.err != nil {
+		return OpenResponse{}, m.err
+	}
+	return m.resp, nil
+}
+
+func TestParseCarveFrontmatterAndResolveWebSession(t *testing.T) {
+	tmp := t.TempDir()
+	ledgerPath := filepath.Join(tmp, "gemini.google.com.json")
+	ledger := map[string]gorgeLedgerEntry{
+		"002dde103f4dc54a": {Account: "a01086329553@gmail.com", CookieStoreID: "firefox-container-10"},
+		"otherchat1234567": {Account: "deniska008007@gmail.com", CookieStoreID: "firefox-default"},
+	}
+	rawLedger, err := json.Marshal(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ledgerPath, rawLedger, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_GORGE_LEDGER", ledgerPath)
+
+	// 1. Real ---yaml frontmatter with canonical_url and account -> resolves container from ledger.
+	gemCRV := filepath.Join(tmp, "gem.crv")
+	if err := os.WriteFile(gemCRV, []byte("---yaml\nid: \"gemini:002dde103f4dc54a\"\nchat_id: \"002dde103f4dc54a\"\ncanonical_url: \"https://gemini.google.com/app/002dde103f4dc54a\"\naccount: \"a01086329553@gmail.com\"\nprogress:\n  status: \"complete\"\n---\nbody\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u, c := ResolveWebSession("gemini-web", "002dde103f4dc54a", gemCRV)
+	if u != "https://gemini.google.com/app/002dde103f4dc54a" || c != "firefox-container-10" {
+		t.Fatalf("ResolveWebSession gemini-web = (%q, %q)", u, c)
+	}
+
+	// 2. ai-mode with %20 URL and account-based ledger match (chat_id not in ledger).
+	aiCRV := filepath.Join(tmp, "aimode.crv")
+	aiURL := "https://www.google.com/?udm=50&mstk=tok123&q=hello%20world&aep=146"
+	if err := os.WriteFile(aiCRV, []byte("---yaml\nid: \"ai-mode:002c4ee901eeb9a6\"\ncanonical_url: '"+aiURL+"'\naccount: \"deniska008007@gmail.com\"\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u, c = ResolveWebSession("ai-mode", "ai-mode:002c4ee901eeb9a6", aiCRV)
+	if u != aiURL || c != "firefox-default" {
+		t.Fatalf("ResolveWebSession ai-mode = (%q, %q)", u, c)
+	}
+
+	// 3. Explicit cookie_store_id in frontmatter overrides ledger; url fallback works.
+	explicitCRV := filepath.Join(tmp, "explicit.crv")
+	if err := os.WriteFile(explicitCRV, []byte("---\n# comment\nurl: https://example.com/thread/1\ncookie_store_id: firefox-container-3\n...\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u, c = ResolveWebSession("carve", "t1", explicitCRV)
+	if u != "https://example.com/thread/1" || c != "firefox-container-3" {
+		t.Fatalf("ResolveWebSession explicit = (%q, %q)", u, c)
+	}
+
+	// 4. Missing canonical_url in gemini-web falls back to canonical Gemini URL.
+	u, c = ResolveWebSession("gemini-web", "gemini:deadbeef12345678", filepath.Join(tmp, "missing.crv"))
+	if u != "https://gemini.google.com/app/deadbeef12345678" || c != "" {
+		t.Fatalf("ResolveWebSession gemini fallback = (%q, %q)", u, c)
+	}
+
+	// 5. Non-frontmatter file & unsafe URLs are rejected cleanly.
+	noFence := filepath.Join(tmp, "plain.crv")
+	if err := os.WriteFile(noFence, []byte("plain markdown without fence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := ResolveWebSession("ai-mode", "x1", noFence); u != "" {
+		t.Fatalf("expected empty URL for plain file, got %q", u)
+	}
+	if IsSafeHTTPURL("javascript:alert(1)") || IsSafeHTTPURL("https://example.com/a b") || IsSafeHTTPURL("") || IsSafeHTTPURL("file:///etc/passwd") {
+		t.Fatal("IsSafeHTTPURL accepted unsafe URL")
+	}
+	if !IsSafeHTTPURL("https://127.0.0.1:41997/?cascadeId=abc") {
+		t.Fatal("IsSafeHTTPURL rejected valid loopback URL")
+	}
+}
+
+func TestBuildTermURIAndBrowserResumeCommand(t *testing.T) {
+	uri := BuildTermURI("cd '/work/a+b' && agy --conversation abc-123")
+	if !strings.HasPrefix(uri, "term://") {
+		t.Fatalf("BuildTermURI prefix: %q", uri)
+	}
+	if strings.Contains(uri, "+") || strings.Contains(uri, " ") {
+		t.Fatalf("BuildTermURI left unencoded + or space (unquote_plus hazard): %q", uri)
+	}
+	if !strings.Contains(uri, "%2B") {
+		t.Fatalf("BuildTermURI did not encode + as %%2B: %q", uri)
+	}
+	if BuildTermURI("   ") != "" {
+		t.Fatal("BuildTermURI blank should be empty")
+	}
+
+	aiURL := "https://www.google.com/?udm=50&q=hello%20world"
+	if got := BrowserResumeCommand("linux", aiURL); got != "xdg-open '"+aiURL+"'" {
+		t.Errorf("linux browser cmd = %q", got)
+	}
+	if got := BrowserResumeCommand("darwin", aiURL); got != "open '"+aiURL+"'" {
+		t.Errorf("darwin browser cmd = %q", got)
+	}
+	if got := BrowserResumeCommand("windows", aiURL); !strings.HasPrefix(got, "rundll32 url.dll,FileProtocolHandler ") {
+		t.Errorf("windows browser cmd = %q", got)
+	}
+	if got := BrowserResumeCommand("linux", "javascript:alert(1)"); got != "" {
+		t.Errorf("unsafe URL browser cmd = %q, want empty", got)
+	}
+}
+
+func TestSanitizeDesktopEnv(t *testing.T) {
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := []string{
+		"HOME=" + home,
+		"DISPLAY=:0",
+		"NO_PROXY=*",
+		"no_proxy=*",
+		"HTTP_PROXY=",
+		"HTTPS_PROXY=",
+		"ALL_PROXY=socks5://bad",
+		"GOMAXPROCS=2",
+		"GOMEMLIMIT=500MiB",
+		"GOGC=50",
+		"DEJA_SERVE_TOKEN=secret",
+		"DEJA_MCP_TOKEN=secret2",
+		"PATH=/usr/bin:/bin:" + localBin,
+	}
+	clean := SanitizeDesktopEnv(raw)
+	for _, forbidden := range []string{"NO_PROXY=", "no_proxy=", "HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "GOMAXPROCS=", "GOMEMLIMIT=", "GOGC=", "DEJA_SERVE_TOKEN=", "DEJA_MCP_TOKEN="} {
+		for _, kv := range clean {
+			if strings.HasPrefix(kv, forbidden) {
+				t.Errorf("SanitizeDesktopEnv kept forbidden var %q", kv)
+			}
+		}
+	}
+	if envValue(clean, "DISPLAY") != ":0" {
+		t.Errorf("SanitizeDesktopEnv dropped DISPLAY")
+	}
+	gotPath := envValue(clean, "PATH")
+	if !strings.HasPrefix(gotPath, localBin+string(os.PathListSeparator)) {
+		t.Errorf("SanitizeDesktopEnv PATH = %q, want %s first", gotPath, localBin)
+	}
+	if strings.Count(gotPath, localBin) != 1 {
+		t.Errorf("SanitizeDesktopEnv duplicated localBin in PATH: %q", gotPath)
+	}
+}
+
+func TestDesktopLauncherTerminalNoRealSpawn(t *testing.T) {
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	workDir := filepath.Join(home, "work", "proj")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgy := filepath.Join(localBin, "agy")
+	fakeWrap := filepath.Join(localBin, "wrapthrone")
+	fakeSt := filepath.Join(localBin, "st")
+	for _, p := range []string{fakeAgy, fakeWrap, fakeSt} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var captured *exec.Cmd
+	launcher := &DesktopLauncher{
+		lookPath: lookPathInEnv,
+		startCmd: func(cmd *exec.Cmd) (int, error) {
+			captured = cmd
+			return 4242, nil
+		},
+		environ: func() []string {
+			return []string{
+				"HOME=" + home,
+				"DISPLAY=:0",
+				"NO_PROXY=*",
+				"PATH=/usr/bin:/bin",
+			}
+		},
+		homeDir:  func() string { return home },
+		gbSocket: func() string { return "" },
+		goos:     "linux",
+	}
+
+	resp, err := launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "antigravity",
+		ID:      "83f04dd3-793a-4252-8991-8b596ac67a46",
+		ShortID: "83f04dd3",
+		Target:  "terminal",
+		WorkDir: workDir,
+		Argv:    []string{"agy", "--conversation", "83f04dd3-793a-4252-8991-8b596ac67a46"},
+		Title:   "deja: agy 83f04dd3",
+	})
+	if err != nil {
+		t.Fatalf("Launch terminal: %v", err)
+	}
+	if !resp.OK || resp.Action != "spawned" || resp.Label != "opened in st" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if captured == nil {
+		t.Fatal("startCmd was not called")
+	}
+	if captured.Dir != workDir {
+		t.Errorf("cmd.Dir = %q, want %q", captured.Dir, workDir)
+	}
+	if captured.Path != fakeSt {
+		t.Errorf("cmd.Path = %q, want %q", captured.Path, fakeSt)
+	}
+	// Verify constant sh -c script with positional argv (zero user string interpolation).
+	wantTail := []string{"-t", "deja: agy 83f04dd3", "-e", "sh", "-c", terminalHoldScript, "_", fakeWrap, fakeAgy, "--conversation", "83f04dd3-793a-4252-8991-8b596ac67a46"}
+	if !slices.Equal(captured.Args[1:], wantTail) {
+		t.Errorf("cmd.Args[1:] = %#v\nwant: %#v", captured.Args[1:], wantTail)
+	}
+	if envValue(captured.Env, "NO_PROXY") != "" {
+		t.Errorf("NO_PROXY leaked into spawned st env")
+	}
+
+	// Non-existent WorkDir falls back cleanly to $HOME.
+	_, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "codex",
+		ID:      "c1",
+		ShortID: "c1",
+		Target:  "terminal",
+		WorkDir: filepath.Join(home, "deleted-dir"),
+		Argv:    []string{"codex", "resume", "c1"},
+	})
+	if err != nil {
+		t.Fatalf("Launch deleted workdir: %v", err)
+	}
+	if captured.Dir != home {
+		t.Errorf("deleted workdir cmd.Dir = %q, want home %q", captured.Dir, home)
+	}
+}
+
+func TestDesktopLauncherBrowserViaGBSocketAndFallback(t *testing.T) {
+	// Spin up a real in-process Unix socket mimicking gorge.sock (zero Firefox!).
+	sockPath := filepath.Join(t.TempDir(), "gorge.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var calls []string
+	var lastNav map[string]any
+	var lastSwitch map[string]any
+	var openTabs []gbTab
+
+	srv := &http.Server{
+		ReadHeaderTimeout: time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.URL.Path)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/tabs":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":   true,
+					"data": map[string]any{"tabs": openTabs},
+				})
+			case "/switch":
+				lastSwitch = body
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			case "/navigate":
+				lastNav = body
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":   true,
+					"data": map[string]any{"tab_id": 777},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	var fallbackCmd *exec.Cmd
+	launcher := &DesktopLauncher{
+		lookPath: lookPathInEnv,
+		startCmd: func(cmd *exec.Cmd) (int, error) {
+			fallbackCmd = cmd
+			return 9001, nil
+		},
+		environ:  func() []string { return []string{"DISPLAY=:0", "NO_PROXY=*"} },
+		homeDir:  func() string { return t.TempDir() },
+		gbSocket: func() string { return sockPath },
+		goos:     "linux",
+	}
+
+	// Case 1: Matching Gemini tab already open (with ?google_abuse query suffix) -> switches & focuses it!
+	openTabs = []gbTab{
+		{ID: 101, URL: "https://gemini.google.com/app/002dde103f4dc54a?google_abuse=1", CookieStoreID: "firefox-default"},
+		{ID: 202, URL: "https://gemini.google.com/app/002dde103f4dc54a#turn-3", CookieStoreID: "firefox-container-10"},
+	}
+	resp, err := launcher.Launch(t.Context(), LaunchSpec{
+		Harness:   "gemini-web",
+		ID:        "002dde103f4dc54a",
+		ShortID:   "002dde10",
+		Target:    "browser",
+		WebURL:    "https://gemini.google.com/app/002dde103f4dc54a",
+		Container: "firefox-container-10",
+	})
+	if err != nil {
+		t.Fatalf("Launch focus existing tab: %v", err)
+	}
+	if resp.Action != "focused" || resp.Label != "focused Firefox tab" || resp.Container != "firefox-container-10" {
+		t.Fatalf("unexpected focus resp: %+v", resp)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 202 {
+		t.Errorf("switched tab_id = %v, want 202 (matching container)", lastSwitch["tab_id"])
+	}
+
+	// Case 2: No matching tab -> opens in matching container via /navigate then activates via /switch!
+	openTabs = nil
+	calls = nil
+	lastNav = nil
+	lastSwitch = nil
+	resp, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness:   "ai-mode",
+		ID:        "002c4ee901eeb9a6",
+		ShortID:   "002c4ee9",
+		Target:    "browser",
+		WebURL:    "https://www.google.com/?udm=50&mstk=abc123&q=test",
+		Container: "firefox-container-3",
+	})
+	if err != nil {
+		t.Fatalf("Launch open new tab: %v", err)
+	}
+	if resp.Action != "opened" || resp.Label != "opened in Firefox" {
+		t.Fatalf("unexpected open resp: %+v", resp)
+	}
+	if lastNav["cookie_store_id"] != "firefox-container-3" || lastNav["new_tab"] != true {
+		t.Errorf("navigate payload = %#v", lastNav)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 777 || lastSwitch["focus"] != true {
+		t.Errorf("post-navigate switch payload = %#v, want tab_id=777 focus=true", lastSwitch)
+	}
+
+	// Case 3: agy-web matches existing tab on 127.0.0.1:41997/?cascadeId=<id>.
+	openTabs = []gbTab{{ID: 303, URL: "https://127.0.0.1:41997/?cascadeId=ag-123"}}
+	lastSwitch = nil
+	resp, err = launcher.Launch(t.Context(), LaunchSpec{
+		Harness: "antigravity",
+		ID:      "ag-123",
+		ShortID: "ag-123",
+		Target:  "agy-web",
+		WebURL:  "https://127.0.0.1:41997/?cascadeId=ag-123",
+	})
+	if err != nil || resp.Action != "focused" || resp.Target != "agy-web" {
+		t.Fatalf("agy-web focus resp=%+v err=%v", resp, err)
+	}
+	if gotID, _ := lastSwitch["tab_id"].(float64); int(gotID) != 303 {
+		t.Errorf("agy-web switched tab = %v, want 303", lastSwitch["tab_id"])
+	}
+
+	// Case 4: Socket unavailable -> OS xdg-open / open / rundll32 fallback.
+	for goos, wantBin := range map[string]string{
+		"linux":   "xdg-open",
+		"darwin":  "open",
+		"windows": "rundll32",
+	} {
+		launcher.gbSocket = func() string { return "" }
+		launcher.goos = goos
+		fallbackCmd = nil
+		resp, err = launcher.Launch(t.Context(), LaunchSpec{
+			Harness: "gemini-web",
+			ID:      "deadbeef",
+			Target:  "browser",
+			WebURL:  "https://gemini.google.com/app/deadbeef",
+		})
+		if err != nil || resp.Action != "opened" || resp.Label != "opened in browser" {
+			t.Fatalf("%s fallback resp=%+v err=%v", goos, resp, err)
+		}
+		if fallbackCmd == nil || filepath.Base(fallbackCmd.Args[0]) != wantBin {
+			t.Errorf("%s fallback cmd = %v, want %s", goos, fallbackCmd, wantBin)
+		}
+	}
+}
+
+func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
+	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "s-open-1.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "s-open-1", "cwd": tmp,
+			"timestamp": now.Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "check apinet open flow"},
+		}),
+	})
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	mock := &mockLauncher{
+		resp: OpenResponse{
+			OK:     true,
+			Action: "spawned",
+			Target: "terminal",
+			Label:  "opened in st",
+		},
+	}
+	eng, err := NewEngine(Config{
+		IndexDir: indexDir,
+		ReadOnly: true, // MUST NOT block POST /api/open!
+		Launcher: mock,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Inject synthetic antigravity + imported + deepseek sessions into snapshot for exhaustive dispatch tests.
+	snap := eng.snapshot()
+	addSynthetic := func(meta index.SessionMeta) {
+		ent := buildCatalogEntry(meta, index.SessionFact{})
+		snap.entries = append(snap.entries, ent)
+		snap.byKey[ent.key] = ent
+		snap.byID[meta.ID] = append(snap.byID[meta.ID], ent)
+	}
+	addSynthetic(index.SessionMeta{ID: "ag-99", Harness: "antigravity", Project: "Projects/apinet", Updated: now})
+	addSynthetic(index.SessionMeta{ID: "ds-1", Harness: "deepseek", Project: "Projects/apinet", Updated: now})
+	addSynthetic(index.SessionMeta{ID: "imp-1", Harness: "claude", Project: "imported:peer/apinet", Updated: now})
+
+	ts := httptest.NewServer(NewHandler(eng, ""))
+	defer ts.Close()
+
+	doOpen := func(method, body string, hdrs map[string]string, hostOverride string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, reqErr := http.NewRequestWithContext(t.Context(), method, ts.URL+"/api/open", rdr)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		if hostOverride != "" {
+			req.Host = hostOverride
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		resp, doErr := ts.Client().Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return resp, b
+	}
+
+	// 1. Method guard: GET /api/open -> 405 with Allow: POST.
+	resp, _ := doOpen(http.MethodGet, "", nil, "")
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "POST" {
+		t.Fatalf("GET /api/open status=%d allow=%q", resp.StatusCode, resp.Header.Get("Allow"))
+	}
+
+	// 2. Missing X-Deja-Action: open -> 403.
+	resp, _ = doOpen(http.MethodPost, `{"harness":"claude","id":"s-open-1"}`, map[string]string{"Content-Type": "application/json"}, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing X-Deja-Action status=%d, want 403", resp.StatusCode)
+	}
+
+	// 3. Evil Host (DNS rebinding) -> 403.
+	resp, _ = doOpen(http.MethodPost, `{"id":"s-open-1"}`, map[string]string{"X-Deja-Action": "open"}, "evil.example.com:8071")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Host status=%d, want 403", resp.StatusCode)
+	}
+
+	// 4. Evil Origin -> 403; cross-port localhost Origin -> 403; cross-site Sec-Fetch-Site -> 403.
+	resp, _ = doOpen(http.MethodPost, `{"id":"s-open-1"}`, map[string]string{"X-Deja-Action": "open", "Origin": "https://evil.example.com"}, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Origin status=%d, want 403", resp.StatusCode)
+	}
+	resp, _ = doOpen(http.MethodPost, `{"id":"s-open-1"}`, map[string]string{"X-Deja-Action": "open", "Origin": "http://127.0.0.1:9999"}, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-port loopback Origin status=%d, want 403", resp.StatusCode)
+	}
+	resp, _ = doOpen(http.MethodPost, `{"id":"s-open-1"}`, map[string]string{"X-Deja-Action": "open", "Sec-Fetch-Site": "cross-site"}, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site Sec-Fetch-Site status=%d, want 403", resp.StatusCode)
+	}
+
+	// 5. Payload validation: unknown field (400), trailing JSON (400), shell-metachar ID (400), invalid target (400).
+	validHdrs := map[string]string{"X-Deja-Action": "open", "Origin": ts.URL, "Sec-Fetch-Site": "same-origin"}
+	for _, badBody := range []string{
+		`{"id":"s-open-1","cmd":"rm -rf /"}`,
+		`{"id":"s-open-1"}{"id":"s-open-1"}`,
+		`{"id":"s-open-1; whoami"}`,
+		`{"harness":"bad;h","id":"s-open-1"}`,
+		`{"id":"s-open-1","target":"exec-shell"}`,
+		`{not-json`,
+	} {
+		resp, _ = doOpen(http.MethodPost, badBody, validHdrs, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("bad body %s status=%d, want 400", badBody, resp.StatusCode)
+		}
+	}
+
+	// 6. Unknown session -> 404.
+	resp, _ = doOpen(http.MethodPost, `{"harness":"claude","id":"does-not-exist"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown session status=%d, want 404", resp.StatusCode)
+	}
+
+	// 7. Non-openable sessions (deepseek, imported, agy-web on claude) -> 422.
+	for _, body := range []string{
+		`{"harness":"deepseek","id":"ds-1"}`,
+		`{"harness":"claude","id":"imp-1"}`,
+		`{"harness":"claude","id":"s-open-1","target":"agy-web"}`,
+	} {
+		resp, _ = doOpen(http.MethodPost, body, validHdrs, "")
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Errorf("non-openable %s status=%d, want 422", body, resp.StatusCode)
+		}
+	}
+
+	// 8. Valid POST /api/open in ReadOnly mode -> 200 and dispatches to mockLauncher.
+	resp, body := doOpen(http.MethodPost, `{"harness":"claude","id":"s-open-1","target":"auto"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid POST /api/open status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var openResp OpenResponse
+	if err := json.Unmarshal(body, &openResp); err != nil {
+		t.Fatal(err)
+	}
+	if !openResp.OK || openResp.Action != "spawned" || openResp.ID != "s-open-1" || openResp.Target != "terminal" {
+		t.Fatalf("unexpected openResp: %+v", openResp)
+	}
+	if len(mock.specs) != 1 || mock.specs[0].Target != "terminal" || !slices.Equal(mock.specs[0].Argv, []string{"claude", "--resume", "s-open-1"}) {
+		t.Fatalf("dispatched spec = %+v", mock.specs)
+	}
+
+	// 9. Secondary antigravity target "agy-web" -> 200 with cascadeId URL.
+	mock.resp = OpenResponse{OK: true, Action: "focused", Target: "agy-web", Label: "focused Firefox tab"}
+	resp, body = doOpen(http.MethodPost, `{"harness":"antigravity","id":"ag-99","target":"agy-web"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("agy-web POST /api/open status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var agyResp OpenResponse
+	if err := json.Unmarshal(body, &agyResp); err != nil {
+		t.Fatal(err)
+	}
+	if agyResp.WebURL != "https://127.0.0.1:41997/?cascadeId=ag-99" || agyResp.Target != "agy-web" {
+		t.Fatalf("unexpected agyResp: %+v", agyResp)
+	}
+
+	// 10. Launcher failure -> 502 Bad Gateway.
+	mock.err = errors.New("st binary missing")
+	resp, _ = doOpen(http.MethodPost, `{"harness":"claude","id":"s-open-1"}`, validHdrs, "")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("launcher error status=%d, want 502", resp.StatusCode)
+	}
+	mock.err = nil
+
+	// 11. Policy-withheld session returns 404 (no oracle).
+	polPath := filepath.Join(tmp, "pol.json")
+	if err := os.WriteFile(polPath, []byte(`{"activations":{"search":{"imported":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polPath)
+	_ = policy.Load()
+	engPol, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Launcher: mock, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, status, oerr := engPol.Open(t.Context(), OpenRequest{ID: "nonexistent-withheld"}); oerr == nil || status != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown/withheld session, got %d %v", status, oerr)
+	}
+
+	// 12. Token-protected mode rejects missing Bearer with 401 and accepts valid Bearer.
+	tsAuth := httptest.NewServer(NewHandler(eng, "open-secret-tok"))
+	defer tsAuth.Close()
+	reqUnauth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, tsAuth.URL+"/api/open", bytes.NewBufferString(`{"id":"s-open-1"}`))
+	reqUnauth.Header.Set("X-Deja-Action", "open")
+	rUnauth, err := tsAuth.Client().Do(reqUnauth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rUnauth.Body.Close()
+	if rUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/open status=%d, want 401", rUnauth.StatusCode)
+	}
+
+	// 13. Valid Bearer POST /api/open + GET /api/topics endpoint check.
+	reqAuth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, tsAuth.URL+"/api/open", bytes.NewBufferString(`{"harness":"claude","id":"s-open-1","target":"terminal"}`))
+	reqAuth.Header.Set("Authorization", "Bearer open-secret-tok")
+	reqAuth.Header.Set("X-Deja-Action", "open")
+	reqAuth.Header.Set("Origin", tsAuth.URL)
+	rAuth, err := tsAuth.Client().Do(reqAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rAuth.Body.Close()
+	if rAuth.StatusCode != http.StatusOK {
+		t.Fatalf("auth POST /api/open status=%d, want 200", rAuth.StatusCode)
+	}
+
+	reqTopics, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/topics?kind=all&sort=activity", nil)
+	rTopics, err := ts.Client().Do(reqTopics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicsBody, _ := io.ReadAll(rTopics.Body)
+	_ = rTopics.Body.Close()
+	if rTopics.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/topics status=%d body=%s", rTopics.StatusCode, string(topicsBody))
+	}
+	var topicsResp TopicsResponse
+	if err := json.Unmarshal(topicsBody, &topicsResp); err != nil {
+		t.Fatalf("decode /api/topics: %v", err)
+	}
+	if topicsResp.Kind != "all" || topicsResp.Sort != "activity" {
+		t.Errorf("unexpected topicsResp header: %+v", topicsResp)
+	}
+}
+
+func TestDefaultOpenResolverAndDesktopEdgeCases(t *testing.T) {
+	workDir := t.TempDir()
+	for _, tc := range []struct {
+		harness  string
+		id       string
+		wantKind string
+		wantBin  string
+	}{
+		{"antigravity", "ag-1", "terminal", "agy"},
+		{"claude", "cl-1", "terminal", "claude"},
+		{"codex", "cx-1", "terminal", "codex"},
+		{"opencode", "oc-1", "terminal", "opencode"},
+		{"gemini", "gm-1", "terminal", "gemini"},
+		{"cursor", "cu-1", "terminal", "cursor-agent"},
+		{"qwen", "qw-1", "terminal", "qwen"},
+		{"gigacode", "gg-1", "terminal", "gigacode"},
+		{"kimi", "km-1", "terminal", "kimi"},
+		{"crush", "cr-1", "terminal", "crush"},
+		{"hermes", "hm-1", "terminal", "hermes"},
+	} {
+		info := DefaultOpenResolver(tc.harness, tc.id, workDir)
+		if info.OpenKind != tc.wantKind || len(info.Argv) == 0 || info.Argv[0] != tc.wantBin || info.WorkDir != workDir || !strings.HasPrefix(info.TermURI, "term://") {
+			t.Errorf("DefaultOpenResolver(%q) = %+v", tc.harness, info)
+		}
+	}
+
+	if info := DefaultOpenResolver("deepseek", "ds-1", ""); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("deepseek DefaultOpenResolver = %+v", info)
+	}
+	if info := DefaultOpenResolver("claude", "bad;id", ""); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("bad id DefaultOpenResolver = %+v", info)
+	}
+	if info := DefaultOpenResolver("ai-mode", "x1", filepath.Join(workDir, "missing.crv")); info.OpenKind != "" || info.ErrReason == "" {
+		t.Errorf("missing ai-mode DefaultOpenResolver = %+v", info)
+	}
+	if info := DefaultOpenResolver("gemini-web", "deadbeef1234", ""); info.OpenKind != "browser" || info.WebURL != "https://gemini.google.com/app/deadbeef1234" {
+		t.Errorf("gemini-web DefaultOpenResolver = %+v", info)
+	}
+
+	// Engine.Open browser target + auto browser target + terminal target error paths.
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	mock := &mockLauncher{resp: OpenResponse{OK: true, Action: "opened", Label: "opened in Firefox"}}
+	eng := &Engine{
+		cfg: Config{Launcher: mock, Open: DefaultOpenResolver, Now: func() time.Time { return now }},
+		snap: &catalogSnapshot{
+			byKey: map[string]*catalogEntry{},
+			byID:  map[string][]*catalogEntry{},
+		},
+	}
+	gemEnt := buildCatalogEntry(index.SessionMeta{ID: "deadbeef1234", Harness: "gemini-web", Updated: now}, index.SessionFact{})
+	eng.snap.byKey[gemEnt.key] = gemEnt
+	eng.snap.byID[gemEnt.meta.ID] = []*catalogEntry{gemEnt}
+
+	resp, status, err := eng.Open(t.Context(), OpenRequest{Harness: "gemini-web", ID: "deadbeef1234", Target: "auto"})
+	if err != nil || status != http.StatusOK || resp.Target != "browser" {
+		t.Fatalf("gemini-web auto open: status=%d resp=%+v err=%v", status, resp, err)
+	}
+	resp, status, err = eng.Open(t.Context(), OpenRequest{Harness: "gemini-web", ID: "deadbeef1234", Target: "browser"})
+	if err != nil || status != http.StatusOK || resp.Target != "browser" {
+		t.Fatalf("gemini-web browser open: status=%d resp=%+v err=%v", status, resp, err)
+	}
+	if _, status, err := eng.Open(t.Context(), OpenRequest{Harness: "gemini-web", ID: "deadbeef1234", Target: "terminal"}); err == nil || status != http.StatusUnprocessableEntity {
+		t.Fatalf("gemini-web terminal open should be 422, got %d %v", status, err)
+	}
+
+	// DesktopLauncher error paths (unsupported target, empty argv, invalid URL, st missing).
+	dl := &DesktopLauncher{
+		lookPath: func(string, []string) (string, error) { return "", errors.New("not found") },
+		startCmd: func(*exec.Cmd) (int, error) { return 0, errors.New("spawn failed") },
+		environ:  func() []string { return []string{"DISPLAY=:0"} },
+		homeDir:  func() string { return "" },
+		gbSocket: func() string { return "" },
+		goos:     "linux",
+	}
+	if _, err := dl.Launch(t.Context(), LaunchSpec{Target: "invalid"}); err == nil {
+		t.Error("expected error for unsupported target")
+	}
+	if _, err := dl.Launch(t.Context(), LaunchSpec{Target: "terminal"}); err == nil {
+		t.Error("expected error for empty argv")
+	}
+	if _, err := dl.Launch(t.Context(), LaunchSpec{Target: "browser", WebURL: "javascript:alert(1)"}); err == nil {
+		t.Error("expected error for unsafe web URL")
+	}
+	if _, err := dl.Launch(t.Context(), LaunchSpec{Target: "browser", WebURL: "https://example.com"}); err == nil {
+		t.Error("expected error when fallback startCmd fails")
+	}
+
+	// defaultGBSocketPath picks GB_SOCKET_PATH when present.
+	fakeSock := filepath.Join(workDir, "custom.sock")
+	if err := os.WriteFile(fakeSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GB_SOCKET_PATH", fakeSock)
+	if got := defaultGBSocketPath(); got != fakeSock {
+		t.Errorf("defaultGBSocketPath() = %q, want %q", got, fakeSock)
+	}
+
+	// matchOpenBrowserTab: ai-mode mstk/mtid match, carve exact URL match, and container fallback.
+	aiTarget, _ := url.Parse("https://www.google.com/?udm=50&mstk=m1&mtid=t2")
+	tab, ok := matchOpenBrowserTab([]gbTab{
+		{ID: 1, URL: "https://www.google.com/?udm=50&mstk=m1", CookieStoreID: "firefox-default"},
+	}, LaunchSpec{Harness: "ai-mode", ID: "id1", WebURL: aiTarget.String(), Container: "firefox-container-3"}, aiTarget)
+	if !ok || tab.ID != 1 {
+		t.Errorf("ai-mode tab fallback match = (%+v, %v)", tab, ok)
+	}
+	carveTarget, _ := url.Parse("https://example.com/chat/42")
+	tab, ok = matchOpenBrowserTab([]gbTab{
+		{ID: 5, URL: "https://example.com/chat/42#section"},
+	}, LaunchSpec{Harness: "carve", ID: "42", WebURL: carveTarget.String()}, carveTarget)
+	if !ok || tab.ID != 5 {
+		t.Errorf("carve tab match = (%+v, %v)", tab, ok)
+	}
+
+	// lookPathInEnv direct path & missing executable check.
+	execFile := filepath.Join(workDir, "mybin")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := lookPathInEnv(execFile, nil); err != nil || got != execFile {
+		t.Errorf("lookPathInEnv direct = (%q, %v)", got, err)
+	}
+	if _, err := lookPathInEnv(filepath.Join(workDir, "nope"), nil); err == nil {
+		t.Error("lookPathInEnv missing direct path should fail")
+	}
+	if got := NewDesktopLauncher(); got == nil || got.homeDir() == "" {
+		t.Errorf("NewDesktopLauncher sanity failed")
+	}
+
+	// High-entropy ID preservation & Antigravity artifact parent UUID normalization (#102).
+	hiEntID := "ses_3EfE8xK9mPqR2vWz7yBn4cJd6h"
+	if got := safeSessionID(hiEntID); got != hiEntID {
+		t.Fatalf("safeSessionID(%q) = %q, want unredacted ID", hiEntID, got)
+	}
+	opEnt := buildCatalogEntry(index.SessionMeta{ID: hiEntID, Harness: "opencode", Updated: now}, index.SessionFact{})
+	if !strings.HasPrefix(opEnt.shortID, "ses_3EfE8") || strings.Contains(opEnt.shortID, "redacted") {
+		t.Fatalf("high-entropy shortID was mangled: got %q", opEnt.shortID)
+	}
+	eng.cfg.Resume = DefaultResumeResolver
+	eng.snap.entries = append(eng.snap.entries, opEnt)
+	eng.snap.byKey[opEnt.key] = opEnt
+	eng.snap.byID[opEnt.meta.ID] = []*catalogEntry{opEnt}
+	if opResp, opCode, opErr := eng.Open(t.Context(), OpenRequest{Harness: "opencode", ID: hiEntID, Target: "auto"}); opErr != nil || opCode != http.StatusOK || opResp.ID != hiEntID {
+		t.Fatalf("high-entropy Open failed: code=%d resp=%+v err=%v", opCode, opResp, opErr)
+	}
+	artID := "artifact-a70dbb4b-5bb1-499e-b98e-c4ae3b8afe7f-deja_01_audit"
+	wantConv := "a70dbb4b-5bb1-499e-b98e-c4ae3b8afe7f"
+	if got := NormalizeAntigravityID(artID); got != wantConv {
+		t.Errorf("NormalizeAntigravityID(%q) = %q, want %q", artID, got, wantConv)
+	}
+	agInfo := DefaultOpenResolver("antigravity", artID, "")
+	if !strings.Contains(agInfo.WebURL, wantConv) || strings.Contains(agInfo.WebURL, "artifact-") {
+		t.Errorf("DefaultOpenResolver antigravity artifact webURL = %q", agInfo.WebURL)
+	}
+}

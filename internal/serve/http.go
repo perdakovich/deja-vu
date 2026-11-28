@@ -3,7 +3,9 @@ package serve
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,6 +37,20 @@ func NewHandler(e *Engine, token string) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
+		p := r.URL.Path
+		if p == "/api/open" {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed", r.Method == http.MethodHead)
+				return
+			}
+			if !allowedOpenRequest(w, r, tok) {
+				return
+			}
+			handleOpenAPI(w, r, e)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -44,7 +60,6 @@ func NewHandler(e *Engine, token string) http.Handler {
 			return
 		}
 
-		p := r.URL.Path
 		if strings.HasPrefix(p, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 			handleAPI(w, r, e, p)
@@ -57,6 +72,66 @@ func NewHandler(e *Engine, token string) http.Handler {
 			http.NotFound(w, r)
 		}
 	})
+}
+
+func allowedOpenRequest(w http.ResponseWriter, r *http.Request, token string) bool {
+	if !allowedRequest(w, r, token) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-Deja-Action")) != "open" {
+		writeJSONError(w, http.StatusForbidden, "missing X-Deja-Action: open header", false)
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		writeJSONError(w, http.StatusForbidden, "cross-site request forbidden", false)
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		// allowedRequest already verified Origin parses cleanly as http(s) on loopback.
+		u, _ := url.Parse(origin)
+		reqPort := ""
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(r.Host)); err == nil {
+			reqPort = p
+		}
+		originPort := u.Port()
+		if originPort == "" {
+			if u.Scheme == "https" {
+				originPort = "443"
+			} else {
+				originPort = "80"
+			}
+		}
+		if reqPort != "" && originPort != reqPort {
+			writeJSONError(w, http.StatusForbidden, "forbidden origin", false)
+			return false
+		}
+	}
+	return true
+}
+
+func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
+	if err := e.ReloadIfStale(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "reload failed", false)
+		return
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec.DisallowUnknownFields()
+	var req OpenRequest
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body", false)
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body", false)
+		return
+	}
+	resp, status, err := e.Open(r.Context(), req)
+	if err != nil {
+		writeJSONError(w, status, err.Error(), false)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp, false)
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {

@@ -3,6 +3,7 @@
 package serve
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"time"
@@ -17,6 +18,60 @@ import (
 // resume command and an optional local web URL (for example Antigravity Web).
 type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string)
 
+// OpenRequest is the wire payload for POST /api/open.
+type OpenRequest struct {
+	Harness string `json:"harness"` // optional if id unique; if set, must match safeIDPattern
+	ID      string `json:"id"`      // required; must match safeIDPattern
+	Target  string `json:"target"`  // ""|"auto" (default), "terminal", "browser", "agy-web"
+}
+
+// OpenResponse is the wire payload returned by POST /api/open.
+type OpenResponse struct {
+	OK        bool   `json:"ok"`
+	Action    string `json:"action"` // "spawned" | "focused" | "opened"
+	Target    string `json:"target"` // "terminal" | "browser" | "agy-web"
+	Label     string `json:"label"`  // "opened in st" | "focused Firefox tab" | "opened in Firefox" | "opened in browser"
+	Harness   string `json:"harness"`
+	ID        string `json:"id"`
+	ShortID   string `json:"short_id"`
+	WebURL    string `json:"web_url,omitempty"`
+	Container string `json:"container,omitempty"`
+}
+
+// LaunchSpec holds validated, server-resolved launch parameters handed to a Launcher.
+type LaunchSpec struct {
+	Harness   string
+	ID        string
+	ShortID   string
+	Target    string   // resolved: "terminal" | "browser" | "agy-web"
+	WorkDir   string   // validated existing absolute dir (or "")
+	Argv      []string // raw argv without shell interpolation
+	Title     string   // terminal window title
+	WebURL    string   // validated http/https URL
+	Container string   // optional Firefox cookieStoreId
+}
+
+// Launcher executes a server-resolved LaunchSpec on the local desktop.
+type Launcher interface {
+	Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error)
+}
+
+// OpenInfo describes how a session can be opened natively in a terminal or browser.
+type OpenInfo struct {
+	OpenKind  string // "terminal" | "browser" | ""
+	OpenLabel string // e.g. "st · agy", "Firefox · gemini-web"
+	ResumeCmd string
+	WebURL    string
+	TermURI   string
+	WorkDir   string
+	Argv      []string
+	Container string
+	ErrReason string
+}
+
+// OpenResolver maps a session's harness, id, and path to its native open metadata.
+type OpenResolver func(harness, id, path string) OpenInfo
+
 // Config configures a serve Engine.
 type Config struct {
 	IndexDir     string           // defaults to index.DefaultDir()
@@ -25,6 +80,8 @@ type Config struct {
 	ReadOnly     bool             // never rebuild or mutate the on-disk index
 	Token        string           // optional DEJA_SERVE_TOKEN for non-loopback bind
 	Resume       ResumeResolver   // optional; falls back to DefaultResumeResolver
+	Open         OpenResolver     // optional; falls back to DefaultOpenResolver
+	Launcher     Launcher         // optional; defaults to NewDesktopLauncher()
 	Now          func() time.Time // optional clock for deterministic tests
 }
 
@@ -221,6 +278,9 @@ type EpisodeSummary struct {
 	TurnHits       []TurnHit      `json:"turn_hits"`
 	ResumeCmd      string         `json:"resume_cmd"`
 	WebURL         string         `json:"web_url"`
+	OpenKind       string         `json:"open_kind,omitempty"`
+	OpenLabel      string         `json:"open_label,omitempty"`
+	TermURI        string         `json:"term_uri,omitempty"`
 }
 
 // ChildSummary is a compact collapsed subagent or worker summary.
@@ -276,6 +336,9 @@ type SessionResponse struct {
 	Facets               []string         `json:"facets"`
 	ResumeCmd            string           `json:"resume_cmd"`
 	WebURL               string           `json:"web_url"`
+	OpenKind             string           `json:"open_kind,omitempty"`
+	OpenLabel            string           `json:"open_label,omitempty"`
+	TermURI              string           `json:"term_uri,omitempty"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`
 	Children             []ChildSummary   `json:"children"`
 	MessagesTotal        int              `json:"messages_total"`

@@ -609,6 +609,13 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		rawTitle = ""
 	}
 	resumeCmd, webURL := e.cfg.Resume(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	openInfo := e.resolveOpenInfo(ent)
+	if webURL == "" && openInfo.WebURL != "" {
+		webURL = openInfo.WebURL
+	}
+	if resumeCmd == "" && openInfo.ResumeCmd != "" {
+		resumeCmd = openInfo.ResumeCmd
+	}
 
 	return EpisodeSummary{
 		ID:             safeSessionID(ent.meta.ID),
@@ -641,6 +648,9 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		TurnHits:       turnHits,
 		ResumeCmd:      resumeCmd,
 		WebURL:         webURL,
+		OpenKind:       openInfo.OpenKind,
+		OpenLabel:      openInfo.OpenLabel,
+		TermURI:        openInfo.TermURI,
 	}
 }
 
@@ -1317,6 +1327,13 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 		facets = []string{}
 	}
 	resumeCmd, webURL := e.cfg.Resume(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	openInfo := e.resolveOpenInfo(ent)
+	if webURL == "" && openInfo.WebURL != "" {
+		webURL = openInfo.WebURL
+	}
+	if resumeCmd == "" && openInfo.ResumeCmd != "" {
+		resumeCmd = openInfo.ResumeCmd
+	}
 
 	return SessionResponse{
 		ID:                   safeSessionID(ent.meta.ID),
@@ -1334,6 +1351,9 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 		Facets:               facets,
 		ResumeCmd:            resumeCmd,
 		WebURL:               webURL,
+		OpenKind:             openInfo.OpenKind,
+		OpenLabel:            openInfo.OpenLabel,
+		TermURI:              openInfo.TermURI,
 		Parent:               parent,
 		Children:             makeChildSummaries(ent.childEntries, 0),
 		MessagesTotal:        len(rawMsgs),

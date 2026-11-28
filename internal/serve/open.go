@@ -1,0 +1,1084 @@
+package serve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/proc"
+)
+
+const (
+	// terminalHoldScript runs the argv passed via positional parameters ("$@")
+	// without interpolating any user/session string into sh -c. On exit 0 the
+	// terminal closes cleanly; on non-zero exit it holds open until Enter so
+	// diagnostic output is never lost.
+	terminalHoldScript = `"$@"; rc=$?; if [ "$rc" -ne 0 ]; then printf '\n[deja: exited %d — press Enter to close] ' "$rc"; read -r _; fi; exit "$rc"`
+
+	carveFrontmatterMaxBytes = 8192
+	gbDialTimeout            = 1500 * time.Millisecond
+	gbHTTPTimeout            = 3 * time.Second
+)
+
+var (
+	safeContainerPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+	strippedDesktopEnvKeys = map[string]bool{
+		"NO_PROXY":         true,
+		"no_proxy":         true,
+		"ALL_PROXY":        true,
+		"all_proxy":        true,
+		"HTTP_PROXY":       true,
+		"HTTPS_PROXY":      true,
+		"http_proxy":       true,
+		"https_proxy":      true,
+		"GOMAXPROCS":       true,
+		"GOMEMLIMIT":       true,
+		"GOGC":             true,
+		"DEJA_SERVE_TOKEN": true,
+		"DEJA_MCP_TOKEN":   true,
+	}
+)
+
+// CarveMeta holds relevant frontmatter fields extracted from a .crv archive.
+type CarveMeta struct {
+	CanonicalURL  string
+	URL           string
+	Account       string
+	ChatID        string
+	CookieStoreID string
+	Container     string
+}
+
+type gorgeLedgerEntry struct {
+	Account       string `json:"account"`
+	CookieStoreID string `json:"cookie_store_id"`
+}
+
+type gorgeLedgerCache struct {
+	mu        sync.Mutex
+	path      string
+	modTime   time.Time
+	size      int64
+	byChatID  map[string]string
+	byAccount map[string]string
+}
+
+var defaultGorgeLedger gorgeLedgerCache
+
+// ParseCarveFrontmatter reads at most the first 8 KiB of a .crv file and
+// extracts canonical_url/url, account, chat_id, and optional container keys
+// from its leading YAML frontmatter block (---, ---yaml, or ---yml).
+func ParseCarveFrontmatter(path string) CarveMeta {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return CarveMeta{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return CarveMeta{}
+	}
+	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, carveFrontmatterMaxBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return CarveMeta{}
+	}
+	raw := strings.ReplaceAll(string(buf[:n]), "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+	if len(lines) < 2 {
+		return CarveMeta{}
+	}
+	first := strings.TrimSpace(lines[0])
+	if first != "---" && first != "---yaml" && first != "---yml" {
+		return CarveMeta{}
+	}
+
+	var meta CarveMeta
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "..." {
+			break
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// Only parse top-level keys (ignore indented nested mappings/lists).
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := unquoteYAMLValue(v)
+		switch key {
+		case "canonical_url":
+			meta.CanonicalURL = val
+		case "url":
+			meta.URL = val
+		case "account":
+			meta.Account = val
+		case "chat_id":
+			meta.ChatID = val
+		case "cookie_store_id":
+			meta.CookieStoreID = val
+		case "container":
+			meta.Container = val
+		}
+	}
+	return meta
+}
+
+func unquoteYAMLValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 {
+		if s[0] == '"' && s[len(s)-1] == '"' {
+			if uq, err := strconv.Unquote(s); err == nil {
+				return strings.TrimSpace(uq)
+			}
+			return strings.TrimSpace(s[1 : len(s)-1])
+		}
+		if s[0] == '\'' && s[len(s)-1] == '\'' {
+			return strings.TrimSpace(strings.ReplaceAll(s[1:len(s)-1], "''", "'"))
+		}
+	}
+	return s
+}
+
+// IsSafeHTTPURL reports whether raw is a well-formed http/https URL without
+// whitespace or control characters.
+func IsSafeHTTPURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return strings.TrimSpace(u.Host) != ""
+}
+
+// NormalizeWebChatID strips known harness prefixes (gemini:, ai-mode:) from a
+// web session ID.
+func NormalizeWebChatID(harness, id string) string {
+	id = strings.TrimSpace(id)
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "gemini-web":
+		id = strings.TrimPrefix(id, "gemini:")
+	case "ai-mode":
+		id = strings.TrimPrefix(id, "ai-mode:")
+	case "carve":
+		id = strings.TrimPrefix(id, "gemini:")
+		id = strings.TrimPrefix(id, "ai-mode:")
+	}
+	return strings.TrimSpace(id)
+}
+
+// ResolveWebSession resolves the canonical http(s) URL and optional Firefox
+// cookieStoreId container for gemini-web, ai-mode, or carve sessions using the
+// .crv frontmatter, canonical ID fallback, and lazy-cached Gorge ledger.
+func ResolveWebSession(harness, id, path string) (webURL, container string) {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	chatID := NormalizeWebChatID(h, id)
+
+	meta := ParseCarveFrontmatter(path)
+	if meta.ChatID != "" && chatID == "" {
+		chatID = strings.TrimSpace(meta.ChatID)
+	}
+
+	candURL := strings.TrimSpace(meta.CanonicalURL)
+	if candURL == "" {
+		candURL = strings.TrimSpace(meta.URL)
+	}
+	if IsSafeHTTPURL(candURL) {
+		webURL = candURL
+	} else if h == "gemini-web" && chatID != "" && safeIDPattern.MatchString(chatID) {
+		webURL = "https://gemini.google.com/app/" + chatID
+	}
+
+	candContainer := strings.TrimSpace(meta.CookieStoreID)
+	if candContainer == "" {
+		candContainer = strings.TrimSpace(meta.Container)
+	}
+	if candContainer != "" && safeContainerPattern.MatchString(candContainer) {
+		container = candContainer
+	} else {
+		container = lookupGorgeContainer(chatID, meta.Account)
+	}
+	return webURL, container
+}
+
+func gorgeLedgerPath() string {
+	if p := strings.TrimSpace(os.Getenv("DEJA_GORGE_LEDGER")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "gorge", "ledger", "gemini.google.com.json")
+}
+
+func lookupGorgeContainer(chatID, account string) string {
+	p := gorgeLedgerPath()
+	if p == "" {
+		return ""
+	}
+	return defaultGorgeLedger.lookup(p, chatID, account)
+}
+
+func (c *gorgeLedgerCache) lookup(path, chatID, account string) string {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.path != path || !c.modTime.Equal(fi.ModTime()) || c.size != fi.Size() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		var entries map[string]gorgeLedgerEntry
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return ""
+		}
+		byChat := make(map[string]string, len(entries))
+		byAcc := make(map[string]string, 8)
+		for k, v := range entries {
+			cid := strings.TrimSpace(v.CookieStoreID)
+			if cid == "" || !safeContainerPattern.MatchString(cid) {
+				continue
+			}
+			if k != "" {
+				byChat[k] = cid
+			}
+			if acc := strings.ToLower(strings.TrimSpace(v.Account)); acc != "" {
+				if _, exists := byAcc[acc]; !exists {
+					byAcc[acc] = cid
+				}
+			}
+		}
+		c.path = path
+		c.modTime = fi.ModTime()
+		c.size = fi.Size()
+		c.byChatID = byChat
+		c.byAccount = byAcc
+	}
+
+	if chatID != "" {
+		if cid := c.byChatID[chatID]; cid != "" {
+			return cid
+		}
+	}
+	if acc := strings.ToLower(strings.TrimSpace(account)); acc != "" {
+		if cid := c.byAccount[acc]; cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
+// BrowserResumeCommand formats a safe, pasteable single-line command that opens
+// webURL in the platform's browser without triggering Windows cmd.exe %VAR%
+// checks on POSIX shells (so percent-encoded AI Mode URLs work cleanly).
+func BrowserResumeCommand(goos, webURL string) string {
+	if !IsSafeHTTPURL(webURL) {
+		return ""
+	}
+	switch goos {
+	case "darwin":
+		return "open " + posixSingleQuote(webURL)
+	case "windows":
+		return `rundll32 url.dll,FileProtocolHandler "` + strings.ReplaceAll(webURL, `"`, `%22`) + `"`
+	default:
+		return "xdg-open " + posixSingleQuote(webURL)
+	}
+}
+
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// BuildTermURI encodes a shell command line into an evgvs/terminal-url-handler
+// compatible term:// URI. All non-RFC3986-unreserved bytes (including '+') are
+// percent-encoded so Python's urllib.parse.unquote_plus never mangles '+' into
+// spaces.
+func BuildTermURI(cmdline string) string {
+	cmdline = strings.TrimSpace(cmdline)
+	if cmdline == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len("term://") + len(cmdline)*2)
+	b.WriteString("term://")
+	const hexDigits = "0123456789ABCDEF"
+	for i := range len(cmdline) {
+		c := cmdline[i]
+		isUnreserved := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~'
+		if isUnreserved {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+// IsWebHarness reports whether harness is a web/Carve session type that opens
+// directly in a browser tab rather than a terminal emulator.
+func IsWebHarness(harness string) bool {
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "gemini-web", "ai-mode", "carve":
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultOpenResolver builds OpenInfo using built-in per-harness rules when
+// Config.Open is not supplied by the CLI layer.
+func DefaultOpenResolver(harness, id, path string) OpenInfo {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	id = strings.TrimSpace(id)
+	path = strings.TrimSpace(path)
+
+	if IsWebHarness(h) {
+		webURL, container := ResolveWebSession(h, id, path)
+		if webURL == "" {
+			return OpenInfo{ErrReason: fmt.Sprintf("%s session has no resolvable web URL", h)}
+		}
+		return OpenInfo{
+			OpenKind:  "browser",
+			OpenLabel: "Firefox · " + h,
+			ResumeCmd: BrowserResumeCommand(runtime.GOOS, webURL),
+			WebURL:    webURL,
+			Container: container,
+		}
+	}
+
+	if id == "" || !safeIDPattern.MatchString(id) {
+		return OpenInfo{ErrReason: "session id contains unsupported characters"}
+	}
+
+	var argv []string
+	var shortBin string
+	var webURL string
+	var workDir string
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		workDir = path
+	}
+
+	switch h {
+	case "antigravity":
+		convID := NormalizeAntigravityID(id)
+		shortBin = "agy"
+		argv = []string{"agy", "--conversation", convID}
+		webURL = "https://127.0.0.1:41997/?cascadeId=" + convID
+	case "claude":
+		shortBin = "claude"
+		argv = []string{"claude", "--resume", id}
+	case "codex":
+		shortBin = "codex"
+		argv = []string{"codex", "resume", id}
+	case "opencode":
+		shortBin = "opencode"
+		argv = []string{"opencode", "-s", id}
+	case "gemini":
+		shortBin = "gemini"
+		argv = []string{"gemini", "--resume", id}
+	case "cursor":
+		shortBin = "cursor-agent"
+		argv = []string{"cursor-agent", "--resume", id}
+	case "qwen":
+		shortBin = "qwen"
+		argv = []string{"qwen", "-r", id}
+	case "gigacode":
+		shortBin = "gigacode"
+		argv = []string{"gigacode", "-r", id}
+	case "kimi":
+		shortBin = "kimi"
+		argv = []string{"kimi", "--session", id}
+	case "crush":
+		shortBin = "crush"
+		argv = []string{"crush", "--session", id}
+	case "hermes":
+		shortBin = "hermes"
+		argv = []string{"hermes", "--resume", id}
+	default:
+		return OpenInfo{ErrReason: fmt.Sprintf("harness %q does not support native open", harness)}
+	}
+
+	cmdLine := strings.Join(argv, " ")
+	termCmd := cmdLine
+	if workDir != "" {
+		termCmd = "cd " + posixSingleQuote(workDir) + " && " + cmdLine
+	}
+	return OpenInfo{
+		OpenKind:  "terminal",
+		OpenLabel: "st · " + shortBin,
+		ResumeCmd: cmdLine,
+		WebURL:    webURL,
+		TermURI:   BuildTermURI(termCmd),
+		WorkDir:   workDir,
+		Argv:      argv,
+	}
+}
+
+func (e *Engine) resolveOpenInfo(ent *catalogEntry) OpenInfo {
+	if ent == nil {
+		return OpenInfo{ErrReason: "session not found"}
+	}
+	if ent.meta.IsImported() {
+		return OpenInfo{ErrReason: "imported session cannot be opened locally"}
+	}
+	if e.cfg.Open != nil {
+		return e.cfg.Open(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	}
+	return DefaultOpenResolver(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+}
+
+// Open validates an ID-only open request against the policy-filtered warm
+// catalog and dispatches it to the configured Launcher. Returns an HTTP status
+// code alongside any error so http.go can emit exact 400/404/422/502 errors.
+func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, error) {
+	id := strings.TrimSpace(req.ID)
+	harness := strings.TrimSpace(req.Harness)
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+
+	if id == "" || !safeIDPattern.MatchString(id) {
+		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
+	}
+	if harness != "" && !safeIDPattern.MatchString(harness) {
+		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid harness")
+	}
+	if target == "" {
+		target = "auto"
+	}
+	switch target {
+	case "auto", "terminal", "browser", "agy-web":
+	default:
+		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid target")
+	}
+
+	snap := e.snapshot()
+	ent := findCatalogEntry(snap, harness, id)
+	if ent == nil {
+		return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
+	}
+	if ent.meta.IsImported() {
+		return OpenResponse{}, http.StatusUnprocessableEntity, errors.New("session was synced from another machine and cannot be opened locally")
+	}
+
+	info := e.resolveOpenInfo(ent)
+	spec := LaunchSpec{
+		Harness:   ent.meta.Harness,
+		ID:        ent.meta.ID,
+		ShortID:   ent.shortID,
+		WorkDir:   info.WorkDir,
+		Argv:      info.Argv,
+		WebURL:    info.WebURL,
+		Container: info.Container,
+	}
+
+	switch target {
+	case "agy-web":
+		if !strings.EqualFold(ent.meta.Harness, "antigravity") || !IsSafeHTTPURL(info.WebURL) {
+			return OpenResponse{}, http.StatusUnprocessableEntity, errors.New("agy-web target is only available for antigravity sessions")
+		}
+		spec.Target = "agy-web"
+	case "browser":
+		if !IsSafeHTTPURL(info.WebURL) {
+			reason := info.ErrReason
+			if reason == "" {
+				reason = "session has no web URL to open"
+			}
+			return OpenResponse{}, http.StatusUnprocessableEntity, errors.New(reason)
+		}
+		spec.Target = "browser"
+	case "terminal":
+		if len(info.Argv) == 0 {
+			reason := info.ErrReason
+			if reason == "" {
+				reason = "session cannot be reopened in a terminal"
+			}
+			return OpenResponse{}, http.StatusUnprocessableEntity, errors.New(reason)
+		}
+		spec.Target = "terminal"
+	default: // "auto"
+		switch {
+		case info.OpenKind == "terminal" && len(info.Argv) > 0:
+			spec.Target = "terminal"
+		case info.OpenKind == "browser" && IsSafeHTTPURL(info.WebURL):
+			spec.Target = "browser"
+		case len(info.Argv) > 0:
+			spec.Target = "terminal"
+		case IsSafeHTTPURL(info.WebURL):
+			spec.Target = "browser"
+		default:
+			reason := info.ErrReason
+			if reason == "" {
+				reason = "session cannot be opened natively"
+			}
+			return OpenResponse{}, http.StatusUnprocessableEntity, errors.New(reason)
+		}
+	}
+
+	if spec.Target == "terminal" {
+		bin := filepath.Base(spec.Argv[0])
+		if bin == "wrapthrone" && len(spec.Argv) > 1 {
+			bin = filepath.Base(spec.Argv[1])
+		}
+		spec.Title = fmt.Sprintf("deja: %s %s", bin, digest.Short(ent.meta.ID))
+	}
+
+	launcher := e.cfg.Launcher
+	if launcher == nil {
+		launcher = NewDesktopLauncher()
+	}
+	resp, err := launcher.Launch(ctx, spec)
+	if err != nil {
+		return OpenResponse{}, http.StatusBadGateway, fmt.Errorf("launch failed: %w", err)
+	}
+	resp.OK = true
+	if resp.Target == "" {
+		resp.Target = spec.Target
+	}
+	resp.Harness = ent.meta.Harness
+	resp.ID = ent.meta.ID
+	resp.ShortID = ent.shortID
+	if resp.WebURL == "" && (spec.Target == "browser" || spec.Target == "agy-web") {
+		resp.WebURL = spec.WebURL
+	}
+	if resp.Container == "" && spec.Container != "" {
+		resp.Container = spec.Container
+	}
+	return resp, http.StatusOK, nil
+}
+
+// DesktopLauncher spawns local terminals (st + wrapthrone) and routes browser
+// sessions through the Gorge/gb UDS daemon with OS opener fallback.
+type DesktopLauncher struct {
+	lookPath func(bin string, env []string) (string, error)
+	startCmd func(cmd *exec.Cmd) (int, error)
+	environ  func() []string
+	homeDir  func() string
+	gbSocket func() string
+	goos     string
+}
+
+// NewDesktopLauncher constructs the production local desktop launcher.
+func NewDesktopLauncher() *DesktopLauncher {
+	return &DesktopLauncher{
+		lookPath: lookPathInEnv,
+		startCmd: proc.StartDetachedPID,
+		environ:  os.Environ,
+		homeDir: func() string {
+			h, _ := os.UserHomeDir()
+			return h
+		},
+		gbSocket: defaultGBSocketPath,
+		goos:     runtime.GOOS,
+	}
+}
+
+// SanitizeDesktopEnv strips server-only proxy/runtime/auth variables (notably
+// deja-serve.service's NO_PROXY=*) and prepends $HOME/.local/bin to PATH when
+// that directory exists so ~/.local/bin/agy wins over stale /usr/bin/agy.
+func SanitizeDesktopEnv(env []string) []string {
+	home := envValue(env, "HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	localBin := ""
+	if home != "" {
+		cand := filepath.Join(home, ".local", "bin")
+		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+			localBin = cand
+		}
+	}
+
+	out := make([]string, 0, len(env)+1)
+	sawPath := false
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || strippedDesktopEnvKeys[k] {
+			continue
+		}
+		if k == "PATH" {
+			sawPath = true
+			out = append(out, "PATH="+prependPathDir(v, localBin))
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !sawPath && localBin != "" {
+		out = append(out, "PATH="+localBin)
+	}
+	return out
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, prefix); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func prependPathDir(pathVal, dir string) string {
+	if dir == "" {
+		return pathVal
+	}
+	sep := string(os.PathListSeparator)
+	parts := strings.Split(pathVal, sep)
+	cleaned := make([]string, 0, len(parts)+1)
+	cleaned = append(cleaned, dir)
+	for _, p := range parts {
+		if p == "" || p == dir {
+			continue
+		}
+		cleaned = append(cleaned, p)
+	}
+	return strings.Join(cleaned, sep)
+}
+
+func lookPathInEnv(bin string, env []string) (string, error) {
+	if strings.ContainsAny(bin, `/\`) {
+		if isExecutableFile(bin) {
+			return bin, nil
+		}
+		return "", fmt.Errorf("%s not executable", bin)
+	}
+	pathVal := envValue(env, "PATH")
+	for dir := range strings.SplitSeq(pathVal, string(os.PathListSeparator)) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, bin)
+		if isExecutableFile(cand) {
+			return cand, nil
+		}
+	}
+	return proc.LookPath(bin)
+}
+
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return fi.Mode()&0o111 != 0
+}
+
+// Launch executes spec either in a detached st terminal or in Firefox via the
+// Gorge UDS daemon (with OS browser opener fallback).
+func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
+	switch spec.Target {
+	case "terminal":
+		return l.launchTerminal(spec)
+	case "browser", "agy-web":
+		return l.launchBrowser(ctx, spec)
+	default:
+		return OpenResponse{}, fmt.Errorf("unsupported launch target %q", spec.Target)
+	}
+}
+
+func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) {
+	if len(spec.Argv) == 0 || strings.TrimSpace(spec.Argv[0]) == "" {
+		return OpenResponse{}, errors.New("empty terminal command")
+	}
+	cleanEnv := SanitizeDesktopEnv(l.environ())
+	home := strings.TrimSpace(l.homeDir())
+
+	argv := make([]string, len(spec.Argv))
+	copy(argv, spec.Argv)
+
+	// Prefer $HOME/.local/bin/agy wrapper over stale /usr/bin/agy.
+	if argv[0] == "agy" && home != "" {
+		localAgy := filepath.Join(home, ".local", "bin", "agy")
+		if isExecutableFile(localAgy) {
+			argv[0] = localAgy
+		}
+	}
+
+	// Prepend wrapthrone unless already wrapped.
+	if filepath.Base(argv[0]) != "wrapthrone" {
+		if wt, err := l.lookPath("wrapthrone", cleanEnv); err == nil && wt != "" {
+			argv = append([]string{wt}, argv...)
+		} else if home != "" {
+			cand := filepath.Join(home, ".local", "bin", "wrapthrone")
+			if isExecutableFile(cand) {
+				argv = append([]string{cand}, argv...)
+			}
+		}
+	}
+
+	stBin, err := l.lookPath("st", cleanEnv)
+	if err != nil || stBin == "" {
+		if isExecutableFile("/usr/local/bin/st") {
+			stBin = "/usr/local/bin/st"
+		} else {
+			return OpenResponse{}, errors.New("terminal emulator 'st' not found on PATH")
+		}
+	}
+
+	title := sanitizeTerminalTitle(spec.Title, spec.Harness, spec.ShortID)
+	args := make([]string, 0, 7+len(argv))
+	args = append(args, "-t", title, "-e", "sh", "-c", terminalHoldScript, "_")
+	args = append(args, argv...)
+
+	cmd := proc.Command(stBin, args...)
+	cmd.Env = cleanEnv
+	if dir := resolveLaunchDir(spec.WorkDir, home); dir != "" {
+		cmd.Dir = dir
+	}
+
+	if _, err := l.startCmd(cmd); err != nil {
+		return OpenResponse{}, err
+	}
+	return OpenResponse{
+		OK:      true,
+		Action:  "spawned",
+		Target:  "terminal",
+		Label:   "opened in st",
+		Harness: spec.Harness,
+		ID:      spec.ID,
+		ShortID: spec.ShortID,
+	}, nil
+}
+
+func sanitizeTerminalTitle(title, harness, shortID string) string {
+	s := safeLine(title)
+	if s == "" {
+		s = safeLine(fmt.Sprintf("deja: %s %s", harness, shortID))
+	}
+	return clipRunes(s, 80)
+}
+
+func resolveLaunchDir(workDir, home string) string {
+	if workDir != "" && filepath.IsAbs(workDir) {
+		if fi, err := os.Stat(workDir); err == nil && fi.IsDir() {
+			return workDir
+		}
+	}
+	if home != "" {
+		if fi, err := os.Stat(home); err == nil && fi.IsDir() {
+			return home
+		}
+	}
+	return ""
+}
+
+func (l *DesktopLauncher) launchBrowser(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
+	if !IsSafeHTTPURL(spec.WebURL) {
+		return OpenResponse{}, errors.New("invalid web URL")
+	}
+	if sock := l.gbSocket(); sock != "" {
+		if resp, ok := l.launchViaGB(ctx, sock, spec); ok {
+			return resp, nil
+		}
+	}
+
+	var name string
+	var args []string
+	switch l.goos {
+	case "darwin":
+		name, args = "open", []string{spec.WebURL}
+	case "windows":
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", spec.WebURL}
+	default:
+		name, args = "xdg-open", []string{spec.WebURL}
+	}
+	cmd := proc.Command(name, args...)
+	cmd.Env = SanitizeDesktopEnv(l.environ())
+	if _, err := l.startCmd(cmd); err != nil {
+		return OpenResponse{}, err
+	}
+	return OpenResponse{
+		OK:        true,
+		Action:    "opened",
+		Target:    spec.Target,
+		Label:     "opened in browser",
+		Harness:   spec.Harness,
+		ID:        spec.ID,
+		ShortID:   spec.ShortID,
+		WebURL:    spec.WebURL,
+		Container: spec.Container,
+	}, nil
+}
+
+func defaultGBSocketPath() string {
+	candidates := make([]string, 0, 4)
+	if env := strings.TrimSpace(os.Getenv("GB_SOCKET_PATH")); env != "" {
+		candidates = append(candidates, env)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "gorge.sock"))
+	}
+	if uid := os.Getuid(); uid >= 0 {
+		candidates = append(candidates, fmt.Sprintf("/run/user/%d/gorge.sock", uid))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "state", "gorge", "gb.sock"))
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
+}
+
+type gbTab struct {
+	ID            int    `json:"id"`
+	URL           string `json:"url"`
+	WindowID      int    `json:"windowId"`
+	CookieStoreID string `json:"cookieStoreId"`
+	Active        bool   `json:"active"`
+}
+
+type gbTabsEnvelope struct {
+	OK   bool    `json:"ok"`
+	Tabs []gbTab `json:"tabs"`
+	Data struct {
+		Tabs []gbTab `json:"tabs"`
+	} `json:"data"`
+}
+
+type gbNavigateEnvelope struct {
+	OK    bool `json:"ok"`
+	TabID int  `json:"tab_id"`
+	Data  struct {
+		TabID int `json:"tab_id"`
+	} `json:"data"`
+}
+
+func (l *DesktopLauncher) launchViaGB(ctx context.Context, sockPath string, spec LaunchSpec) (OpenResponse, bool) {
+	parsedTarget, err := url.Parse(spec.WebURL)
+	if err != nil {
+		return OpenResponse{}, false
+	}
+
+	client := &http.Client{
+		Timeout: gbHTTPTimeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				d.Timeout = gbDialTimeout
+				return d.DialContext(dctx, "unix", sockPath)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+
+	// 1. Check open tabs across all Firefox windows.
+	tabsPayload := map[string]any{
+		"domain":     parsedTarget.Hostname(),
+		"allWindows": true,
+	}
+	if rawTabs, err := gbPostJSON(ctx, client, "http://localhost/tabs", tabsPayload); err == nil {
+		var env gbTabsEnvelope
+		if json.Unmarshal(rawTabs, &env) == nil {
+			tabs := env.Tabs
+			if len(tabs) == 0 {
+				tabs = env.Data.Tabs
+			}
+			if matched, found := matchOpenBrowserTab(tabs, spec, parsedTarget); found {
+				if _, swErr := gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
+					"tab_id": matched.ID,
+					"focus":  true,
+				}); swErr == nil {
+					cid := matched.CookieStoreID
+					if cid == "" {
+						cid = spec.Container
+					}
+					return OpenResponse{
+						OK:        true,
+						Action:    "focused",
+						Target:    spec.Target,
+						Label:     "focused Firefox tab",
+						Harness:   spec.Harness,
+						ID:        spec.ID,
+						ShortID:   spec.ShortID,
+						WebURL:    spec.WebURL,
+						Container: cid,
+					}, true
+				}
+			}
+		}
+	}
+
+	// 2. Open new tab in the matching container and immediately activate+focus it.
+	navPayload := map[string]any{
+		"url":     spec.WebURL,
+		"new_tab": true,
+	}
+	if spec.Container != "" && safeContainerPattern.MatchString(spec.Container) {
+		navPayload["cookie_store_id"] = spec.Container
+	}
+	rawNav, err := gbPostJSON(ctx, client, "http://localhost/navigate", navPayload)
+	if err != nil {
+		return OpenResponse{}, false
+	}
+	var navEnv gbNavigateEnvelope
+	if json.Unmarshal(rawNav, &navEnv) == nil {
+		newID := navEnv.Data.TabID
+		if newID == 0 {
+			newID = navEnv.TabID
+		}
+		if newID > 0 {
+			_, _ = gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
+				"tab_id": newID,
+				"focus":  true,
+			})
+		}
+	}
+	return OpenResponse{
+		OK:        true,
+		Action:    "opened",
+		Target:    spec.Target,
+		Label:     "opened in Firefox",
+		Harness:   spec.Harness,
+		ID:        spec.ID,
+		ShortID:   spec.ShortID,
+		WebURL:    spec.WebURL,
+		Container: spec.Container,
+	}, true
+}
+
+func gbPostJSON(ctx context.Context, client *http.Client, endpoint string, payload any) ([]byte, error) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("gb %s status %d", endpoint, resp.StatusCode)
+	}
+	return body, nil
+}
+
+func matchOpenBrowserTab(tabs []gbTab, spec LaunchSpec, targetURL *url.URL) (gbTab, bool) {
+	chatID := NormalizeWebChatID(spec.Harness, spec.ID)
+	targetQuery := targetURL.Query()
+	targetMSTK := targetQuery.Get("mstk")
+	targetMTID := targetQuery.Get("mtid")
+	targetNoFrag := stripURLFragment(spec.WebURL)
+
+	var fallback *gbTab
+	for i := range tabs {
+		tab := tabs[i]
+		if tab.ID <= 0 || tab.URL == "" {
+			continue
+		}
+		u, err := url.Parse(tab.URL)
+		if err != nil {
+			continue
+		}
+
+		matched := false
+		switch {
+		case spec.Target == "agy-web":
+			host := strings.ToLower(u.Hostname())
+			if (host == "127.0.0.1" || host == "localhost") && u.Port() == "41997" && u.Query().Get("cascadeId") == spec.ID {
+				matched = true
+			}
+		case strings.EqualFold(spec.Harness, "gemini-web"):
+			if strings.HasSuffix(strings.ToLower(u.Hostname()), "gemini.google.com") && chatID != "" {
+				p := strings.TrimSuffix(u.Path, "/")
+				if strings.HasSuffix(p, "/app/"+chatID) || strings.HasSuffix(p, "/app/c_"+chatID) {
+					matched = true
+				}
+			}
+		case strings.EqualFold(spec.Harness, "ai-mode"):
+			if strings.Contains(strings.ToLower(u.Hostname()), "google.") {
+				q := u.Query()
+				if (targetMSTK != "" && q.Get("mstk") == targetMSTK) ||
+					(targetMTID != "" && q.Get("mtid") == targetMTID) ||
+					stripURLFragment(tab.URL) == targetNoFrag {
+					matched = true
+				}
+			}
+		default:
+			if stripURLFragment(tab.URL) == targetNoFrag {
+				matched = true
+			}
+		}
+
+		if !matched {
+			continue
+		}
+		if spec.Container == "" || tab.CookieStoreID == spec.Container {
+			return tab, true
+		}
+		if fallback == nil {
+			tCopy := tab
+			fallback = &tCopy
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return gbTab{}, false
+}
+
+func stripURLFragment(raw string) string {
+	before, _, _ := strings.Cut(raw, "#")
+	return before
+}
