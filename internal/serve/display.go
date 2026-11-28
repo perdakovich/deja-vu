@@ -421,7 +421,7 @@ func cleanConclusionText(raw, title string) string {
 		repeatsHeadline(title, cleaned) {
 		return ""
 	}
-	return cleaned
+	return safeLine(cleaned)
 }
 
 func clipRunesCleanCode(s string, maxRunes int) string {

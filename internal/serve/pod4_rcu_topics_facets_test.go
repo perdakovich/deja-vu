@@ -434,8 +434,8 @@ func TestPod4CredentialScrubbingRussianStemmerAndTopicsGuards(t *testing.T) {
 	for i := range 4 {
 		vaultEntries = append(vaultEntries, makeTopicTestEntry(
 			fmt.Sprintf("kv-%d", i), "claude", "Projects/knowledge_vault",
-			fmt.Sprintf("Настройка knowledge_vault #%d — Вход по логину + паролю: %s / %s", i, secretUser, secretPass),
-			fmt.Sprintf("Вход по логину + паролю: %s / %s, пароль: MyP@ss1234, password: S3cretVal99! Токен a70dbb4b9988aabb.", secretUser, secretPass),
+			fmt.Sprintf("Настройка knowledge_vault #%d — **Вход по логину + паролю**: `%s` / `%s`", i, secretUser, secretPass),
+			fmt.Sprintf("Что это даёт клиенту: - **Вход по логину + паролю**: `%s` / `%s` - **Вход по почте + паролю**: `admin@vault.local` / `EmailPass77!`, пароль: MyP@ss1234, password: S3cretVal99! Токен a70dbb4b9988aabb.", secretUser, secretPass),
 			now.Add(-time.Duration(i+1)*time.Hour),
 			[]string{"/home/huuh/Projects/knowledge_vault/app.py"}, nil, FacetRules{},
 		))
@@ -447,7 +447,7 @@ func TestPod4CredentialScrubbingRussianStemmerAndTopicsGuards(t *testing.T) {
 	}
 	for _, field := range []string{kvTS.Summary, kvTS.LatestConclusion, strings.Join(kvTS.SignatureTerms, " ")} {
 		low := strings.ToLower(field)
-		for _, leaked := range []string{"supers3cretpass99", "myp@ss1234", "s3cretval99", "a70dbb4b9988aabb", "will /"} {
+		for _, leaked := range []string{"supers3cretpass99", "emailpass77", "admin@vault.local", "myp@ss1234", "s3cretval99", "a70dbb4b9988aabb", "will /", "`will`"} {
 			if strings.Contains(low, leaked) {
 				t.Fatalf("SECURITY LEAK: %q found in topic field %q", leaked, field)
 			}

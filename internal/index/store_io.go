@@ -121,6 +121,7 @@ type RecordSnapshot struct {
 	mu     sync.RWMutex
 	dir    string
 	gen    string
+	size   int64
 	tables *recordTables
 	f      *os.File // pinned open on !windows; closed between calls on windows
 	closed bool
@@ -191,6 +192,7 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 	return &RecordSnapshot{
 		dir:    dir,
 		gen:    gen,
+		size:   core.RecordsSize,
 		tables: tables,
 		f:      rf,
 	}, nil
@@ -258,7 +260,11 @@ func (s *RecordSnapshot) WalkRecords(fn func(OffsetRecord) error) error {
 	}
 	defer release()
 	atomic.AddInt64(&recordLogScans, 1)
-	w := newLogWalk(io.NewSectionReader(f, 0, math.MaxInt64), s.tables, 0)
+	limit := s.size
+	if limit <= 0 {
+		limit = math.MaxInt64
+	}
+	w := newLogWalk(io.NewSectionReader(f, 0, limit), s.tables, 0)
 	for {
 		off, payload, err := w.next()
 		if errors.Is(err, io.EOF) {
