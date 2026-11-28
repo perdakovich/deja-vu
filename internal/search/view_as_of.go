@@ -1,37 +1,36 @@
 package search
 
 import (
+	"math"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
+	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/query"
 )
 
-// ViewAsOf is the ranking read as of now: within a tight subject cluster — same
-// project, matching the same rare query subject terms, high score parity, and
-// overlapping content — the latest authoritative session takes the cluster's
-// lead slot and the superseded pass moves below it.
-//
-// It runs strictly after fusion (and also on lexical searches). Dense vectors
-// carry parametric priors of their own: an embedding scores standard defaults
-// ("port 5432") close to or above newer project-specific overrides ("port 6433").
-// Running post-fusion prevents the dense prior from resurrecting stale facts,
-// while strict rare-subject + score-parity gating ensures unrelated newer
-// sessions sharing generic boilerplate ("python", "file", "author") never
-// teleport into rank #1.
+// ViewAsOf is the ranking read as of now: within a subject cluster — same
+// logical scope, matching the same rare query subject terms, score parity, and
+// deterministic supersession evidence (HEAD survival, config-slot mutation,
+// gave-up repair, or IDF-squared subject coverage) — the latest authoritative
+// session takes the cluster's lead slot and the superseded pass moves below it.
 //
 // Nothing is hidden: the earlier pass stays on the page with its label and
-// the id of the session that replaced it. A query asking about the past is
-// left exactly as ranked.
-func ViewAsOf(hits []Hit, query string, now time.Time) []Hit {
-	if len(hits) < 2 || HistoricalQuery(query) {
+// the id of the session that replaced it. A query asking explicitly about the
+// past (IsArchivalQuery) is left exactly as ranked.
+func ViewAsOf(hits []Hit, queryStr string, now time.Time) []Hit {
+	if len(hits) < 2 || IsArchivalQuery(queryStr) {
 		return hits
 	}
-	markEarlierAttemptsAt(hits, now)
-	return promoteLatestInCluster(hits, query, now)
+	out := append([]Hit(nil), hits...)
+	markEarlierAttemptsAt(out, now)
+	return promoteLatestInCluster(out, queryStr, now)
 }
 
 // viewAsOfStopwords are generic question/function words that never identify a
@@ -49,6 +48,11 @@ var viewAsOfStopwords = map[string]bool{
 	"now": true, "latest": true, "new": true, "still": true, "currently's": true,
 	"tell": true, "show": true, "find": true, "give": true, "use": true,
 	"using": true, "used": true, "make": true, "get": true, "set": true,
+	"after": true, "most": true, "recent": true, "recently": true,
+	"many": true, "much": true, "often": true, "long": true, "her": true,
+	"his": true, "she": true, "him": true, "our": true, "its": true,
+	"just": true, "also": true, "only": true, "very": true, "own": true,
+	"like": true, "take": true, "took": true, "went": true, "going": true, "far": true,
 }
 
 func viewAsOfQueryTerms(q string) []string {
@@ -57,7 +61,7 @@ func viewAsOfQueryTerms(q string) []string {
 	out := make([]string, 0, len(raw))
 	for _, w := range raw {
 		w = strings.Trim(w, "'\".,/\\-_")
-		if len([]rune(w)) < 3 || viewAsOfStopwords[w] || seen[w] {
+		if utf8.RuneCountInString(w) < 3 || viewAsOfStopwords[w] || seen[w] {
 			continue
 		}
 		seen[w] = true
@@ -66,19 +70,121 @@ func viewAsOfQueryTerms(q string) []string {
 	return out
 }
 
+var (
+	reBracketDropped   = regexp.MustCompile(`(?i)\[(?:some output was dropped|output truncated)[^\]]*\]`)
+	reToolTruncNotice  = regexp.MustCompile(`(?i)the tool'?s output was truncated[^\n]*`)
+	reTaskDescPrefix   = regexp.MustCompile(`(?i)task description:\s*`)
+	reBareHarnessTag   = regexp.MustCompile(`(?i)</?(?:task-notification|deja-recall|system-reminder)[^>]*>`)
+	reConfigAssignSlot = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.-]{2,48})\s*(?:=|:)\s*([^\s,;'"#()[\]{}]{1,64})`)
+	reCLIFlagSlot      = regexp.MustCompile(`(?:^|[\s(])(--[a-z0-9][a-z0-9-]{1,40})(?:=|\s+)([^\s,;'"#()[\]{}]{1,64})`)
+	rePortSlot         = regexp.MustCompile(`(?i)\bport\s*(?:=|:|to|on|is|at)?\s*(\d{2,5})\b`)
+)
+
+// stripSnippetBoilerplate removes harness truncation and wrapper notices before
+// token overlap or subject extraction so boilerplate never inflates or masks
+// real semantic overlap.
+func stripSnippetBoilerplate(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsRune(s, '<') {
+		s = digest.StripClosedHarnessBlocks(s)
+		s = reBareHarnessTag.ReplaceAllString(s, " ")
+	}
+	if strings.ContainsRune(s, '[') {
+		s = reBracketDropped.ReplaceAllString(s, " ")
+	}
+	if strings.Contains(strings.ToLower(s), "truncated") {
+		s = reToolTruncNotice.ReplaceAllString(s, " ")
+	}
+	if strings.Contains(strings.ToLower(s), "task description:") {
+		s = reTaskDescPrefix.ReplaceAllString(s, " ")
+	}
+	return s
+}
+
 func snippetWordSet(h Hit) map[string]bool {
 	set := map[string]bool{}
 	for _, sn := range h.Snippets {
-		for w := range strings.FieldsSeq(lower(sn)) {
-			if len(w) > 3 {
+		cleaned := stripSnippetBoilerplate(sn)
+		for raw := range strings.FieldsSeq(lower(cleaned)) {
+			w := strings.TrimFunc(raw, func(r rune) bool {
+				return unicode.IsPunct(r) || unicode.IsSymbol(r)
+			})
+			if w == "" || viewAsOfStopwords[w] {
+				continue
+			}
+			rc := utf8.RuneCountInString(w)
+			if rc >= 3 || (rc >= 2 && strings.ContainsFunc(w, unicode.IsDigit)) {
 				set[w] = true
 			}
 		}
-		for _, b := range cjkfold.Bigrams(sn) {
+		for _, b := range cjkfold.Bigrams(cleaned) {
 			set[b] = true
 		}
 	}
 	return set
+}
+
+// viewAsOfStem computes a conservative ASCII word stem for >=5-char English
+// words so inflected forms ("moved"/"move", "purchased"/"purchase",
+// "bikes"/"bike", "relocation"/"relocated") match the same subject anchor.
+func viewAsOfStem(term string) string {
+	if len(term) < 5 {
+		return ""
+	}
+	for i := range len(term) {
+		c := term[i]
+		if c < 'a' || c > 'z' {
+			return ""
+		}
+	}
+	if len(term) == 5 && strings.HasSuffix(term, "ed") {
+		return term[:4]
+	}
+	for _, suf := range []string{"ation", "tion", "ing", "ied", "ed", "es"} {
+		if strings.HasSuffix(term, suf) {
+			stem := term[:len(term)-len(suf)]
+			if suf == "ied" && len(stem) >= 3 {
+				return stem + "y"
+			}
+			if len(stem) >= 4 {
+				return stem
+			}
+		}
+	}
+	if strings.HasSuffix(term, "s") && !strings.HasSuffix(term, "ss") && !strings.HasSuffix(term, "us") && !strings.HasSuffix(term, "is") {
+		if len(term)-1 >= 4 {
+			return term[:len(term)-1]
+		}
+	}
+	if strings.HasSuffix(term, "e") && len(term) >= 6 {
+		return term[:len(term)-1]
+	}
+	return ""
+}
+
+func textContainsWordPrefix(low, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	off := 0
+	for off < len(low) {
+		idx := strings.Index(low[off:], prefix)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if pos == 0 {
+			return true
+		}
+		prev, _ := utf8.DecodeLastRuneInString(low[:pos])
+		if !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
+			return true
+		}
+		off = pos + len(prefix)
+	}
+	return false
 }
 
 func hitHolds(h Hit, term string) bool {
@@ -86,39 +192,283 @@ func hitHolds(h Hit, term string) bool {
 		return true
 	}
 	for _, sn := range h.Snippets {
-		if strings.Contains(lower(sn), term) {
+		if strings.Contains(lower(stripSnippetBoilerplate(sn)), term) {
+			return true
+		}
+	}
+	if stem := viewAsOfStem(term); stem != "" {
+		for _, sn := range h.Snippets {
+			if textContainsWordPrefix(lower(stripSnippetBoilerplate(sn)), stem) {
+				return true
+			}
+		}
+		for _, m := range h.Session.Messages {
+			if m.Role == "wrote" {
+				continue
+			}
+			if textContainsWordPrefix(lower(stripSnippetBoilerplate(m.Text)), stem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isWebChatHarness(h string) bool {
+	return h == "gemini-web" || h == "ai-mode"
+}
+
+func sameProjectOrTarget(a, b model.Session) bool {
+	if a.Project != "" && b.Project != "" {
+		if a.Project == b.Project ||
+			query.ProjectInScope(a.Project, b.Project) ||
+			query.ProjectInScope(b.Project, a.Project) {
+			return true
+		}
+	}
+	return sharedTouchedTarget(a, b)
+}
+
+// sameSupersessionScope reports whether cand is in the same logical scope to
+// supersede stale. Never crosses notes, rejected candidates, or separate
+// gemini-web / ai-mode chats; supports cross-worktree ProjectInScope and
+// shared touched files, and permits empty-project sessions only when query
+// terms are present.
+func sameSupersessionScope(stale, cand model.Session, hasQueryTerms bool) bool {
+	if stale.Harness == notesHarness || cand.Harness == notesHarness {
+		return false
+	}
+	if (isWebChatHarness(stale.Harness) || isWebChatHarness(cand.Harness)) && stale.ID != cand.ID {
+		return false
+	}
+	if stale.Project != "" && cand.Project != "" {
+		return sameProjectOrTarget(stale, cand)
+	}
+	if stale.Project == "" && cand.Project == "" {
+		return hasQueryTerms
+	}
+	return sharedTouchedTarget(stale, cand)
+}
+
+var technicalConfigKeys = map[string]bool{
+	"port": true, "host": true, "timeout": true, "limit": true, "retries": true,
+	"model": true, "backend": true, "workers": true, "concurrency": true,
+	"mode": true, "threshold": true, "budget": true, "interval": true,
+	"ttl": true, "memory": true, "threads": true, "batch": true, "quota": true,
+	"endpoint": true, "url": true, "version": true, "image": true, "tag": true,
+	"branch": true, "driver": true, "provider": true, "engine": true,
+	"tier": true, "level": true, "format": true, "policy": true, "strategy": true,
+	"profile": true, "region": true, "zone": true, "cluster": true,
+	"namespace": true, "queue": true, "topic": true, "channel": true,
+	"schedule": true, "cron": true, "bind": true, "listen": true, "addr": true,
+	"address": true, "socket": true, "path": true, "dir": true, "root": true,
+	"prefix": true, "suffix": true, "size": true, "cap": true, "max": true,
+	"min": true, "rate": true, "window": true, "delay": true, "backoff": true,
+	"jitter": true,
+}
+
+func isTechnicalSlotKey(raw string) bool {
+	if technicalConfigKeys[strings.ToLower(raw)] {
+		return true
+	}
+	hasUpper, hasLower := false, false
+	for _, r := range raw {
+		if r == '_' || r == '.' || r == '-' {
+			return true
+		}
+		if r >= 'A' && r <= 'Z' {
+			hasUpper = true
+		} else if r >= 'a' && r <= 'z' {
+			hasLower = true
+		}
+	}
+	// ALL_CAPS or camelCase technical identifier (not plain Title-cased prose like "Summary").
+	if hasUpper && !hasLower && len(raw) >= 3 {
+		return true
+	}
+	if hasUpper && hasLower {
+		for _, r := range raw[1:] {
+			if r >= 'A' && r <= 'Z' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func addSlot(dst map[string]map[string]bool, k, v string) {
+	k = strings.ToLower(strings.TrimSpace(k))
+	v = strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`+"`"))
+	if k == "" || v == "" || viewAsOfStopwords[v] || strings.HasPrefix(v, "-") {
+		return
+	}
+	if dst[k] == nil {
+		dst[k] = map[string]bool{}
+	}
+	dst[k][v] = true
+}
+
+func extractSlotsFromText(dst map[string]map[string]bool, text string) {
+	text = stripSnippetBoilerplate(text)
+	if len(text) > 16384 {
+		text = text[:16384]
+	}
+	for _, m := range rePortSlot.FindAllStringSubmatch(text, 16) {
+		addSlot(dst, "port", m[1])
+	}
+	for _, m := range reCLIFlagSlot.FindAllStringSubmatch(text, 24) {
+		addSlot(dst, m[1], m[2])
+	}
+	for _, m := range reConfigAssignSlot.FindAllStringSubmatch(text, 32) {
+		if isTechnicalSlotKey(m[1]) {
+			addSlot(dst, m[1], m[2])
+		}
+	}
+}
+
+func extractConfigSlots(h Hit) map[string]map[string]bool {
+	slots := map[string]map[string]bool{}
+	for _, sn := range h.Snippets {
+		extractSlotsFromText(slots, sn)
+	}
+	budget := 32768
+	for _, m := range h.Session.Messages {
+		if m.Role == "wrote" || budget <= 0 {
+			continue
+		}
+		txt := m.Text
+		if len(txt) > budget {
+			txt = txt[:budget]
+		}
+		budget -= len(txt)
+		extractSlotsFromText(slots, txt)
+	}
+	return slots
+}
+
+func hasConfigSlotMutation(a, b map[string]map[string]bool) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for k, avs := range a {
+		bvs, ok := b[k]
+		if !ok || len(bvs) == 0 {
+			continue
+		}
+		newVal := false
+		for bv := range bvs {
+			if !avs[bv] {
+				newVal = true
+				break
+			}
+		}
+		oldReplaced := false
+		for av := range avs {
+			if !bvs[av] {
+				oldReplaced = true
+				break
+			}
+		}
+		if newVal && oldReplaced {
 			return true
 		}
 	}
 	return false
 }
 
-// promoteLatestInCluster promotes the newest authoritative superseder into the
-// leading slot held by an earlier pass it directly supersedes.
-//
-// Unlike markEarlierAttemptsAt (which is a passive UI hint using loose snippet
-// overlap), promotion requires ALL of:
-//  1. Same non-empty project, >= supersedeGap (1h) newer, not ahead of now,
-//     neither notesHarness nor rejected.
-//  2. Score parity: latest.Score >= 0.45 * stale.Score (accommodating worst-case
-//     orthogonal dense priors where (1+0)/2 = 0.50 vs (1+1)/2 = 1.0, while still
-//     blocking distant rank-30 low-score distractors).
-//  3. Rare query-subject subset: when the query has content terms, latest must
-//     hold ALL of the rarest min(2, len(staleMatched)) query terms held by
-//     stale, >= 80% of all staleMatched terms, and at least one shared term
-//     must be specific to the subject (page DF <= max(3, n/3), excluding
-//     ubiquitous words like "python", "file", or "author").
-//  4. Direct snippet overlap (>= 0.45) or shared touched file target.
-func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
-	n := min(len(hits), earlierAttemptWindow)
-	qTerms := viewAsOfQueryTerms(query)
+var failedCommandCues = []string{
+	"exit status ", "exit code ", "failed:", "panic:", "error:", "returned non-zero", "command failed",
+}
 
-	// Precompute per-hit query term membership and page-local DF.
+func sessionHasFailedCommand(s model.Session) bool {
+	if s.GaveUp {
+		return true
+	}
+	for _, m := range s.Messages {
+		if m.Role != "command" && m.Role != roleToolOutput {
+			continue
+		}
+		low := lower(m.Text)
+		for _, cue := range failedCommandCues {
+			if strings.Contains(low, cue) && !strings.Contains(low, "exit status 0") && !strings.Contains(low, "exit code 0") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sessionHasSettledRepair(s model.Session) bool {
+	if s.GaveUp {
+		return false
+	}
+	return decidesSomething(s)
+}
+
+var stateUpdateCues = []string{
+	"switched to", "moved to", "changed to", "updated to", "migrated to",
+	"replaced with", "now uses", "now using", "now listens", "now runs",
+	"instead of", "no longer", "settled on", "recently", "relocated",
+	"purchased", "upgraded to", "pinned to", "fixed by", "resolved by",
+	"переехал", "переехали", "переключились", "поменяли", "обновили",
+	"заменили", "теперь ", "сейчас ", "в итоге",
+}
+
+func hasStateUpdateCue(h Hit) bool {
+	for _, sn := range h.Snippets {
+		low := lower(stripSnippetBoilerplate(sn))
+		for _, cue := range stateUpdateCues {
+			if strings.Contains(low, cue) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasCurrentStateCue(q string) bool {
+	low := lower(q)
+	words := temporalWords(low)
+	for _, w := range words {
+		if currentStateWords[w] {
+			return true
+		}
+	}
+	joined := " " + strings.Join(words, " ") + " "
+	for _, p := range currentStatePhrases {
+		if strings.Contains(joined, " "+p+" ") {
+			return true
+		}
+	}
+	for _, p := range presentStateQuestionFrames {
+		if strings.Contains(joined, " "+p+" ") {
+			return true
+		}
+	}
+	if strings.Contains(joined, " how many ") && (strings.Contains(joined, " have i ") || strings.Contains(joined, " do i ") || strings.Contains(joined, " am i ") || strings.Contains(joined, " did i ") || strings.Contains(joined, " my ")) {
+		return true
+	}
+	return false
+}
+
+// promoteLatestInCluster promotes the newest authoritative superseder into the
+// leading slot held by an earlier pass it directly supersedes across 4
+// deterministic channels (HEAD survival, config-slot mutation, gave-up repair,
+// and IDF-squared subject coverage).
+func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
+	n := min(len(hits), earlierAttemptWindow)
+	qTerms := viewAsOfQueryTerms(queryStr)
+	repoRoot := cwdRepo()
+	queryHasCurrCue := hasCurrentStateCue(queryStr)
+
+	// Precompute per-hit query term membership, page-local DF, snippets, and config slots.
 	df := make(map[string]int, len(qTerms))
 	holds := make([]map[string]bool, n)
 	snips := make([]map[string]bool, n)
+	slots := make([]map[string]map[string]bool, n)
 	for i := range n {
 		snips[i] = snippetWordSet(hits[i])
+		slots[i] = extractConfigSlots(hits[i])
 		if len(qTerms) > 0 {
 			m := make(map[string]bool, len(qTerms))
 			for _, t := range qTerms {
@@ -131,25 +481,165 @@ func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
 		}
 	}
 
+	termWeight := make(map[string]float64, len(qTerms))
+	for _, t := range qTerms {
+		termWeight[t] = math.Log(1 + float64(n+1)/(float64(df[t])+0.5))
+	}
+
 	// Sort qTerms rarest-first so index 0..1 name the query's identifying entity.
 	if len(qTerms) > 1 {
 		sort.SliceStable(qTerms, func(a, b int) bool {
 			if df[qTerms[a]] != df[qTerms[b]] {
 				return df[qTerms[a]] < df[qTerms[b]]
 			}
-			return len(qTerms[a]) > len(qTerms[b])
+			return utf8.RuneCountInString(qTerms[a]) > utf8.RuneCountInString(qTerms[b])
 		})
 	}
-	specificDFCap := max(3, n/3)
+	specificDFCap := max(3, n/2)
+
+	supersedes := func(i, j int, staleMatched []string) bool {
+		stale, cand := hits[i], hits[j]
+		if cand.Session.Harness == notesHarness || stale.Session.Harness == notesHarness {
+			return false
+		}
+		if cand.Lifecycle == model.LifecycleRejected || cand.Session.Lifecycle == model.LifecycleRejected {
+			return false
+		}
+		if !sameSupersessionScope(stale.Session, cand.Session, len(qTerms) > 0) {
+			return false
+		}
+		if !cand.Session.Updated.After(stale.Session.Updated.Add(supersedeGap)) {
+			return false
+		}
+		if cand.Session.Updated.After(now) && cand.Session.Updated.UTC().Format("2006-01-02") != now.UTC().Format("2006-01-02") {
+			return false
+		}
+		// Score & marathon parity gate (relaxed for concise updates vs verbose marathons;
+		// TierRelevance uses countdown ranks as Score, so allow top-10 relevance candidates).
+		hasStateCue := queryHasCurrCue || hasStateUpdateCue(cand)
+		if j > i {
+			if stale.Tier == TierRelevance {
+				if j >= min(10, n) {
+					return false
+				}
+			} else if stale.Score > 0 && cand.Score < 0.35*stale.Score {
+				return false
+			}
+			if stale.LexRaw > 0 && cand.LexRaw > 0 && cand.LexRaw < 0.25*stale.LexRaw && (stale.Tier != TierRelevance || !hasStateCue) {
+				return false
+			}
+		}
+
+		// Rare query-subject parity & IDF-squared coverage.
+		subjCov := 1.0
+		evalTerms := staleMatched
+		if len(qTerms) > 0 {
+			if len(staleMatched) == 0 {
+				return false
+			}
+			// Page-local df[t] == 1 terms belong to zero other hits on the page;
+			// when staleMatched already carries a shareable specific anchor
+			// (2 <= df[t] <= specificDFCap and df[t] < n), evaluate rare-anchor
+			// coverage over shareable terms (df >= 2) so an extra unshareable
+			// modifier on stale does not self-lock every candidate. When no
+			// shareable specific anchor exists (e.g. Figaro vs Gatsby where only
+			// generic boilerplate has df >= 2), keep all staleMatched terms so
+			// rareOK blocks unrelated boilerplate sessions.
+			hasShareableSpecific := false
+			for _, t := range staleMatched {
+				if df[t] >= 2 && df[t] <= specificDFCap && df[t] < n {
+					hasShareableSpecific = true
+					break
+				}
+			}
+			if hasShareableSpecific {
+				filtered := make([]string, 0, len(staleMatched))
+				for _, t := range staleMatched {
+					if df[t] >= 2 {
+						filtered = append(filtered, t)
+					}
+				}
+				evalTerms = filtered
+			}
+			hasSpecific := false
+			matchedCount := 0
+			var numW2, denW2 float64
+			for _, t := range evalTerms {
+				w2 := termWeight[t] * termWeight[t]
+				denW2 += w2
+				if holds[j][t] {
+					matchedCount++
+					numW2 += w2
+					if df[t] <= specificDFCap {
+						hasSpecific = true
+					}
+				}
+			}
+			if !hasSpecific && matchedCount == len(evalTerms) {
+				for _, t := range evalTerms {
+					if df[t] < n {
+						hasSpecific = true
+						break
+					}
+				}
+			}
+			rareOK := holds[j][evalTerms[0]] || (len(evalTerms) >= 3 && holds[j][evalTerms[1]] && matchedCount >= len(evalTerms)-1)
+			if !rareOK || !hasSpecific {
+				return false
+			}
+			if denW2 > 0 {
+				subjCov = numW2 / denW2
+			}
+		}
+
+		ov := snippetOverlap(snips[i], snips[j])
+		sharedFile := sharedTouchedTarget(stale.Session, cand.Session)
+
+		if stale.Tier == TierRelevance && !queryHasCurrCue && !sharedFile {
+			return false
+		}
+
+		// Channel 1: RoleWrote HEAD line-survival replacement.
+		if headSupersedes(stale.Session, cand.Session, repoRoot) {
+			return true
+		}
+		// Channel 2: Config Key=Value / --flag / port N slot mutation.
+		if hasConfigSlotMutation(slots[i], slots[j]) && (ov > 0 || sharedFile || len(staleMatched) > 0) {
+			return true
+		}
+		// Channel 3: Failing / GaveUp session -> verified repair.
+		if stale.Session.GaveUp && !cand.Session.GaveUp && (sharedFile || ov >= 0.12 || len(staleMatched) >= 1) {
+			return true
+		}
+		if sessionHasFailedCommand(stale.Session) && sessionHasSettledRepair(cand.Session) && (sharedFile || ov >= 0.15) {
+			return true
+		}
+		// Channel 4: IDF-squared subject-anchor coverage + content/state gate.
+		if subjCov >= 0.85 {
+			if ov >= 0.45 {
+				return true
+			}
+			if ov > 0 && sharedFile {
+				return true
+			}
+			if hasStateCue && (ov >= 0.12 || (stale.Tier == TierRelevance && j < min(6, n) && ov >= 0.05)) {
+				return true
+			}
+		}
+		if hasStateCue && stale.Tier == TierRelevance && j < min(3, n) && len(evalTerms) >= 3 && subjCov >= 0.60 && ov >= 0.05 {
+			return true
+		}
+		return false
+	}
 
 	// Track sessions already promoted so we never oscillate.
 	promoted := make(map[string]bool, n)
 	for i := range n {
 		stale := hits[i]
-		if stale.Session.Harness == notesHarness || stale.Session.Project == "" {
+		if stale.Session.Harness == notesHarness {
 			continue
 		}
-		if promoted[clusterID(stale.Session.Project, stale.Session.ID)] {
+		if stale.Session.Project == "" && len(qTerms) == 0 {
 			continue
 		}
 
@@ -161,66 +651,32 @@ func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
 			}
 		}
 
+		// Label hits superseded by an already-higher-ranked session (j < i)
+		// without moving them, so chains and settled orders carry SupersededBy.
+		bestAbove := -1
+		for j := 0; j < i; j++ {
+			if !supersedes(i, j, staleMatched) {
+				continue
+			}
+			if bestAbove < 0 || hits[j].Session.Updated.After(hits[bestAbove].Session.Updated) {
+				bestAbove = j
+			}
+		}
+		if bestAbove >= 0 {
+			hits[i].Superseded = hits[bestAbove].Session.Updated.Local().Format("2006-01-02")
+			hits[i].SupersededBy = hits[bestAbove].Session.ID
+		}
+
+		if promoted[clusterID(stale.Session.Project, stale.Session.ID)] {
+			continue
+		}
+
 		bestIdx := -1
 		for j := i + 1; j < n; j++ {
-			cand := hits[j]
-			if cand.Session.Harness == notesHarness {
+			if !supersedes(i, j, staleMatched) {
 				continue
 			}
-			if cand.Lifecycle == model.LifecycleRejected || cand.Session.Lifecycle == model.LifecycleRejected {
-				continue
-			}
-			if cand.Session.Project != stale.Session.Project {
-				continue
-			}
-			if !cand.Session.Updated.After(stale.Session.Updated.Add(supersedeGap)) {
-				continue
-			}
-			if cand.Session.Updated.After(now) {
-				continue
-			}
-			// Score parity gate: competing fact updates score close to the old
-			// fact (even under worst-case orthogonal dense priors: 0.50 vs 1.0);
-			// distant unrelated hits never teleport into rank #1.
-			if stale.Score > 0 && cand.Score < 0.45*stale.Score {
-				continue
-			}
-			if stale.LexRaw > 0 && cand.LexRaw > 0 && cand.LexRaw < 0.55*stale.LexRaw {
-				continue
-			}
-			// Direct content overlap or shared touched target.
-			ov := snippetOverlap(snips[i], snips[j])
-			if ov < 0.45 && !(ov > 0 && sharedTouchedTarget(stale.Session, cand.Session)) {
-				continue
-			}
-			// Rare query-subject parity gate.
-			if len(qTerms) > 0 {
-				if len(staleMatched) == 0 {
-					continue
-				}
-				rareNeed := min(2, len(staleMatched))
-				rareOK := true
-				hasSpecific := false
-				sharedCount := 0
-				for k, t := range staleMatched {
-					if holds[j][t] {
-						sharedCount++
-						if df[t] <= specificDFCap {
-							hasSpecific = true
-						}
-					} else if k < rareNeed {
-						rareOK = false
-						break
-					}
-				}
-				if !rareOK || !hasSpecific {
-					continue
-				}
-				if len(staleMatched) >= 2 && float64(sharedCount)/float64(len(staleMatched)) < 0.80 {
-					continue
-				}
-			}
-			if bestIdx < 0 || cand.Session.Updated.After(hits[bestIdx].Session.Updated) {
+			if bestIdx < 0 || hits[j].Session.Updated.After(hits[bestIdx].Session.Updated) {
 				bestIdx = j
 			}
 		}
@@ -228,11 +684,20 @@ func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
 			continue
 		}
 		latest := hits[bestIdx]
-		stale.Superseded = latest.Session.Updated.Local().Format("2006-01-02")
-		stale.SupersededBy = latest.Session.ID
+		stale = hits[i]
+		if bestAbove >= 0 && hits[bestAbove].Session.Updated.After(latest.Session.Updated) {
+			stale.Superseded = hits[bestAbove].Session.Updated.Local().Format("2006-01-02")
+			stale.SupersededBy = hits[bestAbove].Session.ID
+		} else {
+			stale.Superseded = latest.Session.Updated.Local().Format("2006-01-02")
+			stale.SupersededBy = latest.Session.ID
+		}
 		hiScore, loScore := stale.Score, latest.Score
 		if latest.Score > hiScore {
 			hiScore, loScore = latest.Score, stale.Score
+		}
+		if bestIdx > i+1 && loScore > hits[bestIdx-1].Score {
+			loScore = hits[bestIdx-1].Score
 		}
 		hiLex, loLex := stale.LexRaw, latest.LexRaw
 		if latest.LexRaw > hiLex {
@@ -244,6 +709,7 @@ func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
 		hits[bestIdx] = stale
 		holds[i], holds[bestIdx] = holds[bestIdx], holds[i]
 		snips[i], snips[bestIdx] = snips[bestIdx], snips[i]
+		slots[i], slots[bestIdx] = slots[bestIdx], slots[i]
 		promoted[clusterID(latest.Session.Project, latest.Session.ID)] = true
 	}
 	return hits
@@ -251,50 +717,141 @@ func promoteLatestInCluster(hits []Hit, query string, now time.Time) []Hit {
 
 func clusterID(project, id string) string { return project + "\x00" + id }
 
-// historicalWords are the words a question about the past is asked with.
-var historicalWords = map[string]bool{
-	"did": true, "was": true, "were": true, "had": true,
+// archivalWords are explicit bilingual past-state anchors. Bare past-tense
+// auxiliaries ("did", "was", "were", "had", "why", "when") are excluded because
+// current-state questions routinely use them ("Where did Rachel move to?").
+var archivalWords = map[string]bool{
+	// English
 	"previous": true, "previously": true, "before": true, "originally": true,
 	"original": true, "earlier": true, "earliest": true, "old": true,
 	"older": true, "oldest": true, "formerly": true, "initially": true,
-	"ago": true, "history": true, "historical": true, "prior": true,
+	"initial": true, "ago": true, "history": true, "historical": true,
+	"prior": true,
+	// Calendar months (episodic timestamp anchors)
+	"january": true, "february": true, "march": true, "april": true,
+	"may": true, "june": true, "july": true, "august": true,
+	"september": true, "october": true, "november": true, "december": true,
+	// Russian
+	"изначально": true, "первоначально": true, "раньше": true,
+	"прежний": true, "предыдущий": true, "предыдущая": true,
+	"предыдущее": true, "предыдущие": true, "старый": true,
+	"старая": true, "старое": true, "старые": true, "сначала": true,
 }
 
-// historicalPhrases are the multi-word forms of the same question.
-var historicalPhrases = []string{"used to", "back then", "at first", "at the time", "in the past", "last time"}
+// archivalPhrases are multi-word explicit archival intent phrases (EN + RU).
+var archivalPhrases = []string{
+	"used to", "back then", "at first", "at the time", "in the past",
+	"last time", "first version", "first attempt", "before we switched",
+	"before we changed", "prior to",
+	"when did", "when was", "when were", "what year", "which year",
+	"before i got the current", "before the current", "before my current",
+	"what was my previous", "what were my previous",
+	"до того как", "старый вариант",
+}
+
+// currentStateWords are bilingual anchors foregrounding the current/latest state.
+var currentStateWords = map[string]bool{
+	// English
+	"currently": true, "current": true, "now": true, "latest": true,
+	"presently": true, "anymore": true,
+	// Russian
+	"сейчас": true, "текущий": true, "текущая": true, "текущее": true,
+	"текущие": true, "теперь": true, "актуальный": true, "актуальная": true,
+	"актуальное": true, "последний": true, "последняя": true, "последнее": true,
+}
+
+// currentStatePhrases are multi-word current-state or evolution anchors (EN + RU).
+var currentStatePhrases = []string{
+	"right now", "most recently", "most recent", "mostly recently", "these days", "settled on", "switched to",
+	"moved to", "after her recent", "after his recent", "after my recent",
+	"up to now", "so far", "as of",
+	"in the past few", "in the past week", "in the past weeks",
+	"in the past month", "in the past months", "in the past day", "in the past days",
+	"в итоге", "на данный момент",
+}
+
+// presentStateQuestionFrames identify present-tense / cumulative state questions
+// (used for Channel 4 state gating, not to override explicit archival anchors).
+var presentStateQuestionFrames = []string{
+	"what is my", "where do i", "how long have i", "how often do i",
+	"personal best", "what port does", "what time do i", "do i have",
+	"did i switch to", "where did i get my", "when i got my", "did i finish",
+}
 
 // historicalDateToken matches a standalone year or calendar date token.
 // Checked per temporalWord so hyphenated names like `api-2025` or paths like
 // `internal/2025/config.go` are never misread as historical dates.
 var historicalDateToken = regexp.MustCompile(`^(?:(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?|\d{1,2}/\d{1,2}/\d{2,4})$`)
 
+// IsArchivalQuery reports whether q explicitly asks about an archival past
+// state rather than the current/latest state using a Two-Pole classifier:
+// it returns true iff an archival pole anchor is present AND no current-state
+// pole anchor appears after the last archival anchor.
+func IsArchivalQuery(q string) bool {
+	low := lower(q)
+	words := temporalWords(low)
+	if len(words) == 0 {
+		return false
+	}
+	joined := " " + strings.Join(words, " ") + " "
+	maxPastPos := -1
+	maxCurrPos := -1
+
+	// Track ending byte offset of each word in joined so single-word and
+	// multi-word phrase anchors share a single monotonic position axis.
+	offset := 1
+	for _, w := range words {
+		endPos := offset + len(w)
+		if archivalWords[w] || historicalDateToken.MatchString(w) {
+			if endPos > maxPastPos {
+				maxPastPos = endPos
+			}
+		}
+		if currentStateWords[w] {
+			if endPos > maxCurrPos {
+				maxCurrPos = endPos
+			}
+		}
+		offset = endPos + 1
+	}
+
+	for _, p := range archivalPhrases {
+		needle := " " + p + " "
+		if idx := strings.LastIndex(joined, needle); idx >= 0 {
+			endPos := idx + 1 + len(p)
+			if endPos > maxPastPos {
+				maxPastPos = endPos
+			}
+		}
+	}
+	for _, p := range currentStatePhrases {
+		needle := " " + p + " "
+		if idx := strings.LastIndex(joined, needle); idx >= 0 {
+			endPos := idx + 1 + len(p)
+			if endPos > maxCurrPos {
+				maxCurrPos = endPos
+			}
+		}
+	}
+
+	return maxPastPos >= 0 && (maxCurrPos < 0 || maxCurrPos <= maxPastPos)
+}
+
 // HistoricalQuery reports whether a query asks about the past rather than the
 // current state. Words are split on whitespace and punctuation but not on the
 // hyphen, so `old-config`, `new-api`, or `api-2025` is a name, never a
 // temporal modifier.
 func HistoricalQuery(q string) bool {
-	low := lower(q)
-	words := temporalWords(low)
-	for _, w := range words {
-		if historicalWords[w] || historicalDateToken.MatchString(w) {
-			return true
-		}
-	}
-	joined := " " + strings.Join(words, " ") + " "
-	for _, p := range historicalPhrases {
-		if strings.Contains(joined, " "+p+" ") {
-			return true
-		}
-	}
-	return false
+	return IsArchivalQuery(q)
 }
 
 // temporalWords splits a lowered query into words, keeping hyphens, dots,
-// slashes and underscores inside a word: those join names, not clauses.
+// slashes, underscores, apostrophes, and ampersands inside a word: those join
+// names (`old-config`, `H&M`, `api-2025`), not clauses.
 func temporalWords(low string) []string {
 	return strings.FieldsFunc(low, func(r rune) bool {
 		switch {
-		case r == '-' || r == '_' || r == '.' || r == '/' || r == '\'':
+		case r == '-' || r == '_' || r == '.' || r == '/' || r == '\'' || r == '&':
 			return false
 		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r > 0x7f:
 			return false

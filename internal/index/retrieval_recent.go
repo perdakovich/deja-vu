@@ -221,6 +221,27 @@ var defaultServableRoles = map[string]bool{
 	roleWrote:   false,
 }
 
+// KeptFreshServable reports whether an active KeepFresh worker covers dir and
+// its cached index is immediately servable, along with whether it is stale.
+func KeptFreshServable(dir string) (ok, stale bool) {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	if k := keptFresh(dir); k != nil {
+		if m, servableOK := servable(dir); servableOK {
+			switch {
+			case newerIndex(m):
+				return true, false
+			case m.Version != version || zoneDrifted(m) || miningChanged(m):
+				return false, false
+			}
+			st, _, _ := k.verdict()
+			return true, st
+		}
+	}
+	return false, false
+}
+
 // servableRoles returns the role filter map for roleWanted that matches
 // recordServable(role, o), so non-servable records are skipped at their header
 // prefix before flate decompression.
@@ -236,6 +257,9 @@ func servableRoles(o query.Options) map[string]bool {
 	if o.Role == roleWrote {
 		return map[string]bool{}
 	}
+	if o.Role == "dialogue" {
+		return map[string]bool{"user": true, "assistant": true}
+	}
 	m := map[string]bool{o.Role: true}
 	if o.Role == "tool" {
 		m[roleToolOutput] = true
@@ -243,7 +267,7 @@ func servableRoles(o query.Options) map[string]bool {
 	return m
 }
 
-// sessionsServable loads the sessions and keeps only the records this query is
+// sessionsServableWindowed loads the sessions and keeps only the records this query is
 // allowed to be served, dropping any session left holding nothing.
 //
 // A session that emptied here was ranked entirely on records the caller is not
@@ -269,7 +293,7 @@ func sessionsServableWindowed(dir string, metas []SessionMeta, matchedOffsets ma
 	if err != nil {
 		return nil, err
 	}
-	out := all[:0]
+	keptByKey := make(map[string]model.Session, len(all))
 	for _, s := range all {
 		kept := s.Messages[:0]
 		for _, m := range s.Messages {
@@ -281,7 +305,46 @@ func sessionsServableWindowed(dir string, metas []SessionMeta, matchedOffsets ma
 			continue
 		}
 		s.Messages = kept
-		out = append(out, s)
+		keptByKey[s.Key()] = s
+	}
+	// When o.Role == "", summary-only sessions (e.g. Antigravity artifact-* or
+	// sessions whose matchedOffsets pointed solely at compaction summaries)
+	// would vanish under defaultServableRoles; rescue only those otherwise
+	// dropped metas via roleSummary without altering recordServable for ordinary
+	// speech-bearing sessions.
+	if o.Role == "" && len(keptByKey) < len(metas) {
+		var missingMetas []SessionMeta
+		for _, meta := range metas {
+			if _, ok := keptByKey[meta.Key()]; !ok {
+				missingMetas = append(missingMetas, meta)
+			}
+		}
+		if len(missingMetas) > 0 {
+			summaryAll, serr := sessionsForMetasInRolesWindowed(dir, missingMetas, map[string]bool{roleSummary: true}, matchedOffsets)
+			if serr != nil {
+				return nil, serr
+			}
+			for _, s := range summaryAll {
+				kept := s.Messages[:0]
+				for _, m := range s.Messages {
+					if m.Role == roleSummary && !o.CutRecord(s.ID, m.Time) {
+						kept = append(kept, m)
+					}
+				}
+				if len(kept) > 0 {
+					s.Messages = kept
+					keptByKey[s.Key()] = s
+				}
+			}
+		}
+	}
+	out := make([]model.Session, 0, len(keptByKey))
+	for _, meta := range metas {
+		k := meta.Key()
+		if s, ok := keptByKey[k]; ok {
+			out = append(out, s)
+			delete(keptByKey, k)
+		}
 	}
 	return out, nil
 }

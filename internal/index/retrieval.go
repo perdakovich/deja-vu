@@ -15,6 +15,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/query"
+	"github.com/vshulcz/deja-vu/internal/search"
 )
 
 // SearchDetailed is Search with how the answer was found.
@@ -25,9 +26,9 @@ func SearchDetailed(dir string, o query.Options) (SearchResult, error) {
 	}
 	if len(r.Sessions) > 0 {
 		if r.Tier != query.TierExact {
-			return withDirectorySessions(dir, o, r), nil
+			r = withDirectorySessions(dir, o, r)
 		}
-		return r, nil
+		return registerSearchContext(dir, o, r), nil
 	}
 	// A question that embeds a quoted phrase ("when did I read \"x y\"?")
 	// and matched nothing anywhere: the phrase kept its exactness contract,
@@ -50,10 +51,40 @@ func SearchDetailed(dir string, o query.Options) (SearchResult, error) {
 			r2.Tier = query.TierRelevance
 			// Found for another query than the caller's.
 			r2.Fell = 0
-			return r2, nil
+			return registerSearchContext(dir, o, r2), nil
 		}
 	}
-	return withDirectorySessions(dir, o, r), nil
+	r = withDirectorySessions(dir, o, r)
+	return registerSearchContext(dir, o, r), nil
+}
+
+func registerSearchContext(dir string, o query.Options, r SearchResult) SearchResult {
+	if len(r.Sessions) == 0 {
+		return r
+	}
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	if r.Tier == query.TierRelevance {
+		search.RegisterQueryContext(r.Sessions, o.Query, o.Clock())
+		return r
+	}
+	if !o.Regex && r.Tier != query.TierError {
+		if m, err := readManifestCached(dir); err == nil {
+			stats := corpusStatsForQuery(dir, m, o, r.Variants)
+			if stats.CorpusSessions > 0 {
+				search.RegisterCorpusStats(o.Query, r.Sessions, stats)
+				if len(r.SessionIDF) == 0 && len(stats.TermDF) > 0 {
+					sidf := make(map[string]float64, len(stats.TermDF))
+					for term, df := range stats.TermDF {
+						sidf[term] = rankIDF(stats.CorpusSessions, max(1, df))
+					}
+					r.SessionIDF = sidf
+				}
+			}
+		}
+	}
+	return r
 }
 
 var quotedSpanRE = regexp.MustCompile(`"[^"]*"`)
@@ -173,8 +204,14 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 		}
 	}
 	if err == nil && len(ss) == 0 {
-		if res, done, ferr := wordLadder(ranking, dir, m, o); done {
-			return res, ferr
+		if !skipConjunctiveNL(m, o, queryKeys(o.Query)) {
+			if res, done, ferr := wordLadder(ranking, dir, m, o); done {
+				return res, ferr
+			}
+		} else if result, ferr := errorSigSearch(dir, m, o); ferr != nil {
+			return SearchResult{}, ferr
+		} else if len(result.Sessions) > 0 {
+			return result, nil
 		}
 		// Settled for any narrower search only when every candidate was
 		// filtered out or checked: a pool that left sessions unread is not.

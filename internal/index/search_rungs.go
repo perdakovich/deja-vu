@@ -44,6 +44,15 @@ func postingsRung(dir string, m Manifest, o query.Options, ranking *relevanceOnc
 	if len(hit.posts) > 0 {
 		return hit, nil, nil
 	}
+	if skipConjunctiveNL(m, o, keys) {
+		if result, ferr := errorSigSearch(dir, m, o); ferr != nil {
+			return hit, nil, fmt.Errorf("error signature: %w", ferr)
+		} else if len(result.Sessions) > 0 {
+			return hit, &result, nil
+		}
+		res, rerr := rankedTail(ranking, dir, m, o, query.FellNoPostings)
+		return hit, &res, rerr
+	}
 	// grep expectation: "code" should find "opencode". Expand each query
 	// token to all indexed tokens containing it (bucket directories only,
 	// no record scan), then intersect.
@@ -140,10 +149,29 @@ func relevanceOverClose(dir string, m Manifest, o query.Options, rel SearchResul
 	return relevanceResult(merged, rel.Total+tail, rel.TermIDF, rel.SessionIDF), true
 }
 
+// skipConjunctiveNL reports whether a 5+ content-word natural-language query
+// on a non-tiny store should skip the slow conjunctive substring/stem/fuzzy/
+// cooccur rungs and jump straight to disjunctive relevance ranking.
+func skipConjunctiveNL(m Manifest, o query.Options, keys []string) bool {
+	if o.Regex || strings.Contains(o.Query, "\"") {
+		return false
+	}
+	if len(m.Sessions) < 256 || len(keys) < 5 {
+		return false
+	}
+	return len(RelevanceTerms(o.Query)) >= 5
+}
+
 // noPostingsLadder answers a query whose words matched no postings at all.
 func noPostingsLadder(ranking *relevanceOnce, dir string, m Manifest, o query.Options) (SearchResult, error) {
-	if res, done, err := wordLadder(ranking, dir, m, o); done {
-		return res, err
+	if !skipConjunctiveNL(m, o, queryKeys(o.Query)) {
+		if res, done, err := wordLadder(ranking, dir, m, o); done {
+			return res, err
+		}
+	} else if result, ferr := errorSigSearch(dir, m, o); ferr != nil {
+		return SearchResult{}, fmt.Errorf("error signature: %w", ferr)
+	} else if len(result.Sessions) > 0 {
+		return result, nil
 	}
 	return rankedTail(ranking, dir, m, o, query.FellNoPostings)
 }
@@ -243,6 +271,11 @@ const (
 	regexMaxPrefilterTok = 3
 )
 
+type regexToken struct {
+	text  string
+	exact bool
+}
+
 // regexPrefilterSearch narrows a --re query using mandatory literal word runs
 // extracted from regexp/syntax (including bounded disjunctive foo|bar branches),
 // intersecting/unioning existing posting buckets before reading records.bin.
@@ -253,16 +286,49 @@ func regexPrefilterSearch(dir string, m Manifest, o query.Options) (*SearchResul
 	if (o.All && o.Activation != "mcp") || o.Role == roleEdit || o.Role == roleWrote || o.Role == "tool" || o.Role == roleToolOutput {
 		return nil, nil
 	}
-	branches := regexPrefilterBranches(o.Query)
+	branches := regexPrefilterBranchSpecs(o.Query)
 	if len(branches) == 0 {
 		return nil, nil
 	}
 	metaByOrd := sessionMetaByOrd(m)
 	var filtered []posting
-	for _, bare := range branches {
-		posts, _, err := intersectSubstringPostingsDetailed(dir, bare)
-		if err != nil {
-			return nil, fmt.Errorf("regex prefilter postings: %w", err)
+	for _, branch := range branches {
+		var exactKeys []string
+		var substrRuns []string
+		for _, tok := range branch {
+			if tok.exact {
+				k := "t" + tok.text
+				if !slices.Contains(exactKeys, k) {
+					exactKeys = append(exactKeys, k)
+				}
+			} else {
+				substrRuns = append(substrRuns, tok.text)
+			}
+		}
+		var posts []posting
+		if len(exactKeys) > 0 {
+			ep, err := intersectPostings(dir, exactKeys)
+			if err != nil {
+				return nil, fmt.Errorf("regex prefilter postings: %w", err)
+			}
+			if len(ep) == 0 {
+				continue
+			}
+			posts = ep
+		}
+		if len(substrRuns) > 0 {
+			sp, _, err := intersectSubstringPostingsDetailed(dir, substrRuns)
+			if err != nil {
+				return nil, fmt.Errorf("regex prefilter postings: %w", err)
+			}
+			if len(sp) == 0 {
+				continue
+			}
+			if len(exactKeys) > 0 {
+				posts = intersectSortedPostings(posts, sp)
+			} else {
+				posts = sp
+			}
 		}
 		for _, p := range posts {
 			if meta, ok := metaAt(metaByOrd, p.Sid); ok && sessionMetaMatches(meta, o) {
@@ -273,7 +339,12 @@ func regexPrefilterSearch(dir string, m Manifest, o query.Options) (*SearchResul
 	if len(filtered) == 0 {
 		return &SearchResult{Tier: query.TierExact}, nil
 	}
-	ss, err := scanRecords(dir, m, o, sortedUniqueOffsets(postingOffsets(filtered)))
+	filtered = sortedUniquePostings(filtered)
+	filtered = cutPostingsBySession(filtered, m, o)
+	if len(filtered) == 0 {
+		return &SearchResult{Tier: query.TierExact}, nil
+	}
+	ss, err := scanRecords(dir, m, o, postingOffsets(filtered))
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +361,28 @@ const regexMaxPrefilterBranches = 8
 // When DNF exceeds maxBranches, it falls back to shared mandatory literals, and
 // if any branch lacks a >=3-rune safe literal, nil falls back to full scan.
 func regexPrefilterBranches(q string) [][]string {
+	specs := regexPrefilterBranchSpecs(q)
+	if len(specs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(specs))
+	out := make([][]string, 0, len(specs))
+	for _, spec := range specs {
+		runs := make([]string, len(spec))
+		for i, tok := range spec {
+			runs[i] = tok.text
+		}
+		key := strings.Join(runs, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, runs)
+	}
+	return out
+}
+
+func regexPrefilterBranchSpecs(q string) [][]regexToken {
 	if q == "" {
 		return nil
 	}
@@ -300,65 +393,220 @@ func regexPrefilterBranches(q string) [][]string {
 	re = re.Simplify()
 	if dnf, ok := extractRegexDNF(re, regexMaxPrefilterBranches); ok && len(dnf) > 0 {
 		seen := make(map[string]bool, len(dnf))
-		out := make([][]string, 0, len(dnf))
+		out := make([][]regexToken, 0, len(dnf))
 		allValid := true
 		for _, branch := range dnf {
-			runs := selectRegexWordRuns(branch.must)
-			if len(runs) == 0 {
+			toks := selectRegexBranchTokens(branch)
+			if len(toks) == 0 {
 				allValid = false
 				break
 			}
-			key := strings.Join(runs, "\x00")
+			var sb strings.Builder
+			for i, tok := range toks {
+				if i > 0 {
+					sb.WriteByte(0)
+				}
+				sb.WriteString(tok.text)
+				if tok.exact {
+					sb.WriteString("\x011")
+				}
+			}
+			key := sb.String()
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			out = append(out, runs)
+			out = append(out, toks)
 		}
 		if allValid && len(out) > 0 {
 			return out
 		}
 	}
-	if single := selectRegexWordRuns(extractRegexLiterals(re).must); len(single) > 0 {
-		return [][]string{single}
+	singleLits := extractRegexLiterals(re)
+	if single := selectRegexBranchTokens(singleLits); len(single) > 0 {
+		return [][]regexToken{single}
 	}
 	return nil
 }
 
+func selectRegexBranchTokens(lits regexLits) []regexToken {
+	runs := selectRegexWordRuns(lits.must)
+	if len(runs) == 0 {
+		return nil
+	}
+	if len(lits.exactMust) == 0 {
+		out := make([]regexToken, len(runs))
+		for i, r := range runs {
+			out[i] = regexToken{text: r}
+		}
+		return out
+	}
+	exactSet := make(map[string]bool, len(lits.exactMust))
+	for _, e := range lits.exactMust {
+		exactSet[e] = true
+	}
+	var kept []regexToken
+	for _, r := range runs {
+		if exactSet[r] {
+			kept = append(kept, regexToken{text: r, exact: true})
+		}
+	}
+	// If more than regexMaxPrefilterTok runs existed and an exact-bounded token
+	// lost out to longer unanchored substrings, prefer exact tokens first.
+	if len(kept) == 0 {
+		exactRuns := slices.Clone(lits.exactMust)
+		sort.Slice(exactRuns, func(i, j int) bool {
+			ri, rj := utf8.RuneCountInString(exactRuns[i]), utf8.RuneCountInString(exactRuns[j])
+			if ri != rj {
+				return ri > rj
+			}
+			return exactRuns[i] < exactRuns[j]
+		})
+		for _, er := range exactRuns {
+			if len(kept) == regexMaxPrefilterTok {
+				break
+			}
+			kept = append(kept, regexToken{text: er, exact: true})
+		}
+		for _, r := range runs {
+			if len(kept) == regexMaxPrefilterTok {
+				break
+			}
+			covered := false
+			for _, prev := range kept {
+				if strings.Contains(prev.text, r) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				kept = append(kept, regexToken{text: r})
+			}
+		}
+		return kept
+	}
+	out := make([]regexToken, len(runs))
+	for i, r := range runs {
+		out[i] = regexToken{text: r, exact: exactSet[r]}
+	}
+	return out
+}
+
+type regexBound uint8
+
+const (
+	boundNone  regexBound = 0
+	boundWordB regexBound = 1
+	boundHard  regexBound = 2
+)
+
 func combineRegexLits(cur, part regexLits) regexLits {
+	exactMust := appendUniqueStrings(cur.exactMust, part.exactMust...)
 	switch {
 	case cur.isExact && part.isExact:
 		joined := cur.exact + part.exact
+		leftB := cur.suffixLeft
+		if cur.exact == "" && cur.endBound > leftB {
+			leftB = cur.endBound
+		}
+		rightB := part.prefixRight
+		if part.exact == "" && part.startBound > rightB {
+			rightB = part.startBound
+		}
+		exactMust = appendUniqueStrings(exactMust, collectBoundedWordRuns(joined, leftB, rightB)...)
+		startB := cur.startBound
+		if cur.exact == "" && cur.startBound == boundNone && cur.endBound == boundNone {
+			startB = part.startBound
+		}
+		endB := part.endBound
+		if part.exact == "" && part.startBound == boundNone && part.endBound == boundNone {
+			endB = cur.endBound
+		}
 		return regexLits{
-			exact:   joined,
-			isExact: true,
-			prefix:  joined,
-			suffix:  joined,
-			must:    nonEmptyStrings(joined),
+			exact:       joined,
+			isExact:     true,
+			prefix:      joined,
+			suffix:      joined,
+			must:        nonEmptyStrings(joined),
+			exactMust:   exactMust,
+			startBound:  startB,
+			endBound:    endB,
+			prefixRight: rightB,
+			suffixLeft:  leftB,
 		}
 	case cur.isExact:
 		joined := cur.exact + part.prefix
+		leftB := cur.suffixLeft
+		if cur.exact == "" && cur.endBound > leftB {
+			leftB = cur.endBound
+		}
+		rightB := part.prefixRight
+		if part.prefix == "" && part.startBound > rightB {
+			rightB = part.startBound
+		}
+		exactMust = appendUniqueStrings(exactMust, collectBoundedWordRuns(joined, leftB, rightB)...)
+		startB := cur.startBound
+		if cur.exact == "" && cur.startBound == boundNone && cur.endBound == boundNone {
+			startB = part.startBound
+		}
 		return regexLits{
-			prefix: joined,
-			suffix: part.suffix,
-			must:   appendNonEmpty(part.must, cur.exact, joined),
+			prefix:      joined,
+			suffix:      part.suffix,
+			must:        appendNonEmpty(part.must, cur.exact, joined),
+			exactMust:   exactMust,
+			startBound:  startB,
+			endBound:    part.endBound,
+			prefixRight: rightB,
+			suffixLeft:  part.suffixLeft,
 		}
 	case part.isExact:
 		joined := cur.suffix + part.exact
+		leftB := cur.suffixLeft
+		if cur.suffix == "" && cur.endBound > leftB {
+			leftB = cur.endBound
+		}
+		rightB := part.prefixRight
+		if part.exact == "" && part.startBound > rightB {
+			rightB = part.startBound
+		}
+		exactMust = appendUniqueStrings(exactMust, collectBoundedWordRuns(joined, leftB, rightB)...)
+		endB := part.endBound
+		if part.exact == "" && part.startBound == boundNone && part.endBound == boundNone {
+			endB = cur.endBound
+		}
 		return regexLits{
-			prefix: cur.prefix,
-			suffix: joined,
-			must:   appendNonEmpty(cur.must, part.exact, joined),
+			prefix:      cur.prefix,
+			suffix:      joined,
+			must:        appendNonEmpty(cur.must, part.exact, joined),
+			exactMust:   exactMust,
+			startBound:  cur.startBound,
+			endBound:    endB,
+			prefixRight: cur.prefixRight,
+			suffixLeft:  leftB,
 		}
 	default:
 		bridge := cur.suffix + part.prefix
+		leftB := cur.suffixLeft
+		if cur.suffix == "" && cur.endBound > leftB {
+			leftB = cur.endBound
+		}
+		rightB := part.prefixRight
+		if part.prefix == "" && part.startBound > rightB {
+			rightB = part.startBound
+		}
+		exactMust = appendUniqueStrings(exactMust, collectBoundedWordRuns(bridge, leftB, rightB)...)
 		combined := make([]string, 0, len(cur.must)+len(part.must)+1)
 		combined = append(combined, cur.must...)
 		combined = append(combined, part.must...)
 		return regexLits{
-			prefix: cur.prefix,
-			suffix: part.suffix,
-			must:   appendNonEmpty(combined, bridge),
+			prefix:      cur.prefix,
+			suffix:      part.suffix,
+			must:        appendNonEmpty(combined, bridge),
+			exactMust:   exactMust,
+			startBound:  cur.startBound,
+			endBound:    part.endBound,
+			prefixRight: cur.prefixRight,
+			suffixLeft:  part.suffixLeft,
 		}
 	}
 }
@@ -367,6 +615,8 @@ func extractRegexDNF(re *syntax.Regexp, maxBranches int) ([]regexLits, bool) {
 	switch re.Op { //nolint:exhaustive // all other ops yield a single empty-literal clause
 	case syntax.OpEmptyMatch:
 		return []regexLits{{isExact: true}}, true
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary:
+		return []regexLits{extractRegexLiterals(re)}, true
 	case syntax.OpLiteral, syntax.OpCharClass, syntax.OpPlus, syntax.OpRepeat:
 		return []regexLits{extractRegexLiterals(re)}, true
 	case syntax.OpCapture:
@@ -409,11 +659,16 @@ func extractRegexDNF(re *syntax.Regexp, maxBranches int) ([]regexLits, bool) {
 }
 
 type regexLits struct {
-	exact   string
-	isExact bool
-	prefix  string
-	suffix  string
-	must    []string
+	exact       string
+	isExact     bool
+	prefix      string
+	suffix      string
+	must        []string
+	exactMust   []string
+	startBound  regexBound
+	endBound    regexBound
+	prefixRight regexBound
+	suffixLeft  regexBound
 }
 
 func regexMandatoryWordLiterals(q string) []string {
@@ -433,14 +688,35 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 	switch re.Op { //nolint:exhaustive // all other ops conservatively yield no mandatory literals
 	case syntax.OpEmptyMatch:
 		return regexLits{isExact: true}
+	case syntax.OpBeginLine, syntax.OpBeginText:
+		return regexLits{isExact: true, endBound: boundHard}
+	case syntax.OpEndLine, syntax.OpEndText:
+		return regexLits{isExact: true, startBound: boundHard}
+	case syntax.OpWordBoundary:
+		return regexLits{isExact: true, startBound: boundWordB, endBound: boundWordB}
 	case syntax.OpLiteral:
 		s := string(re.Rune)
+		if s == "" {
+			return regexLits{isExact: true}
+		}
+		fr, _ := utf8.DecodeRuneInString(s)
+		lr, _ := utf8.DecodeLastRuneInString(s)
+		var sb, eb regexBound
+		if isRegexWordDelim(fr) {
+			sb = boundHard
+		}
+		if isRegexWordDelim(lr) {
+			eb = boundHard
+		}
 		return regexLits{
-			exact:   s,
-			isExact: true,
-			prefix:  s,
-			suffix:  s,
-			must:    nonEmptyStrings(s),
+			exact:      s,
+			isExact:    true,
+			prefix:     s,
+			suffix:     s,
+			must:       nonEmptyStrings(s),
+			exactMust:  collectBoundedWordRuns(s, boundNone, boundNone),
+			startBound: sb,
+			endBound:   eb,
 		}
 	case syntax.OpCharClass:
 		if r, ok := singleFoldedClassRune(re.Rune); ok {
@@ -453,6 +729,9 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 				must:    []string{s},
 			}
 		}
+		if isNonWordCharClass(re.Rune) {
+			return regexLits{startBound: boundHard, endBound: boundHard}
+		}
 		return regexLits{}
 	case syntax.OpCapture:
 		if len(re.Sub) == 1 {
@@ -463,9 +742,14 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 		if len(re.Sub) == 1 {
 			sub := extractRegexLiterals(re.Sub[0])
 			return regexLits{
-				prefix: sub.prefix,
-				suffix: sub.suffix,
-				must:   sub.must,
+				prefix:      sub.prefix,
+				suffix:      sub.suffix,
+				must:        sub.must,
+				exactMust:   sub.exactMust,
+				startBound:  sub.startBound,
+				endBound:    sub.endBound,
+				prefixRight: sub.prefixRight,
+				suffixLeft:  sub.suffixLeft,
 			}
 		}
 		return regexLits{}
@@ -473,51 +757,21 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 		if re.Min >= 1 && len(re.Sub) == 1 {
 			sub := extractRegexLiterals(re.Sub[0])
 			return regexLits{
-				prefix: sub.prefix,
-				suffix: sub.suffix,
-				must:   sub.must,
+				prefix:      sub.prefix,
+				suffix:      sub.suffix,
+				must:        sub.must,
+				exactMust:   sub.exactMust,
+				startBound:  sub.startBound,
+				endBound:    sub.endBound,
+				prefixRight: sub.prefixRight,
+				suffixLeft:  sub.suffixLeft,
 			}
 		}
 		return regexLits{}
 	case syntax.OpConcat:
 		cur := regexLits{isExact: true}
 		for _, sub := range re.Sub {
-			part := extractRegexLiterals(sub)
-			switch {
-			case cur.isExact && part.isExact:
-				joined := cur.exact + part.exact
-				cur = regexLits{
-					exact:   joined,
-					isExact: true,
-					prefix:  joined,
-					suffix:  joined,
-					must:    nonEmptyStrings(joined),
-				}
-			case cur.isExact:
-				joined := cur.exact + part.prefix
-				cur = regexLits{
-					prefix: joined,
-					suffix: part.suffix,
-					must:   appendNonEmpty(part.must, cur.exact, joined),
-				}
-			case part.isExact:
-				joined := cur.suffix + part.exact
-				cur = regexLits{
-					prefix: cur.prefix,
-					suffix: joined,
-					must:   appendNonEmpty(cur.must, part.exact, joined),
-				}
-			default:
-				bridge := cur.suffix + part.prefix
-				combined := make([]string, 0, len(cur.must)+len(part.must)+1)
-				combined = append(combined, cur.must...)
-				combined = append(combined, part.must...)
-				cur = regexLits{
-					prefix: cur.prefix,
-					suffix: part.suffix,
-					must:   appendNonEmpty(combined, bridge),
-				}
-			}
+			cur = combineRegexLits(cur, extractRegexLiterals(sub))
 		}
 		return cur
 	case syntax.OpAlternate:
@@ -525,12 +779,41 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 			return regexLits{}
 		}
 		branches := make([]regexLits, len(re.Sub))
+		minStart := boundHard
+		minEnd := boundHard
+		hasEmptyLit := false
 		for i, sub := range re.Sub {
 			b := extractRegexLiterals(sub)
+			if b.startBound < minStart {
+				minStart = b.startBound
+			}
+			if b.endBound < minEnd {
+				minEnd = b.endBound
+			}
 			if len(b.must) == 0 && b.prefix == "" && b.suffix == "" {
-				return regexLits{}
+				hasEmptyLit = true
 			}
 			branches[i] = b
+		}
+		var sharedExact []string
+		for _, em := range branches[0].exactMust {
+			inAll := true
+			for _, b := range branches[1:] {
+				if !slices.Contains(b.exactMust, em) {
+					inAll = false
+					break
+				}
+			}
+			if inAll && !slices.Contains(sharedExact, em) {
+				sharedExact = append(sharedExact, em)
+			}
+		}
+		if hasEmptyLit {
+			return regexLits{
+				exactMust:  sharedExact,
+				startBound: minStart,
+				endBound:   minEnd,
+			}
 		}
 		lcp := branches[0].prefix
 		lcs := branches[0].suffix
@@ -566,9 +849,12 @@ func extractRegexLiterals(re *syntax.Regexp) regexLits {
 			}
 		}
 		return regexLits{
-			prefix: lcp,
-			suffix: lcs,
-			must:   shared,
+			prefix:     lcp,
+			suffix:     lcs,
+			must:       shared,
+			exactMust:  sharedExact,
+			startBound: minStart,
+			endBound:   minEnd,
 		}
 	default:
 		return regexLits{}
@@ -680,6 +966,85 @@ func selectRegexWordRuns(lits []string) []string {
 		}
 	}
 	return kept
+}
+
+func isRegexWordDelim(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' && !isMark(r) && !cjkfold.Unspaced(r)
+}
+
+func isNonWordCharClass(ranges []rune) bool {
+	if len(ranges) == 0 || len(ranges)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		if hi-lo > 128 {
+			return false
+		}
+		for r := lo; r <= hi; r++ {
+			if !isRegexWordDelim(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIWordNoHyphen(run []rune) bool {
+	for _, r := range run {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func collectBoundedWordRuns(s string, leftB, rightB regexBound) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	var buf []rune
+	byteLen := 0
+	leftDelim := leftB
+	flush := func(rightDelim regexBound) {
+		if len(buf) >= regexMinLiteralRunes && len(buf) <= regexMaxLiteralRunes && byteLen <= 64 &&
+			leftDelim != boundNone && rightDelim != boundNone {
+			if (leftDelim == boundHard && rightDelim == boundHard) || isASCIIWordNoHyphen(buf) {
+				tok := string(buf)
+				if !slices.Contains(out, tok) {
+					out = append(out, tok)
+				}
+			}
+		}
+		buf = buf[:0]
+		byteLen = 0
+		leftDelim = rightDelim
+	}
+	for _, r := range s {
+		if isSafeRegexWordRune(r) {
+			low := query.LowerRune(r)
+			buf = append(buf, low)
+			byteLen += utf8.RuneLen(low)
+			continue
+		}
+		if isRegexWordDelim(r) {
+			flush(boundHard)
+		} else {
+			flush(boundNone)
+		}
+	}
+	flush(rightB)
+	return out
+}
+
+func appendUniqueStrings(dst []string, extra ...string) []string {
+	for _, s := range extra {
+		if s != "" && !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	return dst
 }
 
 func nonEmptyStrings(s string) []string {

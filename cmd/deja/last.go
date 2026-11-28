@@ -162,6 +162,18 @@ func findByPrefixHarness(dir, p, harness string) (model.Session, bool) {
 // detached warmup, as a search's does. The line goes out once: `show
 // --harness` comes through here twice when the exact id misses.
 func ensureForCLIRead(dir string) error {
+	if ok, stale := index.KeptFreshServable(dir); ok {
+		answeredFromSnapshot.Store(stale)
+		if stale {
+			requestWarmup(dir)
+			saidReadingAsItWas.Do(func() {
+				c := index.SnapshotCoverage(dir)
+				c.Stale = true
+				fmt.Fprintln(os.Stderr, "deja: "+coverageLine(c))
+			})
+		}
+		return nil
+	}
 	busy, err := index.EnsureUnlessBusy(dir, os.Stderr)
 	answeredFromSnapshot.Store(busy)
 	if line := manualIndexLine(dir); err == nil && line != "" {

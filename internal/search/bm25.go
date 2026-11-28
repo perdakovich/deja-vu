@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -12,6 +13,172 @@ import (
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/model"
 )
+
+// CorpusStats carries global index corpus statistics from retrieval into BM25
+// scoring so Exact-Tier multi-term AND queries retain true IDF separation
+// rather than collapsing df[i] == N over the matched candidate subset.
+type CorpusStats struct {
+	CorpusSessions  int
+	AvgSessionWords float64
+	TermDF          map[string]int
+}
+
+const (
+	bridgeRingCap = 64
+	bridgeRingTTL = 30 * time.Second
+)
+
+type corpusStatsEntry struct {
+	query       string
+	queryLow    string
+	sessionKeys map[string]time.Time
+	stats       CorpusStats
+	storedAt    time.Time
+}
+
+type queryContextEntry struct {
+	sessionKeys map[string]time.Time
+	rawQuery    string
+	now         time.Time
+	storedAt    time.Time
+}
+
+var (
+	corpusStatsRingMu   sync.Mutex
+	corpusStatsRing     [bridgeRingCap]corpusStatsEntry
+	corpusStatsRingHead int
+
+	queryContextRingMu   sync.Mutex
+	queryContextRing     [bridgeRingCap]queryContextEntry
+	queryContextRingHead int
+)
+
+func sessionFingerprint(ss []model.Session) map[string]time.Time {
+	keys := make(map[string]time.Time, len(ss))
+	for _, s := range ss {
+		keys[s.Key()] = s.Updated
+	}
+	return keys
+}
+
+func matchesSessionSet(ss []model.Session, keys map[string]time.Time) bool {
+	if len(ss) == 0 || len(keys) == 0 {
+		return false
+	}
+	check := func(s model.Session) bool {
+		u, ok := keys[s.Key()]
+		return ok && u.Equal(s.Updated)
+	}
+	n := len(ss)
+	front := min(n, 8)
+	for i := range front {
+		if !check(ss[i]) {
+			return false
+		}
+	}
+	for i := max(front, n-2); i < n; i++ {
+		if !check(ss[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// RegisterCorpusStats records global index corpus statistics for a retrieved
+// session set so subsequent search.Run calls recover true global DF/N even
+// after callers filter sessions by policy or live-session rules.
+func RegisterCorpusStats(query string, ss []model.Session, stats CorpusStats) {
+	if len(ss) == 0 || stats.CorpusSessions <= 0 {
+		return
+	}
+	cpDF := make(map[string]int, len(stats.TermDF))
+	for k, v := range stats.TermDF {
+		cpDF[k] = v
+	}
+	entry := corpusStatsEntry{
+		query:       query,
+		queryLow:    lower(strings.TrimSpace(query)),
+		sessionKeys: sessionFingerprint(ss),
+		stats: CorpusStats{
+			CorpusSessions:  stats.CorpusSessions,
+			AvgSessionWords: stats.AvgSessionWords,
+			TermDF:          cpDF,
+		},
+		storedAt: time.Now(),
+	}
+	corpusStatsRingMu.Lock()
+	corpusStatsRing[corpusStatsRingHead] = entry
+	corpusStatsRingHead = (corpusStatsRingHead + 1) % bridgeRingCap
+	corpusStatsRingMu.Unlock()
+}
+
+func lookupCorpusStats(query string, ss []model.Session) (CorpusStats, bool) {
+	if len(ss) == 0 {
+		return CorpusStats{}, false
+	}
+	qLow := lower(strings.TrimSpace(query))
+	now := time.Now()
+	corpusStatsRingMu.Lock()
+	defer corpusStatsRingMu.Unlock()
+	for step := range bridgeRingCap {
+		idx := (corpusStatsRingHead - 1 - step + bridgeRingCap) % bridgeRingCap
+		e := corpusStatsRing[idx]
+		if e.storedAt.IsZero() || now.Sub(e.storedAt) > bridgeRingTTL {
+			continue
+		}
+		if e.query != query && e.queryLow != qLow {
+			continue
+		}
+		if matchesSessionSet(ss, e.sessionKeys) {
+			return e.stats, true
+		}
+	}
+	return CorpusStats{}, false
+}
+
+// RegisterQueryContext records the raw query string and evaluation clock for a
+// retrieved session set so RelevanceHits / RelevanceHitsWeighted can run
+// ViewAsOf with exact temporal intent and clock context.
+func RegisterQueryContext(ss []model.Session, rawQuery string, now time.Time) {
+	if len(ss) == 0 {
+		return
+	}
+	entry := queryContextEntry{
+		sessionKeys: sessionFingerprint(ss),
+		rawQuery:    rawQuery,
+		now:         now,
+		storedAt:    time.Now(),
+	}
+	queryContextRingMu.Lock()
+	queryContextRing[queryContextRingHead] = entry
+	queryContextRingHead = (queryContextRingHead + 1) % bridgeRingCap
+	queryContextRingMu.Unlock()
+}
+
+func lookupQueryContext(ss []model.Session) (rawQuery string, now time.Time, ok bool) {
+	if len(ss) == 0 {
+		return "", time.Time{}, false
+	}
+	wall := time.Now()
+	queryContextRingMu.Lock()
+	defer queryContextRingMu.Unlock()
+	for step := range bridgeRingCap {
+		idx := (queryContextRingHead - 1 - step + bridgeRingCap) % bridgeRingCap
+		e := queryContextRing[idx]
+		if e.storedAt.IsZero() || wall.Sub(e.storedAt) > bridgeRingTTL {
+			continue
+		}
+		if matchesSessionSet(ss, e.sessionKeys) {
+			return e.rawQuery, e.now, true
+		}
+	}
+	return "", time.Time{}, false
+}
+
+// bm25PlusDelta is the BM25+ lower-bound floor (Lv & Zhai, CIKM 2011) so
+// long sessions holding a rare term never have their TF contribution crushed
+// toward zero by length normalization.
+const bm25PlusDelta = 0.5
 
 func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLength float64, queryTokenCount int, worn map[string]int, now time.Time) []Hit {
 	emptyQuery := queryTokenCount == 0
@@ -23,7 +190,14 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 			if i >= len(df) {
 				break
 			}
-			idf := math.Log(1 + (float64(corpusDocuments-df[i])+.5)/(float64(df[i])+.5))
+			di := df[i]
+			if di < 0 {
+				di = 0
+			}
+			if di > corpusDocuments {
+				di = corpusDocuments
+			}
+			idf := math.Log(1 + (float64(corpusDocuments-di)+.5)/(float64(di)+.5))
 			queryIDF += idf
 			if tf == 0 {
 				continue
@@ -33,7 +207,9 @@ func scoreBM25At(documents []bm25Document, df []int, corpusDocuments int, avgLen
 			if avgLength > 0 {
 				norm += bm25B * float64(doc.length) / avgLength
 			}
-			term := idf * (float64(tf) * (bm25K1 + 1)) / (float64(tf) + bm25K1*norm)
+			bm25TF := (float64(tf) * (bm25K1 + 1)) / (float64(tf) + bm25K1*norm)
+			flooredTF := math.Sqrt(bm25TF*bm25TF + bm25PlusDelta*bm25PlusDelta)
+			term := idf * flooredTF
 			if doc.userCount[i] > 0 {
 				term += idf * (float64(doc.userCount[i]) * (bm25K1 + 1)) / (float64(tf) + bm25K1*norm) * (userRoleBoost - 1)
 			}

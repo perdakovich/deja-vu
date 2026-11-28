@@ -33,6 +33,7 @@ func IsGlobalProject(p string) bool {
 var validInlineRoles = map[string]bool{
 	"user":        true,
 	"assistant":   true,
+	"dialogue":    true,
 	"tool":        true,
 	"tool-output": true,
 	"files":       true,
@@ -48,7 +49,7 @@ const maxInlineDurationDays = int(math.MaxInt64 / (24 * int64(time.Hour)))
 // C++/Rust :: paths, Windows drive paths, and unrecognized values intact.
 //
 // Supported operators (case-insensitive keys):
-//   - role:command|edit|files|tool|tool-output|user|assistant|summary
+//   - role:command|edit|files|tool|tool-output|user|assistant|dialogue|summary
 //   - since:<dur|YYYY-MM-DD|RFC3339> / after:<dur|YYYY-MM-DD|RFC3339>
 //   - re:<pattern> / regex:<pattern> (supports quoted value: re:"foo bar")
 //   - session:<id-prefix>

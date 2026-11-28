@@ -62,24 +62,37 @@ func TestViewAsOfLeavesHistoricalQuestionsAlone(t *testing.T) {
 }
 
 // A hyphen joins a name: new-api and old-config are projects, not tense.
+// Bare past-tense auxiliaries ("was", "did") ask about current results of past
+// actions and do NOT bypass ViewAsOf; explicit archival anchors do unless
+// overridden by a later current-state pole.
 func TestHistoricalQueryHyphenGuard(t *testing.T) {
 	for q, want := range map[string]bool{
-		"old-config loader":        false,
-		"deploy new-api to prod":   false,
-		"was-it-cached flag":       false,
-		"was it cached":            true,
-		"old config loader":        true,
-		"what did the fix change":  true,
-		"build v2026.1":            false,
-		"deploy api-2025":          false,
-		"internal/2025/config.go":  false,
-		"build on 2026-11-20":      true,
-		"current postgres port":    false,
-		"used_to_be variable name": false,
-		"first check current port": false,
+		"old-config loader":                                                   false,
+		"deploy new-api to prod":                                              false,
+		"was-it-cached flag":                                                  false,
+		"was it cached":                                                       false,
+		"old config loader":                                                   true,
+		"what did the fix change":                                             false,
+		"build v2026.1":                                                       false,
+		"deploy api-2025":                                                     false,
+		"internal/2025/config.go":                                             false,
+		"build on 2026-11-20":                                                 true,
+		"current postgres port":                                               false,
+		"used_to_be variable name":                                            false,
+		"first check current port":                                            false,
+		"Where did Rachel move to after her recent relocation?":               false,
+		"How many engineers did I lead initially? How many do I lead now?":    false,
+		"How many Crash Course videos have I watched in the past few weeks?":  false,
+		"какой порт был изначально":                                           true,
+		"какой порт был изначально и какой сейчас":                            false,
+		"какой вариант мы использовали раньше":                                true,
+		"что настроено на данный момент":                                      false,
 	} {
 		if got := HistoricalQuery(q); got != want {
 			t.Errorf("HistoricalQuery(%q) = %v, want %v", q, got, want)
+		}
+		if got := IsArchivalQuery(q); got != want {
+			t.Errorf("IsArchivalQuery(%q) = %v, want %v", q, got, want)
 		}
 	}
 }

@@ -114,7 +114,11 @@ func wroteForDisplay(m model.Message) string {
 // roleMatches accepts the role names the help text documents. `--role tool`
 // is what `deja help` promises and "tool-output" is what is stored, so the
 // documented spelling matched nothing — silently, with a healthy exit.
+// `--role dialogue` selects conversational speech turns (`user` and `assistant`).
 func roleMatches(stored, want string) bool {
+	if want == "dialogue" {
+		return stored == model.RoleUser || stored == model.RoleAssistant
+	}
 	return model.RoleMatches(stored, want)
 }
 
@@ -122,7 +126,7 @@ func roleMatches(stored, want string) bool {
 // `deja stats` is one: it retrieves everything and narrows locally, and its own
 // comparison was a bare string equality, so `--role tool` reported an empty
 // store while `--role tool-output` counted six records in it.
-func RoleMatches(stored, want string) bool { return model.RoleMatches(stored, want) }
+func RoleMatches(stored, want string) bool { return roleMatches(stored, want) }
 
 // IsWorkRecord reports whether a message records what an agent did rather than
 // what was said. Tool records are bulk-repetitive by nature and are excluded
@@ -237,6 +241,15 @@ func PrintContextStyled(w io.Writer, s model.Session, query string, color bool, 
 	fmt.Fprint(w, text)
 }
 
+func carriesAnyPart(text string, parts []string) bool {
+	for _, h := range contextPartHits(text, parts) {
+		if h > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func printContextBody(w io.Writer, s model.Session, query string) {
 	s = withoutHarnessEnvelopes(s)
 	qlow := lower(query)
@@ -249,8 +262,44 @@ func printContextBody(w io.Writer, s model.Session, query string) {
 	// dropped "we decided to cap retries at 3" from the turn below it. That
 	// is the problem statement without its resolution (#R8).
 	parts := contextQueryParts(terms, phrases, qlow)
+	// Allow RoleSummary turns when the session has no spoken turns (e.g.
+	// artifact-* / compacted summary-only sessions) OR when the query matches
+	// zero spoken turns and matches a RoleSummary turn.
+	allowSummary := false
+	hasSpoken, spokenMatches, hasSummary, summaryMatches := false, false, false, false
+	for _, m := range s.Messages {
+		if strings.TrimSpace(m.Text) == "" {
+			continue
+		}
+		if m.Role == roleSummary {
+			hasSummary = true
+			if len(parts) > 0 && carriesAnyPart(m.Text, parts) {
+				summaryMatches = true
+			}
+			continue
+		}
+		if isWorkRecord(m.Role) {
+			continue
+		}
+		hasSpoken = true
+		if len(parts) > 0 && carriesAnyPart(m.Text, parts) {
+			spokenMatches = true
+		}
+	}
+	if hasSummary && (!hasSpoken || (len(parts) > 0 && !spokenMatches && summaryMatches)) {
+		allowSummary = true
+	}
+	clipFn := func(m model.Message) string {
+		if short := clipCompactionSummary(m.Text, parts); short != "" {
+			return short
+		}
+		if allowSummary && m.Role == roleSummary && len(parts) > 0 && len(m.Text) > compactionSummaryByteCap {
+			return clipSummaryLines(m.Text, parts)
+		}
+		return ""
+	}
 	prevKept := false
-	written := printContextChunks(w, s, budget, func(m model.Message) (bool, []int) {
+	written := printContextChunksEx(w, s, budget, allowSummary, func(m model.Message) (bool, []int) {
 		// How much of each part of the query the turn carries, counted
 		// separately. countIn scores a turn only when it carries the whole
 		// query, so on a two-word question the turns holding the identifying
@@ -264,10 +313,10 @@ func printContextBody(w io.Writer, s model.Session, query string) {
 				break
 			}
 		}
-		keep := carries || m.Role == "user" || (m.Role == "assistant" && prevKept)
+		keep := carries || m.Role == "user" || (m.Role == "assistant" && prevKept) || (allowSummary && m.Role == roleSummary && len(parts) == 0)
 		prevKept = keep
 		return keep, hits
-	}, func(m model.Message) string { return clipCompactionSummary(m.Text, parts) })
+	}, clipFn)
 	if written > 0 {
 		return
 	}
@@ -276,8 +325,29 @@ func printContextBody(w io.Writer, s model.Session, query string) {
 	if qlow != "" {
 		fmt.Fprintf(w, "\nNo single message contains the full query; showing the session's opening exchange.\n")
 	}
-	printContextChunks(w, s, budget, func(model.Message) (bool, []int) { return true, nil },
-		func(m model.Message) string { return clipCompactionSummary(m.Text, parts) })
+	printContextChunksEx(w, s, budget, allowSummary, func(model.Message) (bool, []int) { return true, nil }, clipFn)
+}
+
+func clipSummaryLines(text string, parts []string) string {
+	var b strings.Builder
+	b.WriteString(compactionSummaryLead)
+	lines := 0
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || !carriesAnyPart(line, parts) {
+			continue
+		}
+		b.WriteString("\n")
+		b.WriteString(line)
+		lines++
+		if lines >= compactionSummaryLineCap || b.Len() >= compactionSummaryByteCap {
+			break
+		}
+	}
+	if lines == 0 {
+		return compactionSummaryLead + "\n" + firstLines(text, 2)
+	}
+	return b.String()
 }
 
 // compactionSummaryLineCap and compactionSummaryByteCap bound what a compaction
@@ -495,6 +565,10 @@ func renderContextTurns(turns []contextTurn) []string {
 }
 
 func printContextChunks(w io.Writer, s model.Session, budget int, include func(m model.Message) (ok bool, hits []int), clip func(m model.Message) string) int {
+	return printContextChunksEx(w, s, budget, false, include, clip)
+}
+
+func printContextChunksEx(w io.Writer, s model.Session, budget int, allowSummary bool, include func(m model.Message) (ok bool, hits []int), clip func(m model.Message) string) int {
 	// A digest is what someone pipes into a prompt, so it carries the
 	// conversation. The work records — tool output, the files a turn touched, the
 	// commands it ran, the spans it replaced — are indexed and searchable by role
@@ -527,7 +601,7 @@ func printContextChunks(w io.Writer, s model.Session, budget int, include func(m
 	// are what the line under a cut window reports.
 	skipped, last := 0, -1
 	for i, m := range s.Messages {
-		if isWorkRecord(m.Role) {
+		if isWorkRecord(m.Role) && !(allowSummary && m.Role == roleSummary) {
 			continue
 		}
 		if strings.TrimSpace(m.Text) != "" {

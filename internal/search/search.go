@@ -226,6 +226,10 @@ type scoredQuery struct {
 }
 
 func runScored(ss []model.Session, o Options) ([]Hit, error) {
+	return runScoredWithCorpus(ss, o, nil)
+}
+
+func runScoredWithCorpus(ss []model.Session, o Options, explicitStats *CorpusStats) ([]Hit, error) {
 	var re *regexp.Regexp
 	qtoks, phrases := QueryParts(o.Query)
 	// Cross-script CJK: prepared once, used only when a raw match scores zero.
@@ -244,6 +248,15 @@ func runScored(ss []model.Session, o Options) ([]Hit, error) {
 			}
 			return nil, err
 		}
+	}
+	var stats CorpusStats
+	var hasStats bool
+	if explicitStats != nil && explicitStats.CorpusSessions > 0 {
+		stats = *explicitStats
+		hasStats = true
+	} else if s, ok := lookupCorpusStats(o.Query, ss); ok && s.CorpusSessions > 0 {
+		stats = s
+		hasStats = true
 	}
 	sq := scoredQuery{re: re, qtoks: qtoks, phrases: phrases, queryCJK: queryCJK, qtoksFolded: qtoksFolded, phrasesFolded: phrasesFolded}
 	now := o.Clock()
@@ -361,7 +374,39 @@ func runScored(ss []model.Session, o Options) ([]Hit, error) {
 	if corpusDocuments > 0 {
 		avgLength = float64(corpusLength) / float64(corpusDocuments)
 	}
-	hits := scoreBM25At(documents, df, corpusDocuments, avgLength, len(qtoks), o.RecallWorn, now)
+	scoreCorpusDocs := corpusDocuments
+	scoreDF := df
+	scoreAvgLength := avgLength
+	if hasStats && len(qtoks) > 0 {
+		scoreCorpusDocs = max(stats.CorpusSessions, corpusDocuments)
+		scoreDF = make([]int, len(qtoks))
+		for i, tok := range qtoks {
+			gdf := stats.TermDF[tok]
+			if gdf == 0 && i < len(qtoksFolded) {
+				gdf = stats.TermDF[qtoksFolded[i]]
+			}
+			if o.FuzzyVariants != nil {
+				for _, v := range o.FuzzyVariants[tok] {
+					if vdf := stats.TermDF[v]; vdf > gdf {
+						gdf = vdf
+					}
+				}
+			}
+			d := max(df[i], gdf)
+			if d > scoreCorpusDocs {
+				d = scoreCorpusDocs
+			}
+			scoreDF[i] = d
+		}
+		if stats.AvgSessionWords > 0 {
+			if scoreAvgLength > 0 && corpusDocuments <= 5 {
+				scoreAvgLength = math.Sqrt(scoreAvgLength * stats.AvgSessionWords)
+			} else if scoreAvgLength == 0 {
+				scoreAvgLength = stats.AvgSessionWords
+			}
+		}
+	}
+	hits := scoreBM25At(documents, scoreDF, scoreCorpusDocs, scoreAvgLength, len(qtoks), o.RecallWorn, now)
 	// markEarlierAttempts reads the quoted text of the top 50, so those are
 	// rendered here; everything below them waits for the cap.
 	renderSnippets(hits, o, earlierAttemptWindow)
@@ -372,9 +417,8 @@ func runScored(ss []model.Session, o Options) ([]Hit, error) {
 // scanMessages counts the query in each message of s into doc and collects the
 // messages that matched, refilling snipCands.
 func (sq scoredQuery) scanMessages(doc *bm25Document, s model.Session, o Options, snipCands []snipCand) []snipCand {
-	re, qtoks, phrases := sq.re, sq.qtoks, sq.phrases
-	queryCJK, qtoksFolded, phrasesFolded := sq.queryCJK, sq.qtoksFolded, sq.phrasesFolded
 	snipCands = snipCands[:0]
+	hasSummary := false
 	for mi, m := range s.Messages {
 		if m.Role == "wrote" {
 			continue
@@ -387,85 +431,116 @@ func (sq scoredQuery) scanMessages(doc *bm25Document, s model.Session, o Options
 		// is a paraphrase of the conversation competing with the
 		// conversation — and on one store those summaries were a fifth of
 		// everything indexed in the sessions that had them (#3384).
-		if o.Role == "" && (m.Role == roleSummary || (m.Role == "user" && digest.IsCompactionSummary(strings.TrimSpace(m.Text)))) {
-			continue
+		if o.Role == "" {
+			if m.Role == roleSummary {
+				hasSummary = true
+				continue
+			}
+			if m.Role == "user" && digest.IsCompactionSummary(strings.TrimSpace(m.Text)) {
+				continue
+			}
 		}
-		// The transcript's own record of a call to deja is not something
-		// anyone said, and a question matches the log of that question
-		// being asked (#2067). Removed from matching only; the line stays
-		// in the transcript for `deja how` and `deja fix`.
-		text := withoutOwnCallLog(m.Text)
-		low := lower(text)
-		var c int
-		// windowText and windowToks are the pair proximity is measured on: the
-		// surface text and the query's own words, except where the match came from
-		// folding — measuring the unfolded pair there finds nothing and reports a
-		// genuine match as words that never meet.
-		windowText, windowToks := low, qtoks
-		// The pair the scorer counts on, folded below when that is where
-		// the match came from.
-		scoreLow, scoreToks := low, qtoks
-		if re != nil {
-			c = countRegex(re, text)
-		} else {
-			c = countIn(text, low, qtoks, phrases, o.FuzzyVariants)
-			// Postings are keyed on Traditional-folded CJK, so a query in
-			// one script legitimately reaches a record in the other. This
-			// counting pass works on surface text and would score that
-			// record zero, dropping it from the results the postings
-			// already found — retry with both sides folded.
-			if c == 0 && queryCJK {
-				foldedLow := cjkfold.String(low)
-				c = countIn(cjkfold.String(text), foldedLow, qtoksFolded,
-					phrasesFolded, o.FuzzyVariants)
-				if c > 0 {
-					windowText, windowToks = foldedLow, qtoksFolded
-					// And the pair the scorer counts on. Leaving it
-					// unfolded gave BM25 a term frequency of zero for a
-					// match the postings had already found, so a
-					// cross-script hit counted twice and scored nothing —
-					// ranked below a record that matched once (#1605).
-					// Only when the two token lists line up: termCount is
-					// indexed by position, and a fold that merged or split
-					// a token would count against the wrong term.
-					if len(qtoksFolded) == len(qtoks) {
-						scoreLow, scoreToks = foldedLow, qtoksFolded
-					}
+		snipCands = sq.scanOneMessage(doc, mi, m, o, snipCands)
+	}
+	// Fallback for summary-only / compacted sessions (e.g. artifact-* or
+	// sessions whose answer lives exclusively inside a RoleSummary turn):
+	// only when zero non-summary turns matched.
+	if o.Role == "" && doc.hit.Count == 0 && hasSummary {
+		for mi, m := range s.Messages {
+			if m.Role != roleSummary {
+				continue
+			}
+			snipCands = sq.scanOneMessage(doc, mi, m, o, snipCands)
+		}
+	}
+	return snipCands
+}
+
+func (sq scoredQuery) scanOneMessage(doc *bm25Document, mi int, m model.Message, o Options, snipCands []snipCand) []snipCand {
+	re, qtoks, phrases := sq.re, sq.qtoks, sq.phrases
+	queryCJK, qtoksFolded, phrasesFolded := sq.queryCJK, sq.qtoksFolded, sq.phrasesFolded
+	// The transcript's own record of a call to deja is not something
+	// anyone said, and a question matches the log of that question
+	// being asked (#2067). Removed from matching only; the line stays
+	// in the transcript for `deja how` and `deja fix`.
+	text := withoutOwnCallLog(m.Text)
+	low := lower(text)
+	var c int
+	// windowText and windowToks are the pair proximity is measured on: the
+	// surface text and the query's own words, except where the match came from
+	// folding — measuring the unfolded pair there finds nothing and reports a
+	// genuine match as words that never meet.
+	windowText, windowToks := low, qtoks
+	// The pair the scorer counts on, folded below when that is where
+	// the match came from.
+	scoreLow, scoreToks := low, qtoks
+	if re != nil {
+		c = countRegex(re, text)
+	} else {
+		c = countIn(text, low, qtoks, phrases, o.FuzzyVariants)
+		// Postings are keyed on Traditional-folded CJK, so a query in
+		// one script legitimately reaches a record in the other. This
+		// counting pass works on surface text and would score that
+		// record zero, dropping it from the results the postings
+		// already found — retry with both sides folded.
+		if c == 0 && queryCJK {
+			foldedLow := cjkfold.String(low)
+			c = countIn(cjkfold.String(text), foldedLow, qtoksFolded,
+				phrasesFolded, o.FuzzyVariants)
+			if c > 0 {
+				windowText, windowToks = foldedLow, qtoksFolded
+				// And the pair the scorer counts on. Leaving it
+				// unfolded gave BM25 a term frequency of zero for a
+				// match the postings had already found, so a
+				// cross-script hit counted twice and scored nothing —
+				// ranked below a record that matched once (#1605).
+				// Only when the two token lists line up: termCount is
+				// indexed by position, and a fold that merged or split
+				// a token would count against the wrong term.
+				if len(qtoksFolded) == len(qtoks) {
+					scoreLow, scoreToks = foldedLow, qtoksFolded
 				}
 			}
 		}
-		if c > 0 {
-			doc.hit.Count += c
-			if (doc.hit.Tier == TierClose || doc.hit.Tier == TierStemmed) && doc.hit.TierDetail == "" {
-				doc.hit.TierDetail = variantDetail(m.Text, qtoks, o.FuzzyVariants)
-			}
-			// Collect every matching message with its match count; the
-			// strongest few become the excerpts after the scan. Taking the
-			// first three showed wherever a word happened to appear early
-			// rather than the passage that carries the answer.
-			w := tokenWindow(windowText, windowToks)
-			snipCands = append(snipCands, snipCand{text: text, weight: c, window: w, at: mi, when: m.Time,
-				dump: m.Role == roleToolOutput && isDataDump(text)})
-			if w > 0 && (doc.minWindow == 0 || w < doc.minWindow) {
-				doc.minWindow = w
-			}
+	}
+	if c > 0 {
+		doc.hit.Count += c
+		if (doc.hit.Tier == TierClose || doc.hit.Tier == TierStemmed) && doc.hit.TierDetail == "" {
+			doc.hit.TierDetail = variantDetail(m.Text, qtoks, o.FuzzyVariants)
 		}
-		// Counted over the pair the match was found on: a cross-script hit
-		// is counted above through the fold and, scored against the surface
-		// text where the query's words appear nowhere, would take a term
-		// frequency of zero and rank below a record that matched once.
-		doc.length += countDocumentWords(scoreLow, scoreToks, o.FuzzyVariants, doc.termCount, doc.userCount, m.Role == "user")
-		// The token, not the raw query — the same rule as countIn. This
-		// path is what scores `retry` inside `retry-backoff`, which
-		// countDocumentWords cannot match because it counts whole words
-		// and treats the hyphen as one. Comparing the raw query here left
-		// a punctuated query with a session that matched three times and
-		// scored zero, ranked below one that matched once (#1603).
-		if len(scoreToks) == 1 && doc.termCount[0] == 0 && strings.Contains(scoreLow, scoreToks[0]) {
-			n := strings.Count(scoreLow, scoreToks[0])
-			doc.termCount[0] += n
+		// Collect every matching message with its match count; the
+		// strongest few become the excerpts after the scan. Taking the
+		// first three showed wherever a word happened to appear early
+		// rather than the passage that carries the answer.
+		w := tokenWindow(windowText, windowToks)
+		snipCands = append(snipCands, snipCand{text: text, weight: c, window: w, at: mi, when: m.Time,
+			dump: m.Role == roleToolOutput && isDataDump(text)})
+		if w > 0 && (doc.minWindow == 0 || w < doc.minWindow) {
+			doc.minWindow = w
+		}
+	}
+	// Snapshot per-token counts before countDocumentWords so compound tokens
+	// (e.g. `retry` and `backoff` inside `retry-backoff`) are credited for
+	// multi-term queries as well as single-term queries (#1603).
+	var stackPrev [16]int
+	var prev []int
+	if len(scoreToks) <= len(stackPrev) {
+		prev = stackPrev[:len(scoreToks)]
+	} else {
+		prev = make([]int, len(scoreToks))
+	}
+	copy(prev, doc.termCount)
+	// Counted over the pair the match was found on: a cross-script hit
+	// is counted above through the fold and, scored against the surface
+	// text where the query's words appear nowhere, would take a term
+	// frequency of zero and rank below a record that matched once.
+	doc.length += countDocumentWords(scoreLow, scoreToks, o.FuzzyVariants, doc.termCount, doc.userCount, m.Role == "user")
+	for ti, tok := range scoreToks {
+		if ti < len(doc.termCount) && doc.termCount[ti] == prev[ti] && tok != "" && strings.Contains(scoreLow, tok) {
+			n := strings.Count(scoreLow, tok)
+			doc.termCount[ti] += n
 			if m.Role == "user" {
-				doc.userCount[0] += n
+				doc.userCount[ti] += n
 			}
 		}
 	}
@@ -569,6 +644,13 @@ func Run(ss []model.Session, o Options) ([]Hit, error) {
 	return r.Hits, err
 }
 
+// RunWithCorpus runs BM25 search scoring with explicit global corpus statistics
+// so Exact-Tier multi-word AND queries retain true IDF separation across terms.
+func RunWithCorpus(ss []model.Session, o Options, stats CorpusStats) ([]Hit, error) {
+	r, err := runDetailedKeepingWithCorpus(ss, o, nil, &stats)
+	return r.Hits, err
+}
+
 // Results carries what a caller needs to interpret a search rather than only
 // read it: how many sessions matched before the cap, whether the cap hid any,
 // and which tier answered. Counting hits alone measures the cap — a figure that
@@ -595,7 +677,11 @@ func RunDetailed(ss []model.Session, o Options) (Results, error) {
 // before the cap, so what it drops neither fills a slot nor counts in the
 // total.
 func RunDetailedKeeping(ss []model.Session, o Options, keep func([]Hit) []Hit) (Results, error) {
-	hits, err := runScored(ss, o)
+	return runDetailedKeepingWithCorpus(ss, o, keep, nil)
+}
+
+func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep func([]Hit) []Hit, stats *CorpusStats) (Results, error) {
+	hits, err := runScoredWithCorpus(ss, o, stats)
 	if err != nil {
 		return Results{}, err
 	}
@@ -711,23 +797,7 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 	n := min(len(hits), earlierAttemptWindow)
 	sets := make([]map[string]bool, n)
 	for i := range n {
-		set := map[string]bool{}
-		for _, sn := range hits[i].Snippets {
-			for w := range strings.FieldsSeq(lower(sn)) {
-				if len(w) > 3 {
-					set[w] = true
-				}
-			}
-			// Overlap is what marks one session as an earlier pass over another's
-			// problem. Chinese, Japanese and Korean write no separator between
-			// words, so a whole excerpt was one token and two sessions about the
-			// same thing overlapped in nothing (#1348) — the index reads those
-			// scripts as bigrams and so does this.
-			for _, b := range cjkfold.Bigrams(sn) {
-				set[b] = true
-			}
-		}
-		sets[i] = set
+		sets[i] = snippetWordSet(hits[i])
 	}
 	for i := range n {
 		a := hits[i]
@@ -750,10 +820,13 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 			if b.Session.Harness == notesHarness {
 				continue
 			}
+			if (isWebChatHarness(a.Session.Harness) || isWebChatHarness(b.Session.Harness)) && a.Session.ID != b.Session.ID {
+				continue
+			}
 			if b.Lifecycle == model.LifecycleRejected || b.Session.Lifecycle == model.LifecycleRejected {
 				continue
 			}
-			if a.Session.Project != b.Session.Project {
+			if !sameProjectOrTarget(a.Session, b.Session) {
 				continue
 			}
 			// b must be meaningfully newer than a. An hour, not a day: a

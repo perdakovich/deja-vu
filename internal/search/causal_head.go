@@ -124,7 +124,18 @@ func CausalSurvival(hits []Hit, repoRoot string) []Hit {
 		if total == 0 || kept == 0 {
 			continue
 		}
-		factors[i] = 1 + (causalSurvivalCeiling-1)*float64(kept)/float64(total)
+		rho := float64(kept) / float64(total)
+		f := 1 + (causalSurvivalCeiling-1)*rho
+		// Bjork storage-strength (S) age-decay exemption: code still surviving
+		// at HEAD is live ground truth, so recover age decay proportionally to
+		// its survival ratio rho rather than halving older foundational code.
+		if hits[i].Tier != TierRelevance && !hits[i].Session.Updated.IsZero() {
+			if decay := freshnessDecay(hits[i].Session.Updated, (Options{}).Clock()); decay > 0 && decay < 1 {
+				effectiveDecay := decay + rho*(1-decay)
+				f *= effectiveDecay / decay
+			}
+		}
+		factors[i] = f
 		lifted = true
 	}
 	if !lifted {
@@ -289,4 +300,54 @@ func headLines(p string) map[uint64]bool {
 	headCache.m[p] = headEntry{key: key, sets: set}
 	headCache.Unlock()
 	return set
+}
+
+// headSupersedes reports whether cand structurally superseded stale on at least
+// one shared written file in repoRoot: stale's lines were mostly replaced at
+// HEAD (rho < 0.25) while cand's lines survive at HEAD (rho >= 0.50).
+func headSupersedes(stale, cand model.Session, repoRoot string) bool {
+	if repoRoot == "" || cand.GaveUp {
+		return false
+	}
+	sw := repoWrites(stale, repoRoot)
+	if len(sw) == 0 {
+		return false
+	}
+	cw := repoWrites(cand, repoRoot)
+	if len(cw) == 0 {
+		return false
+	}
+	checked := 0
+	for p, sHashes := range sw {
+		cHashes, ok := cw[p]
+		if !ok || len(sHashes) == 0 || len(cHashes) == 0 {
+			continue
+		}
+		if checked >= causalMaxFiles {
+			break
+		}
+		checked++
+		set := headLines(p)
+		if set == nil {
+			continue
+		}
+		sKept := 0
+		for _, h := range sHashes {
+			if set[h] {
+				sKept++
+			}
+		}
+		cKept := 0
+		for _, h := range cHashes {
+			if set[h] {
+				cKept++
+			}
+		}
+		rhoStale := float64(sKept) / float64(len(sHashes))
+		rhoCand := float64(cKept) / float64(len(cHashes))
+		if rhoStale < 0.25 && rhoCand >= 0.50 {
+			return true
+		}
+	}
+	return false
 }

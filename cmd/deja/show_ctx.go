@@ -662,6 +662,23 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationSearch, hits)
+	if !o.Regex && !o.NoEmbed && !embedOff() && o.Sort != search.SortDate {
+		notice, closeNotice := noticeFileForWriter(stderr)
+		if len(hits) > 0 {
+			hits = maybeRerank(dir, hits, o, notice)
+		}
+		var semantic bool
+		hits, semantic = maybeSemantic(dir, hits, o, notice)
+		closeNotice()
+		if semantic {
+			hits, _ = policyFilterHitsCounted(policy.ActivationSearch, hits)
+			o.Semantic = true
+		}
+	}
+	if !o.Regex && o.Sort != search.SortDate {
+		hits = search.ViewAsOf(hits, o.Query, o.Clock())
+		search.LiftNotesAboveTheirSource(hits)
+	}
 	if len(hits) == 0 && policyHidden > 0 {
 		fmt.Fprint(stderr, policyHiddenNote(policy.ActivationSearch, policyHidden))
 		return fmt.Errorf("no session matches %q", effectiveQ)
@@ -776,4 +793,18 @@ func clearedNoteIDs(keys []string) string {
 		return strings.Join(ids[:shown], "`, `") + fmt.Sprintf("` and %d more", len(ids)-shown)
 	}
 	return strings.Join(ids, "`, `")
+}
+
+// noticeFileForWriter returns w directly when it is an *os.File, or an open
+// os.DevNull handle (with cleanup) when tests pass a non-file io.Writer so
+// maybeRerank/maybeSemantic never dereference a nil *os.File.
+func noticeFileForWriter(w io.Writer) (*os.File, func()) {
+	if f, ok := w.(*os.File); ok && f != nil {
+		return f, func() {}
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		return os.Stderr, func() {}
+	}
+	return devNull, func() { _ = devNull.Close() }
 }

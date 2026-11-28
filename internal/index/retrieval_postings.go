@@ -1,14 +1,17 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -17,6 +20,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/nfcfold"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
+	"github.com/vshulcz/deja-vu/internal/search"
 )
 
 func postingsFor(dir, tok string) ([]posting, error) {
@@ -72,6 +76,190 @@ func OtherWordForms(dir string, terms []string) map[string][]string {
 		}
 	}
 	return out
+}
+
+// TermDocumentFreqs returns the number of servable sessions in the corpus and
+// the distinct servable session document frequency for each term in terms.
+func TermDocumentFreqs(dir string, terms []string) (corpusSessions int, df map[string]int) {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	m, err := readManifestCached(dir)
+	if err != nil {
+		return 0, nil
+	}
+	corpusSessions, _, servable := servableSessionStats(m)
+	df = make(map[string]int, len(terms))
+	if len(terms) == 0 || corpusSessions == 0 {
+		return corpusSessions, df
+	}
+	br := newBucketReader(dir)
+	defer br.close()
+	return corpusSessions, termDocFreqsWithReader(br, servable, terms)
+}
+
+func corpusStatsForQuery(dir string, m Manifest, o query.Options, variants map[string][]string) search.CorpusStats {
+	corpusSessions, avgWords, servable := servableSessionStats(m)
+	if corpusSessions == 0 {
+		return search.CorpusStats{}
+	}
+	qtoks, _ := query.QueryParts(o.Query)
+	seen := make(map[string]bool, len(qtoks)*2)
+	terms := make([]string, 0, len(qtoks)*2)
+	addTerm := func(t string) {
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		terms = append(terms, t)
+	}
+	for _, t := range qtoks {
+		addTerm(t)
+	}
+	if cjkfold.HasCJK(o.Query) {
+		qtoksFolded, _ := query.QueryParts(cjkfold.String(o.Query))
+		for _, t := range qtoksFolded {
+			addTerm(t)
+		}
+	}
+	for _, forms := range variants {
+		for _, f := range forms {
+			addTerm(f)
+		}
+	}
+	var df map[string]int
+	if len(terms) > 0 {
+		br := newBucketReader(dir)
+		defer br.close()
+		df = termDocFreqsWithReader(br, servable, terms)
+	}
+	return search.CorpusStats{
+		CorpusSessions:  corpusSessions,
+		AvgSessionWords: avgWords,
+		TermDF:          df,
+	}
+}
+
+func servableSessionStats(m Manifest) (corpusSessions int, avgWords float64, servable map[uint32]bool) {
+	pol := policy.Load()
+	excluded := excludedHarnesses()
+	var sumWords float64
+	var nWords int
+	if len(pol.IgnorePatterns()) == 0 && len(excluded) == 0 {
+		corpusSessions = len(m.Sessions)
+		for _, meta := range m.Sessions {
+			if meta.Words > 0 {
+				sumWords += float64(meta.Words)
+				nWords++
+			}
+		}
+		if nWords > 0 {
+			avgWords = sumWords / float64(nWords)
+		}
+		return corpusSessions, avgWords, nil
+	}
+	servable = make(map[uint32]bool, len(m.Sessions))
+	for _, meta := range m.Sessions {
+		if metaIgnoredOrExcluded(pol, excluded, meta) {
+			continue
+		}
+		servable[meta.Ord] = true
+		corpusSessions++
+		if meta.Words > 0 {
+			sumWords += float64(meta.Words)
+			nWords++
+		}
+	}
+	if nWords > 0 {
+		avgWords = sumWords / float64(nWords)
+	}
+	return corpusSessions, avgWords, servable
+}
+
+func termDocFreqsWithReader(br *bucketReader, servable map[uint32]bool, terms []string) map[string]int {
+	df := make(map[string]int, len(terms))
+	sidCache := make(map[string]map[uint32]struct{}, len(terms))
+	sidsForKey := func(key string) (map[uint32]struct{}, error) {
+		if sids, ok := sidCache[key]; ok {
+			return sids, nil
+		}
+		posts, err := br.postings(key)
+		if err != nil {
+			return nil, err
+		}
+		var sids map[uint32]struct{}
+		if len(posts) > 0 {
+			sids = make(map[uint32]struct{}, min(len(posts), 64))
+			for _, p := range posts {
+				if servable != nil && !servable[p.Sid] {
+					continue
+				}
+				sids[p.Sid] = struct{}{}
+			}
+		}
+		sidCache[key] = sids
+		return sids, nil
+	}
+	for _, t := range terms {
+		if t == "" {
+			continue
+		}
+		if _, done := df[t]; done {
+			continue
+		}
+		subToks := query.ExpandCJKTokens(tokens(t))
+		if len(subToks) == 0 {
+			folded := cjkfold.String(nfcfold.Compose(query.Lower(t)))
+			if folded == "" {
+				df[t] = 0
+				continue
+			}
+			sids, err := sidsForKey("t" + folded)
+			if err != nil {
+				continue
+			}
+			df[t] = len(sids)
+			continue
+		}
+		if len(subToks) == 1 {
+			sids, err := sidsForKey("t" + cjkfold.String(subToks[0]))
+			if err != nil {
+				continue
+			}
+			df[t] = len(sids)
+			continue
+		}
+		sets := make([]map[uint32]struct{}, 0, len(subToks))
+		empty := false
+		for _, sub := range subToks {
+			sids, err := sidsForKey("t" + cjkfold.String(sub))
+			if err != nil || len(sids) == 0 {
+				empty = true
+				break
+			}
+			sets = append(sets, sids)
+		}
+		if empty || len(sets) == 0 {
+			df[t] = 0
+			continue
+		}
+		sort.Slice(sets, func(i, j int) bool { return len(sets[i]) < len(sets[j]) })
+		count := 0
+		for sid := range sets[0] {
+			inAll := true
+			for _, other := range sets[1:] {
+				if _, ok := other[sid]; !ok {
+					inAll = false
+					break
+				}
+			}
+			if inAll {
+				count++
+			}
+		}
+		df[t] = count
+	}
+	return df
 }
 
 // TermSessionCounts says how many sessions each term appears in on its own.
@@ -310,6 +498,157 @@ func compoundQueryTokens(toks []string) ([]string, map[string]string) {
 	return out, apart
 }
 
+const maxSubBucketCacheDirs = 16
+
+type subBucketDirEntry struct {
+	dirs map[string]bucketDir
+}
+
+var subBucketDirCache = struct {
+	mu    sync.Mutex
+	order []string
+	byDir map[string]*subBucketDirEntry
+}{
+	byDir: map[string]*subBucketDirEntry{},
+}
+
+// subBucketDirListed, when set by a test, runs between os.ReadDir(buckets) and
+// opening changed/new bucket files.
+var subBucketDirListed func()
+
+func subBucketCacheKey(dir string) string {
+	k := normSnapshotDir(dir)
+	if k == "" {
+		return "."
+	}
+	return k
+}
+
+func dropSubBucketDirCache(dir string) {
+	key := subBucketCacheKey(dir)
+	subBucketDirCache.mu.Lock()
+	delete(subBucketDirCache.byDir, key)
+	if idx := slices.Index(subBucketDirCache.order, key); idx >= 0 {
+		subBucketDirCache.order = slices.Delete(subBucketDirCache.order, idx, idx+1)
+	}
+	subBucketDirCache.mu.Unlock()
+}
+
+// substringBucketDirsCached returns cached bucket directories for dir,
+// validating each file's identity/size/mtime and opening only new or changed
+// .bin/.ov files. If an overlay is retired mid-listing, it retries once.
+func substringBucketDirsCached(dir string) ([]bucketDir, error) {
+	dirs, err := readSubstringBucketDirsCached(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return readSubstringBucketDirsCached(dir)
+	}
+	return dirs, err
+}
+
+func sameBucketFileStat(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
+	bucketsDir := filepath.Join(dir, "buckets")
+	entries, err := os.ReadDir(bucketsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			dropSubBucketDirCache(dir)
+			return nil, nil
+		}
+		return nil, err
+	}
+	if subBucketDirListed != nil {
+		subBucketDirListed()
+	}
+	key := subBucketCacheKey(dir)
+	var prev map[string]bucketDir
+	subBucketDirCache.mu.Lock()
+	if e := subBucketDirCache.byDir[key]; e != nil {
+		prev = e.dirs
+	}
+	subBucketDirCache.mu.Unlock()
+
+	var snapCatalog []bucketDir
+	snapshots.mu.Lock()
+	if snap := snapshots.byDir[key]; snap != nil && snap.catalogOK && snap.catalogIdx != nil {
+		snapCatalog = snap.catalogIdx.dirs
+	}
+	snapshots.mu.Unlock()
+	var snapByPath map[string]bucketDir
+
+	next := make(map[string]bucketDir, len(entries))
+	out := make([]bucketDir, 0, len(entries))
+	for _, de := range entries {
+		if de.IsDir() || !isPostingsFile(de.Name()) {
+			continue
+		}
+		p := filepath.Join(bucketsDir, de.Name())
+		var fi os.FileInfo
+		var ierr error
+		if de.Type()&os.ModeSymlink != 0 {
+			fi, ierr = os.Stat(p)
+		} else {
+			fi, ierr = de.Info()
+		}
+		if ierr != nil {
+			if os.IsNotExist(ierr) {
+				return nil, fs.ErrNotExist
+			}
+			return nil, ierr
+		}
+		if bd, ok := prev[p]; ok && bd.entries != nil && sameBucketFileStat(fi, bd.stat) {
+			out = append(out, bd)
+			next[p] = bd
+			continue
+		}
+		if len(snapCatalog) > 0 {
+			if snapByPath == nil {
+				snapByPath = make(map[string]bucketDir, len(snapCatalog))
+				for _, sb := range snapCatalog {
+					snapByPath[sb.path] = sb
+				}
+			}
+			if bd, ok := snapByPath[p]; ok && bd.entries != nil && sameBucketFileStat(fi, bd.stat) {
+				out = append(out, bd)
+				next[p] = bd
+				continue
+			}
+		}
+		hdr, f, oerr := openBucketDir(p)
+		if oerr != nil {
+			return nil, oerr
+		}
+		stat, serr := f.Stat()
+		_ = f.Close()
+		if serr != nil {
+			return nil, serr
+		}
+		if hdr == nil {
+			hdr = []bucketEntry{}
+		}
+		warmFileIdentity(stat)
+		bd := bucketDir{path: p, stat: stat, entries: hdr}
+		out = append(out, bd)
+		next[p] = bd
+	}
+
+	subBucketDirCache.mu.Lock()
+	subBucketDirCache.byDir[key] = &subBucketDirEntry{dirs: next}
+	if idx := slices.Index(subBucketDirCache.order, key); idx >= 0 {
+		subBucketDirCache.order = slices.Delete(subBucketDirCache.order, idx, idx+1)
+	}
+	subBucketDirCache.order = append(subBucketDirCache.order, key)
+	for len(subBucketDirCache.order) > maxSubBucketCacheDirs {
+		oldest := subBucketDirCache.order[0]
+		subBucketDirCache.order = subBucketDirCache.order[1:]
+		delete(subBucketDirCache.byDir, oldest)
+	}
+	subBucketDirCache.mu.Unlock()
+	return out, nil
+}
+
 func intersectSubstringPostingsDetailed(dir string, bare []string) ([]posting, map[string][]string, error) {
 	if len(bare) == 0 {
 		return nil, nil, nil
@@ -317,30 +656,23 @@ func intersectSubstringPostingsDetailed(dir string, bare []string) ([]posting, m
 	if len(bare) > 3 {
 		bare = bare[:3] // the first three as typed; keep the expansion bounded
 	}
-	// From the directories the catalog already holds. Reading all of them off
-	// disk again, every bucket of the store, was most of what this step cost,
-	// and it runs whenever the words never meet as typed, which is most
-	// Russian questions (#5378).
-	if idx, err := tokenIndexCached(dir); err == nil && idx.dirs != nil {
-		if posts, variants, ok, err := substringPostingsFrom(idx.dirs, bare, deadRecordsOf(dir)); ok || err != nil {
-			return posts, variants, err
-		}
-	}
-	buckets, err := os.ReadDir(filepath.Join(dir, "buckets"))
+	dirs, err := substringBucketDirsCached(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil, nil
-		}
 		return nil, nil, err
 	}
-	var dirs []bucketDir
-	for _, de := range buckets {
-		if de.IsDir() || !isPostingsFile(de.Name()) {
-			continue
-		}
-		dirs = append(dirs, bucketDir{path: filepath.Join(dir, "buckets", de.Name())})
+	if len(dirs) == 0 {
+		return nil, nil, nil
 	}
-	posts, variants, _, err := substringPostingsFrom(dirs, bare, deadRecordsOf(dir))
+	dead := deadRecordsOf(dir)
+	if posts, variants, ok, err := substringPostingsFrom(dirs, bare, dead); ok || err != nil {
+		return posts, variants, err
+	}
+	dropSubBucketDirCache(dir)
+	dirs, err = substringBucketDirsCached(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	posts, variants, _, err := substringPostingsFrom(dirs, bare, dead)
 	return posts, variants, err
 }
 
@@ -358,8 +690,8 @@ func substringPostingsFrom(dirs []bucketDir, bare []string, dead []int64) (_ []p
 	for _, bd := range dirs {
 		entries := bd.entries
 		var f *os.File
+		var err error
 		if entries == nil {
-			var err error
 			entries, f, err = openBucketDir(bd.path)
 			if err != nil {
 				// The directory listing named this bucket, so a miss now means
@@ -373,22 +705,49 @@ func substringPostingsFrom(dirs []bucketDir, bare []string, dead []int64) (_ []p
 				return nil, nil, false, err
 			}
 		}
-		for _, e := range entries {
+		refreshed := false
+		for ei := 0; ei < len(entries); ei++ {
+			e := entries[ei]
 			tok := strings.TrimPrefix(e.tok, "t")
 			for i, b := range bare {
 				if !strings.Contains(tok, b) {
 					continue
 				}
 				if f == nil {
-					var err error
 					if f, err = openIndexFile(bd.path); err != nil {
+						if os.IsNotExist(err) && isOverlay(bd.path) {
+							// The overlay was folded and retired concurrently (#6168).
+							ei = len(entries)
+							break
+						}
 						return nil, nil, false, nil //nolint:nilerr // not ok: the caller reads the slow way
 					}
 					// The same file, not one of the same size: a rebuild renames a
 					// new bucket in, and a coarse clock can give it the old time.
-					if fi, err := f.Stat(); err != nil || !os.SameFile(fi, bd.stat) || fi.Size() != bd.stat.Size() || !fi.ModTime().Equal(bd.stat.ModTime()) {
-						_ = f.Close()
-						return nil, nil, false, nil //nolint:nilerr // not ok: the caller reads the slow way
+					if bd.stat != nil {
+						if fi, serr := f.Stat(); serr != nil || !sameBucketFileStat(fi, bd.stat) {
+							_ = f.Close()
+							f = nil
+							if refreshed {
+								return nil, nil, false, nil
+							}
+							refreshed = true
+							newEntries, rf, rerr := openBucketDir(bd.path)
+							if rerr != nil {
+								if os.IsNotExist(rerr) && isOverlay(bd.path) {
+									ei = len(entries)
+									break
+								}
+								if os.IsNotExist(rerr) {
+									return nil, nil, false, nil //nolint:nilerr // not ok: caller refreshes dir cache
+								}
+								return nil, nil, false, rerr
+							}
+							entries = newEntries
+							f = rf
+							ei = -1
+							break
+						}
 					}
 				}
 				// Once, though an overlay can hold the token beside its bucket.

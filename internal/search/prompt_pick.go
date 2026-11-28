@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -848,15 +849,91 @@ func ByIdentifying(terms []string, idf map[string]float64) []string {
 	return out
 }
 
+var hyphenProseStop = map[string]bool{
+	"read-only": true, "write-only": true, "end-to-end": true,
+	"up-to-date": true, "out-of-date": true, "step-by-step": true,
+	"real-time": true, "long-term": true, "short-term": true,
+	"high-level": true, "low-level": true, "in-memory": true,
+	"on-disk": true, "built-in": true, "opt-in": true, "opt-out": true,
+	"non-empty": true, "non-nil": true, "non-zero": true,
+	"side-by-side": true, "one-off": true, "trade-off": true,
+	"trade-offs": true, "follow-up": true, "clean-up": true,
+	"set-up": true, "back-to-back": true, "day-to-day": true,
+	"out-of-the-box": true, "state-of-the-art": true, "well-known": true,
+	"so-called": true, "re-run": true, "co-open": true,
+	"part-time": true, "full-time": true, "self-hosted": true,
+	"cross-platform": true, "open-source": true, "hard-coded": true,
+	"zero-copy": true, "lock-free": true, "wait-free": true,
+	"case-sensitive": true, "case-insensitive": true, "fine-tuned": true,
+}
+
+var numericProseUnit = map[string]bool{
+	"bit": true, "bits": true, "byte": true, "bytes": true,
+	"day": true, "days": true, "hour": true, "hours": true,
+	"min": true, "mins": true, "minute": true, "minutes": true,
+	"week": true, "weeks": true, "month": true, "months": true,
+	"year": true, "years": true, "step": true, "steps": true,
+	"way": true, "ways": true, "line": true, "lines": true,
+	"word": true, "words": true, "pass": true, "phase": true,
+	"stage": true, "tier": true, "shot": true, "hop": true,
+}
+
 // SymbolShaped reports whether term carries punctuation or digits typical of
-// symbols, paths, or versions.
+// symbols, paths, flags, or versions — without misclassifying Russian
+// hyphenated words ("из-за", "какой-то", "по-моему") or common English prose
+// compounds ("read-only", "end-to-end", "8-bit") as code symbols.
 func SymbolShaped(term string) bool {
+	if term == "" {
+		return false
+	}
+	var hasDash, hasDigit, hasASCII, hasCyrillic, hasInnerUpper, seenLower bool
 	for _, r := range term {
-		if r == '_' || r == '.' || r == '/' || r == '-' || (r >= '0' && r <= '9') {
+		switch {
+		case r == '_' || r == '.' || r == '/' || r == '\\' || r == ':':
 			return true
+		case r == '-':
+			hasDash = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'a' && r <= 'z':
+			hasASCII = true
+			seenLower = true
+		case r >= 'A' && r <= 'Z':
+			hasASCII = true
+			if seenLower {
+				hasInnerUpper = true
+			}
+		case unicode.In(r, unicode.Cyrillic):
+			hasCyrillic = true
 		}
 	}
-	return false
+	if strings.HasPrefix(term, "-") {
+		return true
+	}
+	if hasDigit {
+		if hasDash {
+			if left, right, ok := strings.Cut(term, "-"); ok && isAllDigitsWord(left) && numericProseUnit[strings.ToLower(right)] {
+				return false
+			}
+		}
+		return true
+	}
+	if !hasDash {
+		return false
+	}
+	if hasCyrillic && !hasASCII {
+		return false
+	}
+	if strings.HasSuffix(term, "-") {
+		return false
+	}
+	if hasInnerUpper {
+		return true
+	}
+	if hyphenProseStop[strings.ToLower(term)] {
+		return false
+	}
+	return hasASCII
 }
 
 func sessionDateTag(s model.Session) string {

@@ -272,9 +272,17 @@ func Print(w io.Writer, hits []Hit, o Options) {
 		// it and found another is the most useful kind, so this flags an
 		// abandoned approach inside it, not the whole session as a dead end.
 		if h.Session.GaveUp && h.Lifecycle == "" && AbandonmentWorthSaying(h) {
+			deadEnd := !decidesSomething(h.Session)
 			note := "  mentions backing an approach out — one path here was abandoned"
+			if deadEnd {
+				note = "  [DEAD-END WARNING] mentions backing an approach out — one path here was abandoned"
+			}
 			if color {
-				note = cDim + note + cReset
+				if deadEnd {
+					note = cOrange + note + cReset
+				} else {
+					note = cDim + note + cReset
+				}
 			}
 			fmt.Fprintln(w, note)
 		}
@@ -723,13 +731,21 @@ func RelevanceHitsWeighted(ss []model.Session, terms []string, idf map[string]fl
 		}
 		hits[rank] = hit
 	})
+	rawQ, now, ok := lookupQueryContext(ss)
+	if !ok {
+		rawQ = strings.Join(terms, " ")
+		now = (Options{}).Clock()
+	}
 	out := liftedNotes(hits)
-	markEarlierAttempts(out)
+	markEarlierAttemptsAt(out, now)
 	// Both only ever move a hit the evidence names — a surviving edit, a
-	// second hop — and leave the rest in the ranking's order; the scores are
-	// re-stamped so a caller that re-sorts reads the same order back.
+	// second hop — and leave the rest in the ranking's order; ViewAsOf resolves
+	// knowledge updates in place; scores are re-stamped so a caller that
+	// re-sorts reads the same order back.
 	out = CausalSurvival(out, cwdRepo())
 	out = RareBridge(out, terms, weight)
+	out = ViewAsOf(out, rawQ, now)
+	LiftNotesAboveTheirSource(out)
 	for i := range out {
 		out[i].Score = float64(len(out) - i)
 	}
