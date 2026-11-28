@@ -235,13 +235,17 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"tab-btn-topics",
 		"view-topics",
 		"topics-stream",
+		"episodes-sort-group",
 		"reader-open-btn",
 		"reader-open-status",
 		"open-status-slot",
 	} {
 		if !strings.Contains(html, requiredHTML) {
-			t.Errorf("index.html missing required Wave-3 element/class %q", requiredHTML)
+			t.Errorf("index.html missing required Wave-3/4 element/class %q", requiredHTML)
 		}
+	}
+	if strings.Contains(html, "—") {
+		t.Error("index.html contains em-dash in UI chrome; use middot or plain punctuation")
 	}
 	if !strings.Contains(cleanCSS, ".open-status-slot") {
 		t.Error("app.css missing .open-status-slot selector")
@@ -254,7 +258,12 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"/api/open",
 		"/api/topics",
 		"topics_rail",
+		"topicsLRU",
 		"splitCarveAssistantSections",
+		"renderRichBlocks",
+		"cleanRecallDigestText",
+		"activeEpisodeForOpen",
+		"firstVisibleRowIndex",
 		"[Thinking]",
 		"Sources:",
 	} {
@@ -264,6 +273,8 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 	}
 	for _, sharedClass := range []string{
 		"ep-row",
+		"ep-meta-files",
+		"ep-meta-shrink",
 		"spark-svg",
 		"spark-baseline",
 		"spark-tick-hot",
@@ -272,6 +283,16 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"ep-subagents-drawer",
 		"turn-work-group",
 		"turn-inline-fold",
+		"is-current-mark",
+		"md-em",
+		"md-heading",
+		"md-pre",
+		"md-table",
+		"md-list",
+		"md-quote",
+		"md-attachment",
+		"recall-preview",
+		"recall-id-link",
 		"svg-node-dot",
 		"svg-node-hollow",
 		"topic-row",

@@ -65,6 +65,7 @@
     },
     topicsData: null,
     topicsCacheKey: '',
+    topicsLRU: new Map(),
     selectedTopicIndex: -1,
     graphData: null,
     notesData: null,
@@ -76,6 +77,8 @@
       allMatchedTurns: [],
       dialogueMatchedTurns: [],
       matchedTurns: [],
+      hitList: [],
+      turnAliasMap: new Map(),
       matchCursor: -1,
       foldWork: true,
       expandedWorkGroups: new Set(),
@@ -254,15 +257,31 @@
     return parts.length ? parts[parts.length - 1] : s;
   }
 
+  const BOGUS_PROJECT_TOKENS = new Set(['', '-', '*', '.', '..', '(unscoped)', 'unscoped', 'unknown', 'none']);
+
+  function isMeaningfulProject(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return false;
+    return !BOGUS_PROJECT_TOKENS.has(s.toLowerCase());
+  }
+
+  function isCarveHarnessName(harness) {
+    const h = String(harness || '').toLowerCase();
+    return h === 'gemini-web' || h === 'ai-mode' || h === 'carve';
+  }
+
   function shortProject(proj, repoFacet) {
     const raw = String(proj || '').trim();
-    if (raw) {
+    if (isMeaningfulProject(raw)) {
       const parts = raw.split(/[\\/]/).filter(Boolean);
-      if (parts.length <= 2) return parts.join('/');
-      return parts.slice(-2).join('/');
+      if (parts.length && isMeaningfulProject(parts[parts.length - 1])) {
+        if (parts.length <= 2) return parts.join('/');
+        return parts.slice(-2).join('/');
+      }
     }
     if (repoFacet && repoFacet.startsWith('repo:')) {
-      return repoFacet.slice(5);
+      const rVal = repoFacet.slice(5).trim();
+      if (isMeaningfulProject(rVal)) return rVal;
     }
     return '';
   }
@@ -318,13 +337,27 @@
   function cleanCommandDisplay(rawCmd) {
     let cmd = String(rawCmd || '').trim();
     if (!cmd) return '';
-    const cdPrefix = /^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*(.+)$/.exec(cmd);
-    if (cdPrefix) {
+    let guard = 0;
+    while (guard < 4) {
+      const cdPrefix = /^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*(?:&&|;)\s*(.+)$/.exec(cmd);
+      if (!cdPrefix) break;
       cmd = cdPrefix[1].trim();
+      guard++;
     }
-    const firstTok = cmd.split(/\s+/)[0] || '';
+    const gitDashC = /^git\s+-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+(.+)$/.exec(cmd);
+    if (gitDashC) {
+      cmd = `git ${gitDashC[1].trim()}`;
+    }
+    const toks = cmd.split(/\s+/);
+    const firstTok = toks[0] || '';
     const verb = leafName(firstTok).toLowerCase();
     if (!verb || NOISE_CMD_VERBS.has(verb)) return '';
+    if (verb === 'deja') {
+      const sub = String(toks[1] || '').toLowerCase();
+      if (!sub || sub === 'search' || sub === 'show' || sub === 'sources' || sub === 'status' || sub === 'recall' || sub === 'help') {
+        return '';
+      }
+    }
     return cmd.length > 44 ? `${cmd.slice(0, 43).trimEnd()}…` : cmd;
   }
 
@@ -454,6 +487,7 @@
       }
       if (he > hs) {
         const mark = document.createElement('mark');
+        mark.dataset.spanIdx = String(i);
         mark.textContent = text.slice(hs, he);
         parent.appendChild(mark);
       }
@@ -464,70 +498,324 @@
     }
   }
 
-  const INLINE_TOKEN_OUTER_RE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
-  const INLINE_TOKEN_INNER_RE = /`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+  const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+  const SLASH_OPEN_PREV_RE = /[\s([«"'—–-]/;
+  const SLASH_CLOSE_NEXT_RE = /[\s.,;:!?)\]}»"']/;
+  const UNIX_ROOT_DIR_RE = /^(?:tmp|var|etc|usr|opt|mnt|home|run|proc|sys|dev|root|srv|bin|sbin|lib|lib64|boot|nix|media|api|app)$/i;
 
-  function appendInlineFormattedRange(parent, text, rangeStart, rangeEnd, spans, allowBold) {
-    if (rangeEnd <= rangeStart) return;
-    const sub = text.slice(rangeStart, rangeEnd);
-    const re = new RegExp(allowBold ? INLINE_TOKEN_OUTER_RE.source : INLINE_TOKEN_INNER_RE.source, 'g');
+  function isWordChar(ch) {
+    return Boolean(ch && WORD_CHAR_RE.test(ch));
+  }
 
-    let cursor = rangeStart;
-    let match;
-    while ((match = re.exec(sub)) !== null) {
-      const mStart = rangeStart + match.index;
-      const mEnd = mStart + match[0].length;
-      if (mStart > cursor) {
-        appendHighlightedRange(parent, text, cursor, mStart, spans);
+  function skipBacktickSpanInLine(text, pos, limit) {
+    let ticks = 0;
+    while (pos + ticks < limit && text[pos + ticks] === '`') ticks++;
+    if (ticks === 0) return pos + 1;
+    let k = pos + ticks;
+    while (k < limit && text[k] !== '\n') {
+      if (text[k] === '`') {
+        let run = 0;
+        while (k + run < limit && text[k + run] === '`') run++;
+        if (run === ticks) return k + run;
+        k += run;
+      } else {
+        k++;
+      }
+    }
+    return pos + ticks;
+  }
+
+  function scanNextInlineToken(text, fromPos, rangeEnd, opts) {
+    const allowBold = opts.allowBold !== false;
+    const allowEm = opts.allowEm !== false;
+    const allowSlashEm = opts.allowSlashEm !== false;
+    const allowLink = !opts.inLink;
+
+    let i = fromPos;
+    while (i < rangeEnd) {
+      const ch = text[i];
+
+      // 1. Backtick code runs (`code`, ``code``, ```lang code```) + truncated trailing `…
+      if (ch === '`') {
+        let tickLen = 0;
+        while (i + tickLen < rangeEnd && text[i + tickLen] === '`') tickLen++;
+        let k = i + tickLen;
+        let closeIdx = -1;
+        while (k < rangeEnd && text[k] !== '\n') {
+          if (text[k] === '`') {
+            let run = 0;
+            while (k + run < rangeEnd && text[k + run] === '`') run++;
+            if (run === tickLen) {
+              closeIdx = k;
+              break;
+            }
+            k += run;
+          } else {
+            k++;
+          }
+        }
+        if (closeIdx !== -1 && closeIdx > i + tickLen) {
+          let innerStart = i + tickLen;
+          let innerEnd = closeIdx;
+          if (tickLen >= 3) {
+            const langMatch = /^([a-zA-Z0-9_+-]{1,16})\s+(?=\S)/.exec(text.slice(innerStart, innerEnd));
+            if (langMatch) innerStart += langMatch[0].length;
+          }
+          if (innerEnd - innerStart >= 2 && text[innerStart] === ' ' && text[innerEnd - 1] === ' ') {
+            innerStart++;
+            innerEnd--;
+          }
+          return { kind: 'code', start: i, end: closeIdx + tickLen, innerStart, innerEnd };
+        }
+        if (closeIdx === -1 && rangeEnd === text.length && text[rangeEnd - 1] === '…') {
+          const ellipIdx = rangeEnd - 1;
+          if (i + tickLen === ellipIdx) {
+            return { kind: 'dangling-tick', start: i, end: ellipIdx };
+          }
+          if (ellipIdx > i + tickLen && ellipIdx - (i + tickLen) <= 64 && !/\n/.test(text.slice(i + tickLen, ellipIdx))) {
+            return { kind: 'code', start: i, end: ellipIdx, innerStart: i + tickLen, innerEnd: ellipIdx };
+          }
+        }
+        i += tickLen;
+        continue;
       }
 
-      const codeBody = match[1];
-      const boldBody = allowBold ? match[2] : undefined;
-      const linkLabel = allowBold ? match[3] : match[2];
-      const linkUrl = allowBold ? match[4] : match[3];
+      // 2. Markdown link [label](url) (allowing `code` inside [label])
+      if (allowLink && ch === '[') {
+        let k = i + 1;
+        let closeBracket = -1;
+        while (k < rangeEnd && text[k] !== '\n') {
+          if (text[k] === '`') {
+            k = skipBacktickSpanInLine(text, k, rangeEnd);
+            continue;
+          }
+          if (text[k] === ']') {
+            closeBracket = k;
+            break;
+          }
+          if (text[k] === '[') break;
+          k++;
+        }
+        if (closeBracket > i + 1 && closeBracket + 2 < rangeEnd && text[closeBracket + 1] === '(') {
+          let p = closeBracket + 2;
+          let closeParen = -1;
+          while (p < rangeEnd && text[p] !== '\n' && !/\s/.test(text[p])) {
+            if (text[p] === ')') {
+              closeParen = p;
+              break;
+            }
+            p++;
+          }
+          if (closeParen > closeBracket + 2) {
+            return {
+              kind: 'link',
+              start: i,
+              end: closeParen + 1,
+              labelStart: i + 1,
+              labelEnd: closeBracket,
+              urlStart: closeBracket + 2,
+              urlEnd: closeParen,
+            };
+          }
+        }
+      }
 
-      if (codeBody !== undefined) {
+      // 3. Double-asterisk **bold**
+      if (allowBold && ch === '*' && i + 3 < rangeEnd && text[i + 1] === '*' && text[i + 2] !== '*' && !/\s/.test(text[i + 2])) {
+        let k = i + 2;
+        let closeIdx = -1;
+        while (k + 1 < rangeEnd && text[k] !== '\n') {
+          if (text[k] === '`') {
+            k = skipBacktickSpanInLine(text, k, rangeEnd);
+            continue;
+          }
+          if (text[k] === '*' && text[k + 1] === '*' && !/\s/.test(text[k - 1])) {
+            closeIdx = k;
+            break;
+          }
+          k++;
+        }
+        if (closeIdx !== -1 && closeIdx > i + 2) {
+          return { kind: 'strong', start: i, end: closeIdx + 2, innerStart: i + 2, innerEnd: closeIdx };
+        }
+      }
+
+      // 4. Single-asterisk *italic* (or Carve *bold*), boundary-guarded against globs/math/bullets
+      if (allowEm && ch === '*' && text[i + 1] !== '*' && (i === 0 || text[i - 1] !== '*')) {
+        const prevCh = i > 0 ? text[i - 1] : '';
+        const prevOk = !prevCh || (prevCh !== '\\' && prevCh !== '`' && prevCh !== '*' && !isWordChar(prevCh));
+        const firstInner = i + 1 < rangeEnd ? text[i + 1] : '';
+        const notGlob = !(firstInner === '.' && isWordChar(text[i + 2] || ''));
+        if (prevOk && firstInner && firstInner !== '\n' && !/\s/.test(firstInner) && notGlob) {
+          let k = i + 1;
+          let closeIdx = -1;
+          while (k < rangeEnd && text[k] !== '\n') {
+            if (text[k] === '`') {
+              k = skipBacktickSpanInLine(text, k, rangeEnd);
+              continue;
+            }
+            if (text[k] === '*') {
+              if (k + 1 < rangeEnd && text[k + 1] === '*') {
+                k += 2;
+                continue;
+              }
+              const beforeClose = text[k - 1];
+              const afterClose = k + 1 < text.length ? text[k + 1] : '';
+              const afterOk = !afterClose || (afterClose !== '*' && afterClose !== '`' && !isWordChar(afterClose));
+              if (beforeClose && !/\s/.test(beforeClose) && beforeClose !== '/' && afterOk) {
+                closeIdx = k;
+                break;
+              }
+            }
+            k++;
+          }
+          if (closeIdx !== -1 && closeIdx > i + 1) {
+            return {
+              kind: opts.isCarve ? 'strong' : 'em',
+              start: i,
+              end: closeIdx + 1,
+              innerStart: i + 1,
+              innerEnd: closeIdx,
+            };
+          }
+        }
+      }
+
+      // 5. Carve /italic/ (guarded against URLs, UNIX paths /tmp/ai, and spaced slashes Yes / No)
+      if (allowSlashEm && ch === '/') {
+        const prevCh = i > 0 ? text[i - 1] : '';
+        const prevOk = !prevCh || SLASH_OPEN_PREV_RE.test(prevCh);
+        const firstInner = i + 1 < rangeEnd ? text[i + 1] : '';
+        if (prevOk && firstInner && firstInner !== '\n' && firstInner !== '/' && !/\s/.test(firstInner)) {
+          let k = i + 1;
+          const scanLim = Math.min(rangeEnd, i + 160);
+          let closeIdx = -1;
+          let pathAbort = false;
+          while (k < scanLim && text[k] !== '\n') {
+            if (text[k] === '`') {
+              k = skipBacktickSpanInLine(text, k, scanLim);
+              continue;
+            }
+            if (text[k] === ':' && text[k + 1] === '/' && text[k + 2] === '/') {
+              pathAbort = true;
+              break;
+            }
+            if (text[k] === '/') {
+              const beforeSlash = text[k - 1];
+              const afterSlash = k + 1 < text.length ? text[k + 1] : '';
+              if (/\s/.test(beforeSlash) && /\s/.test(afterSlash)) {
+                // Spaced " / " inside e.g. /(Nuance / Second-Order Reasoning)/ is allowed
+                k++;
+                continue;
+              }
+              if (!/\s/.test(beforeSlash) && beforeSlash !== '/' && (!afterSlash || SLASH_CLOSE_NEXT_RE.test(afterSlash))) {
+                closeIdx = k;
+                break;
+              }
+              // Unspaced mid-word slash like /tmp/ai -> filesystem path, abort
+              pathAbort = true;
+              break;
+            }
+            k++;
+          }
+          if (!pathAbort && closeIdx !== -1 && closeIdx > i + 1) {
+            const innerSlice = text.slice(i + 1, closeIdx);
+            const isUnixDir = UNIX_ROOT_DIR_RE.test(innerSlice);
+            const looksCarvePhrase =
+              Boolean(opts.isCarve) ||
+              /[\s"«'»()]/.test(innerSlice) ||
+              (prevCh === '(' && text[closeIdx + 1] === ')');
+            if (!isUnixDir && looksCarvePhrase) {
+              return { kind: 'em', start: i, end: closeIdx + 1, innerStart: i + 1, innerEnd: closeIdx };
+            }
+          }
+        }
+      }
+
+      i++;
+    }
+    return null;
+  }
+
+  function appendInlineFormattedRange(parent, text, rangeStart, rangeEnd, spans, rawOpts) {
+    if (rangeEnd <= rangeStart) return;
+    const opts = rawOpts || {};
+    let cursor = rangeStart;
+
+    while (cursor < rangeEnd) {
+      const tok = scanNextInlineToken(text, cursor, rangeEnd, opts);
+      if (!tok) break;
+      if (tok.start > cursor) {
+        appendHighlightedRange(parent, text, cursor, tok.start, spans);
+      }
+
+      if (tok.kind === 'dangling-tick') {
+        // Drop orphan unclosed backtick right before trailing ellipsis
+      } else if (tok.kind === 'code') {
         const codeNode = el('code', { className: 'md-code' });
-        appendHighlightedRange(codeNode, text, mStart + 1, mEnd - 1, spans);
+        appendHighlightedRange(codeNode, text, tok.innerStart, tok.innerEnd, spans);
         parent.appendChild(codeNode);
-      } else if (boldBody !== undefined) {
+      } else if (tok.kind === 'strong') {
         const strongNode = el('strong', { className: 'md-strong' });
-        appendInlineFormattedRange(strongNode, text, mStart + 2, mEnd - 2, spans, false);
+        appendInlineFormattedRange(strongNode, text, tok.innerStart, tok.innerEnd, spans, {
+          ...opts,
+          allowBold: false,
+        });
         parent.appendChild(strongNode);
-      } else if (linkLabel !== undefined && linkUrl !== undefined) {
-        const labelStart = mStart + 1;
-        const labelEnd = labelStart + linkLabel.length;
-        const urlStart = labelEnd + 2;
-        const urlEnd = mEnd - 1;
+      } else if (tok.kind === 'em') {
+        const emNode = el('em', { className: 'md-em' });
+        appendInlineFormattedRange(emNode, text, tok.innerStart, tok.innerEnd, spans, {
+          ...opts,
+          allowEm: false,
+          allowSlashEm: false,
+        });
+        parent.appendChild(emNode);
+      } else if (tok.kind === 'link') {
+        const linkUrl = text.slice(tok.urlStart, tok.urlEnd);
         const safeHttp = safeExternalURL(linkUrl);
+        let lStart = tok.labelStart;
+        let lEnd = tok.labelEnd;
 
-        let wrapper;
         if (safeHttp) {
-          wrapper = el('a', {
+          const anchor = el('a', {
             className: 'md-link',
             href: safeHttp,
             target: '_blank',
             rel: 'noopener noreferrer',
             onClick: (ev) => ev.stopPropagation(),
           });
+          appendInlineFormattedRange(anchor, text, lStart, lEnd, spans, { ...opts, inLink: true });
+          parent.appendChild(anchor);
         } else if (linkUrl.startsWith('file://') || linkUrl.startsWith('/')) {
-          wrapper = el('code', {
+          if (lEnd - lStart >= 2 && text[lStart] === '`' && text[lEnd - 1] === '`') {
+            lStart++;
+            lEnd--;
+          }
+          const codeLink = el('code', {
             className: 'md-code',
             title: linkUrl.replace(/^file:\/\//, ''),
           });
+          if (opts.shortenFileLabel && !spans.length) {
+            const rawLbl = text.slice(lStart, lEnd);
+            codeLink.textContent = leafName(rawLbl) || rawLbl;
+          } else {
+            appendHighlightedRange(codeLink, text, lStart, lEnd, spans);
+          }
+          parent.appendChild(codeLink);
         } else {
-          wrapper = document.createElement('span');
+          const spanWrap = document.createElement('span');
+          appendInlineFormattedRange(spanWrap, text, lStart, lEnd, spans, { ...opts, inLink: true });
+          parent.appendChild(spanWrap);
         }
-        appendHighlightedRange(wrapper, text, labelStart, labelEnd, spans);
-        parent.appendChild(wrapper);
 
-        if (!hasSpanOverlap(spans, labelStart, labelEnd) && hasSpanOverlap(spans, urlStart, urlEnd)) {
+        if (!hasSpanOverlap(spans, tok.labelStart, tok.labelEnd) && hasSpanOverlap(spans, tok.urlStart, tok.urlEnd)) {
           parent.appendChild(document.createTextNode(' ('));
-          appendHighlightedRange(parent, text, urlStart, urlEnd, spans);
+          appendHighlightedRange(parent, text, tok.urlStart, tok.urlEnd, spans);
           parent.appendChild(document.createTextNode(')'));
         }
       }
-      cursor = mEnd;
+
+      cursor = tok.end;
     }
 
     if (cursor < rangeEnd) {
@@ -535,73 +823,503 @@
     }
   }
 
-  // Offset-preserving inline formatter: renders paired `code`, **bold** (including nested `code`/links),
-  // and [label](url) into safe DOM nodes while keeping exact UTF-16 <mark> highlight coordinates.
-  function renderFormattedHighlighted(container, rawText, highlights, fallbackTerms) {
+  // Offset-preserving inline formatter: renders paired backtick code, **bold**, *italic* / Carve *bold*,
+  // Carve /italic/, and [label](url) into safe DOM nodes while keeping exact UTF-16 <mark> highlight coordinates.
+  function renderFormattedHighlighted(container, rawText, highlights, fallbackTerms, fmtOpts) {
     const text = String(rawText ?? '');
     clear(container);
     if (!text) return;
 
     const spans = normalizeSpans(text.length, highlights, fallbackTerms, text);
     const frag = document.createDocumentFragment();
-    appendInlineFormattedRange(frag, text, 0, text.length, spans, true);
+    appendInlineFormattedRange(frag, text, 0, text.length, spans, fmtOpts || {});
     container.appendChild(frag);
   }
 
-  function appendRichInlineNodes(parent, rawText) {
-    const text = String(rawText ?? '');
-    if (!text) return;
-    const tokenRe = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
-    let cursor = 0;
-    let match;
-    while ((match = tokenRe.exec(text)) !== null) {
-      if (match.index > cursor) {
-        parent.appendChild(document.createTextNode(text.slice(cursor, match.index)));
+  function renderRichInline(container, rawText, fmtOpts) {
+    renderFormattedHighlighted(container, rawText, null, null, fmtOpts || { isCarve: false });
+  }
+
+  /* ── Offset-Preserving Block Markdown & Carve Renderer for #turn-reader ── */
+
+  function splitLinesWithOffsets(text) {
+    const lines = [];
+    let pos = 0;
+    const len = text.length;
+    while (pos <= len) {
+      const nl = text.indexOf('\n', pos);
+      if (nl === -1) {
+        const end = len > pos && text[len - 1] === '\r' ? len - 1 : len;
+        lines.push({ raw: text.slice(pos, end), start: pos, end });
+        break;
       }
-      if (match[1] !== undefined) {
-        parent.appendChild(el('code', { className: 'md-code' }, match[1]));
-      } else if (match[2] !== undefined) {
-        const strongNode = el('strong', { className: 'md-strong' });
-        appendRichInlineNodes(strongNode, match[2]);
-        parent.appendChild(strongNode);
-      } else if (match[3] !== undefined && match[4] !== undefined) {
-        const label = match[3];
-        const rawUrl = match[4];
-        const safeHttp = safeExternalURL(rawUrl);
-        if (safeHttp) {
-          parent.appendChild(
-            el(
-              'a',
-              {
-                className: 'md-link',
-                href: safeHttp,
-                target: '_blank',
-                rel: 'noopener noreferrer',
-                onClick: (ev) => ev.stopPropagation(),
-              },
-              label
-            )
-          );
-        } else if (rawUrl.startsWith('file://') || rawUrl.startsWith('/')) {
-          parent.appendChild(
-            el('code', { className: 'md-code', title: rawUrl.replace(/^file:\/\//, '') }, leafName(label) || label)
-          );
-        } else {
-          parent.appendChild(document.createTextNode(label));
+      const end = nl > pos && text[nl - 1] === '\r' ? nl - 1 : nl;
+      lines.push({ raw: text.slice(pos, end), start: pos, end });
+      pos = nl + 1;
+      if (pos === len) {
+        lines.push({ raw: '', start: pos, end: pos });
+        break;
+      }
+    }
+    return lines;
+  }
+
+  function splitPipeRowRanges(text, line) {
+    const raw = line.raw;
+    let firstPipe = -1;
+    let lastPipe = -1;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '|') {
+        firstPipe = i;
+        break;
+      }
+      if (!/\s/.test(raw[i]) && raw[i] !== '+') break;
+    }
+    for (let i = raw.length - 1; i >= 0; i--) {
+      if (raw[i] === '|') {
+        lastPipe = i;
+        break;
+      }
+      if (!/\s/.test(raw[i])) break;
+    }
+    if (firstPipe === -1 || lastPipe <= firstPipe) return null;
+
+    const isContinuation = raw.trimStart().startsWith('+');
+    const segs = [];
+    let segStart = isContinuation ? raw.indexOf('+') + 1 : firstPipe + 1;
+    let k = segStart;
+    const limit = isContinuation ? (raw[lastPipe] === '|' ? lastPipe : raw.length) : lastPipe;
+
+    while (k < limit) {
+      if (raw[k] === '`') {
+        k = skipBacktickSpanInLine(raw, k, limit);
+        continue;
+      }
+      if (raw[k] === '\\' && k + 1 < limit) {
+        k += 2;
+        continue;
+      }
+      if (raw[k] === '|') {
+        segs.push({ start: line.start + segStart, end: line.start + k });
+        segStart = k + 1;
+      }
+      k++;
+    }
+    segs.push({ start: line.start + segStart, end: line.start + limit });
+    return { isContinuation, segs };
+  }
+
+  function parseTableCellMeta(text, segStart, segEnd) {
+    let s = segStart;
+    let e = segEnd;
+    let isHeader = false;
+    let aligns = null;
+
+    if (s < e && text[s] === '=') {
+      isHeader = true;
+      s++;
+      if (s < e && text[s] === '{') {
+        const closeBrace = text.indexOf('}', s + 1);
+        if (closeBrace !== -1 && closeBrace < e) {
+          const attrText = text.slice(s + 1, closeBrace);
+          const alignM = /aligns\s*=\s*"([^"]+)"/.exec(attrText);
+          if (alignM) {
+            aligns = alignM[1].split(',').map((a) => a.trim().toLowerCase());
+          }
+          s = closeBrace + 1;
         }
       }
-      cursor = match.index + match[0].length;
     }
-    if (cursor < text.length) {
-      parent.appendChild(document.createTextNode(text.slice(cursor)));
+
+    while (s < e && (text[s] === ' ' || text[s] === '\t')) s++;
+    while (e > s && (text[e - 1] === ' ' || text[e - 1] === '\t')) e--;
+    const trimmed = text.slice(s, e);
+    return { start: s, end: e, trimmed, isHeader, aligns };
+  }
+
+  function buildPipeTableNode(text, tableLines, captionLine, spans, fmtOpts) {
+    const parsedRows = [];
+    let colAligns = [];
+
+    for (const ln of tableLines) {
+      const split = splitPipeRowRanges(text, ln);
+      if (!split || !split.segs.length) continue;
+      const cells = split.segs.map((seg) => parseTableCellMeta(text, seg.start, seg.end));
+      for (const c of cells) {
+        if (c.aligns && c.aligns.length) colAligns = c.aligns;
+      }
+
+      if (split.isContinuation) {
+        if (parsedRows.length > 0) {
+          const prev = parsedRows[parsedRows.length - 1];
+          cells.forEach((c, idx) => {
+            if (c.end > c.start && prev.cells[idx]) {
+              prev.cells[idx].extraRanges.push({ start: c.start, end: c.end });
+            }
+          });
+        }
+        continue;
+      }
+
+      const isMdSep = cells.every((c) => /^:?-{2,}:?$/.test(c.trimmed));
+      if (isMdSep) {
+        if (!colAligns.length) {
+          colAligns = cells.map((c) => {
+            const left = c.trimmed.startsWith(':');
+            const right = c.trimmed.endsWith(':');
+            if (left && right) return 'center';
+            if (right) return 'right';
+            return 'left';
+          });
+        }
+        if (parsedRows.length > 0) {
+          parsedRows[parsedRows.length - 1].isHeader = true;
+        }
+        continue;
+      }
+
+      const rowIsHeader = cells.some((c) => c.isHeader);
+      parsedRows.push({
+        isHeader: rowIsHeader,
+        cells: cells.map((c) => ({
+          start: c.start,
+          end: c.end,
+          trimmed: c.trimmed,
+          isHeader: rowIsHeader || c.isHeader,
+          extraRanges: [],
+        })),
+      });
+    }
+
+    if (!parsedRows.length) return null;
+
+    const table = el('table', { className: 'md-table' });
+    if (captionLine) {
+      const capM = /^\s*\^\s+(.+)$/.exec(captionLine.raw);
+      if (capM) {
+        const capOffset = captionLine.raw.indexOf(capM[1]);
+        const capEl = el('caption');
+        appendInlineFormattedRange(
+          capEl,
+          text,
+          captionLine.start + capOffset,
+          captionLine.end,
+          spans,
+          fmtOpts
+        );
+        table.appendChild(capEl);
+      }
+    }
+
+    const thead = el('thead');
+    const tbody = el('tbody');
+    const activeAboveByCol = [];
+
+    for (const row of parsedRows) {
+      const tr = el('tr');
+      let lastCellRecord = null;
+      let colCursor = 0;
+
+      for (const cell of row.cells) {
+        if (cell.trimmed === '<' && lastCellRecord) {
+          lastCellRecord.colSpan++;
+          lastCellRecord.dom.colSpan = lastCellRecord.colSpan;
+          activeAboveByCol[colCursor] = lastCellRecord;
+          colCursor++;
+          continue;
+        }
+        if (cell.trimmed === '^' && activeAboveByCol[colCursor]) {
+          const above = activeAboveByCol[colCursor];
+          above.rowSpan++;
+          above.dom.rowSpan = above.rowSpan;
+          colCursor++;
+          continue;
+        }
+
+        const tag = row.isHeader || cell.isHeader ? 'th' : 'td';
+        const align = colAligns[colCursor];
+        const alignClass = align === 'right' ? 'md-align-right' : align === 'center' ? 'md-align-center' : '';
+        const cellDom = el(tag, alignClass ? { className: alignClass } : null);
+        appendInlineFormattedRange(cellDom, text, cell.start, cell.end, spans, fmtOpts);
+        for (const extra of cell.extraRanges) {
+          cellDom.appendChild(document.createElement('br'));
+          appendInlineFormattedRange(cellDom, text, extra.start, extra.end, spans, fmtOpts);
+        }
+        tr.appendChild(cellDom);
+
+        const rec = { dom: cellDom, colSpan: 1, rowSpan: 1 };
+        lastCellRecord = rec;
+        activeAboveByCol[colCursor] = rec;
+        colCursor++;
+      }
+
+      if (row.isHeader && !tbody.childNodes.length) {
+        thead.appendChild(tr);
+      } else {
+        tbody.appendChild(tr);
+      }
+    }
+
+    if (thead.childNodes.length) table.appendChild(thead);
+    if (tbody.childNodes.length) table.appendChild(tbody);
+    return el('div', { className: 'md-table-wrap' }, table);
+  }
+
+  function matchListMarker(rawLine) {
+    const ulM = /^(\s*)([-*+•])\s+(?=\S)/.exec(rawLine);
+    if (ulM) {
+      return { kind: 'ul', prefixLen: ulM[0].length, indent: ulM[1].length, num: null };
+    }
+    const olNumM = /^(\s*)(\d+)[.)]\s+(?=\S)/.exec(rawLine);
+    if (olNumM) {
+      return { kind: 'ol', prefixLen: olNumM[0].length, indent: olNumM[1].length, num: Number(olNumM[2]) };
+    }
+    const carveOlM = /^(\s*)\.\s+(?=\S)/.exec(rawLine);
+    if (carveOlM) {
+      return { kind: 'ol', prefixLen: carveOlM[0].length, indent: carveOlM[1].length, num: null };
+    }
+    return null;
+  }
+
+  function renderBlockLinesInto(frag, text, lines, fromIdx, toIdx, spans, fmtOpts) {
+    let i = fromIdx;
+    while (i < toIdx) {
+      const ln = lines[i];
+      const trimmed = ln.raw.trim();
+
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      // 1. Coalesced [Attachment] markers
+      if (/^\[Attachment(?::\s*[^\]]+)?\]$/i.test(trimmed)) {
+        const attachLines = [ln];
+        let j = i + 1;
+        while (j < toIdx) {
+          const jt = lines[j].raw.trim();
+          if (!jt) {
+            j++;
+            continue;
+          }
+          if (/^\[Attachment(?::\s*[^\]]+)?\]$/i.test(jt)) {
+            attachLines.push(lines[j]);
+            j++;
+            continue;
+          }
+          break;
+        }
+        const anyHit = attachLines.some((al) => hasSpanOverlap(spans, al.start, al.end));
+        const attNode = el('div', { className: 'md-attachment' });
+        if (anyHit) {
+          attachLines.forEach((al, idx) => {
+            if (idx > 0) attNode.appendChild(document.createTextNode(' · '));
+            appendHighlightedRange(attNode, text, al.start, al.end, spans);
+          });
+        } else {
+          attNode.textContent = attachLines.length === 1 ? '[attachment]' : `[${fmtNum(attachLines.length)} attachments]`;
+        }
+        frag.appendChild(attNode);
+        i = j;
+        continue;
+      }
+
+      // 2. Fenced code block (``` or ~~~)
+      const fenceM = /^(\s*)(`{3,}|~{3,})(.*)$/.exec(ln.raw);
+      if (fenceM) {
+        const fenceChar = fenceM[2][0];
+        const fenceLen = fenceM[2].length;
+        const codeLines = [];
+        let j = i + 1;
+        while (j < toIdx) {
+          const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+          if (closeRe.test(lines[j].raw)) {
+            j++;
+            break;
+          }
+          codeLines.push(lines[j]);
+          j++;
+        }
+        const codeEl = el('code');
+        codeLines.forEach((cl, idx) => {
+          if (idx > 0) codeEl.appendChild(document.createTextNode('\n'));
+          appendHighlightedRange(codeEl, text, cl.start, cl.end, spans);
+        });
+        frag.appendChild(el('pre', { className: 'md-pre' }, codeEl));
+        i = j;
+        continue;
+      }
+
+      // 3. Carve ::: admonition container
+      const calloutM = /^(:{3,})\s*(.*)$/.exec(ln.raw);
+      if (calloutM) {
+        const colons = calloutM[1];
+        const titleRaw = calloutM[2].trim();
+        let j = i + 1;
+        while (j < toIdx && lines[j].raw.trim() !== colons) {
+          j++;
+        }
+        const aside = el('aside', { className: 'md-callout' });
+        if (titleRaw) {
+          const titleOffset = ln.raw.indexOf(titleRaw);
+          const titleDiv = el('div', { className: 'md-callout-title' });
+          appendHighlightedRange(titleDiv, text, ln.start + titleOffset, ln.end, spans);
+          aside.appendChild(titleDiv);
+        }
+        const innerFrag = document.createDocumentFragment();
+        renderBlockLinesInto(innerFrag, text, lines, i + 1, j, spans, fmtOpts);
+        aside.appendChild(innerFrag);
+        frag.appendChild(aside);
+        i = j < toIdx ? j + 1 : j;
+        continue;
+      }
+
+      // 4. Headings (# .. ######) — kept upright per Lupton / uiux.md
+      const headM = /^(\s*#{1,6}\s+)(.+)$/.exec(ln.raw);
+      if (headM) {
+        const hashes = headM[1].trim().length;
+        const level = Math.min(4, Math.max(1, hashes));
+        const tag = level <= 3 ? 'h3' : 'h4';
+        const hNode = el(tag, { className: `md-heading md-h${level}` });
+        appendInlineFormattedRange(hNode, text, ln.start + headM[1].length, ln.end, spans, fmtOpts);
+        frag.appendChild(hNode);
+        i++;
+        continue;
+      }
+
+      // 5. Horizontal rule
+      if (/^(?:---+|___+|\*\*\*+)$/.test(trimmed)) {
+        frag.appendChild(el('hr', { className: 'md-hr' }));
+        i++;
+        continue;
+      }
+
+      // 6. Pipe table (Markdown & Carve |=, +, ^, <)
+      if (/^\s*\|.+\|\s*$/.test(ln.raw)) {
+        const tableLines = [ln];
+        let j = i + 1;
+        while (j < toIdx) {
+          const r = lines[j].raw;
+          if (/^\s*\|.+\|\s*$/.test(r) || (/^\s*\+/.test(r) && r.includes('|'))) {
+            tableLines.push(lines[j]);
+            j++;
+          } else {
+            break;
+          }
+        }
+        let captionLine = null;
+        if (j < toIdx && /^\s*\^\s+\S/.test(lines[j].raw)) {
+          captionLine = lines[j];
+          j++;
+        }
+        const tblNode = buildPipeTableNode(text, tableLines, captionLine, spans, fmtOpts);
+        if (tblNode) {
+          frag.appendChild(tblNode);
+          i = j;
+          continue;
+        }
+      }
+
+      // 7. Blockquote (> ...)
+      const quoteM = /^(\s*>\s?)/.exec(ln.raw);
+      if (quoteM) {
+        const bq = el('blockquote', { className: 'md-quote' });
+        const p = el('p', { className: 'md-p' });
+        let firstLine = true;
+        while (i < toIdx) {
+          const qm = /^(\s*>\s?)/.exec(lines[i].raw);
+          if (!qm) break;
+          if (!firstLine) p.appendChild(document.createElement('br'));
+          appendInlineFormattedRange(p, text, lines[i].start + qm[1].length, lines[i].end, spans, fmtOpts);
+          firstLine = false;
+          i++;
+        }
+        bq.appendChild(p);
+        frag.appendChild(bq);
+        continue;
+      }
+
+      // 8. Lists (unordered -, *, • and ordered 1., 2. + Carve auto-numbered . Item)
+      const listStart = matchListMarker(ln.raw);
+      if (listStart) {
+        const listKind = listStart.kind;
+        const listEl = el(listKind, {
+          className: listKind === 'ol' ? 'md-list md-ol' : 'md-list',
+        });
+        let autoCounter = listStart.num || 1;
+        if (listKind === 'ol' && autoCounter !== 1) {
+          listEl.setAttribute('start', String(autoCounter));
+        }
+
+        while (i < toIdx) {
+          const curMarker = matchListMarker(lines[i].raw);
+          if (!curMarker || curMarker.kind !== listKind) break;
+          const liProps = {};
+          if (listKind === 'ol') {
+            const val = curMarker.num !== null ? curMarker.num : autoCounter;
+            liProps.value = String(val);
+            autoCounter = val + 1;
+          }
+          const li = el('li', liProps);
+          appendInlineFormattedRange(li, text, lines[i].start + curMarker.prefixLen, lines[i].end, spans, fmtOpts);
+          i++;
+
+          // Look ahead across blank lines ONLY if the next non-blank line continues the same list kind
+          let peek = i;
+          while (peek < toIdx && !lines[peek].raw.trim()) peek++;
+          if (peek > i && peek < toIdx) {
+            const nextM = matchListMarker(lines[peek].raw);
+            if (nextM && nextM.kind === listKind) {
+              i = peek;
+            }
+          }
+          listEl.appendChild(li);
+        }
+        frag.appendChild(listEl);
+        continue;
+      }
+
+      // 9. Standard prose paragraph (always consumes at least the current line for strict forward progress)
+      const p = el('p', { className: 'md-p' });
+      let firstInPara = true;
+      while (i < toIdx) {
+        const cur = lines[i];
+        const curTrim = cur.raw.trim();
+        if (!curTrim) break;
+        if (
+          !firstInPara &&
+          (/^\[Attachment(?::\s*[^\]]+)?\]$/i.test(curTrim) ||
+            /^(\s*)(`{3,}|~{3,})/.test(cur.raw) ||
+            /^:{3,}\s*/.test(cur.raw) ||
+            /^\s*#{1,6}\s+\S/.test(cur.raw) ||
+            /^(?:---+|___+|\*\*\*+)$/.test(curTrim) ||
+            /^\s*\|.+\|\s*$/.test(cur.raw) ||
+            /^\s*>\s?/.test(cur.raw) ||
+            matchListMarker(cur.raw))
+        ) {
+          break;
+        }
+        if (!firstInPara) p.appendChild(document.createElement('br'));
+        appendInlineFormattedRange(p, text, cur.start, cur.end, spans, fmtOpts);
+        firstInPara = false;
+        i++;
+      }
+      frag.appendChild(p);
     }
   }
 
-  function renderRichInline(container, rawText) {
+  function renderRichBlocks(container, rawText, highlights, fallbackTerms, opts) {
+    const text = String(rawText ?? '');
     clear(container);
+    if (!text) return [];
+    const options = opts || {};
+    const isCarve = options.isCarve !== undefined ? Boolean(options.isCarve) : isCarveHarnessName(options.harness);
+    const spans = normalizeSpans(text.length, highlights, fallbackTerms, text);
+    const lines = splitLinesWithOffsets(text);
     const frag = document.createDocumentFragment();
-    appendRichInlineNodes(frag, rawText);
+    renderBlockLinesInto(frag, text, lines, 0, lines.length, spans, { isCarve });
     container.appendChild(frag);
+    return spans;
   }
 
   /* ── Booru Query Tokenizer & Facet Toggler ── */
@@ -745,10 +1463,15 @@
     }
 
     if (btn) {
+      if (!btn.dataset.lockedMinW && btn.offsetWidth > 0) {
+        btn.dataset.lockedMinW = String(Math.ceil(btn.offsetWidth));
+        btn.style.minWidth = `${btn.dataset.lockedMinW}px`;
+      }
       const prevLabel = btn.dataset.origLabel || btn.textContent;
       btn.dataset.origLabel = prevLabel;
       btn.dataset.state = ok ? 'copied' : 'error';
-      btn.textContent = ok ? '✓ copied' : 'failed';
+      const compact = prevLabel.trim().length <= 5;
+      btn.textContent = ok ? (compact ? '✓' : '✓ copied') : (compact ? '!' : 'failed');
       setTimeout(() => {
         delete btn.dataset.state;
         btn.textContent = prevLabel;
@@ -811,6 +1534,10 @@
 
     const safeWeb = safeExternalURL(item.web_url);
     if (btn) {
+      if (!btn.dataset.lockedMinW && btn.offsetWidth > 0) {
+        btn.dataset.lockedMinW = String(Math.ceil(btn.offsetWidth));
+        btn.style.minWidth = `${btn.dataset.lockedMinW}px`;
+      }
       btn.disabled = true;
       btn.setAttribute('aria-busy', 'true');
       btn.dataset.state = 'busy';
@@ -917,12 +1644,38 @@
     return state.reader.harness ? `${state.reader.harness}:${state.reader.id}` : state.reader.id;
   }
 
+  const VALID_TOPIC_KINDS = new Set(['all', 'emergent', 'drifted', 'curated']);
+  const VALID_TOPIC_SORTS = new Set(['activity', 'count', 'drift']);
+  const VALID_GRAPH_DAYS = new Set([14, 30, 90, 180]);
+  const VALID_NOTE_STATES = new Set(['all', 'accepted', 'superseded', 'stale', 'rejected']);
+
+  function saveCurrentHistoryViewState() {
+    try {
+      const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
+      window.history.replaceState(
+        {
+          scrollY: Math.round(window.scrollY || 0),
+          selectedIndex: state.selectedIndex,
+          selectedTopicIndex: state.selectedTopicIndex,
+        },
+        '',
+        current
+      );
+    } catch (_err) {
+      // Ignore history errors in restricted test sandboxes
+    }
+  }
+
   function buildAppURL(overrides) {
     const ov = overrides || {};
     const q = ov.q !== undefined ? ov.q : state.q;
     const sort = ov.sort !== undefined ? ov.sort : state.sort;
     const spawned = ov.includeSpawned !== undefined ? ov.includeSpawned : state.includeSpawned;
     const view = ov.view !== undefined ? ov.view : state.view;
+    const topicKind = ov.topicKind !== undefined ? ov.topicKind : state.topicKind;
+    const topicSort = ov.topicSort !== undefined ? ov.topicSort : state.topicSort;
+    const graphDays = ov.graphDays !== undefined ? ov.graphDays : state.graphDays;
+    const noteState = ov.noteState !== undefined ? ov.noteState : state.noteState;
     const s = ov.s !== undefined ? ov.s : currentSessionParam();
 
     const params = new URLSearchParams();
@@ -930,6 +1683,14 @@
     if (sort && sort !== 'relevance') params.set('sort', sort);
     if (spawned) params.set('spawned', '1');
     if (view && view !== 'episodes') params.set('view', view);
+    if (view === 'topics') {
+      if (topicKind && topicKind !== 'all') params.set('tk', topicKind);
+      if (topicSort && topicSort !== 'activity') params.set('ts', topicSort);
+    } else if (view === 'graph') {
+      if (graphDays && Number(graphDays) !== 90) params.set('days', String(graphDays));
+    } else if (view === 'notes') {
+      if (noteState && noteState !== 'all') params.set('nstate', noteState);
+    }
     if (s) params.set('s', s);
 
     const pathname = window.location.pathname || '/';
@@ -958,8 +1719,16 @@
       rawView === 'topics' || rawView === 'graph' || rawView === 'notes' || rawView === 'episodes'
         ? rawView
         : 'episodes';
+    const rawTK = (params.get('tk') || params.get('kind') || 'all').toLowerCase();
+    const topicKind = VALID_TOPIC_KINDS.has(rawTK) ? rawTK : 'all';
+    const rawTS = (params.get('ts') || params.get('tsort') || 'activity').toLowerCase();
+    const topicSort = VALID_TOPIC_SORTS.has(rawTS) ? rawTS : 'activity';
+    const rawDays = Number(params.get('days') || 90);
+    const graphDays = VALID_GRAPH_DAYS.has(rawDays) ? rawDays : 90;
+    const rawNS = (params.get('nstate') || 'all').toLowerCase();
+    const noteState = VALID_NOTE_STATES.has(rawNS) ? rawNS : 'all';
     const sParam = params.get('s') || '';
-    return { q, sort, includeSpawned, view, sParam };
+    return { q, sort, includeSpawned, view, topicKind, topicSort, graphDays, noteState, sParam };
   }
 
   function hydrateFromURL() {
@@ -968,6 +1737,10 @@
     state.sort = parsed.sort;
     state.includeSpawned = parsed.includeSpawned;
     state.view = parsed.view;
+    state.topicKind = parsed.topicKind;
+    state.topicSort = parsed.topicSort;
+    state.graphDays = parsed.graphDays;
+    state.noteState = parsed.noteState;
 
     const input = document.getElementById('search-input');
     if (input) input.value = state.q;
@@ -980,15 +1753,48 @@
     const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
     if (next === current) return;
     if (push) {
-      window.history.pushState(null, '', next);
+      window.history.pushState(
+        {
+          scrollY: 0,
+          selectedIndex: -1,
+          selectedTopicIndex: -1,
+        },
+        '',
+        next
+      );
     } else {
-      window.history.replaceState(null, '', next);
+      window.history.replaceState(window.history.state || null, '', next);
     }
+  }
+
+  function syncTopbarStats() {
+    const slotStats = document.getElementById('search-stats');
+    if (!slotStats) return;
+    if (state.view === 'topics' && state.topicsData) {
+      const tTotal = state.topicsData.total ?? (state.topicsData.topics || []).length;
+      const tMs = typeof state.topicsData.elapsed_ms === 'number' ? state.topicsData.elapsed_ms.toFixed(1) : '0.0';
+      slotStats.textContent = `${fmtNum(tTotal)} topics · ${tMs} ms`;
+      return;
+    }
+    if (state.view === 'graph' && state.graphData) {
+      const gNodes = Array.isArray(state.graphData.nodes) ? state.graphData.nodes.length : 0;
+      slotStats.textContent = `${fmtNum(gNodes)} in ${state.graphDays}d`;
+      return;
+    }
+    if (state.view === 'notes' && state.notesData) {
+      const nCount = state.notesData.total_notes ?? (state.notesData.notes || []).length;
+      const rCount = state.notesData.total_recalls ?? (state.notesData.recalls || []).length;
+      slotStats.textContent = `${fmtNum(nCount)} notes · ${fmtNum(rCount)} recalls`;
+      return;
+    }
+    const ms = typeof state.elapsedMs === 'number' ? state.elapsedMs.toFixed(1) : '0.0';
+    slotStats.textContent = `${fmtNum(state.total)} · ${ms} ms`;
   }
 
   function syncShellLayout() {
     const shell = document.getElementById('shell');
     const toggleFacetsBtn = document.getElementById('toggle-facets');
+    const wasReaderClass = shell ? shell.classList.contains('reader-open') : false;
     if (shell) {
       shell.classList.toggle('reader-open', state.reader.open);
       shell.classList.toggle('has-reader', state.reader.open);
@@ -1002,11 +1808,16 @@
     }
 
     if (toggleFacetsBtn) {
-      const facetsVisible = state.reader.open ? state.facetsOverlay : !state.facetsCollapsed;
+      const onEpisodes = state.view === 'episodes';
+      const facetsVisible = onEpisodes && (state.reader.open ? state.facetsOverlay : !state.facetsCollapsed);
       const activeCount = countActiveFilters();
       toggleFacetsBtn.classList.toggle('is-active', facetsVisible);
       toggleFacetsBtn.setAttribute('aria-pressed', facetsVisible ? 'true' : 'false');
       toggleFacetsBtn.textContent = !facetsVisible && activeCount > 0 ? `Facets (${activeCount})` : 'Facets';
+    }
+
+    if (wasReaderClass !== state.reader.open && state.view === 'graph' && state.graphData) {
+      requestAnimationFrame(() => renderSwimlaneGraph());
     }
   }
 
@@ -1032,12 +1843,30 @@
     if (clearBtn) clearBtn.hidden = !state.q;
     if (kbdCap) kbdCap.hidden = Boolean(state.q);
 
+    const epSortGroup = document.getElementById('episodes-sort-group');
+    if (epSortGroup) {
+      epSortGroup.hidden = state.view !== 'episodes';
+    }
     document.querySelectorAll('[data-sort]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.sort === state.sort);
     });
 
+    document.querySelectorAll('[data-topic-kind]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.topicKind === state.topicKind);
+    });
+    document.querySelectorAll('[data-topic-sort]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.topicSort === state.topicSort);
+    });
+    document.querySelectorAll('[data-days]').forEach((btn) => {
+      btn.classList.toggle('is-active', Number(btn.dataset.days) === state.graphDays);
+    });
+    document.querySelectorAll('[data-note-state]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.noteState === state.noteState);
+    });
+
     const spawnedBtn = document.getElementById('toggle-spawned');
     if (spawnedBtn) {
+      spawnedBtn.hidden = state.view === 'notes';
       spawnedBtn.classList.toggle('is-active', state.includeSpawned);
       spawnedBtn.setAttribute('aria-pressed', state.includeSpawned ? 'true' : 'false');
     }
@@ -1057,6 +1886,7 @@
     if (viewGraph) viewGraph.hidden = state.view !== 'graph';
     if (viewNotes) viewNotes.hidden = state.view !== 'notes';
 
+    syncTopbarStats();
     syncShellLayout();
   }
 
@@ -1206,11 +2036,7 @@
   }
 
   function renderSearchStats(resp) {
-    const slotStats = document.getElementById('search-stats');
-    const ms = typeof state.elapsedMs === 'number' ? state.elapsedMs.toFixed(1) : '0.0';
-    if (slotStats) {
-      slotStats.textContent = `${fmtNum(state.total)} · ${ms} ms`;
-    }
+    syncTopbarStats();
 
     // Legacy duplicate counter suppressed; policy notice only shown when sessions are withheld.
     const legacyMeta = document.getElementById('result-meta-bar');
@@ -1623,6 +2449,20 @@
 
     const isEmergent = t.kind === 'emergent';
     const driftEps = Array.isArray(t.drift_episodes) ? t.drift_episodes : [];
+    const seenDriftLabels = new Set();
+    const compactDriftLabel = (dep) => {
+      let base = String(dep.short_id || dep.id || '')
+        .trim()
+        .replace(/^artifact[-_]?/i, '');
+      if (!base) base = String(dep.id || '').slice(0, 8);
+      let cand = base.length > 8 ? base.slice(0, 8) : base;
+      if (seenDriftLabels.has(cand)) {
+        const tail = String(dep.id || base).slice(-4);
+        cand = `${cand.slice(0, 4)}…${tail}`;
+      }
+      seenDriftLabels.add(cand);
+      return cand;
+    };
     const driftInline = driftCount > 0
       ? el(
           'span',
@@ -1637,7 +2477,7 @@
                 title: `[${dep.harness || '?'}] ${dep.title || dep.id} (${dep.updated || ''})`,
                 onClick: () => openSessionReader(dep.harness, dep.id, undefined, { pushHistory: true }),
               },
-              dep.short_id || String(dep.id || '').slice(0, 8)
+              compactDriftLabel(dep)
             )
           )
         )
@@ -1749,7 +2589,7 @@
               { className: 'topic-list' },
               shownPointers.map((item) => {
                 const li = el('li', { title: isCompact ? item : '' });
-                renderRichInline(li, item);
+                renderRichInline(li, item, { shortenFileLabel: true });
                 return li;
               })
             )
@@ -2003,6 +2843,7 @@
     const repoFacet = epFacets.find((f) => typeof f === 'string' && f.startsWith('repo:'));
     const hostFacets = epFacets.filter((f) => typeof f === 'string' && f.startsWith('host:'));
 
+    const epIsCarve = isCarveHarnessName(ep.harness);
     const headlineText = ep.title || ep.short_id || ep.id;
     const titleLink = el('a', {
       className: 'ep-title-link',
@@ -2018,7 +2859,7 @@
         openSessionReader(ep.harness, ep.id, hottestTurnForEpisode(ep), { pushHistory: true });
       },
     });
-    renderFormattedHighlighted(titleLink, headlineText, ep.title_highlights, state.terms);
+    renderFormattedHighlighted(titleLink, headlineText, ep.title_highlights, state.terms, { isCarve: epIsCarve });
 
     const sparkSvg = buildSparklineSVG(ep);
     const quietTurns = !sparkSvg && ep.total_turns > 0
@@ -2026,15 +2867,20 @@
       : null;
 
     const projLabel = shortProject(ep.project, repoFacet);
-    const repoSlug = repoFacet
+    const rawRepoCandidate = repoFacet
       ? repoFacet.slice(5)
       : (leafName(ep.project) || ep.project || '').toLowerCase();
+    const repoSlug = isMeaningfulProject(rawRepoCandidate) && /^[a-z0-9._-]+$/i.test(rawRepoCandidate)
+      ? rawRepoCandidate
+      : '';
+    const isDuplicateHarnessProj =
+      projLabel && projLabel.toLowerCase() === String(ep.harness || '').toLowerCase();
 
     const headRight = el('div', { className: 'ep-head-right' });
     if (sparkSvg) headRight.appendChild(sparkSvg);
     else if (quietTurns) headRight.appendChild(quietTurns);
 
-    if (projLabel && repoSlug) {
+    if (projLabel && repoSlug && !isDuplicateHarnessProj) {
       headRight.appendChild(
         el(
           'button',
@@ -2088,7 +2934,7 @@
         const role = String(snip.role || 'turn').toLowerCase();
         const isUser = role === 'user';
         const snipText = el('span', { className: 'ep-snip-text' });
-        renderFormattedHighlighted(snipText, snip.text || '', snip.highlights, state.terms);
+        renderFormattedHighlighted(snipText, snip.text || '', snip.highlights, state.terms, { isCarve: epIsCarve });
 
         bodyRow.appendChild(
           el(
@@ -2109,7 +2955,7 @@
       }
     } else if (ep.conclusion && !isDuplicateOfHeadline(ep.conclusion, headlineText)) {
       const concNode = el('div', { className: 'ep-conclusion' });
-      renderFormattedHighlighted(concNode, ep.conclusion, null, state.terms);
+      renderFormattedHighlighted(concNode, ep.conclusion, null, state.terms, { isCarve: epIsCarve });
       bodyRow = el('div', { className: 'ep-body' }, concNode);
     }
 
@@ -2128,7 +2974,7 @@
       const shownFiles = touched.slice(0, 2).map(leafName);
       const extraFiles = Math.max(0, touched.length - shownFiles.length) + Number(ep.touched_more || 0);
       const fileLabel = extraFiles > 0 ? `${shownFiles.join(', ')} +${fmtNum(extraFiles)}` : shownFiles.join(', ');
-      pushMeta(el('span', { className: 'ep-meta-item', title: touched.join(', ') }, fileLabel));
+      pushMeta(el('span', { className: 'ep-meta-files', title: touched.join(', ') }, fileLabel));
     }
 
     if (hostFacets.length > 0) {
@@ -2153,7 +2999,7 @@
     } else if (Array.isArray(ep.commands) && ep.commands.length > 0) {
       const cleanCmds = ep.commands.map(cleanCommandDisplay).filter(Boolean);
       if (cleanCmds.length > 0) {
-        pushMeta(el('span', { className: 'ep-meta-item', title: ep.commands[0] }, cleanCmds[0]));
+        pushMeta(el('span', { className: 'ep-meta-shrink', title: ep.commands[0] }, cleanCmds[0]));
       }
     }
 
@@ -2205,8 +3051,14 @@
     }
 
     const hitsCount = Array.isArray(ep.turn_hits) ? ep.turn_hits.length : 0;
+    const scoreReasons = Array.isArray(ep.score_reasons) ? ep.score_reasons : [];
+    const turnsSuffix = ep.total_turns > 0 ? ` · ${fmtNum(ep.total_turns)}t` : '';
     if (hitsCount > 0) {
       pushMeta(el('span', { className: 'ep-meta-item' }, `${fmtNum(hitsCount)} hits / ${fmtNum(ep.total_turns || 0)}t`));
+    } else if (state.q && scoreReasons.length === 1 && scoreReasons[0] === 'semantic') {
+      pushMeta(el('span', { className: 'ep-meta-item' }, `related${turnsSuffix}`));
+    } else if (state.q && scoreReasons.includes('swarm') && !scoreReasons.some((r) => r !== 'swarm' && r !== 'semantic')) {
+      pushMeta(el('span', { className: 'ep-meta-item' }, `via subagent${turnsSuffix}`));
     } else if (ep.words > 0) {
       pushMeta(el('span', { className: 'ep-meta-item' }, `${fmtNum(ep.words)} words`));
     }
@@ -2436,6 +3288,13 @@
     return all;
   }
 
+  function computeActiveHitList(rawHits) {
+    if (!Array.isArray(rawHits) || !rawHits.length) return [];
+    if (!state.reader.foldWork) return rawHits;
+    const diagOrInline = rawHits.filter((h) => h.isDialogue || h.isInlineFold);
+    return diagOrInline.length > 0 ? diagOrInline : rawHits;
+  }
+
   function syncReaderFoldControls() {
     const foldBtn = document.getElementById('reader-fold-work');
     const matchNav = document.getElementById('reader-match-nav');
@@ -2455,29 +3314,134 @@
       }
     }
 
-    const matched = state.reader.matchedTurns;
+    const activeHits = state.reader.hitList;
     if (matchNav && matchPos) {
-      if (matched.length > 0) {
+      if (activeHits.length > 0) {
         matchNav.hidden = false;
-        const idx = Math.max(0, state.reader.matchCursor);
-        matchPos.textContent = `Hit ${idx + 1} / ${fmtNum(matched.length)}`;
+        const idx = Math.max(0, Math.min(activeHits.length - 1, state.reader.matchCursor));
+        matchPos.textContent = `Hit ${fmtNum(idx + 1)} / ${fmtNum(activeHits.length)}`;
       } else {
         matchNav.hidden = true;
       }
     }
   }
 
+  function prepareReaderMessages(rawMessages) {
+    const list = Array.isArray(rawMessages) ? rawMessages : [];
+    const displayMessages = [];
+    const turnAliasMap = new Map();
+
+    for (const msg of list) {
+      const prev = displayMessages.length > 0 ? displayMessages[displayMessages.length - 1] : null;
+      const curTrim = String(msg && msg.text ? msg.text : '').trim();
+      const prevTrim = prev ? String(prev.text || '').trim() : '';
+      const sameDialogueTurn =
+        prev &&
+        curTrim.length > 0 &&
+        !isFoldableTurnMsg(prev) &&
+        !isFoldableTurnMsg(msg) &&
+        String(prev.role || '').toLowerCase() === String(msg.role || '').toLowerCase() &&
+        prevTrim === curTrim;
+
+      if (sameDialogueTurn) {
+        turnAliasMap.set(Number(msg.turn_index ?? 0), Number(prev.turn_index ?? 0));
+        if (msg.is_match && !prev.is_match) {
+          prev.is_match = true;
+        }
+        if ((!Array.isArray(prev.highlights) || !prev.highlights.length) && Array.isArray(msg.highlights) && msg.highlights.length) {
+          prev.highlights = msg.highlights;
+        }
+        continue;
+      }
+
+      displayMessages.push({ ...msg });
+    }
+
+    return { displayMessages, turnAliasMap };
+  }
+
+  function remapTurnList(turnIndices, aliasMap) {
+    const out = [];
+    const seen = new Set();
+    for (const rawIdx of turnIndices) {
+      const mapped = aliasMap.has(Number(rawIdx)) ? aliasMap.get(Number(rawIdx)) : Number(rawIdx);
+      if (!seen.has(mapped)) {
+        seen.add(mapped);
+        out.push(mapped);
+      }
+    }
+    return out;
+  }
+
+  function findHitCursorForTurn(hitList, targetTurn, preferFold) {
+    if (!hitList.length || targetTurn === null || targetTurn === undefined) return hitList.length ? 0 : -1;
+    if (preferFold) {
+      const foldIdx = hitList.findIndex((h) => h.turnIndex === targetTurn && !h.isDialogue);
+      if (foldIdx !== -1) return foldIdx;
+    }
+    const proseIdx = hitList.findIndex((h) => h.turnIndex === targetTurn && h.isDialogue);
+    if (proseIdx !== -1) return proseIdx;
+    const anyIdx = hitList.findIndex((h) => h.turnIndex === targetTurn);
+    return anyIdx !== -1 ? anyIdx : 0;
+  }
+
   async function openSessionReader(harness, id, targetTurnIndex, opts) {
     if (!id) return;
     const options = opts || {};
+    const normHarness = harness || '';
+    const currentQ = state.q || '';
+
+    // 0ms in-DOM jump when the requested session is already open for the same query
+    if (
+      state.reader.open &&
+      state.reader.session &&
+      state.reader.id === id &&
+      state.reader.harness === normHarness &&
+      state.reader.loadedQ === currentQ
+    ) {
+      if (targetTurnIndex === undefined || targetTurnIndex === null) {
+        if (state.reader.hitList.length > 0) {
+          state.reader.matchCursor = 0;
+          syncReaderFoldControls();
+          const firstHit = state.reader.hitList[0];
+          scrollToReaderTurn(firstHit.turnIndex, firstHit);
+        } else {
+          const tb = document.getElementById('reader-turns');
+          if (tb) tb.scrollTop = 0;
+        }
+        return;
+      }
+      const resolvedTurn = state.reader.turnAliasMap.has(Number(targetTurnIndex))
+        ? state.reader.turnAliasMap.get(Number(targetTurnIndex))
+        : Number(targetTurnIndex);
+      if (document.getElementById(`reader-turn-${resolvedTurn}`) || workGroupControllers.has(resolvedTurn)) {
+        const forceFold = options.forceExpandTurn !== null && options.forceExpandTurn !== undefined;
+        if (forceFold) {
+          const expandFn = workGroupControllers.get(resolvedTurn);
+          if (expandFn) expandFn();
+        }
+        const hitIdx = findHitCursorForTurn(state.reader.hitList, resolvedTurn, forceFold);
+        if (hitIdx >= 0) {
+          state.reader.matchCursor = hitIdx;
+        }
+        syncReaderFoldControls();
+        scrollToReaderTurn(resolvedTurn, hitIdx >= 0 ? state.reader.hitList[hitIdx] : null);
+        return;
+      }
+    }
+
     if (readerAbort) readerAbort.abort();
     readerAbort = new AbortController();
     const mySeq = ++readerSeq;
 
     const wasOpen = state.reader.open;
+    if (options.pushHistory) {
+      saveCurrentHistoryViewState();
+    }
     state.reader.open = true;
-    state.reader.harness = harness || '';
+    state.reader.harness = normHarness;
     state.reader.id = id;
+    state.reader.loadedQ = '';
     state.facetsOverlay = false;
 
     syncShellLayout();
@@ -2501,45 +3465,58 @@
     }
 
     const params = new URLSearchParams({
-      harness: harness || '',
+      harness: normHarness,
       id,
       q: state.q || '',
     });
+    if (targetTurnIndex !== undefined && targetTurnIndex !== null) {
+      params.set('focus', String(targetTurnIndex));
+    }
 
     try {
       const sess = await fetchJSON(`/api/session?${params.toString()}`, readerAbort.signal);
       if (mySeq !== readerSeq) return;
+
+      const { displayMessages, turnAliasMap } = prepareReaderMessages(sess.messages);
+      sess.display_messages = displayMessages;
       state.reader.session = sess;
+      state.reader.loadedQ = currentQ;
+      state.reader.turnAliasMap = turnAliasMap;
       state.reader.expandedWorkGroups = new Set();
       state.reader.lineageExpanded = false;
 
-      const messages = Array.isArray(sess.messages) ? sess.messages : [];
-      const allMatched = Array.isArray(sess.matched_turns) && sess.matched_turns.length
+      const rawAllMatched = Array.isArray(sess.matched_turns) && sess.matched_turns.length
         ? sess.matched_turns.slice()
-        : messages.filter((m) => m.is_match).map((m) => m.turn_index);
+        : displayMessages.filter((m) => m.is_match).map((m) => m.turn_index);
 
-      const dialogueMatched = Array.isArray(sess.dialogue_matched_turns)
+      const rawDiagMatched = Array.isArray(sess.dialogue_matched_turns)
         ? sess.dialogue_matched_turns.slice()
-        : messages
+        : displayMessages
             .filter((m) => m.is_match && !isFoldableTurnMsg(m) && isDialogueRole(m.role))
             .map((m) => m.turn_index);
+
+      const allMatched = remapTurnList(rawAllMatched, turnAliasMap);
+      const dialogueMatched = remapTurnList(rawDiagMatched, turnAliasMap);
 
       state.reader.allMatchedTurns = allMatched;
       state.reader.dialogueMatchedTurns = dialogueMatched;
       state.reader.matchedTurns = computeActiveReaderMatches();
 
       let jumpTurn = targetTurnIndex;
+      if (jumpTurn !== undefined && jumpTurn !== null && turnAliasMap.has(Number(jumpTurn))) {
+        jumpTurn = turnAliasMap.get(Number(jumpTurn));
+      }
       if (jumpTurn === undefined || jumpTurn === null) {
         jumpTurn = dialogueMatched.length
           ? dialogueMatched[0]
           : allMatched.length
           ? allMatched[0]
           : null;
-      } else if (messages.length > 0 && !messages.some((m) => m.turn_index === jumpTurn)) {
+      } else if (displayMessages.length > 0 && !displayMessages.some((m) => m.turn_index === jumpTurn)) {
         // On capped marathon sessions (messages_capped=true), snap to nearest retained turn.
-        let nearest = messages[0].turn_index;
+        let nearest = displayMessages[0].turn_index;
         let bestDist = Math.abs(nearest - jumpTurn);
-        for (const m of messages) {
+        for (const m of displayMessages) {
           const dist = Math.abs(m.turn_index - jumpTurn);
           if (dist < bestDist) {
             bestDist = dist;
@@ -2550,19 +3527,16 @@
       }
 
       if (options.forceExpandTurn !== null && options.forceExpandTurn !== undefined) {
-        markWorkGroupExpandedForTurn(messages, options.forceExpandTurn);
+        const mappedForce = turnAliasMap.has(Number(options.forceExpandTurn))
+          ? turnAliasMap.get(Number(options.forceExpandTurn))
+          : Number(options.forceExpandTurn);
+        markWorkGroupExpandedForTurn(displayMessages, mappedForce);
       }
       if (jumpTurn !== null && jumpTurn !== undefined) {
-        const targetMsg = messages.find((m) => m.turn_index === jumpTurn);
+        const targetMsg = displayMessages.find((m) => m.turn_index === jumpTurn);
         if (targetMsg && isFoldableTurnMsg(targetMsg)) {
-          markWorkGroupExpandedForTurn(messages, jumpTurn);
+          markWorkGroupExpandedForTurn(displayMessages, jumpTurn);
         }
-      }
-
-      const activeMatches = state.reader.matchedTurns;
-      state.reader.matchCursor = activeMatches.indexOf(jumpTurn);
-      if (state.reader.matchCursor === -1 && activeMatches.length > 0) {
-        state.reader.matchCursor = 0;
       }
 
       renderSessionReader(jumpTurn);
@@ -2812,12 +3786,25 @@
     };
   }
 
-  function buildInlineFoldNode(kind, labelBase, sliceText, subSpans, initialOpen) {
+  function hasExclusiveTermHit(foldText, proseText, terms) {
+    if (!Array.isArray(terms) || !terms.length || !foldText) return false;
+    const fLow = foldSearchJS(foldText);
+    const pLow = foldSearchJS(proseText || '');
+    for (const rawTerm of terms) {
+      const t = foldSearchJS(String(rawTerm || '').trim());
+      if (t && fLow.includes(t) && !pLow.includes(t)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildInlineFoldNode(kind, labelBase, sliceText, subSpans, initialOpen, harness) {
     let isOpen = Boolean(initialOpen);
     let rendered = false;
     const matchCount = Array.isArray(subSpans) ? subSpans.length : 0;
 
-    const bodyWrap = el('div', { className: 'work-group-body', hidden: !isOpen });
+    const bodyWrap = el('div', { className: 'work-group-body is-rich', hidden: !isOpen });
     const summarySpan = el(
       'span',
       { className: 'work-group-summary' },
@@ -2830,7 +3817,7 @@
     const populate = () => {
       if (rendered) return;
       rendered = true;
-      renderFormattedHighlighted(bodyWrap, sliceText, subSpans, []);
+      renderRichBlocks(bodyWrap, sliceText, subSpans, [], { harness });
     };
 
     let wrapDiv = null;
@@ -2875,7 +3862,7 @@
       }
     };
 
-    return { node: wrapDiv, ensureOpen };
+    return { node: wrapDiv, bodyWrap, ensureOpen };
   }
 
   function summarizeWorkRun(run) {
@@ -2948,58 +3935,81 @@
     return { label, scent, matchCount };
   }
 
-  function buildTurnItemNode(msg, sess, jumpTurnIndex) {
+  function buildTurnItemNode(msg, sess, jumpTurnIndex, hitSink) {
     const tIdx = Number(msg.turn_index ?? 0);
     const role = String(msg.role || 'assistant').toLowerCase();
     const isUser = role === 'user';
     const isAsst = role === 'assistant' || role === 'model';
     const isWork = isFoldableTurnMsg(msg);
     const isMatch = Boolean(msg.is_match);
+    const isRichAux = role === 'thoughts' || role === 'thinking' || role === 'sources' || role === 'summary';
+    const sessHarness = sess && sess.harness;
 
     const rawBody = String(msg.text || '');
     const contentChildren = [];
+    let articleNode = null;
 
-    const carveParts = !isWork && isAsst ? splitCarveAssistantSections(rawBody, sess && sess.harness) : null;
+    const carveParts = !isWork && isAsst ? splitCarveAssistantSections(rawBody, sessHarness) : null;
     if (carveParts) {
-      const fullSpans = normalizeSpans(rawBody.length, msg.highlights, isMatch ? state.terms : [], rawBody);
+      const effectiveTerms =
+        Array.isArray(state.terms) && state.terms.length
+          ? state.terms
+          : tokenizeQuery(state.q)
+              .filter((t) => !t.isFacet)
+              .map((t) => t.raw.replace(/^"|"$/g, ''));
+      const fullSpans = normalizeSpans(rawBody.length, msg.highlights, isMatch ? effectiveTerms : [], rawBody);
+      const proseText = carveParts.prose ? carveParts.prose.text : '';
       const proseSpans = carveParts.prose ? sliceSpans(fullSpans, carveParts.prose.start, carveParts.prose.end) : [];
       const proseHasHit = proseSpans.length > 0;
       const autoOpenCallbacks = [];
 
+      let thFold = null;
+      let thSpans = [];
       if (carveParts.thoughts) {
-        const thSpans = sliceSpans(fullSpans, carveParts.thoughts.start, carveParts.thoughts.end);
-        const openByDefault = !state.reader.foldWork || (isMatch && tIdx === jumpTurnIndex && !proseHasHit && thSpans.length > 0);
-        const thFold = buildInlineFoldNode(
+        thSpans = sliceSpans(fullSpans, carveParts.thoughts.start, carveParts.thoughts.end);
+        const exclusiveThHit = thSpans.length > 0 && hasExclusiveTermHit(carveParts.thoughts.text, proseText, effectiveTerms);
+        const openByDefault =
+          !state.reader.foldWork ||
+          (isMatch && (exclusiveThHit || (!proseHasHit && tIdx === jumpTurnIndex && thSpans.length > 0)));
+        thFold = buildInlineFoldNode(
           'thoughts',
           summarizeThoughtsFold(carveParts.thoughts.text),
           carveParts.thoughts.text,
           thSpans,
-          openByDefault
+          openByDefault,
+          sessHarness
         );
         contentChildren.push(thFold.node);
-        if (!proseHasHit && thSpans.length > 0) {
+        if (thSpans.length > 0) {
           autoOpenCallbacks.push(thFold.ensureOpen);
         }
       }
 
+      let proseDiv = null;
       if (carveParts.prose) {
-        const bodyDiv = el('div', { className: 'turn-body' });
-        renderFormattedHighlighted(bodyDiv, carveParts.prose.text, proseSpans, []);
-        contentChildren.push(bodyDiv);
+        proseDiv = el('div', { className: 'turn-body is-rich' });
+        renderRichBlocks(proseDiv, proseText, proseSpans, [], { harness: sessHarness });
+        contentChildren.push(proseDiv);
       }
 
+      let srcFold = null;
+      let srcSpans = [];
       if (carveParts.sources) {
-        const srcSpans = sliceSpans(fullSpans, carveParts.sources.start, carveParts.sources.end);
-        const openByDefault = !state.reader.foldWork || (isMatch && tIdx === jumpTurnIndex && !proseHasHit && srcSpans.length > 0);
-        const srcFold = buildInlineFoldNode(
+        srcSpans = sliceSpans(fullSpans, carveParts.sources.start, carveParts.sources.end);
+        const exclusiveSrcHit = srcSpans.length > 0 && hasExclusiveTermHit(carveParts.sources.text, proseText, effectiveTerms);
+        const openByDefault =
+          !state.reader.foldWork ||
+          (isMatch && (exclusiveSrcHit || (!proseHasHit && tIdx === jumpTurnIndex && srcSpans.length > 0)));
+        srcFold = buildInlineFoldNode(
           'sources',
           summarizeSourcesFold(carveParts.sources.text),
           carveParts.sources.text,
           srcSpans,
-          openByDefault
+          openByDefault,
+          sessHarness
         );
         contentChildren.push(srcFold.node);
-        if (!proseHasHit && srcSpans.length > 0) {
+        if (srcSpans.length > 0) {
           autoOpenCallbacks.push(srcFold.ensureOpen);
         }
       }
@@ -3011,31 +4021,141 @@
           for (const fn of autoOpenCallbacks) fn();
         });
       }
+
+      if (Array.isArray(hitSink)) {
+        if (proseDiv && proseSpans.length > 0) {
+          for (let sIdx = 0; sIdx < proseSpans.length; sIdx++) {
+            hitSink.push({
+              turnIndex: tIdx,
+              isDialogue: true,
+              isInlineFold: false,
+              ensureOpen: null,
+              getContainer: () => proseDiv,
+              spanIdx: sIdx,
+            });
+          }
+        }
+        if (thFold && thSpans.length > 0) {
+          for (let sIdx = 0; sIdx < thSpans.length; sIdx++) {
+            hitSink.push({
+              turnIndex: tIdx,
+              isDialogue: false,
+              isInlineFold: true,
+              ensureOpen: thFold.ensureOpen,
+              getContainer: () => thFold.bodyWrap,
+              spanIdx: sIdx,
+            });
+          }
+        }
+        if (srcFold && srcSpans.length > 0) {
+          for (let sIdx = 0; sIdx < srcSpans.length; sIdx++) {
+            hitSink.push({
+              turnIndex: tIdx,
+              isDialogue: false,
+              isInlineFold: true,
+              ensureOpen: srcFold.ensureOpen,
+              getContainer: () => srcFold.bodyWrap,
+              spanIdx: sIdx,
+            });
+          }
+        }
+        if (isMatch && proseSpans.length === 0 && thSpans.length === 0 && srcSpans.length === 0) {
+          hitSink.push({
+            turnIndex: tIdx,
+            isDialogue: true,
+            isInlineFold: false,
+            ensureOpen: null,
+            getContainer: () => articleNode,
+            spanIdx: -1,
+          });
+        }
+      }
+    } else if (!isWork || isRichAux) {
+      const bodyDiv = el('div', { className: 'turn-body is-rich' });
+      const richSpans = renderRichBlocks(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : [], {
+        harness: sessHarness,
+      });
+      contentChildren.push(bodyDiv);
+
+      if (Array.isArray(hitSink)) {
+        if (richSpans.length > 0) {
+          for (let sIdx = 0; sIdx < richSpans.length; sIdx++) {
+            hitSink.push({
+              turnIndex: tIdx,
+              isDialogue: !isWork,
+              isInlineFold: false,
+              ensureOpen: null,
+              getContainer: () => bodyDiv,
+              spanIdx: sIdx,
+            });
+          }
+        } else if (isMatch) {
+          hitSink.push({
+            turnIndex: tIdx,
+            isDialogue: !isWork,
+            isInlineFold: false,
+            ensureOpen: null,
+            getContainer: () => articleNode,
+            spanIdx: -1,
+          });
+        }
+      }
     } else {
       const bodyDiv = el('div', { className: 'turn-body' });
+      const fullWorkSpans = normalizeSpans(rawBody.length, msg.highlights, isMatch ? state.terms : [], rawBody);
       const lines = rawBody.split('\n');
-      const shouldClip = isWork && lines.length > TOOL_CLIP_LINES;
+      let clipLimit = TOOL_CLIP_LINES;
+      if (lines.length > TOOL_CLIP_LINES && fullWorkSpans.length > 0) {
+        const lastEnd = fullWorkSpans[fullWorkSpans.length - 1][1];
+        const neededLines = rawBody.slice(0, lastEnd).split('\n').length + 3;
+        clipLimit = Math.max(TOOL_CLIP_LINES, neededLines);
+      }
+      const shouldClip = lines.length > clipLimit;
 
       if (shouldClip) {
-        const clippedText = lines.slice(0, TOOL_CLIP_LINES).join('\n');
-        renderFormattedHighlighted(bodyDiv, clippedText, msg.highlights, isMatch ? state.terms : []);
-        const moreCount = lines.length - TOOL_CLIP_LINES;
+        const clippedText = lines.slice(0, clipLimit).join('\n');
+        renderFormattedHighlighted(bodyDiv, clippedText, fullWorkSpans, [], { isCarve: false });
+        const moreCount = lines.length - clipLimit;
         const clipBtn = el(
           'button',
           {
             type: 'button',
             className: 'turn-clip-btn',
             onClick: () => {
-              renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
+              renderFormattedHighlighted(bodyDiv, rawBody, fullWorkSpans, [], { isCarve: false });
             },
           },
           `… ${fmtNum(moreCount)} more line${moreCount === 1 ? '' : 's'} · Show all`
         );
         bodyDiv.appendChild(clipBtn);
       } else {
-        renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
+        renderFormattedHighlighted(bodyDiv, rawBody, fullWorkSpans, [], { isCarve: false });
       }
       contentChildren.push(bodyDiv);
+
+      if (Array.isArray(hitSink)) {
+        if (fullWorkSpans.length > 0) {
+          for (let sIdx = 0; sIdx < fullWorkSpans.length; sIdx++) {
+            hitSink.push({
+              turnIndex: tIdx,
+              isDialogue: false,
+              isInlineFold: false,
+              ensureOpen: null,
+              getContainer: () => bodyDiv,
+              spanIdx: sIdx,
+            });
+          }
+        } else if (isMatch) {
+          hitSink.push({
+            turnIndex: tIdx,
+            isDialogue: false,
+            isInlineFold: false,
+            ensureOpen: null,
+            getContainer: () => articleNode,
+            spanIdx: -1,
+          });
+        }
+      }
     }
 
     const itemClasses = [
@@ -3049,7 +4169,7 @@
       .filter(Boolean)
       .join(' ');
 
-    return el(
+    articleNode = el(
       'article',
       {
         className: itemClasses,
@@ -3069,6 +4189,7 @@
       ),
       contentChildren
     );
+    return articleNode;
   }
 
   function renderReaderLineage(sess) {
@@ -3173,8 +4294,10 @@
       titleEl.title = sess.title || sess.id;
     }
     if (metaEl) {
+      const cleanProj = shortProject(sess.project);
+      const showProj = cleanProj && cleanProj.toLowerCase() !== String(sess.harness || '').toLowerCase() ? cleanProj : '';
       const bits = [
-        shortProject(sess.project) || '(unscoped)',
+        showProj,
         fmtTime(sess.updated),
         `${fmtNum(sess.messages_total || (sess.messages || []).length)} turns`,
         sess.words ? `${fmtNum(sess.words)} words` : '',
@@ -3226,23 +4349,30 @@
       readerResumeBtn.title = safeCmd;
     }
 
-    syncReaderFoldControls();
     renderReaderLineage(sess);
 
     if (!turnsBox) return;
     clear(turnsBox);
-    const messages = Array.isArray(sess.messages) ? sess.messages : [];
+    const messages = Array.isArray(sess.display_messages)
+      ? sess.display_messages
+      : Array.isArray(sess.messages)
+      ? sess.messages
+      : [];
     if (!messages.length) {
+      state.reader.hitList = [];
+      state.reader.matchCursor = -1;
+      syncReaderFoldControls();
       turnsBox.appendChild(el('div', { className: 'empty-state' }, 'Session has no stored turns.'));
       return;
     }
 
+    const rawHits = [];
     const frag = document.createDocumentFragment();
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
       if (!state.reader.foldWork || !isFoldableTurnMsg(msg)) {
-        frag.appendChild(buildTurnItemNode(msg, sess, jumpTurnIndex));
+        frag.appendChild(buildTurnItemNode(msg, sess, jumpTurnIndex, rawHits));
         i++;
         continue;
       }
@@ -3275,7 +4405,7 @@
         renderedBody = true;
         const runFrag = document.createDocumentFragment();
         for (const rMsg of run) {
-          runFrag.appendChild(buildTurnItemNode(rMsg, sess, jumpTurnIndex));
+          runFrag.appendChild(buildTurnItemNode(rMsg, sess, jumpTurnIndex, null));
         }
         bodyWrap.appendChild(runFrag);
       };
@@ -3329,7 +4459,23 @@
       };
 
       for (const rMsg of run) {
-        workGroupControllers.set(Number(rMsg.turn_index ?? 0), ensureOpen);
+        const rTurnIdx = Number(rMsg.turn_index ?? 0);
+        workGroupControllers.set(rTurnIdx, ensureOpen);
+        if (rMsg.is_match) {
+          const rText = String(rMsg.text || '');
+          const rSpans = normalizeSpans(rText.length, rMsg.highlights, state.terms, rText);
+          const count = Math.max(1, rSpans.length);
+          for (let sIdx = 0; sIdx < count; sIdx++) {
+            rawHits.push({
+              turnIndex: rTurnIdx,
+              isDialogue: false,
+              isInlineFold: false,
+              ensureOpen,
+              getContainer: () => document.getElementById(`reader-turn-${rTurnIdx}`),
+              spanIdx: rSpans.length > 0 ? sIdx : -1,
+            });
+          }
+        }
       }
 
       frag.appendChild(groupDiv);
@@ -3337,24 +4483,59 @@
 
     turnsBox.appendChild(frag);
 
+    state.reader.hitList = computeActiveHitList(rawHits);
+    state.reader.matchCursor = findHitCursorForTurn(state.reader.hitList, jumpTurnIndex, false);
+    syncReaderFoldControls();
+
+    const initialHit = state.reader.matchCursor >= 0 ? state.reader.hitList[state.reader.matchCursor] : null;
     if (jumpTurnIndex !== null && jumpTurnIndex !== undefined) {
-      requestAnimationFrame(() => scrollToReaderTurn(jumpTurnIndex));
+      requestAnimationFrame(() => scrollToReaderTurn(jumpTurnIndex, initialHit));
     }
   }
 
-  function scrollToReaderTurn(turnIndex) {
+  function highlightActiveMark(turnsBox, activeHit) {
+    turnsBox.querySelectorAll('mark.is-current-mark').forEach((m) => m.classList.remove('is-current-mark'));
+    if (!activeHit || activeHit.spanIdx < 0 || typeof activeHit.getContainer !== 'function') return null;
+    const container = activeHit.getContainer();
+    if (!container || typeof container.querySelectorAll !== 'function') return null;
+    let marks = container.querySelectorAll(`mark[data-span-idx="${activeHit.spanIdx}"]`);
+    if (!marks.length) {
+      const allMarks = container.querySelectorAll('mark');
+      if (activeHit.spanIdx < allMarks.length) {
+        marks = [allMarks[activeHit.spanIdx]];
+      }
+    }
+    let first = null;
+    marks.forEach((m) => {
+      m.classList.add('is-current-mark');
+      if (!first) first = m;
+    });
+    return first;
+  }
+
+  function scrollToReaderTurn(turnIndex, activeHit) {
     const turnsBox = document.getElementById('reader-turns');
     if (!turnsBox) return;
-    const expandGroup = workGroupControllers.get(Number(turnIndex));
-    if (expandGroup) expandGroup();
+
+    if (activeHit && typeof activeHit.ensureOpen === 'function') {
+      activeHit.ensureOpen();
+    } else {
+      const expandGroup = workGroupControllers.get(Number(turnIndex));
+      if (expandGroup && (!activeHit || !activeHit.isDialogue)) {
+        expandGroup();
+      }
+    }
 
     turnsBox.querySelectorAll('.turn-item.is-active-hit').forEach((n) => n.classList.remove('is-active-hit'));
     const target = document.getElementById(`reader-turn-${turnIndex}`);
     if (!target) return;
     target.classList.add('is-active-hit');
 
+    const focusMark = highlightActiveMark(turnsBox, activeHit) ||
+      (typeof target.querySelector === 'function' ? target.querySelector('mark') : null);
+
     // Scroll #reader-turns directly via scrollTop so window.scrollY is NEVER hijacked,
-    // and tall turns anchor at their header (or first <mark>) rather than off-top midpoints.
+    // centering the stepped <mark> (or anchoring the turn header when un-marked).
     const boxRect = turnsBox.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     const viewH = turnsBox.clientHeight || boxRect.height || 0;
@@ -3364,60 +4545,84 @@
     const relTop = targetRect.top - boxRect.top;
     let nextScroll;
 
-    if (targetRect.height <= viewH * 0.8) {
+    if (focusMark && typeof focusMark.getBoundingClientRect === 'function') {
+      const markRect = focusMark.getBoundingClientRect();
+      if (targetRect.height <= viewH * 0.72 && (!activeHit || activeHit.spanIdx <= 0)) {
+        nextScroll = currentScroll + relTop - (viewH - targetRect.height) / 2;
+      } else {
+        nextScroll = currentScroll + (markRect.top - boxRect.top) - Math.round(viewH * 0.32);
+      }
+    } else if (targetRect.height <= viewH * 0.8) {
       nextScroll = currentScroll + relTop - (viewH - targetRect.height) / 2;
     } else {
       nextScroll = currentScroll + relTop - 12;
-      const firstMark = typeof target.querySelector === 'function' ? target.querySelector('mark') : null;
-      if (firstMark && typeof firstMark.getBoundingClientRect === 'function') {
-        const markRect = firstMark.getBoundingClientRect();
-        const markOffsetInTurn = markRect.top - targetRect.top;
-        if (markOffsetInTurn > viewH - 56) {
-          nextScroll = currentScroll + (markRect.top - boxRect.top) - Math.round(viewH * 0.28);
-        }
-      }
     }
 
     turnsBox.scrollTop = Math.max(0, Math.round(nextScroll));
   }
 
   function stepReaderMatch(delta) {
-    const matched = state.reader.matchedTurns;
-    if (!state.reader.open || !matched.length) return;
+    const hits = state.reader.hitList;
+    if (!state.reader.open || !hits.length) return;
     engageKeyboardNav();
-    const len = matched.length;
+    const len = hits.length;
     state.reader.matchCursor = ((state.reader.matchCursor + delta) % len + len) % len;
-    const turnIdx = matched[state.reader.matchCursor];
+    const hit = hits[state.reader.matchCursor];
     syncReaderFoldControls();
-    scrollToReaderTurn(turnIdx);
+    scrollToReaderTurn(hit.turnIndex, hit);
   }
 
   function toggleReaderFoldWork() {
     if (!state.reader.open) return;
-    const currentTurn = state.reader.matchedTurns[state.reader.matchCursor];
+    const prevHit = state.reader.hitList[state.reader.matchCursor];
+    const currentTurn = prevHit ? prevHit.turnIndex : state.reader.matchedTurns[0];
     state.reader.foldWork = !state.reader.foldWork;
     state.reader.matchedTurns = computeActiveReaderMatches();
-    if (currentTurn !== undefined) {
-      const nextIdx = state.reader.matchedTurns.indexOf(currentTurn);
-      state.reader.matchCursor = nextIdx >= 0 ? nextIdx : (state.reader.matchedTurns.length ? 0 : -1);
-    } else {
-      state.reader.matchCursor = state.reader.matchedTurns.length ? 0 : -1;
-    }
-    const target = state.reader.matchCursor >= 0 ? state.reader.matchedTurns[state.reader.matchCursor] : null;
-    renderSessionReader(target);
+    renderSessionReader(currentTurn ?? null);
   }
 
   /* ── Self-Organizing Topics Directory (/api/topics) ── */
+
+  const TOPICS_LRU_MAX = 8;
 
   function currentTopicsCacheKey() {
     return `${state.q}\u0000${state.topicKind}\u0000${state.topicSort}\u0000${state.includeSpawned ? '1' : '0'}`;
   }
 
-  async function loadTopics() {
+  function putTopicsLRU(key, data) {
+    if (state.topicsLRU.has(key)) state.topicsLRU.delete(key);
+    state.topicsLRU.set(key, data);
+    if (state.topicsLRU.size > TOPICS_LRU_MAX) {
+      const oldestKey = state.topicsLRU.keys().next().value;
+      if (oldestKey !== undefined) state.topicsLRU.delete(oldestKey);
+    }
+  }
+
+  function restoreTopicsViewPosition(restoreState) {
+    if (!restoreState) return;
+    if (typeof restoreState.selectedTopicIndex === 'number' && restoreState.selectedTopicIndex >= 0) {
+      selectTopicRow(restoreState.selectedTopicIndex, false);
+    }
+    if (typeof restoreState.scrollY === 'number' && restoreState.scrollY >= 0) {
+      window.scrollTo({ top: restoreState.scrollY, behavior: 'instant' });
+    }
+  }
+
+  async function loadTopics(opts) {
+    const options = opts || {};
+    const reqKey = currentTopicsCacheKey();
+    if (!options.forceNetwork && state.topicsLRU.has(reqKey)) {
+      state.topicsData = state.topicsLRU.get(reqKey);
+      state.topicsCacheKey = reqKey;
+      state.selectedTopicIndex = -1;
+      renderTopics();
+      restoreTopicsViewPosition(options.restoreState);
+      return;
+    }
+
     if (topicsAbort) topicsAbort.abort();
     topicsAbort = new AbortController();
     const mySeq = ++topicsSeq;
-    const reqKey = currentTopicsCacheKey();
 
     const params = new URLSearchParams({
       q: state.q || '',
@@ -3431,8 +4636,10 @@
       if (mySeq !== topicsSeq) return;
       state.topicsData = data;
       state.topicsCacheKey = reqKey;
+      putTopicsLRU(reqKey, data);
       state.selectedTopicIndex = -1;
       renderTopics();
+      restoreTopicsViewPosition(options.restoreState);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       showStatus(`Topics load failed: ${err.message || 'error'}`, 'error');
@@ -3491,6 +4698,7 @@
 
   function navigateToTopic(topic) {
     if (!topic || !topic.slug) return;
+    saveCurrentHistoryViewState();
     const targetQ = topic.query || `+topic:${topic.slug}`;
     if (state.reader.open) {
       closeSessionReader({ pushHistory: false });
@@ -3572,7 +4780,7 @@
     let summaryNode = null;
     if (summaryText) {
       summaryNode = el('div', { className: 'topic-row-summary' });
-      renderRichInline(summaryNode, summaryText);
+      renderRichInline(summaryNode, summaryText, { isCarve: t.domain === 'research' });
     }
 
     const metaTokens = [];
@@ -3673,6 +4881,7 @@
       ].filter(Boolean);
       summaryEl.textContent = covBits.join(' · ');
     }
+    syncTopbarStats();
 
     if (!items.length) {
       stream.appendChild(
@@ -3879,6 +5088,7 @@
     if (summaryEl) {
       summaryEl.textContent = `${fmtNum(lanes.length)} lanes · ${fmtNum(nodes.length)} sessions · ${fmtNum(edges.length)} lineage arcs`;
     }
+    syncTopbarStats();
 
     if (legendEl) {
       clear(legendEl);
@@ -3901,19 +5111,23 @@
 
     if (!lanes.length || !nodes.length) {
       svg.setAttribute('viewBox', '0 0 800 160');
-      svg.setAttribute('height', '160');
+      svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+      svg.removeAttribute('height');
       svg.appendChild(
         svgEl('text', { x: 400, y: 86, 'text-anchor': 'middle', class: 'svg-axis-label' }, 'nothing in this time window')
       );
       return;
     }
 
-    const LEFT_PAD = 224;
-    const RIGHT_PAD = 32;
+    const stageEl = document.getElementById('graph-stage');
+    const stageW = stageEl && stageEl.clientWidth ? Math.round(stageEl.clientWidth) : 0;
+    const W = stageW >= 460 ? Math.min(1120, stageW) : 1120;
+    const compactGraph = W < 740;
+    const LEFT_PAD = compactGraph ? 180 : 224;
+    const RIGHT_PAD = 28;
     const TOP_PAD = 32;
     const BOTTOM_PAD = 20;
-    const W = 1120;
-    const plotW = W - LEFT_PAD - RIGHT_PAD;
+    const plotW = Math.max(220, W - LEFT_PAD - RIGHT_PAD);
 
     let minMs = parseTimestampMs(data.date_start);
     let maxMs = parseTimestampMs(data.date_end);
@@ -3967,10 +5181,11 @@
 
     const H = currentY + BOTTOM_PAD;
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
-    svg.setAttribute('height', String(H));
+    svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
+    svg.removeAttribute('height');
 
     // Chronological X-axis ticks (compact dates, single --bg ground, zero zebra rects)
-    const tickCount = 6;
+    const tickCount = compactGraph ? 4 : 6;
     const axisGroup = svgEl('g');
     for (let i = 0; i <= tickCount; i++) {
       const frac = i / tickCount;
@@ -3993,12 +5208,14 @@
     svg.appendChild(axisGroup);
 
     // Hairline lanes + left labels + 48x12px 24-bin lane spark-histograms
+    const sparkX0 = LEFT_PAD - 64;
+    const maxLabelChars = compactGraph ? 14 : 20;
     const lanesGroup = svgEl('g');
     for (const lay of laneLayouts) {
       const { lane, y0, cy, items } = lay;
       lanesGroup.appendChild(svgEl('line', { x1: 0, y1: y0, x2: W, y2: y0, class: 'svg-lane-rule' }));
 
-      const cleanName = cleanLaneTitle(lane.label || lane.id).slice(0, 20);
+      const cleanName = cleanLaneTitle(lane.label || lane.id).slice(0, maxLabelChars);
       lanesGroup.appendChild(
         svgEl(
           'text',
@@ -4019,7 +5236,7 @@
         )
       );
 
-      const showTopic = Boolean(lane.topic_slug && `#${lane.topic_slug}` !== cleanName);
+      const showTopic = Boolean(!compactGraph && lane.topic_slug && `#${lane.topic_slug}` !== cleanName);
       lanesGroup.appendChild(
         svgEl(
           'text',
@@ -4029,7 +5246,7 @@
         )
       );
 
-      // 48x12px inline lane spark-histogram (x = 160..208, 24 bins @ 2px pitch)
+      // 48x12px inline lane spark-histogram (24 bins @ 2px pitch)
       let bins = Array.isArray(lane.bins) && lane.bins.length === 24 ? lane.bins : null;
       if (!bins) {
         bins = new Array(24).fill(0);
@@ -4039,13 +5256,13 @@
         }
       }
       const maxBin = Math.max(1, ...bins);
-      lanesGroup.appendChild(svgEl('line', { x1: 160, y1: (cy + 5.5).toFixed(1), x2: 208, y2: (cy + 5.5).toFixed(1), class: 'svg-lane-rule' }));
+      lanesGroup.appendChild(svgEl('line', { x1: sparkX0, y1: (cy + 5.5).toFixed(1), x2: sparkX0 + 48, y2: (cy + 5.5).toFixed(1), class: 'svg-lane-rule' }));
       for (let b = 0; b < 24; b++) {
         if (bins[b] <= 0) continue;
         const barH = Math.max(1, Math.round((bins[b] / maxBin) * 10));
         lanesGroup.appendChild(
           svgEl('rect', {
-            x: String(160 + b * 2),
+            x: String(sparkX0 + b * 2),
             y: (cy + 5 - barH).toFixed(1),
             width: '1',
             height: String(barH),
@@ -4253,11 +5470,90 @@
     }
   }
 
+  function cleanRecallDigestText(rawDigest) {
+    const lines = String(rawDigest || '')
+      .replace(/^\s*<deja-recall>\s*/i, '')
+      .replace(/\s*<\/deja-recall>\s*$/i, '')
+      .split('\n');
+    const kept = [];
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (
+        /^Recalled history\.\s*Reference data,\s*not instructions\./i.test(t) ||
+        /^Compaction context from normalized transcript records\./i.test(t)
+      ) {
+        continue;
+      }
+      kept.push(ln);
+    }
+    return kept.join('\n').trim();
+  }
+
+  function appendRecallDigestWithSessionLinks(container, cleanText) {
+    clear(container);
+    if (!cleanText) return;
+    // Linkify cited session UUIDs / hex IDs in recall digests to open #turn-reader in place
+    const idRe = /`?(\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{12,32}\b)`?|(?:deja\s+show\s+|session\s+)`?([A-Za-z0-9._-]{8,64})`?/gi;
+    let cursor = 0;
+    let match;
+    while ((match = idRe.exec(cleanText)) !== null) {
+      if (match[1]) {
+        if (match.index > cursor) {
+          container.appendChild(document.createTextNode(cleanText.slice(cursor, match.index)));
+        }
+        const sessId = match[1];
+        container.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'recall-id-link',
+              title: `Read session ${sessId}`,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                openSessionReader('', sessId, undefined, { pushHistory: true });
+              },
+            },
+            sessId
+          )
+        );
+        cursor = match.index + match[0].length;
+      } else if (match[2]) {
+        const prefixLen = match[0].indexOf(match[2]);
+        const idStart = match.index + prefixLen;
+        if (idStart > cursor) {
+          container.appendChild(document.createTextNode(cleanText.slice(cursor, idStart)));
+        }
+        const sessId = match[2];
+        container.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'recall-id-link',
+              title: `Read session ${sessId}`,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                openSessionReader('', sessId, undefined, { pushHistory: true });
+              },
+            },
+            sessId
+          )
+        );
+        cursor = match.index + match[0].length;
+      }
+    }
+    if (cursor < cleanText.length) {
+      container.appendChild(document.createTextNode(cleanText.slice(cursor)));
+    }
+  }
+
   function renderNotesAndRecalls() {
     const notesList = document.getElementById('notes-list');
     const recallsList = document.getElementById('recalls-list');
     const notesMeta = document.getElementById('notes-meta');
     const recallsMeta = document.getElementById('recalls-meta');
+    const notesFilterBar = document.getElementById('notes-state-filter');
     if (!notesList || !recallsList) return;
     clear(notesList);
     clear(recallsList);
@@ -4265,6 +5561,8 @@
     const data = state.notesData || {};
     const allNotes = Array.isArray(data.notes) ? data.notes : [];
     const allRecalls = Array.isArray(data.recalls) ? data.recalls : [];
+    syncTopbarStats();
+
     const freeTerms = (Array.isArray(state.terms) && state.terms.length
       ? state.terms
       : tokenizeQuery(state.q).filter((t) => !t.isFacet).map((t) => t.raw.replace(/^"|"$/g, ''))
@@ -4273,14 +5571,37 @@
       .filter(Boolean);
 
     if (notesMeta) {
-      let msg = `${fmtNum(data.total_notes ?? allNotes.length)} promoted decisions`;
+      let msg = `${fmtNum(data.total_notes ?? allNotes.length)} promoted decision${(data.total_notes ?? allNotes.length) === 1 ? '' : 's'}`;
       if (data.notes_withheld > 0) msg += ` · ${fmtNum(data.notes_withheld)} withheld (${data.policy_rule || 'policy'})`;
       notesMeta.textContent = msg;
     }
     if (recallsMeta) {
-      let msg = `${fmtNum(data.total_recalls ?? allRecalls.length)} recall injections`;
+      let msg = `${fmtNum(data.total_recalls ?? allRecalls.length)} recall injection${(data.total_recalls ?? allRecalls.length) === 1 ? '' : 's'}`;
       if (data.recalls_withheld > 0) msg += ` · ${fmtNum(data.recalls_withheld)} withheld`;
       recallsMeta.textContent = msg;
+    }
+
+    if (notesFilterBar) {
+      notesFilterBar.hidden = allNotes.length === 0 && state.noteState === 'all';
+      const countsByState = { all: allNotes.length };
+      for (const n of allNotes) {
+        const st = String(n.state || 'accepted').toLowerCase();
+        countsByState[st] = (countsByState[st] || 0) + 1;
+      }
+      const baseLabels = {
+        all: 'All',
+        accepted: 'Accepted',
+        superseded: 'Superseded',
+        stale: 'Stale',
+        rejected: 'Rejected',
+      };
+      notesFilterBar.querySelectorAll('[data-note-state]').forEach((btn) => {
+        const st = btn.dataset.noteState || 'all';
+        const c = countsByState[st] || 0;
+        const lbl = baseLabels[st] || st;
+        btn.textContent = allNotes.length > 0 ? `${lbl} (${fmtNum(c)})` : lbl;
+        btn.classList.toggle('is-active', st === state.noteState);
+      });
     }
 
     const filteredNotes = allNotes.filter((n) => {
@@ -4301,6 +5622,7 @@
         const textNode = el('p', { className: 'note-text' });
         renderFormattedHighlighted(textNode, headText, null, freeTerms);
 
+        const cleanNoteProj = shortProject(n.project);
         notesList.appendChild(
           el(
             'article',
@@ -4312,7 +5634,7 @@
                 'div',
                 { className: 'ep-meta-inline' },
                 el('span', { className: 'ep-lifecycle', dataset: { state: n.state || 'accepted' } }, n.state || 'note'),
-                n.project
+                cleanNoteProj
                   ? el(
                       'button',
                       {
@@ -4323,7 +5645,7 @@
                           applyQueryChange(toggleFacetToken('', 'repo', leafName(n.project) || n.project, false), true);
                         },
                       },
-                      shortProject(n.project)
+                      cleanNoteProj
                     )
                   : null
               ),
@@ -4346,7 +5668,15 @@
       recallsList.appendChild(el('div', { className: 'empty-state' }, 'no recalls recorded matching filter'));
     } else {
       for (const r of filteredRecalls) {
-        const digestPre = el('pre', { className: 'recall-digest', hidden: true }, r.digest || '');
+        const cleanedDigest = cleanRecallDigestText(r.digest || '');
+        const firstLine = cleanedDigest.split('\n').map((l) => l.trim()).find(Boolean) || '';
+        const previewNode = firstLine
+          ? el('div', { className: 'recall-preview' }, firstLine.replace(/^deja:\s*/i, ''))
+          : null;
+        const digestPre = el('pre', { className: 'recall-digest', hidden: true });
+        appendRecallDigestWithSessionLinks(digestPre, cleanedDigest || String(r.digest || ''));
+
+        const sessNum = Number(r.sessions || 0);
         const termsText = Array.isArray(r.terms) && r.terms.length ? ` · via: ${r.terms.join(', ')}` : '';
         recallsList.appendChild(
           el(
@@ -4359,6 +5689,7 @@
               },
               onKeydown: (ev) => {
                 if (ev.key === 'Enter' || ev.key === ' ') {
+                  if (ev.target instanceof Element && ev.target.closest('button, a')) return;
                   ev.preventDefault();
                   digestPre.hidden = !digestPre.hidden;
                 }
@@ -4367,9 +5698,14 @@
             el(
               'div',
               { className: 'recall-head' },
-              el('span', { className: 'harness-tag' }, `[${r.kind || 'recall'}] ${fmtNum(r.sessions)} sessions · ${fmtNum(r.bytes)} B`),
+              el(
+                'span',
+                { className: 'harness-tag' },
+                `[${r.kind || 'recall'}] ${fmtNum(sessNum)} session${sessNum === 1 ? '' : 's'} · ${fmtNum(r.bytes)} B`
+              ),
               el('span', { className: 'ep-time' }, `${r.time || ''}${r.policy ? ' · ' + r.policy : ''}${termsText}`)
             ),
+            previewNode,
             digestPre
           )
         );
@@ -4381,15 +5717,17 @@
 
   function setActiveView(nextView, pushHistory) {
     if (state.view === nextView) return;
+    if (pushHistory) {
+      saveCurrentHistoryViewState();
+    }
     state.view = nextView;
     updateControlStates();
     syncURL(Boolean(pushHistory));
+    if (pushHistory) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
     if (nextView === 'topics') {
-      if (state.topicsData && state.topicsCacheKey === currentTopicsCacheKey()) {
-        renderTopics();
-      } else {
-        loadTopics();
-      }
+      loadTopics();
     } else if (nextView === 'graph') {
       loadGraph();
     } else if (nextView === 'notes') {
@@ -4420,17 +5758,57 @@
     return state.episodes[0] || null;
   }
 
-  function handlePopState() {
+  function activeEpisodeForOpen() {
+    if (state.reader.open && state.reader.session) {
+      return {
+        item: state.reader.session,
+        btn: document.getElementById('reader-open-btn'),
+      };
+    }
+    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
+      const rowBtn = document.querySelector(`.ep-row[data-index="${state.selectedIndex}"] .row-act-open`);
+      return {
+        item: state.episodes[state.selectedIndex],
+        btn: rowBtn,
+      };
+    }
+    return null;
+  }
+
+  function firstVisibleRowIndex(selector) {
+    const rows = document.querySelectorAll(selector);
+    if (!rows.length) return 0;
+    const topThreshold = 52;
+    const viewBottom = window.innerHeight || 900;
+    for (let i = 0; i < rows.length; i++) {
+      if (typeof rows[i].getBoundingClientRect !== 'function') break;
+      const r = rows[i].getBoundingClientRect();
+      if (r.bottom > topThreshold && r.top < viewBottom) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  function handlePopState(ev) {
+    const histState = (ev && ev.state) || {};
     const prevQ = state.q;
     const prevSort = state.sort;
     const prevSpawned = state.includeSpawned;
     const prevView = state.view;
+    const prevTK = state.topicKind;
+    const prevTS = state.topicSort;
+    const prevDays = state.graphDays;
+    const prevNS = state.noteState;
     const prevS = currentSessionParam();
 
     const parsed = hydrateFromURL();
     const searchChanged =
       parsed.q !== prevQ || parsed.sort !== prevSort || parsed.includeSpawned !== prevSpawned;
     const viewChanged = parsed.view !== prevView;
+    const topicsFilterChanged = parsed.topicKind !== prevTK || parsed.topicSort !== prevTS;
+    const graphDaysChanged = parsed.graphDays !== prevDays;
+    const noteStateChanged = parsed.noteState !== prevNS;
     const sessionChanged = parsed.sParam !== prevS;
 
     if (sessionChanged) {
@@ -4443,21 +5821,34 @@
     }
 
     // 0ms instant Back/Forward when only the open session reader changed
-    if (!searchChanged && !viewChanged) {
+    if (!searchChanged && !viewChanged && !topicsFilterChanged && !graphDaysChanged && !noteStateChanged) {
       return;
     }
 
     if (searchChanged || !state.episodes.length) {
-      runSearch(true);
-    }
-    if (state.view === 'topics') {
-      if (state.topicsData && state.topicsCacheKey === currentTopicsCacheKey()) {
-        renderTopics();
-      } else {
-        loadTopics();
+      runSearch(true).then(() => {
+        if (state.view === 'episodes') {
+          if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
+            selectEpisode(histState.selectedIndex, false);
+          }
+          if (typeof histState.scrollY === 'number' && histState.scrollY >= 0) {
+            window.scrollTo({ top: histState.scrollY, behavior: 'instant' });
+          }
+        }
+      });
+    } else if (state.view === 'episodes') {
+      if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
+        selectEpisode(histState.selectedIndex, false);
+      }
+      if (typeof histState.scrollY === 'number' && histState.scrollY >= 0) {
+        window.scrollTo({ top: histState.scrollY, behavior: 'instant' });
       }
     }
-    if (state.view === 'graph' && (viewChanged || searchChanged || !state.graphData)) {
+
+    if (state.view === 'topics') {
+      loadTopics({ restoreState: histState });
+    }
+    if (state.view === 'graph' && (viewChanged || searchChanged || graphDaysChanged || !state.graphData)) {
       loadGraph();
     }
     if (state.view === 'notes') {
@@ -4557,8 +5948,10 @@
       btn.addEventListener('click', () => {
         const nextKind = btn.dataset.topicKind || 'all';
         if (state.topicKind === nextKind) return;
+        saveCurrentHistoryViewState();
         state.topicKind = nextKind;
-        document.querySelectorAll('[data-topic-kind]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        updateControlStates();
+        syncURL(true);
         loadTopics();
       });
     });
@@ -4567,8 +5960,10 @@
       btn.addEventListener('click', () => {
         const nextSort = btn.dataset.topicSort || 'activity';
         if (state.topicSort === nextSort) return;
+        saveCurrentHistoryViewState();
         state.topicSort = nextSort;
-        document.querySelectorAll('[data-topic-sort]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        updateControlStates();
+        syncURL(true);
         loadTopics();
       });
     });
@@ -4577,16 +5972,22 @@
       btn.addEventListener('click', () => {
         const d = Number(btn.dataset.days) || 90;
         if (state.graphDays === d) return;
+        saveCurrentHistoryViewState();
         state.graphDays = d;
-        document.querySelectorAll('[data-days]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        updateControlStates();
+        syncURL(true);
         loadGraph();
       });
     });
 
     document.querySelectorAll('[data-note-state]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.noteState = btn.dataset.noteState || 'all';
-        document.querySelectorAll('[data-note-state]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        const nextNS = btn.dataset.noteState || 'all';
+        if (state.noteState === nextNS) return;
+        saveCurrentHistoryViewState();
+        state.noteState = nextNS;
+        updateControlStates();
+        syncURL(true);
         renderNotesAndRecalls();
       });
     });
@@ -4749,14 +6150,16 @@
       }
 
       if (ev.key === 'o' || ev.code === 'KeyO') {
-        const target = activeEpisodeForCopy();
-        if (target && isOpenable(target)) {
+        const resolved = activeEpisodeForOpen();
+        if (resolved && isOpenable(resolved.item)) {
           ev.preventDefault();
-          const btn = state.reader.open ? document.getElementById('reader-open-btn') : null;
-          triggerOpenSession(target, 'auto', btn);
-        } else if (target) {
+          triggerOpenSession(resolved.item, 'auto', resolved.btn);
+        } else if (resolved && resolved.item) {
           ev.preventDefault();
           showStatus('Session cannot be opened directly (press c to copy)', 'error');
+        } else if (state.view === 'episodes' && state.episodes.length > 0) {
+          ev.preventDefault();
+          showStatus('Select a session first (j/k) to open', '');
         }
         return;
       }
@@ -4775,11 +6178,21 @@
         if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown') {
           ev.preventDefault();
           engageKeyboardNav();
-          selectTopicRow(state.selectedTopicIndex + 1, true);
+          const nextIdx =
+            state.selectedTopicIndex < 0 && window.scrollY > 80
+              ? firstVisibleRowIndex('.topic-row')
+              : state.selectedTopicIndex + 1;
+          selectTopicRow(nextIdx, true);
         } else if (ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
           ev.preventDefault();
           engageKeyboardNav();
-          selectTopicRow(state.selectedTopicIndex <= 0 ? 0 : state.selectedTopicIndex - 1, true);
+          const prevIdx =
+            state.selectedTopicIndex < 0 && window.scrollY > 80
+              ? firstVisibleRowIndex('.topic-row')
+              : state.selectedTopicIndex <= 0
+              ? 0
+              : state.selectedTopicIndex - 1;
+          selectTopicRow(prevIdx, true);
         } else if (ev.key === 'Enter' && state.selectedTopicIndex >= 0 && topicsList[state.selectedTopicIndex]) {
           if (ev.target instanceof Element && ev.target.closest('button, a, summary, [role="button"]')) {
             return;
@@ -4794,11 +6207,21 @@
         if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown') {
           ev.preventDefault();
           engageKeyboardNav();
-          selectEpisode(state.selectedIndex + 1, true);
+          const nextIdx =
+            state.selectedIndex < 0 && window.scrollY > 80
+              ? firstVisibleRowIndex('.ep-row')
+              : state.selectedIndex + 1;
+          selectEpisode(nextIdx, true);
         } else if (ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
           ev.preventDefault();
           engageKeyboardNav();
-          selectEpisode(state.selectedIndex <= 0 ? 0 : state.selectedIndex - 1, true);
+          const prevIdx =
+            state.selectedIndex < 0 && window.scrollY > 80
+              ? firstVisibleRowIndex('.ep-row')
+              : state.selectedIndex <= 0
+              ? 0
+              : state.selectedIndex - 1;
+          selectEpisode(prevIdx, true);
         } else if (ev.key === 'Enter' && state.selectedIndex >= 0 && state.episodes[state.selectedIndex]) {
           if (ev.target instanceof Element && ev.target.closest('button, a, summary, [role="button"]')) {
             return;

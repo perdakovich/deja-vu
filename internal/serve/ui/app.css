@@ -220,6 +220,7 @@ code {
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
+  padding-right: var(--sp-2);
   background: transparent;
   border: none;
   color: var(--hi);
@@ -1029,7 +1030,7 @@ html:not([data-kb-nav="1"]) .facet-row:hover .facet-neg-btn,
   color: var(--faint);
 }
 
-/* ── Safe Inline Markdown & Highlight Tokens ── */
+/* ── Safe Inline & Block Markdown / Carve Tokens ── */
 
 mark {
   background: var(--amber-mark);
@@ -1037,6 +1038,11 @@ mark {
   font-weight: 600;
   padding: 0 2px;
   border-radius: 2px;
+}
+
+mark.is-current-mark {
+  background: var(--amber);
+  color: var(--amber-ink);
 }
 
 .md-code {
@@ -1053,10 +1059,183 @@ mark {
   font-weight: 600;
 }
 
+.md-em {
+  color: var(--hi);
+  font-style: italic;
+}
+
 .md-link {
   color: var(--ph-hi);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.md-p {
+  margin: 0;
+}
+
+.md-heading {
+  font-family: var(--font-sans);
+  font-style: normal;
+  font-weight: 600;
+  color: var(--hi);
+  line-height: 1.32;
+  margin-top: 4px;
+}
+
+.md-heading .md-em,
+.md-heading em {
+  font-style: normal;
+}
+
+.md-h1,
+.md-h2 {
+  font-size: 14.5px;
+}
+
+.md-h3 {
+  font-size: 13.5px;
+}
+
+.md-h4 {
+  font-size: 12.5px;
+  color: var(--body);
+}
+
+.md-pre {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: var(--bg-rail);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--body);
+  max-width: 100%;
+}
+
+.md-pre code {
+  font-family: inherit;
+  font-size: inherit;
+  background: transparent;
+  padding: 0;
+}
+
+.md-quote {
+  border-left: 2px solid var(--ph-line);
+  padding-left: 10px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.md-list {
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.md-ol {
+  font-variant-numeric: tabular-nums;
+}
+
+.md-list li {
+  padding-left: 2px;
+  line-height: 1.5;
+}
+
+.md-hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 4px 0;
+}
+
+.md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.42;
+}
+
+.md-table th,
+.md-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table th:last-child,
+.md-table td:last-child {
+  border-right: none;
+}
+
+.md-table tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table th {
+  background: var(--bg-rail);
+  color: var(--hi);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.md-table .md-align-right {
+  text-align: right;
+}
+
+.md-table .md-align-center {
+  text-align: center;
+}
+
+.md-table caption {
+  caption-side: bottom;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: left;
+  border-top: 1px solid var(--line);
+}
+
+.md-callout {
+  border-left: 2px solid var(--ph);
+  background: var(--panel);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.md-callout-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ph-hi);
+}
+
+.md-attachment {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
 }
 
 /* ── Flush Hairline Episode Rows (5–8 sessions above the fold) ── */
@@ -1294,8 +1473,26 @@ html:not([data-kb-nav="1"]) .ep-row:hover {
 
 .ep-meta-item {
   color: var(--muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ep-meta-files {
+  color: var(--muted);
+  flex: 0 1 auto;
+  min-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ep-meta-shrink {
+  color: var(--muted);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ep-meta-link {
@@ -1384,11 +1581,11 @@ html:not([data-kb-nav="1"]) .ep-row:hover .ep-row-actions {
 }
 
 .open-status-slot {
-  display: inline-block;
-  min-width: 0;
-  max-width: 156px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  clip-path: inset(50%);
   white-space: nowrap;
   font-size: 11px;
   color: var(--ok);
@@ -1654,13 +1851,20 @@ html:not([data-kb-nav="1"]) .ep-row:hover .ep-row-actions {
 }
 
 .turn-body {
-  max-width: 76ch;
+  max-width: 78ch;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.55;
   color: var(--body);
+}
+
+.turn-body.is-rich {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .turn-item.is-work .turn-body,
@@ -1756,6 +1960,13 @@ html:not([data-kb-nav="1"]) .ep-row:hover .ep-row-actions {
   color: var(--muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.turn-inline-fold .work-group-body.is-rich {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* ── Self-Organizing Topics Directory (#view-topics) ── */
@@ -2065,9 +2276,15 @@ html:not([data-kb-nav="1"]) .topic-row:hover {
 .swimlane-svg {
   display: block;
   width: 100%;
+  height: auto;
   min-width: 640px;
   background: var(--bg);
   font-family: var(--font-mono);
+}
+
+.shell.reader-open .swimlane-svg,
+.shell.has-reader .swimlane-svg {
+  min-width: 0;
 }
 
 .svg-lane-rule {
@@ -2313,6 +2530,16 @@ html:not([data-kb-nav="1"]) .recall-row:hover {
   cursor: pointer;
 }
 
+.recall-preview {
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .recall-digest {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2323,6 +2550,24 @@ html:not([data-kb-nav="1"]) .recall-row:hover {
   padding-top: 6px;
   max-height: 320px;
   overflow-y: auto;
+}
+
+.recall-id-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ph-hi);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .recall-id-link:hover {
+    color: var(--hi);
+  }
 }
 
 /* ── Empty States, Status Bar & Keycaps, Dialog ── */

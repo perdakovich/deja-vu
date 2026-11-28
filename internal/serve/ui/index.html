@@ -32,7 +32,7 @@
         autocomplete="off"
         spellcheck="false"
         aria-label="Search sessions"
-        placeholder="search sessions — +repo:apinet +host:jenkem since:7d"
+        placeholder="search · +repo:apinet +host:jenkem since:7d"
       >
       <div class="search-slot">
         <span id="search-stats" class="search-stats" aria-live="polite"></span>
@@ -81,7 +81,7 @@
     </nav>
 
     <div class="cockpit-controls">
-      <div class="seg-group" role="group" aria-label="Sort order">
+      <div class="seg-group" id="episodes-sort-group" role="group" aria-label="Sort order">
         <button type="button" class="seg-btn is-active" data-sort="relevance" id="sort-relevance">Best</button>
         <button type="button" class="seg-btn" data-sort="date" id="sort-date">Newest</button>
       </div>
