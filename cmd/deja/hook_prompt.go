@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -161,7 +163,6 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	prevAssistant := syncLiveSessionRules(dir, cwd, input, asked)
 	seenFile := loadSeen(dir)
 	seen := seenFile.injected(input.SessionID)
-	advisories := collectPromptDirectAdvisories(dir, cwd, input.SessionID, asked, isSpawnedReader(input.SessionID), seen, nil, prevAssistant)
 	failNudge := failureNudge(dir, asked)
 	// Nobody asked. A harness delivers its own plumbing as the next user turn —
 	// a finished background task, a system reminder, a slash command's envelope
@@ -171,10 +172,13 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	// injected as recalled history, under a line telling the user deja fires on
 	// noise (#3156). Same test the digest uses on transcript messages.
 	if asked == "" || digest.IsAgentArtifact(asked) {
-		return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, advisories, failNudge, nil, nil, nil, nil, false, plain, stdout)
+		return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, nil, failNudge, nil, nil, nil, nil, false, plain, stdout)
 	}
 	terms := prompt.Terms(focusPromptForTaskRecall(asked))
-	if !promptTermsWorthAsking(terms) {
+	worthAsking := promptTermsWorthAsking(terms)
+	advisories := collectPromptDirectAdvisories(dir, cwd, input.SessionID, asked, isSpawnedReader(input.SessionID), seen, nil, prevAssistant)
+	if !worthAsking {
+		advisories = dropSpeculativeTargetAdvisories(advisories)
 		return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, advisories, failNudge, nil, nil, nil, nil, false, plain, stdout)
 	}
 	// Version, not just presence: terms hash into buckets an index from
@@ -257,8 +261,10 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 		}
 	}
 	// The asker and what counts as it: a spawn's parent, a sub-agent's parent,
-	// the sub-agents it spawned (#4548), a fork's source (#4549).
+	// the sub-agents it spawned (#4548), a fork's source (#4549), plus active
+	// swarm boards (`swarm-<id>`) and live artifacts (`artifact-<id>-*`).
 	self, cut := askerLineageCutForHarness(dir, input.SessionID, input.TranscriptPath, input.Harness, input.ParentSessionID)
+	expandActiveSwarmAndArtifactSelf(dir, input.SessionID, input.TranscriptPath, input.Harness, input.ParentSessionID, self, skip)
 	for id := range self {
 		skip[id] = true
 	}
@@ -271,7 +277,7 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	if len(ss) == 0 {
 		return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, advisories, failNudge, ranked, matched, strong, skip, true, plain, stdout)
 	}
-	ss = hydratePromptSessionsForDigest(dir, ss, cut)
+	ss = cleanPromptSessionsBoilerplate(hydratePromptSessionsForDigest(dir, ss, cut))
 	// Of the two candidates, lead with the one that settled something about the
 	// question rather than the one that merely mentioned it. The benchmark has
 	// been applying this since the arm was written — and saying so in a comment
@@ -309,7 +315,7 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	// recall 0 times and by a file action the instructions did not already name
 	// 5 times: 18% of every token deja injected, at 53k tokens an action.
 	localWorth := effectiveDigestWorth(worthDigest, seen, input.SessionID, ss, terms)
-	body, shown, fullDigest, built := buildPromptBlockCandidate(dir, cwd, input.SessionID, asked, nudge, rejectedWarning, ss, ranked, matched, strong, idfOf, terms, confident, localWorth, seen, skip, extraMatches)
+	body, shown, fullDigest, built := buildPromptBlockCandidate(dir, cwd, input.SessionID, asked, nudge, rejectedWarning, ss, ranked, matched, strong, idfOf, terms, confident, worthDigest, localWorth, seen, skip, extraMatches)
 	if !built {
 		return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, advisories, failNudge, ranked, matched, strong, skip, true, plain, stdout)
 	}
@@ -324,7 +330,7 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	latestNudge := joinPromptAdvisories(joinAdvisoryItems(keptAdv), failNudge)
 	latestWorth := effectiveDigestWorth(worthDigest, latestSeen, input.SessionID, ss, terms)
 	if len(keptAdv) != len(advisories) || latestWorth != localWorth {
-		body, shown, fullDigest, built = buildPromptBlockCandidate(dir, cwd, input.SessionID, asked, latestNudge, rejectedWarning, ss, ranked, matched, strong, idfOf, terms, confident, latestWorth, latestSeen, skip, extraMatches)
+		body, shown, fullDigest, built = buildPromptBlockCandidate(dir, cwd, input.SessionID, asked, latestNudge, rejectedWarning, ss, ranked, matched, strong, idfOf, terms, confident, worthDigest, latestWorth, latestSeen, skip, extraMatches)
 		if !built {
 			releaseSeenLock()
 			return emitCommittedNudgeOnly(dir, cwd, input.SessionID, asked, keptAdv, failNudge, ranked, matched, strong, skip, true, plain, stdout)
@@ -398,24 +404,26 @@ func buildPromptBlockCandidate(
 	matched, strong []int,
 	idfOf map[string]float64,
 	terms []string,
-	confident, worthDigest bool,
+	confident, pickerWorthDigest, worthDigest bool,
 	seen, skip map[string]bool,
 	extraMatches int,
 ) (string, []model.Session, bool, bool) {
 	if worthDigest {
 		full, shownDigest, ok := promptDigestBodyWithOverflowShown(dir, cwd, sessionID, ss, confident, terms, idfOf, asked, nudge, rejectedWarning, ranked, matched, strong, skip, extraMatches)
-		switch {
-		case ok:
+		if ok {
 			shown := ss
 			if len(shownDigest) > 0 {
 				shown = shownDigest
 			}
 			return full, shown, true, true
-		case !confident:
-			return buildWeakPromptPointerBody(dir, cwd, asked, ss, terms, nudge, ranked, matched, strong, seen, skip), ss, false, true
-		default:
-			return "", nil, false, false
 		}
+		return "", nil, false, false
+	}
+	// Retire speculative unconfident/unbacked weak pointers: emit a concise
+	// pointer ONLY when the match was confident and digest-worthy but downgraded
+	// by the session digest budget or spawned-reader cap.
+	if !confident || !pickerWorthDigest {
+		return "", nil, false, false
 	}
 	return buildWeakPromptPointerBody(dir, cwd, asked, ss, terms, nudge, ranked, matched, strong, seen, skip), ss, false, true
 }
@@ -488,6 +496,278 @@ func hydratePromptSessionsForDigest(dir string, ss []model.Session, cut map[stri
 	return out
 }
 
+func isWebResearchHarness(harness string) bool {
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "ai-mode", "gemini-web":
+		return true
+	default:
+		return false
+	}
+}
+
+func cwdAllowsWebResearchHarnesses(cwd string) bool {
+	if strings.TrimSpace(cwd) == "" {
+		return false
+	}
+	slash := strings.ToLower(filepath.ToSlash(filepath.Clean(cwd)))
+	for seg := range strings.SplitSeq(slash, "/") {
+		if seg == "gorge" || seg == "notes" {
+			return true
+		}
+	}
+	return false
+}
+
+func dropSpeculativeTargetAdvisories(items []promptAdvisoryItem) []promptAdvisoryItem {
+	if len(items) == 0 {
+		return nil
+	}
+	kept := make([]promptAdvisoryItem, 0, len(items))
+	for _, it := range items {
+		trimmed := strings.TrimSpace(it.line)
+		if strings.HasPrefix(trimmed, "likely target:") || strings.HasPrefix(trimmed, "likely targets:") {
+			continue
+		}
+		kept = append(kept, it)
+	}
+	return kept
+}
+
+func resolveAntigravityParentIDs(sessionID, transcriptPath, harness string, seed map[string]bool) []string {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	slashTP := filepath.ToSlash(strings.TrimSpace(transcriptPath))
+	if h != "" && h != "antigravity" && !strings.Contains(slashTP, "/brain/") {
+		return nil
+	}
+	var roots []string
+	seenRoot := map[string]bool{}
+	addRoot := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		clean := filepath.Clean(r)
+		if !seenRoot[clean] {
+			seenRoot[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	if idx := strings.Index(slashTP, "/brain/"); idx > 0 {
+		addRoot(filepath.FromSlash(slashTP[:idx]))
+	}
+	for _, r := range sources.AntigravityRoots() {
+		addRoot(r)
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(seed)+1)
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		ids = append(ids, sid)
+	}
+	for id := range seed {
+		if id = strings.TrimSpace(id); id != "" && id != sessionID {
+			ids = append(ids, id)
+		}
+	}
+	var parents []string
+	seenParent := map[string]bool{}
+	for _, id := range ids {
+		if strings.ContainsAny(id, "/\\*?[") {
+			continue
+		}
+		for _, root := range roots {
+			pattern := filepath.Join(root, "brain", "*", ".system_generated", "subagents", id+".json")
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				continue
+			}
+			for _, m := range matches {
+				p := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(m))))
+				if p != "" && p != "." && p != id && !seenParent[p] {
+					seenParent[p] = true
+					parents = append(parents, p)
+				}
+			}
+		}
+	}
+	return parents
+}
+
+func expandActiveSwarmAndArtifactSelf(dir, sessionID, transcriptPath, harness, parentSessionID string, self, skip map[string]bool) {
+	if self == nil {
+		return
+	}
+	for _, id := range []string{sessionID, parentSessionID} {
+		if id = strings.TrimSpace(id); id != "" {
+			self[id] = true
+		}
+	}
+	for _, p := range resolveAntigravityParentIDs(sessionID, transcriptPath, harness, self) {
+		self[p] = true
+	}
+	baseIDs := make([]string, 0, len(self))
+	seenBase := map[string]bool{}
+	addBase := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seenBase[id] {
+			return
+		}
+		seenBase[id] = true
+		baseIDs = append(baseIDs, id)
+	}
+	for id := range self {
+		addBase(id)
+		if bare, ok := strings.CutPrefix(id, "swarm-"); ok && bare != "" {
+			addBase(bare)
+		}
+	}
+	for _, id := range baseIDs {
+		self[id] = true
+		self["swarm-"+id] = true
+		if skip != nil {
+			skip[id] = true
+			skip["swarm-"+id] = true
+		}
+	}
+	if dir == "" || len(baseIDs) == 0 {
+		return
+	}
+	metas, err := index.AllMetaShared(dir)
+	if err != nil || len(metas) == 0 {
+		return
+	}
+	for _, m := range metas {
+		if m.ID == "" {
+			continue
+		}
+		isSwarmOrArt := m.Kind == "swarm" || m.Kind == "artifact" ||
+			strings.HasPrefix(m.ID, "swarm-") || strings.HasPrefix(m.ID, "artifact-")
+		if !isSwarmOrArt {
+			continue
+		}
+		matched := self[m.ID] || (m.Parent != "" && self[m.Parent]) || (m.OrigID != "" && self[m.OrigID])
+		if !matched {
+			for _, id := range baseIDs {
+				if strings.HasPrefix(m.ID, "artifact-"+id+"-") {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			self[m.ID] = true
+			if skip != nil {
+				skip[m.ID] = true
+			}
+		}
+	}
+}
+
+func isSelfSwarmOrArtifactSession(s model.Session, self map[string]bool) bool {
+	if len(self) == 0 {
+		return false
+	}
+	if self[s.ID] {
+		return true
+	}
+	isSwarmOrArt := s.Kind == "swarm" || s.Kind == "artifact" ||
+		strings.HasPrefix(s.ID, "swarm-") || strings.HasPrefix(s.ID, "artifact-")
+	if isSwarmOrArt && ((s.Parent != "" && self[s.Parent]) || (s.OrigID != "" && self[s.OrigID])) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(s.ID, "swarm-"); ok && self[after] {
+		return true
+	}
+	if after, ok := strings.CutPrefix(s.ID, "artifact-"); ok {
+		for id := range self {
+			if id != "" && strings.HasPrefix(after, id+"-") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterAmbientHookCandidates(
+	cwd string,
+	self map[string]bool,
+	ranked []model.Session,
+	matched, strong, naming []int,
+) ([]model.Session, []int, []int, []int, []string) {
+	if len(ranked) == 0 {
+		return ranked, matched, strong, naming, nil
+	}
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
+	var droppedIDs []string
+	for _, s := range ranked {
+		if (!allowWeb && isWebResearchHarness(s.Harness)) || isSelfSwarmOrArtifactSession(s, self) {
+			droppedIDs = append(droppedIDs, s.ID)
+		}
+	}
+	if len(droppedIDs) == 0 {
+		return ranked, matched, strong, naming, nil
+	}
+	outR := make([]model.Session, 0, len(ranked)-len(droppedIDs))
+	outM := make([]int, 0, len(matched))
+	outS := make([]int, 0, len(strong))
+	var outN []int
+	if naming != nil {
+		outN = make([]int, 0, len(naming))
+	}
+	for i, s := range ranked {
+		if (!allowWeb && isWebResearchHarness(s.Harness)) || isSelfSwarmOrArtifactSession(s, self) {
+			continue
+		}
+		outR = append(outR, s)
+		if i < len(matched) {
+			outM = append(outM, matched[i])
+		}
+		if i < len(strong) {
+			outS = append(outS, strong[i])
+		}
+		if i < len(naming) {
+			outN = append(outN, naming[i])
+		}
+	}
+	return outR, outM, outS, outN, droppedIDs
+}
+
+func cleanPromptSessionsBoilerplate(ss []model.Session) []model.Session {
+	if len(ss) == 0 {
+		return ss
+	}
+	out := slices.Clone(ss)
+	for i := range out {
+		needsClean := containsAntigravityBoilerplate(out[i].Title)
+		if !needsClean {
+			for _, m := range out[i].Messages {
+				if containsAntigravityBoilerplate(m.Text) {
+					needsClean = true
+					break
+				}
+			}
+		}
+		if !needsClean {
+			continue
+		}
+		out[i].Title = stripAntigravityBoilerplate(out[i].Title)
+		msgs := make([]model.Message, 0, len(out[i].Messages))
+		for _, m := range out[i].Messages {
+			if containsAntigravityBoilerplate(m.Text) {
+				cleaned := stripAntigravityBoilerplate(m.Text)
+				if cleaned == "" {
+					continue
+				}
+				m.Text = cleaned
+			}
+			msgs = append(msgs, m)
+		}
+		out[i].Messages = msgs
+	}
+	return out
+}
+
 func selectPromptRankedCandidates(
 	dir, cwd, asked string,
 	names, terms []string,
@@ -498,6 +778,33 @@ func selectPromptRankedCandidates(
 	promptStart := time.Now()
 	const promptSoftBudget = 1500 * time.Millisecond
 	ranked, matched, strong, naming, idfOf, err := index.ProjectRelevantNamingCut(dir, names, terms, prompt.Candidates, skip, cut)
+	var droppedWeb []string
+	ranked, matched, strong, naming, droppedWeb = filterAmbientHookCandidates(cwd, self, ranked, matched, strong, naming)
+	if err == nil && len(ranked) == 0 && len(droppedWeb) > 0 && time.Since(promptStart) < promptSoftBudget {
+		retrySkip := make(map[string]bool, len(skip)+len(droppedWeb))
+		for id := range skip {
+			retrySkip[id] = true
+		}
+		for _, id := range droppedWeb {
+			if id != "" {
+				retrySkip[id] = true
+			}
+		}
+		ranked, matched, strong, naming, idfOf, err = index.ProjectRelevantNamingCut(dir, names, terms, prompt.Candidates*widerWindow, retrySkip, cut)
+		ranked, matched, strong, naming, _ = filterAmbientHookCandidates(cwd, self, ranked, matched, strong, naming)
+	}
+	// In Notes/gorge workspaces, web-research sessions (ai-mode, gemini-web) are
+	// indexed with Project=="" (unscoped) rather than the directory's project
+	// name; backfill unscoped web-research candidates when scoped lookup misses.
+	if err == nil && len(ranked) == 0 && len(names) > 0 && cwdAllowsWebResearchHarnesses(cwd) && time.Since(promptStart) < promptSoftBudget {
+		uRanked, uMatched, uStrong, uNaming, uIDF, uErr := index.ProjectRelevantNamingCut(dir, nil, terms, prompt.Candidates, skip, cut)
+		if uErr == nil && len(uRanked) > 0 {
+			ranked, matched, strong, naming, _ = filterAmbientHookCandidates(cwd, self, uRanked, uMatched, uStrong, uNaming)
+			if len(uIDF) > 0 {
+				idfOf = uIDF
+			}
+		}
+	}
 	// The rule every other surface applies: a promoted note goes in front of
 	// the transcript it was distilled from. This hook ranks sessions and never
 	// builds a search.Hit, so it had no note-over-source rule at all and the
@@ -518,13 +825,14 @@ func selectPromptRankedCandidates(
 	if len(ordered) > 0 {
 		leadTerms = ordered[:min(len(ordered), leadTermsKept)]
 	}
+	topIDF := index.TopIDF(dir)
 	pk := &search.PromptPicker{
 		Pol:              policy.Load(),
 		Terms:            terms,
 		OrderedTerms:     ordered,
 		Asked:            asked,
 		IDFOf:            idfOf,
-		TopIDF:           index.TopIDF(dir),
+		TopIDF:           topIDF,
 		Self:             self,
 		SelfProjectWords: selfProjectWordSet(cwd),
 		LeadTerms:        leadTerms,
@@ -537,13 +845,39 @@ func selectPromptRankedCandidates(
 		ProjectMatches:   projectMatchesAnyTerm,
 	}
 	pk.Pick(ranked, matched, strong, naming)
+	// A brand-new or tiny synthetic store (<109 sessions) has TopIDF < 4.0, so
+	// no real single-session identifier can ever reach IdentifierIDFFloor. Allow
+	// terms that are uniquely rare in this tiny store (at TopIDF) and pass
+	// HasIdentifierTerm to carry a match without weakening the >= 4.0 floor on
+	// real stores.
+	if len(pk.Picked()) == 0 && topIDF < search.IdentifierIDFFloor {
+		if idTerms := search.IdentifyingTerms(terms, idfOf, topIDF); search.HasIdentifierTerm(idTerms) {
+			smallIDF := maps.Clone(idfOf)
+			if smallIDF == nil {
+				smallIDF = make(map[string]float64, len(idTerms))
+			}
+			for _, t := range idTerms {
+				if search.HasIdentifierTerm([]string{t}) {
+					smallIDF[t] = search.IdentifierIDFFloor
+				}
+			}
+			pk.IDFOf = smallIDF
+			pk.Pick(ranked, matched, strong, naming)
+			pk.IDFOf = idfOf
+		}
+	}
 	// One slot left and duplicates took the window: ask for a wider one. Skip
 	// the wider retry when the soft latency budget is already exhausted, and
 	// exclude the candidates already examined in the first pass (#5901).
 	if len(pk.Picked()) < 2 && pk.CrowdedOut() > 0 && time.Since(promptStart) < promptSoftBudget {
-		widerSkip := make(map[string]bool, len(skip)+len(ranked))
+		widerSkip := make(map[string]bool, len(skip)+len(ranked)+len(droppedWeb))
 		for id := range skip {
 			widerSkip[id] = true
+		}
+		for _, id := range droppedWeb {
+			if id != "" {
+				widerSkip[id] = true
+			}
 		}
 		for _, s := range ranked {
 			widerSkip[s.ID] = true
@@ -551,6 +885,7 @@ func selectPromptRankedCandidates(
 		wider, wmatched, wstrong, wnaming, _, werr := index.ProjectRelevantNamingCut(
 			dir, names, terms, prompt.Candidates*widerWindow, widerSkip, cut)
 		if werr == nil {
+			wider, wmatched, wstrong, wnaming, _ = filterAmbientHookCandidates(cwd, self, wider, wmatched, wstrong, wnaming)
 			pk.Pick(wider, wmatched, wstrong, wnaming)
 		}
 	}
@@ -560,6 +895,7 @@ func selectPromptRankedCandidates(
 				clauseSkip := search.SkipWithPicked(skip, pk.Picked())
 				if oRanked, oMatched, oStrong, oNaming, oIDF, oErr := index.ProjectRelevantNamingCut(
 					dir, names, other, prompt.Candidates, clauseSkip, cut); oErr == nil {
+					oRanked, oMatched, oStrong, oNaming, _ = filterAmbientHookCandidates(cwd, self, oRanked, oMatched, oStrong, oNaming)
 					pk.AddIDF(oIDF)
 					pk.Pick(oRanked, oMatched, oStrong, oNaming)
 				}
@@ -575,13 +911,14 @@ func selectPromptRankedCandidates(
 			subjSkip := search.SkipWithPicked(skip, pk.Picked())
 			if sRanked, sMatched, sStrong, sNaming, sIDF, sErr := index.ProjectRelevantNamingCut(
 				dir, scopedNames, []string{subj}, prompt.Candidates, subjSkip, cut); sErr == nil {
+				sRanked, sMatched, sStrong, sNaming, _ = filterAmbientHookCandidates(cwd, self, sRanked, sMatched, sStrong, sNaming)
 				pk.AddIDF(sIDF)
 				pk.Pick(sRanked, sMatched, sStrong, sNaming)
 			}
 		}
 	}
 	if includeUnscopedNamed {
-		pickUnscopedNamedProjects(dir, pk, names, terms, skip, cut, promptStart, promptSoftBudget)
+		pickUnscopedNamedProjects(dir, cwd, pk, names, terms, self, skip, cut, promptStart, promptSoftBudget)
 	}
 	return promptRankSelection{
 		ranked:       ranked,
@@ -1045,7 +1382,7 @@ func projectMatchesAnyTerm(project string, terms []string) bool {
 	return false
 }
 
-func pickUnscopedNamedProjects(dir string, pk *search.PromptPicker, names, terms []string, skip map[string]bool, cut map[string]time.Time, start time.Time, budget time.Duration) {
+func pickUnscopedNamedProjects(dir, cwd string, pk *search.PromptPicker, names, terms []string, self, skip map[string]bool, cut map[string]time.Time, start time.Time, budget time.Duration) {
 	if len(names) > 0 || len(pk.Picked()) >= 2 || len(terms) < 2 || time.Since(start) >= budget {
 		return
 	}
@@ -1061,6 +1398,7 @@ func pickUnscopedNamedProjects(dir string, pk *search.PromptPicker, names, terms
 	}
 	pranked, pmatched, pstrong, pnaming, pidf, perr := index.ProjectRelevantNamingCut(
 		dir, matchedProjects, terms, prompt.Candidates, skip, cut)
+	pranked, pmatched, pstrong, pnaming, _ = filterAmbientHookCandidates(cwd, self, pranked, pmatched, pstrong, pnaming)
 	if perr != nil || len(pranked) == 0 {
 		return
 	}
@@ -1132,6 +1470,16 @@ func promptTermsWorthAsking(terms []string) bool {
 	if len(terms) == 0 {
 		return false
 	}
+	allFiller := true
+	for _, t := range terms {
+		if !search.IsConversationalFiller(t) {
+			allFiller = false
+			break
+		}
+	}
+	if allFiller {
+		return false
+	}
 	return len(terms) >= 2 || search.HasIdentifierTerm(terms)
 }
 
@@ -1197,13 +1545,13 @@ func repeatOpener(s model.Session, again string) string {
 // can see. Falls through to the session's opening when nothing matched
 // literally.
 func matchedTitle(s model.Session, terms []string) string {
-	title := search.MatchedUserLine(s, terms)
+	title := stripAntigravityBoilerplate(search.MatchedUserLine(s, terms))
 	for _, m := range s.Messages {
 		if title != "" {
 			break
 		}
 		if m.Role == "user" && !digest.IsAgentArtifact(m.Text) {
-			tt := strings.TrimSpace(digest.MessageText(m.Text))
+			tt := strings.TrimSpace(stripAntigravityBoilerplate(digest.MessageText(m.Text)))
 			if tt == "" || strings.HasPrefix(tt, "Exit code") {
 				continue
 			}
@@ -1217,7 +1565,7 @@ func matchedTitle(s model.Session, terms []string) string {
 		}
 	}
 	if title == "" {
-		title = s.Title
+		title = stripAntigravityBoilerplate(s.Title)
 	}
 	// The digest body is display-safe (contextText strips it), but this title
 	// is pulled straight from a message or the stored title into the one part

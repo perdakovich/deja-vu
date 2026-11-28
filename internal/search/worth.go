@@ -69,10 +69,6 @@ func RecallWorthShowingNaming(terms []string, matched, strong, naming int, known
 	return matched >= 2
 }
 
-// identifierKnownFrom is how many words a question needs before its subject is
-// checked against the store.
-const identifierKnownFrom = 3
-
 // identifierIDFFloor is how rare a word has to be in this store before its
 // shape may carry a match on its own. Shape alone admits any word of three
 // letters that is not on the working-word list, and that list is written by
@@ -103,11 +99,7 @@ const IdentifierIDFFloor = identifierIDFFloor
 // appears nowhere in the store. Nil means the caller has no such map and every
 // term is taken as known, which is the behaviour this had before.
 func HasIdentifierTermKnown(terms []string, known map[string]float64) bool {
-	// A short question is all subject: "как там pr, смержился?" names the thing
-	// and one working verb, and there is nothing else in it for a candidate to
-	// have matched instead. The vocabulary a session is carried by only exists
-	// in a question long enough to hold it.
-	if known == nil || len(terms) <= identifierKnownFrom {
+	if known == nil {
 		return HasIdentifierTerm(terms)
 	}
 	kept := make([]string, 0, len(terms))
@@ -247,6 +239,22 @@ var soleWorkingWord = map[string]bool{
 	"task": true, "step": true, "note": true, "logs": true, "docs": true,
 	"time": true, "times": true,
 	"failures": true, "failure": true, "prepared": true, "statement": true, "statements": true,
+	// Conversational EN acknowledgements, apostrophe-less contractions, and
+	// status/action fillers that never identify a technical subject on their own.
+	"yea": true, "yeah": true, "yep": true, "nope": true, "okay": true,
+	"proceed": true, "continue": true, "hows": true, "going": true, "doing": true,
+	"didnt": true, "doesnt": true, "wouldnt": true, "couldnt": true, "shouldnt": true,
+	"theres": true, "whats": true, "lets": true, "fully": true, "done": true,
+	"finished": true, "thanks": true, "thank": true, "please": true, "good": true,
+	"great": true, "nice": true, "cool": true, "sure": true, "right": true,
+	"wait": true, "stop": true, "speedup": true, "faster": true, "status": true,
+	"now": true, "about": true, "abt": true,
+	// Conversational RU fillers and slang that never identify a topic on their own.
+	"ща": true, "щас": true, "че": true, "чё": true, "чето": true, "чет": true,
+	"рил": true, "ток": true, "типо": true, "прям": true, "ваще": true,
+	"похуй": true, "пофиг": true, "короч": true, "короче": true, "братан": true,
+	"ало": true, "алло": true, "тоесть": true, "норм": true, "ладно": true,
+	"давай": true, "пока": true, "сейчас": true, "дела": true, "готово": true,
 	// Chinese ordinary working/question bigrams: CJK terms are two runes each,
 	// so the same ordinary vocabulary ("文件"=file, "代码"=code, "测试"=test,
 	// "问题"=problem) is listed in Simplified form (Traditional folds to it).
@@ -258,4 +266,34 @@ var soleWorkingWord = map[string]bool{
 	"应该": true, "现在": true, "刚才": true, "之前": true, "以前": true,
 	"已经": true, "一下": true, "一个": true, "这个": true, "那个": true,
 	"看下": true, "看看": true, "继续": true, "好的": true,
+}
+
+// conversationalFillerWord holds conversational acks, contractions, and slang
+// that carry zero topical signal even when two or three of them appear together
+// in a short turn (e.g. "hows it going?", "all fully done and finished?").
+var conversationalFillerWord = map[string]bool{
+	"yea": true, "yeah": true, "yep": true, "nope": true, "okay": true,
+	"proceed": true, "continue": true, "hows": true, "going": true, "doing": true,
+	"didnt": true, "doesnt": true, "wouldnt": true, "couldnt": true, "shouldnt": true,
+	"theres": true, "whats": true, "lets": true, "fully": true, "done": true,
+	"finished": true, "thanks": true, "thank": true, "please": true, "good": true,
+	"great": true, "nice": true, "cool": true, "sure": true, "right": true,
+	"wait": true, "stop": true, "speedup": true, "faster": true, "status": true,
+	"now": true, "about": true, "abt": true,
+	"ща": true, "щас": true, "че": true, "чё": true, "чето": true, "чет": true,
+	"рил": true, "ток": true, "типо": true, "прям": true, "ваще": true,
+	"похуй": true, "пофиг": true, "короч": true, "короче": true, "братан": true,
+	"ало": true, "алло": true, "тоесть": true, "норм": true, "ладно": true,
+	"давай": true, "пока": true, "сейчас": true, "дела": true, "готово": true,
+	"好的": true, "继续": true, "看看": true, "看下": true,
+}
+
+// IsConversationalFiller reports whether term is purely conversational filler,
+// acknowledgement, contraction, or slang with no standalone technical subject.
+func IsConversationalFiller(term string) bool {
+	low := strings.ToLower(strings.TrimSpace(term))
+	if low == "" {
+		return true
+	}
+	return conversationalFillerWord[low] || conversationalFillerWord[cjkfold.String(low)]
 }

@@ -2531,8 +2531,9 @@ func validateRegistrySessions(t *testing.T, id string, sessions []model.Session)
 	if len(sessions) == 0 {
 		t.Fatalf("%s fixture produced no sessions", id)
 	}
+	emptyProjectAllowed := id == "ai-mode" || id == "gemini-web"
 	for _, session := range sessions {
-		if session.Harness != id || session.ID == "" || session.Project == "" || session.Path == "" {
+		if session.Harness != id || session.ID == "" || (!emptyProjectAllowed && session.Project == "") || session.Path == "" {
 			t.Fatalf("%s fixture produced invalid session: %#v", id, session)
 		}
 		if session.Started.IsZero() || session.Updated.IsZero() || len(session.Messages) == 0 {

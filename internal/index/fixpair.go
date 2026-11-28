@@ -201,6 +201,9 @@ func judgeFixes(all []FixPair) []FixPair {
 	repeats := map[string]int{}
 	selfCorrectedKeys := map[string]bool{}
 	for _, p := range all {
+		if poisonedFixPair(p) {
+			continue
+		}
 		k := fixKey(p)
 		repeats[k]++
 		if p.SelfCorrected {
@@ -210,6 +213,9 @@ func judgeFixes(all []FixPair) []FixPair {
 	out := all[:0]
 	byKeyMeta := map[string]FixPair{}
 	for _, p := range all {
+		if poisonedFixPair(p) {
+			continue
+		}
 		k := fixKey(p)
 		if selfCorrectedKeys[k] {
 			p.SelfCorrected = true
@@ -338,6 +344,9 @@ func repetitionConfirms(p FixPair) bool {
 	if p.Edit != "" {
 		return true
 	}
+	if !p.Repaired && !p.Substitute && p.Command != "" && (ViewerCommand(p.Command) || investigationCommand(p.Command)) {
+		return false
+	}
 	return !namedTestFailure(p.Error)
 }
 
@@ -435,7 +444,10 @@ func lastFrictionIndex(ms []model.Message) map[uint64]int {
 			continue
 		}
 		for raw := range strings.SplitSeq(m.Text, "\n") {
-			if line, ok := FrictionLine(raw); ok {
+			if isFixBoilerplateLine(raw) {
+				continue
+			}
+			if line, ok := FrictionLine(raw); ok && !isFixBoilerplateLine(line) {
 				last[frictionHash(line)] = i
 			}
 		}
@@ -562,8 +574,9 @@ func fixPairsIn(ms []model.Message, key, project string) []FixPair {
 		failedCmd := resolveFailedCommand(ms, i, line, env)
 		// Viewing files, diffs, or search matches prints matching lines as stdout
 		// rather than a failure of the viewer itself; shell-level invocation
-		// failures (`env == true`) stay mined (#2163, #3720).
-		if m.Role == roleToolOutput && !env && failedCmd != "" && ViewerCommand(failedCmd) {
+		// failures (`env == true`) stay mined (#2163, #3720). Also skip non-env
+		// `deja` invocations so self-echoed recall output is never mined.
+		if !env && failedCmd != "" && (isDejaCommand(failedCmd) || (m.Role == roleToolOutput && ViewerCommand(failedCmd))) {
 			continue
 		}
 		// The first file the session changed after the error, kept in case the
@@ -591,10 +604,12 @@ func fixPairsIn(ms []model.Message, key, project string) []FixPair {
 				continue
 			}
 			cmd := strings.TrimSpace(withoutExitStatus(firstLineOf(ms[j].Text)))
-			if cmd == "" || len(cmd) > fixCommandMax || opensMoreInput(cmd) {
+			if cmd == "" || len(cmd) > fixCommandMax || opensMoreInput(cmd) || isDejaCommand(cmd) {
 				// A heredoc or pasted script right after the error is not the
 				// remedy; keep scanning the window for the real one-liner two
-				// records on, instead of abandoning the error entirely.
+				// records on, instead of abandoning the error entirely. Also skip
+				// `deja` recall commands so searching for the error is never
+				// stored as its remedy.
 				//
 				// The length bound is what caught most of those, and it caught
 				// them by luck: a short first line — `python - <<'EOF'` — was
@@ -662,6 +677,9 @@ func fixPairsIn(ms []model.Message, key, project string) []FixPair {
 				break
 			}
 			if failedCmd != "" && normalizeCommand(failedCmd) == normalizeCommand(cmd) {
+				continue
+			}
+			if ViewerCommand(cmd) && !(env && repaired) {
 				continue
 			}
 			if !repaired && !substituted && investigationCommand(cmd) {
@@ -829,11 +847,219 @@ func opensMoreInput(cmd string) bool {
 	return strings.HasSuffix(cmd, "\\")
 }
 
+// isFixBoilerplateLine reports whether a line is Antigravity step/output
+// boilerplate (`Task Description:`, `The tool's output was truncated`, etc.)
+// rather than an actual error diagnostic.
+func isFixBoilerplateLine(raw string) bool {
+	hasPrefix := func(s string) bool {
+		s = strings.TrimSpace(s)
+		return strings.HasPrefix(s, "Task Description:") ||
+			strings.HasPrefix(s, "The tool's output was truncated") ||
+			strings.HasPrefix(s, "Created At:") ||
+			strings.HasPrefix(s, "Completed At:")
+	}
+	if hasPrefix(raw) {
+		return true
+	}
+	if trimmed := trimEnvelopeLabel(strings.TrimSpace(raw)); trimmed != "" {
+		return hasPrefix(trimmed)
+	}
+	return false
+}
+
+// commandProgName normalizes a command token to its lowercase binary basename
+// without quotes or Windows `.exe` suffix.
+func commandProgName(tok string) string {
+	s := strings.Trim(tok, "\"'`")
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = filepath.Base(s)
+	return strings.TrimSuffix(s, ".exe")
+}
+
+// unwrapCommandWrappers strips shell wrappers (`env`, `sudo`, `rtk`,
+// `timeout`, `nice`, `nohup`, `time`, `command`, `exec`, `stdbuf`, `ionice`)
+// and their options so callers inspect the underlying program invocation.
+func unwrapCommandWrappers(f []string) []string {
+	for len(f) > 0 {
+		for len(f) > 0 && strings.Contains(f[0], "=") && !strings.HasPrefix(f[0], "=") {
+			f = f[1:]
+		}
+		if len(f) == 0 {
+			return nil
+		}
+		prog := commandProgName(f[0])
+		switch prog {
+		case "env":
+			f = f[1:]
+			for len(f) > 0 {
+				tok := f[0]
+				if tok == "--" {
+					f = f[1:]
+					break
+				}
+				if tok == "-u" || tok == "--unset" || tok == "-c" || tok == "--chdir" ||
+					tok == "-s" || tok == "--split-string" || tok == "--block-signal" ||
+					tok == "--default-signal" || tok == "--ignore-signal" {
+					f = f[min(2, len(f)):]
+					continue
+				}
+				if strings.HasPrefix(tok, "-") || (strings.Contains(tok, "=") && !strings.HasPrefix(tok, "=")) {
+					f = f[1:]
+					continue
+				}
+				break
+			}
+		case "sudo", "command", "exec", "nohup", "time", "rtk":
+			f = f[1:]
+			for len(f) > 0 {
+				tok := f[0]
+				if tok == "--" {
+					f = f[1:]
+					break
+				}
+				if (prog == "sudo" && (tok == "-u" || tok == "-g" || tok == "-c" || tok == "-h" || tok == "-p" || tok == "-r" || tok == "-t" || tok == "-d")) ||
+					(prog == "exec" && tok == "-a") {
+					f = f[min(2, len(f)):]
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					f = f[1:]
+					continue
+				}
+				break
+			}
+		case "timeout", "gtimeout":
+			f = f[1:]
+			for len(f) > 0 {
+				tok := f[0]
+				if tok == "--" {
+					f = f[1:]
+					break
+				}
+				if tok == "-k" || tok == "--kill-after" || tok == "-s" || tok == "--signal" {
+					f = f[min(2, len(f)):]
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					f = f[1:]
+					continue
+				}
+				break
+			}
+			// Drop the required duration argument if it is not itself an env assignment.
+			if len(f) > 0 && !strings.HasPrefix(f[0], "-") && !strings.Contains(f[0], "=") {
+				f = f[1:]
+			}
+		case "nice", "ionice", "stdbuf":
+			f = f[1:]
+			for len(f) > 0 {
+				tok := f[0]
+				if tok == "--" {
+					f = f[1:]
+					break
+				}
+				if tok == "-n" || tok == "-c" || tok == "-i" || tok == "-o" || tok == "-e" {
+					f = f[min(2, len(f)):]
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					f = f[1:]
+					continue
+				}
+				break
+			}
+		default:
+			return f
+		}
+	}
+	return f
+}
+
+func hasDejaMCPArg(args []string) bool {
+	for _, a := range args {
+		t := strings.Trim(a, "\"'`")
+		if t == "deja" ||
+			strings.HasPrefix(t, "deja:") ||
+			strings.HasPrefix(t, "deja.") ||
+			strings.HasPrefix(t, "deja/") ||
+			strings.HasPrefix(t, "mcp__deja") ||
+			strings.HasSuffix(t, "=deja") {
+			return true
+		}
+	}
+	return false
+}
+
+// isDejaCommand reports whether any segment in cmd invokes deja itself
+// (directly, via path/wrappers/env, `agy-mcp ... deja`, or `go run ./cmd/deja`)
+// so recall self-echoes are never mined into fix pairs.
+func isDejaCommand(cmd string) bool {
+	for _, part := range commandParts(cmd) {
+		f, envOnly := commandFields(part)
+		if envOnly || len(f) == 0 {
+			continue
+		}
+		f = unwrapCommandWrappers(f)
+		if len(f) == 0 {
+			continue
+		}
+		prog := commandProgName(f[0])
+		switch {
+		case prog == "deja":
+			return true
+		case prog == "agy-mcp" || prog == "agy-mcp.py":
+			if hasDejaMCPArg(f[1:]) {
+				return true
+			}
+		case (strings.HasPrefix(prog, "python") || prog == "uv") && len(f) > 1:
+			for i, a := range f[1:] {
+				ap := commandProgName(a)
+				if ap == "agy-mcp" || ap == "agy-mcp.py" {
+					if hasDejaMCPArg(f[i+2:]) {
+						return true
+					}
+					break
+				}
+			}
+		case prog == "go" && len(f) >= 3 && f[1] == "run":
+			pkg := strings.Trim(strings.ReplaceAll(f[2], `\`, "/"), "\"'`")
+			if pkg == "deja" || pkg == "./cmd/deja" || strings.HasSuffix(pkg, "/cmd/deja") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// poisonedFixPair reports whether a pair carries a self-echo deja command,
+// a non-repair viewer command, or Antigravity step boilerplate and must not be
+// retained or promoted.
+func poisonedFixPair(p FixPair) bool {
+	if isFixBoilerplateLine(p.Error) {
+		return true
+	}
+	if p.Command != "" {
+		if isDejaCommand(p.Command) {
+			return true
+		}
+		if ViewerCommand(p.Command) && !(p.Repaired && isShellOrEnvError(p.Error)) {
+			return true
+		}
+	}
+	if p.Failed != "" && !isShellOrEnvError(p.Error) && isDejaCommand(p.Failed) {
+		return true
+	}
+	return false
+}
+
 // firstFrictionLine returns the first line of a record that names something
 // specific that went wrong, with its hash.
 func firstFrictionLine(text string) (string, uint64, bool) {
 	for raw := range strings.SplitSeq(text, "\n") {
-		if line, ok := FrictionLine(raw); ok {
+		if isFixBoilerplateLine(raw) {
+			continue
+		}
+		if line, ok := FrictionLine(raw); ok && !isFixBoilerplateLine(line) {
 			return line, frictionHash(line), true
 		}
 	}
@@ -847,8 +1073,11 @@ func otherFrictionSigs(text string, first uint64) []uint64 {
 	var out []uint64
 	seen := map[uint64]bool{first: true}
 	for raw := range strings.SplitSeq(text, "\n") {
+		if isFixBoilerplateLine(raw) {
+			continue
+		}
 		line, ok := FrictionLine(raw)
-		if !ok {
+		if !ok || isFixBoilerplateLine(line) {
 			continue
 		}
 		h := frictionHash(line)
@@ -876,7 +1105,10 @@ func firstLineOf(s string) string {
 // apart from "that was not an error".
 func LooksLikeError(text string) bool {
 	for raw := range strings.SplitSeq(text, "\n") {
-		if _, ok := FrictionLine(raw); ok {
+		if isFixBoilerplateLine(raw) {
+			continue
+		}
+		if line, ok := FrictionLine(raw); ok && !isFixBoilerplateLine(line) {
 			return true
 		}
 	}
@@ -910,14 +1142,14 @@ func mergeFixes(dir, tmp string, live map[string]bool, replacements []model.Sess
 	// leakier build wrote is served until something rewrites it.
 	served, torn := readFixesChecked(dir)
 	changed := torn
-	if slices.ContainsFunc(served, leaksCredential) {
+	if slices.ContainsFunc(served, func(p FixPair) bool { return leaksCredential(p) || poisonedFixPair(p) }) {
 		changed = true
 	}
 	kept := make([]FixPair, 0, len(raw))
 	for _, p := range raw {
 		// Whatever this update re-read is mined again below, and a session gone
 		// from the index is gone from a rebuild's table too.
-		if replaced[p.Key] || (live != nil && !live[p.Key]) {
+		if replaced[p.Key] || (live != nil && !live[p.Key]) || poisonedFixPair(p) {
 			changed = true
 			continue
 		}

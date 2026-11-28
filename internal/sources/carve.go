@@ -125,9 +125,27 @@ func LoadAiMode() []model.Session {
 	return parseFiles(AiModeFiles(), ParseAiModeFile)
 }
 
+// carveSubfolderProject returns the nested folder name when path lives inside
+// a non-hidden subdirectory under root, or "" when path sits at the flat root
+// or outside it.
+func carveSubfolderProject(root, path string) string {
+	if root == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(filepath.Dir(path)))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	base := filepath.Base(rel)
+	if base == "." || base == "" || strings.HasPrefix(base, ".") {
+		return ""
+	}
+	return base
+}
+
 // ParseAiModeFile parses one Google AI Mode .crv file.
 func ParseAiModeFile(path string) ([]model.Session, error) {
-	return parseCarveFile(path, "ai-mode", "ai-mode")
+	return parseCarveFile(path, "ai-mode", carveSubfolderProject(AiModeRoot(), path))
 }
 
 // GeminiWebFiles lists Gemini Web .crv files (skipping .automated/ unless
@@ -165,7 +183,7 @@ func LoadGeminiWeb() []model.Session {
 
 // ParseGeminiWebFile parses one Gemini Web .crv file.
 func ParseGeminiWebFile(path string) ([]model.Session, error) {
-	return parseCarveFile(path, "gemini-web", "gemini-web")
+	return parseCarveFile(path, "gemini-web", carveSubfolderProject(GeminiWebRoot(), path))
 }
 
 // carveSkipDir reports whether a subdirectory should be skipped while walking
@@ -819,7 +837,10 @@ func carveSessionID(fm carveFrontmatter, path string) string {
 
 func carveProjectName(fm carveFrontmatter, harness, fallback string) string {
 	if harness == "ai-mode" || harness == "gemini-web" {
-		return harness
+		if fallback != "" && fallback != harness && fallback != "carve" {
+			return fallback
+		}
+		return ""
 	}
 	// For generic DEJA_CARVE_ROOTS, prefer folder name; fall back to generator service.
 	if fallback != "" && fallback != "carve" {

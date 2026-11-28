@@ -33,8 +33,23 @@ var antigravityUserBlockREs = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`),
 }
 
-// AntigravityRoots lists the Antigravity data dirs under ~/.gemini.
-func AntigravityRoots() []string {
+func canonicalAntigravityPath(p string) (string, os.FileInfo) {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", nil
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved), fi
+	}
+	return filepath.Clean(p), fi
+}
+
+func isSymlinkAntigravity(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+func antigravityRawRoots() []string {
 	if v := os.Getenv("DEJA_ANTIGRAVITY_ROOT"); v != "" {
 		return []string{v}
 	}
@@ -47,6 +62,103 @@ func AntigravityRoots() []string {
 		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
 			out = append(out, root)
 		}
+	}
+	return out
+}
+
+func dedupeAntigravityFiles(paths []string) []string {
+	if len(paths) <= 1 {
+		return paths
+	}
+	seenCanon := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		canon, _ := canonicalAntigravityPath(p)
+		if canon == "" {
+			canon = filepath.Clean(p)
+		}
+		if _, ok := seenCanon[canon]; ok {
+			continue
+		}
+		seenCanon[canon] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// AntigravityRoots lists the deduplicated Antigravity data dirs under
+// ~/.gemini, collapsing symlinked roots or symlinked brain/ directories onto
+// their canonical non-symlinked target so shared stores are never walked twice.
+func AntigravityRoots() []string {
+	if v := os.Getenv("DEJA_ANTIGRAVITY_ROOT"); v != "" {
+		return []string{v}
+	}
+	raw := antigravityRawRoots()
+	if len(raw) <= 1 {
+		return raw
+	}
+	type candidate struct {
+		path       string
+		canonRoot  string
+		rootFI     os.FileInfo
+		canonBrain string
+		brainFI    os.FileInfo
+		score      int
+	}
+	sameCanon := func(canonA string, fiA os.FileInfo, canonB string, fiB os.FileInfo) bool {
+		if canonA == "" || canonB == "" {
+			return false
+		}
+		if canonA == canonB {
+			return true
+		}
+		return fiA != nil && fiB != nil && os.SameFile(fiA, fiB)
+	}
+	var kept []candidate
+	for _, root := range raw {
+		canonRoot, rootFI := canonicalAntigravityPath(root)
+		brain := filepath.Join(root, "brain")
+		var canonBrain string
+		var brainFI os.FileInfo
+		if fi, err := os.Stat(brain); err == nil && fi.IsDir() {
+			canonBrain, brainFI = canonicalAntigravityPath(brain)
+		}
+		score := 0
+		if !isSymlinkAntigravity(root) {
+			score += 2
+		}
+		// Prefer a real non-symlink brain/ directory (e.g. antigravity-cli)
+		// over a root whose brain/ is a symlink pointing at it (antigravity/brain).
+		if canonBrain != "" && !isSymlinkAntigravity(brain) {
+			score += 4
+		}
+		cand := candidate{
+			path:       root,
+			canonRoot:  canonRoot,
+			rootFI:     rootFI,
+			canonBrain: canonBrain,
+			brainFI:    brainFI,
+			score:      score,
+		}
+		dupIdx := -1
+		for i, prev := range kept {
+			if sameCanon(cand.canonRoot, cand.rootFI, prev.canonRoot, prev.rootFI) ||
+				sameCanon(cand.canonBrain, cand.brainFI, prev.canonBrain, prev.brainFI) {
+				dupIdx = i
+				break
+			}
+		}
+		if dupIdx >= 0 {
+			if cand.score > kept[dupIdx].score {
+				kept[dupIdx] = cand
+			}
+			continue
+		}
+		kept = append(kept, cand)
+	}
+	out := make([]string, len(kept))
+	for i, c := range kept {
+		out[i] = c.path
 	}
 	return out
 }
@@ -112,7 +224,7 @@ func AntigravitySidecarFiles() []string {
 				strings.Contains(dir, "/logs/chunks/")
 		})...)
 	}
-	return out
+	return dedupeAntigravityFiles(out)
 }
 
 // AntigravitySubagentFile reports whether p is a spawned sub-agent's
@@ -142,7 +254,7 @@ func AntigravityTranscripts() []string {
 			}
 		}
 	}
-	return out
+	return dedupeAntigravityFiles(out)
 }
 
 type antigravitySubagentMapEntry struct {
@@ -239,7 +351,7 @@ func AntigravityArtifactFiles() []string {
 			out = append(out, p)
 		}
 	}
-	return out
+	return dedupeAntigravityFiles(out)
 }
 
 // IsAntigravityArtifactFile reports whether p is a top-level markdown artifact
@@ -249,7 +361,7 @@ func IsAntigravityArtifactFile(p string) bool {
 	if !strings.HasSuffix(base, ".md") || strings.HasPrefix(base, "teamwork_prompt_") {
 		return false
 	}
-	for _, root := range AntigravityRoots() {
+	for _, root := range antigravityRawRoots() {
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			continue
@@ -277,7 +389,7 @@ func AntigravitySwarmBoardFiles() []string {
 		}
 		out = append(out, keepRegular(matches)...)
 	}
-	return out
+	return dedupeAntigravityFiles(out)
 }
 
 // IsAntigravitySwarmBoardFile reports whether p is an Antigravity swarm
@@ -286,7 +398,7 @@ func IsAntigravitySwarmBoardFile(p string) bool {
 	if filepath.Base(p) != "board.jsonl" {
 		return false
 	}
-	for _, root := range AntigravityRoots() {
+	for _, root := range antigravityRawRoots() {
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			continue
@@ -559,18 +671,12 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 }
 
 // antigravityResumes reports whether the tail from offset can be appended
-// without re-reading the file whole: sub-agent runs cut their middle when
-// DEJA_INCLUDE_SUBAGENTS!=1, and a tool step before the tail's first
+// without re-reading the file whole: a tool step before the tail's first
 // PLANNER_RESPONSE that drops a denied call or stamps an exit code on a command
 // emitted before offset requires the preceding planner row.
 func antigravityResumes(path string, offset int64) bool {
 	if offset <= 0 {
 		return true
-	}
-	if !SubagentsWhole() {
-		if parent, _, _ := antigravitySubagentInfo(path); parent != "" {
-			return false
-		}
 	}
 	ok := true
 	seenPlanner := false
@@ -1548,7 +1654,7 @@ func antigravityBody(text string) string {
 // a directory deja already walks, no protobuf involved.
 func antigravityProject(id string) string {
 	fallback := ""
-	for _, root := range AntigravityRoots() {
+	for _, root := range antigravityRawRoots() {
 		p := filepath.Join(root, "cache", "conversation_metadata.json")
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -1884,7 +1990,8 @@ func ParseAntigravityArtifactFile(path string) ([]model.Session, error) {
 	s := model.Session{
 		Harness:  "antigravity",
 		ID:       "artifact-" + convID + "-" + stem,
-		OrigID:   convID,
+		Kind:     "artifact",
+		Parent:   convID,
 		Path:     path,
 		Title:    "[artifact] " + title,
 		Started:  ts,
@@ -1903,10 +2010,20 @@ func parseAntigravityBoardTime(raw string) time.Time {
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	// Naive swarm board timestamps omit the offset and reflect the host's local
+	// wall-clock timezone rather than UTC.
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
 	} {
-		if t, err := time.Parse(layout, raw); err == nil {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
 			return t
 		}
 	}
@@ -1951,7 +2068,8 @@ func ParseAntigravitySwarmBoardFileFromOffset(path string, offset int64) ([]mode
 	s := model.Session{
 		Harness: "antigravity",
 		ID:      "swarm-" + convID,
-		OrigID:  convID,
+		Kind:    "swarm",
+		Parent:  convID,
 		Path:    path,
 		Title:   antigravitySwarmBoardTitle(path, convID),
 	}

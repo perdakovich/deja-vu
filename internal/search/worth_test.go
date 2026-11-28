@@ -45,13 +45,23 @@ func TestAKnownSubjectStillCarriesOnItsOwn(t *testing.T) {
 	}
 }
 
-// A short question is all subject. "как там pr, смержился?" names the thing and
-// one working verb: there is nothing else in it a candidate could have matched
-// instead, so it is judged on shape as before and the store is never asked.
-func TestAShortQuestionIsJudgedOnShapeAlone(t *testing.T) {
+// Short questions (1–3 terms) MUST still consult known IDF when known != nil,
+// rejecting absent/low-IDF terms while admitting rare known identifiers.
+func TestShortQuestionConsultsKnownIDF(t *testing.T) {
 	terms := []string{"смержился", "pr"}
-	if !RecallWorthShowing(terms, 1, 1, map[string]float64{"pr": 3.0}) {
-		t.Error("a short question naming its subject fell silent")
+	if RecallWorthShowing(terms, 1, 1, map[string]float64{"pr": 3.0}) {
+		t.Error("a short question with no term at or above the IDF floor should not carry on one match")
+	}
+	if !RecallWorthShowing(terms, 1, 1, map[string]float64{"смержился": 4.2, "pr": 3.0}) {
+		t.Error("a short question with a rare known identifier failed to carry")
+	}
+	for _, lowTerm := range []string{"yea", "yeah", "speedup", "hows", "впн"} {
+		if HasIdentifierTermKnown([]string{lowTerm}, map[string]float64{lowTerm: 2.5}) {
+			t.Errorf("short low-IDF term %q bypassed known IDF floor", lowTerm)
+		}
+	}
+	if !HasIdentifierTermKnown([]string{"pgbouncer"}, map[string]float64{"pgbouncer": 4.1}) {
+		t.Error("single known high-IDF identifier pgbouncer should pass")
 	}
 }
 
@@ -128,9 +138,21 @@ func TestHasIdentifierTerm(t *testing.T) {
 			t.Errorf("%q names something", term)
 		}
 	}
-	for _, term := range []string{"build", "tests", "line", "of", "", "文件", "代码", "测试", "问题", "代碼"} {
+	for _, term := range []string{"build", "tests", "line", "of", "", "文件", "代码", "测试", "问题", "代碼",
+		"yea", "yeah", "yep", "nope", "okay", "hows", "going", "fully", "done", "finished", "speedup",
+		"ща", "чето", "рил", "типо", "братан", "ало", "норм", "ладно", "готово"} {
 		if HasIdentifierTerm([]string{term}) {
-			t.Errorf("%q is ordinary vocabulary", term)
+			t.Errorf("%q is ordinary vocabulary / conversational filler", term)
+		}
+	}
+	for _, filler := range []string{"yea", "hows", "going", "fully", "done", "finished", "speedup", "братан", "ало", "чето"} {
+		if !IsConversationalFiller(filler) {
+			t.Errorf("IsConversationalFiller(%q) = false, want true", filler)
+		}
+	}
+	for _, tech := range []string{"pgbouncer", "build", "retry", "kafka", "сеть"} {
+		if IsConversationalFiller(tech) {
+			t.Errorf("IsConversationalFiller(%q) = true, want false", tech)
 		}
 	}
 }

@@ -160,7 +160,7 @@ func TestAntigravityArtifactIndexing(t *testing.T) {
 		t.Fatalf("ParseAntigravityArtifactFile = (%v, %v), want 1 session", ss, err)
 	}
 	s := ss[0]
-	if s.Harness != "antigravity" || s.OrigID != convID || s.Project != "work/alpha-repo" {
+	if s.Harness != "antigravity" || s.OrigID != "" || s.Kind != "artifact" || s.Parent != convID || s.Project != "work/alpha-repo" {
 		t.Fatalf("unexpected artifact metadata: %+v", s)
 	}
 	if s.Title != "[artifact] Streamable HTTP Migration" {
@@ -239,7 +239,7 @@ func TestAntigravitySwarmBoardAndEchoDedup(t *testing.T) {
 		t.Fatalf("ParseAntigravitySwarmBoardFile = (%v, %v), want 1 session", boardSS, err)
 	}
 	bs := boardSS[0]
-	if bs.ID != "swarm-"+coordID || bs.OrigID != coordID || bs.Project != "work/deja-vu" {
+	if bs.ID != "swarm-"+coordID || bs.OrigID != "" || bs.Kind != "swarm" || bs.Parent != coordID || bs.Project != "work/deja-vu" {
 		t.Fatalf("unexpected board session metadata: %+v", bs)
 	}
 	if bs.Title != "[swarm] Wave 5 Plane-A Hardening" {

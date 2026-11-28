@@ -1517,8 +1517,8 @@ func TestPromptHookBetweenEventsSharesBudgetAndWeakFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := out.String()
-		if !strings.Contains(got, "this project has history") && !strings.Contains(got, "deja recall") {
-			t.Fatalf("expected weak recall pointer fallback when speculative digest lacks 2-term quote, got:\n%s", got)
+		if strings.TrimSpace(got) != "" {
+			t.Fatalf("expected speculative unconfident match lacking 2-term quote to stay silent (no weak-pointer bleed), got:\n%s", got)
 		}
 	})
 }
@@ -1541,7 +1541,7 @@ func TestPromptHookAdvicePointerAndUpdatePrecision(t *testing.T) {
 		})
 	}
 
-	t.Run("open-ended advice prompt emits weak pointer while again follow-up emits full digest", func(t *testing.T) {
+	t.Run("open-ended advice prompt stays silent while again follow-up emits full digest", func(t *testing.T) {
 		hermeticEnv(t)
 		claudeRoot := os.Getenv("DEJA_CLAUDE_ROOT")
 		seedMediumFillerSessions(t, claudeRoot, 36)
@@ -1573,11 +1573,8 @@ func TestPromptHookAdvicePointerAndUpdatePrecision(t *testing.T) {
 			t.Fatal(err)
 		}
 		adviceGot := adviceOut.String()
-		if !strings.Contains(adviceGot, "this project has history") && !strings.Contains(adviceGot, "call deja") {
-			t.Fatalf("expected weak recall pointer on open-ended advice prompt, got:\n%s", adviceGot)
-		}
-		if strings.Contains(adviceGot, "deja:cook-pref") {
-			t.Fatalf("expected open-ended advice prompt to avoid full digest block, got:\n%s", adviceGot)
+		if strings.TrimSpace(adviceGot) != "" {
+			t.Fatalf("expected unscoped open-ended advice prompt to stay silent (no speculative weak pointer), got:\n%s", adviceGot)
 		}
 
 		var againOut bytes.Buffer

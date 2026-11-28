@@ -44,11 +44,15 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 	// A hook that fires unasked is the auto activation, so a session the trust
 	// policy withholds must not even be counted here.
 	pol := policy.Load()
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	var sessions int
 	var last time.Time
 	var inScope []index.SessionMeta
 	if planIndexReady(dir) {
 		for _, meta := range index.FileSessions(dir, path) {
+			if !allowWeb && isWebResearchHarness(meta.Harness) {
+				continue
+			}
 			if !pol.Allows(policy.ActivationAuto, meta.Project) {
 				continue
 			}
@@ -138,7 +142,7 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 	case repoDec != "":
 		dec = repoDecisionLabel + repoDec
 	default:
-		dec = selectFileHookDecisionClause(dir, cwd, path, promoted, editSymbols, fileSymbols, allSymbols, inScope, projects, pol, self)
+		dec = selectFileHookDecisionClause(dir, cwd, path, promoted, editSymbols, fileSymbols, allSymbols, inScope, projects, pol, readOnly, self)
 	}
 	co := fileHookCoChangeLineIn(cwd, path, inScope)
 	if sigCallers != "" {
@@ -148,9 +152,15 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 			co += sigCallers
 		}
 	}
-	ran := fileHookRanLineFor(dir, path, inScope)
-	if ran == "" && (!readOnly || dec != "" || co != "") {
-		ran = siblingRan
+	var ran string
+	if !readOnly || dec != "" || co != "" {
+		ran = fileHookRanLineFor(dir, path, filterFocusedRanMetas(inScope))
+		if ran != "" && !ranMatchesFileTarget(cwd, path, ran) {
+			ran = ""
+		}
+		if ran == "" {
+			ran = siblingRan
+		}
 	}
 	return assembleFileHookLine(head, dec, co, ran)
 }
@@ -209,11 +219,24 @@ func selectFileHookDecisionClause(
 	inScope []index.SessionMeta,
 	projects func() []string,
 	pol policy.Policy,
+	readOnly bool,
 	self func(index.SessionMeta, string) bool,
 ) string {
-	d, decAt := fileDecisionLineWithSymbolsAndTime(dir, path, editSymbols, fileSymbols, inScope)
-	if d != "" && (!digest.CarriesDecision(d) || (!mentionsFile(path, d) && !mentionsAnySymbol(allSymbols, d))) {
-		d = ""
+	decMetas := inScope
+	if readOnly {
+		decMetas = filterFocusedDecisionMetas(inScope)
+	}
+	d, decAt := fileDecisionLineWithSymbolsAndTime(dir, path, editSymbols, fileSymbols, decMetas)
+	if d != "" {
+		if !digest.CarriesDecision(d) {
+			d = ""
+		} else if readOnly && promoted != d {
+			if !mentionsFileStrictForReadOnly(cwd, path, d) && !mentionsSpecificSymbol(allSymbols, d) {
+				d = ""
+			}
+		} else if !mentionsFile(path, d) && !mentionsAnySymbol(allSymbols, d) {
+			d = ""
+		}
 	}
 	rev, revAt := fileReversalLineForWithTime(dir, cwd, path, editSymbols, fileSymbols, inScope, projects, pol, self)
 	preferRev := rev != "" && (d == "" ||
@@ -751,6 +774,10 @@ func fileEpisodeDecisionLine(dir, path string, editSymbols, fileSymbols []string
 }
 
 func extractEpisodeDecisionFromTurn(turnText, path string, editSymbols, fileSymbols []string) string {
+	turnText = stripAntigravityBoilerplate(turnText)
+	if turnText == "" {
+		return ""
+	}
 	var fallback string
 	s := model.Session{Messages: []model.Message{{Role: "assistant", Text: turnText}}}
 	candidates := digest.Conclusions(s, toolHookDecisionBudget*4, 6)
@@ -779,8 +806,190 @@ func extractEpisodeDecisionFromTurn(turnText, path string, editSymbols, fileSymb
 	return fallback
 }
 
+func isAntigravityBoilerplateLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, pfx := range []string{
+		"task description:",
+		"the tool's output was truncated due to being too long",
+		"created at: 20",
+		"completed at: 20",
+	} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAntigravityBoilerplate(s string) bool {
+	low := strings.ToLower(s)
+	for _, sub := range []string{
+		"task description:",
+		"the tool's output was truncated due to being too long",
+		"created at: 20",
+		"completed at: 20",
+	} {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripAntigravityBoilerplate(text string) string {
+	if !containsAntigravityBoilerplate(text) {
+		return text
+	}
+	var kept []string
+	for line := range strings.SplitSeq(text, "\n") {
+		if isAntigravityBoilerplateLine(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+const toolHookMaxFocusedRanFiles = 12
+
+func filterFocusedRanMetas(metas []index.SessionMeta) []index.SessionMeta {
+	if len(metas) == 0 {
+		return nil
+	}
+	var focused []index.SessionMeta
+	for _, m := range metas {
+		if len(m.Touched) <= toolHookMaxFocusedRanFiles {
+			focused = append(focused, m)
+		}
+	}
+	if len(focused) >= toolHookMinRanSessions {
+		return focused
+	}
+	return metas
+}
+
+func filterFocusedDecisionMetas(metas []index.SessionMeta) []index.SessionMeta {
+	if len(metas) == 0 {
+		return nil
+	}
+	focused := make([]index.SessionMeta, 0, len(metas))
+	for _, m := range metas {
+		if len(m.Touched) <= toolHookMaxFocusedRanFiles {
+			focused = append(focused, m)
+		}
+	}
+	return focused
+}
+
+func mentionsFileStrictForReadOnly(cwd, path, text string) bool {
+	if path == "" || text == "" {
+		return false
+	}
+	low := strings.ToLower(text)
+	slashPath := strings.TrimPrefix(filepath.ToSlash(path), "./")
+	if cwd != "" && filepath.IsAbs(path) {
+		if rel, err := filepath.Rel(cwd, path); err == nil && !strings.HasPrefix(rel, "..") {
+			slashPath = filepath.ToSlash(rel)
+		}
+	}
+	lowRel := strings.ToLower(slashPath)
+	if len(lowRel) >= 5 && strings.ContainsRune(lowRel, '/') && strings.Contains(low, lowRel) {
+		return true
+	}
+	fullBase := strings.ToLower(filepath.Base(slashPath))
+	if len(fullBase) >= 5 && strings.ContainsRune(fullBase, '.') && !hasGenericBasename(slashPath) && mentionsUnqualifiedOrSameDirBase(slashPath, fullBase, low) {
+		return true
+	}
+	return false
+}
+
+func isNonCodeDocOrConfigPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(filepath.Base(path))) {
+	case ".md", ".markdown", ".txt", ".rst", ".service", ".timer", ".socket", ".mount",
+		".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".env", ".lock",
+		".log", ".csv", ".tsv", ".xml", ".html", ".css", ".svg", ".pdf":
+		return true
+	}
+	return false
+}
+
+func ranMatchesFileTarget(cwd, path, ranLine string) bool {
+	if path == "" || ranLine == "" {
+		return true
+	}
+	cmd := ranLine
+	if _, rest, ok := strings.Cut(ranLine, "`"); ok {
+		if inner, _, ok2 := strings.Cut(rest, "`"); ok2 {
+			cmd = inner
+		}
+	}
+	lowCmd := strings.ToLower(strings.TrimSpace(cmd))
+	if lowCmd == "" || containsAntigravityBoilerplate(lowCmd) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(path))
+	stem := strings.TrimSuffix(base, strings.ToLower(filepath.Ext(base)))
+	mentionsPath := (len(base) >= 5 && strings.Contains(lowCmd, base)) ||
+		(len(stem) >= 5 && !isGenericFileStemPart(stem) && strings.Contains(lowCmd, stem))
+	if isNonCodeDocOrConfigPath(path) {
+		return mentionsPath
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	isPyCmd := strings.Contains(lowCmd, "pytest") || strings.Contains(lowCmd, "python -m unittest") || strings.Contains(lowCmd, "python3 -m unittest")
+	isGoCmd := strings.HasPrefix(lowCmd, "go test") || strings.Contains(lowCmd, " go test")
+	isRustCmd := strings.HasPrefix(lowCmd, "cargo test") || strings.Contains(lowCmd, " cargo test")
+	isJSCmd := strings.Contains(lowCmd, "vitest") || strings.Contains(lowCmd, "jest") || strings.Contains(lowCmd, "npm test") || strings.Contains(lowCmd, "pnpm test")
+	switch {
+	case isPyCmd && ext != ".py" && !mentionsPath:
+		return false
+	case isGoCmd && ext != ".go" && !mentionsPath:
+		return false
+	case isRustCmd && ext != ".rs" && !mentionsPath:
+		return false
+	case isJSCmd && !isTSOrJSExt(ext) && !mentionsPath:
+		return false
+	}
+	// If the command explicitly scopes to a subdir (e.g. `pytest src/gb/tests/`
+	// or `go test ./internal/search`), ensure path belongs to that subdir or
+	// shares its leading package segment.
+	relPath := filepath.ToSlash(strings.TrimPrefix(path, "./"))
+	if cwd != "" && filepath.IsAbs(path) {
+		if rel, err := filepath.Rel(cwd, path); err == nil && !strings.HasPrefix(rel, "..") {
+			relPath = filepath.ToSlash(rel)
+		}
+	}
+	lowRel := strings.ToLower(strings.TrimPrefix(relPath, "./"))
+	if strings.Contains(lowRel, "/") && !mentionsPath {
+		for tok := range strings.FieldsSeq(lowCmd) {
+			tok = strings.Trim(tok, "\"'`(),;")
+			tok = strings.TrimPrefix(tok, "./")
+			tok = strings.TrimSuffix(tok, "/...")
+			tok = strings.TrimSuffix(tok, "/")
+			if tok == "" || strings.HasPrefix(tok, "-") || !strings.Contains(tok, "/") {
+				continue
+			}
+			// Check first two path components for src/<pkg>/..., internal/<pkg>/..., cmd/<pkg>/...
+			parts := strings.Split(tok, "/")
+			if len(parts) >= 2 && (parts[0] == "src" || parts[0] == "internal" || parts[0] == "cmd" || parts[0] == "pkg" || parts[0] == "packages") {
+				scope := parts[0] + "/" + parts[1]
+				if !strings.HasPrefix(lowRel, scope+"/") && lowRel != scope {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func isEphemeralCompletionReport(s string) bool {
 	trimmed := strings.TrimSpace(s)
+	if containsAntigravityBoilerplate(trimmed) {
+		return true
+	}
 	low := strings.ToLower(trimmed)
 	for _, p := range []string{
 		"i fixed the ", "i fixed all ", "i fixed every ", "i fixed ",
@@ -884,7 +1093,7 @@ func fileReversalLineForWithTime(
 		touchedKey[k] = true
 		metaAt[k] = meta.Updated
 	}
-	collectUntouchedProjectGiveUpKeys(dir, path, projects, pol, self, resolver, gaveKeys, metaAt)
+	collectUntouchedProjectGiveUpKeys(dir, cwd, path, projects, pol, self, resolver, gaveKeys, metaAt)
 	if len(gaveKeys) == 0 {
 		return "", time.Time{}
 	}
@@ -960,7 +1169,7 @@ func mentionsExplicitFilePathForReversal(cwd, path, text string) bool {
 }
 
 func collectUntouchedProjectGiveUpKeys(
-	dir, path string,
+	dir, cwd, path string,
 	projects func() []string,
 	pol policy.Policy,
 	self func(index.SessionMeta, string) bool,
@@ -979,8 +1188,12 @@ func collectUntouchedProjectGiveUpKeys(
 	if err != nil {
 		return
 	}
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	for _, meta := range allMetas {
 		if !meta.GaveUp || len(meta.Touched) > 0 {
+			continue
+		}
+		if !allowWeb && isWebResearchHarness(meta.Harness) {
 			continue
 		}
 		if !pol.Allows(policy.ActivationAuto, meta.Project) || !fileMetaInScope(meta, path, names) {
@@ -1189,9 +1402,10 @@ func fileBreakageLineForSkipping(dir, cwd, path string, editSymbols []string, me
 	var panicLine, panicSym, panicWhy string
 	here := hookProjectMatcher(cwd)
 	for _, p := range pairs {
-		if p.Edit == "" || p.Error == "" {
+		if p.Edit == "" || p.Error == "" || containsAntigravityBoilerplate(p.Error) {
 			continue
 		}
+		pWhy := stripAntigravityBoilerplate(p.Why)
 		if skip != nil {
 			if _, sid, ok := strings.Cut(p.Key, ":"); ok && skip[sid] {
 				continue
@@ -1221,15 +1435,15 @@ func fileBreakageLineForSkipping(dir, cwd, path string, editSymbols []string, me
 				bestRank = rank
 				bestTest = tn
 				bestSym = p.Symbol
-				bestWhy = p.Why
+				bestWhy = pWhy
 			}
 			continue
 		}
 		if isSpecificBreakageError(p.Error) {
-			if panicLine == "" || (panicWhy == "" && p.Why != "") {
+			if panicLine == "" || (panicWhy == "" && pWhy != "") {
 				panicLine = truncateToolLine(search.SafeLine(strings.TrimSpace(p.Error)), 120)
 				panicSym = p.Symbol
-				panicWhy = p.Why
+				panicWhy = pWhy
 			}
 		}
 	}
@@ -2553,7 +2767,7 @@ func trimTrailingFragment(s string) string {
 // project being worked in now. It is what stops a same-named file in an
 // unrelated repo from being counted.
 func fileMetaInScope(meta index.SessionMeta, path string, projects []string) bool {
-	if slices.Contains(meta.Touched, path) {
+	if filepath.IsAbs(path) && slices.Contains(meta.Touched, path) {
 		return true
 	}
 	proj := meta.BareProject()

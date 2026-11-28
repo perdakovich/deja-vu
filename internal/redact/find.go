@@ -600,6 +600,10 @@ var (
 			return unique(runeStartBefore(v.s, k))
 		})
 
+	credPairENFind = newFinder(credPairENRE, 0, true, []string{"username", "login", "user"}, wordStart)
+	credPairRUFind = newFinder(credPairRURE, 0, true, []string{"логин", "пользователь", "юзер", "username", "login", "user"}, prevRuneStart)
+	credRUProseFind = newFinder(credRUProseRE, 0, true, []string{"парол"}, prevRuneStart)
+
 	// Key words in other languages, then the first ':' or '=' — no line break
 	// or '[' before it — within the 33 runes the filler allows.
 	intlFillerFind = newFinder(genericKVIntlFillerRE, 0, true, kvIntlHintsBase,
@@ -729,6 +733,7 @@ var finders = map[*regexp.Regexp]*finder{
 	providerRE: providerFind, connURLRE: connURLFind, bearerRE: bearerFind,
 	passwordFlagRE: passwordFlagFind, loginPassRE: loginFind,
 	prosePasswordRE: prosePasswordFind, genericKVIntlFillerRE: intlFillerFind,
+	credPairENRE: credPairENFind, credPairRURE: credPairRUFind, credRUProseRE: credRUProseFind,
 	intlValueRE:     intlValueFind,
 	genericKVIntlRE: intlKVFind, netrcRE: netrcFind, sshpassRE: sshpassFind,
 	mysqlPassRE: mysqlFind, awsSecretRE: awsSecretFind, authTokenRE: authTokenFind,

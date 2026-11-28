@@ -75,8 +75,10 @@ Trailing sentence after nested containers.
 		t.Fatalf("sessions = %d, want 1", len(ss))
 	}
 	s := ss[0]
-	if s.Harness != "ai-mode" || s.ID != "bb9aa9d83616c76c" || s.Project != "ai-mode" {
-		t.Fatalf("header = (%q, %q, %q), want (ai-mode, bb9aa9d83616c76c, ai-mode)", s.Harness, s.ID, s.Project)
+	// ai-mode is a flat archive harness without workspace attribution; only
+	// Harness identifies it, never a synthetic Project matching Harness.
+	if s.Harness != "ai-mode" || s.ID != "bb9aa9d83616c76c" || s.Project != "" {
+		t.Fatalf("header = (%q, %q, %q), want (ai-mode, bb9aa9d83616c76c, \"\")", s.Harness, s.ID, s.Project)
 	}
 	if s.Title != "minecraft horizon" {
 		t.Fatalf("title = %q, want %q", s.Title, "minecraft horizon")
@@ -157,8 +159,8 @@ Hi back!
 		t.Fatalf("sessions = %d, want 1", len(ss))
 	}
 	s := ss[0]
-	if s.Harness != "gemini-web" || s.ID != "31771a80939e79a6" {
-		t.Fatalf("got (%q, %q)", s.Harness, s.ID)
+	if s.Harness != "gemini-web" || s.ID != "31771a80939e79a6" || s.Project != "" {
+		t.Fatalf("got (%q, %q, %q), want (gemini-web, 31771a80939e79a6, \"\")", s.Harness, s.ID, s.Project)
 	}
 	if s.Kind != model.KindFork || s.Parent != "f826bbb999cd84ac" {
 		t.Fatalf("lineage = (%q, %q), want (fork, f826bbb999cd84ac)", s.Kind, s.Parent)
@@ -233,4 +235,52 @@ func TestCarveDiscoverySkipsAttachmentsAndAutomatedAndDedupes(t *testing.T) {
 	if !strings.Contains(ss[0].Messages[0].Text, "Plain Carve note body.") {
 		t.Fatalf("plain carve body = %q", ss[0].Messages[0].Text)
 	}
+}
+
+func TestCarveAiModeAndGeminiWebFlatVsNestedProject(t *testing.T) {
+	base := t.TempDir()
+	aiRoot := filepath.Join(base, "ai-mode")
+	aiSub := filepath.Join(aiRoot, "alpha-app")
+	gemRoot := filepath.Join(base, "gemini")
+	gemAuto := filepath.Join(gemRoot, ".automated")
+	gemSub := filepath.Join(gemRoot, "beta-app")
+	for _, d := range []string{aiSub, gemAuto, gemSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEJA_AIMODE_ROOT", aiRoot)
+	t.Setenv("DEJA_GEMINI_WEB_ROOT", gemRoot)
+
+	doc := "---yaml\nid: \"s1\"\ntitle: \"T\"\ngenerator: \"gorge:gemini@1\"\n---\n::: turn\n::: user\nhi\n:::\n::: model\nok\n:::\n:::\n"
+	write := func(p string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aiFlat := filepath.Join(aiRoot, "flat.crv")
+	aiNested := filepath.Join(aiSub, "nested.crv")
+	gemFlat := filepath.Join(gemRoot, "flat.crv")
+	gemHidden := filepath.Join(gemAuto, "auto.crv")
+	gemNested := filepath.Join(gemSub, "nested.crv")
+	for _, p := range []string{aiFlat, aiNested, gemFlat, gemHidden, gemNested} {
+		write(p)
+	}
+
+	check := func(parse func(string) ([]model.Session, error), path, wantHarness, wantProj string) {
+		t.Helper()
+		ss, err := parse(path)
+		if err != nil || len(ss) != 1 {
+			t.Fatalf("%s -> (%v, %v)", path, ss, err)
+		}
+		if ss[0].Harness != wantHarness || ss[0].Project != wantProj {
+			t.Fatalf("%s -> Harness=%q Project=%q, want (%q, %q)", path, ss[0].Harness, ss[0].Project, wantHarness, wantProj)
+		}
+	}
+	check(ParseAiModeFile, aiFlat, "ai-mode", "")
+	check(ParseAiModeFile, aiNested, "ai-mode", "alpha-app")
+	check(ParseGeminiWebFile, gemFlat, "gemini-web", "")
+	check(ParseGeminiWebFile, gemHidden, "gemini-web", "")
+	check(ParseGeminiWebFile, gemNested, "gemini-web", "beta-app")
 }

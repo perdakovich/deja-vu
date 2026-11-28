@@ -264,6 +264,14 @@ var (
 	// neither, and the value class stops at the first space so a sentence
 	// cannot be swallowed.
 	prosePasswordRE = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(password|passphrase|парол[ьяею])(\s+(?:is|was|это|будет)\s+)(\\*['"]?)([^\s'"]{8,128})`)
+	// Bounded length checks for user/secret values live in skipCredPair /
+	// skipCredRUProse rather than large `{1,64}` / `{4,128}` RE2 quantifiers,
+	// avoiding NFA state blowup on `TestFindersMatchRegexes` and long logs.
+	credPairENRE = regexp.MustCompile(`(?i)\b(username|login|user)([ \t]*[:=—–-][ \t]*|[ \t]+)\\*["']?([^\s,;:/\\"'\n]+)\\*["']?(?:[ \t]*[,;/|—–][ \t]*|[ \t]+(?:and[ \t]+)?)(password|passwd|pwd|pass)([ \t]*[:=—–-][ \t]*|[ \t]+(?:(?:is|was)[ \t]+)?)(\\*['"]?)([^\s,;'"()[\]{}<>\n]{4,})`)
+	credPairRURE = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(логин[ауе]?|пользователь|юзер|username|login|user)([ \t]*[:=—–-][ \t]*|[ \t]+)\\*["']?([^\s,;:/\\"'\n]+)\\*["']?(?:[ \t]*[,;/|—–][ \t]*|[ \t]+(?:(?:и|and)[ \t]+)?)(парол[ьяею]|password|passwd|pwd|pass)([ \t]*[:=—–-][ \t]*|[ \t]+(?:(?:это|будет|такой[:=—–-]*|is|was)[ \t]+)?)(\\*['"]?)([^\s,;'"()[\]{}<>\n]{4,})`)
+	// Russian conversational password clauses with em-dash or bounded prepositional
+	// filler (`пароль от аккаунта superpass99`, `пароль такой: SecretWord`, `пароль — qwerty12345`).
+	credRUProseRE = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(парол[ьяею])([ \t]*(?:[:=—–-][ \t]*|[ \t]+(?:(?:от|для|к)[ \t]+[\p{L}\p{N}_-]+[ \t]*)?(?:(?:это|будет|такой)[ \t]*)?(?:[:=—–-][ \t]*)?))(\\*['"]?)([^\s,;'"()[\]{}<>\n]{6,})`)
 )
 
 // worthRedactingIntl reports whether a non-ASCII value looks like a secret
@@ -930,7 +938,107 @@ func redactAssignments(s, lower string, p *kindPass) string {
 			return !worthRedactingIntl(m[4])
 		})
 	}
+	// Paired login+password and conversational RU password clauses run behind
+	// narrow substring gates so unrelated transcripts pay zero cost and
+	// English-only text never touches the Cyrillic rules (#intl_gate_test).
+	if strings.Contains(lower, "pass") || strings.Contains(lower, "pwd") {
+		if strings.Contains(lower, "user") || strings.Contains(lower, "login") {
+			s = replaceGroup(s, credPairENRE, 7, "[redacted:credential]", p, skipCredPair)
+		}
+	}
+	if hasNonASCII(s) && (strings.Contains(lower, "парол") || strings.Contains(lower, "логин") ||
+		strings.Contains(lower, "юзер") || strings.Contains(lower, "пользовател")) {
+		if (strings.Contains(lower, "парол") || strings.Contains(lower, "pass") || strings.Contains(lower, "pwd")) &&
+			(strings.Contains(lower, "логин") || strings.Contains(lower, "пользовател") || strings.Contains(lower, "юзер") ||
+				strings.Contains(lower, "user") || strings.Contains(lower, "login")) {
+			s = replaceGroup(s, credPairRURE, 7, "[redacted:credential]", p, skipCredPair)
+		}
+		if strings.Contains(lower, "парол") {
+			s = replaceGroup(s, credRUProseRE, 4, "[redacted:credential]", p, skipCredRUProse)
+		}
+	}
 	return s
+}
+
+var credProseWords = map[string]bool{
+	"authentication": true, "auth": true, "failed": true, "failure": true,
+	"success": true, "succeeded": true, "wrong": true, "correct": true,
+	"invalid": true, "valid": true, "missing": true, "required": true,
+	"optional": true, "expired": true, "reset": true, "change": true,
+	"changed": true, "recovery": true, "recover": true, "prompt": true,
+	"check": true, "checked": true, "error": true, "denied": true,
+	"accepted": true, "rejected": true, "blocked": true, "locked": true,
+	"unlocked": true, "disabled": true, "enabled": true, "unknown": true,
+	"default": true, "already": true, "mismatch": true, "hash": true,
+	"hashed": true, "stored": true, "saved": true, "found": true,
+	"from": true, "into": true, "with": true, "only": true,
+	"here": true, "must": true, "should": true, "cannot": true,
+	"never": true, "always": true, "field": true, "policy": true,
+	"rules": true, "manager": true, "vault": true, "helper": true,
+	"input": true, "string": true, "value": true,
+	"неправильный": true, "неверный": true, "подходит": true, "подошёл": true,
+	"поменяем": true, "лежит": true, "сброшен": true, "устарел": true,
+	"обязателен": true, "пустой": true, "строка": true, "значение": true,
+	"простой": true, "сложный": true, "старый": true, "новый": true,
+	"переменная": true, "аутентификация": true,
+}
+
+func hasAssignDelim(s string) bool {
+	return strings.ContainsAny(s, ":=—–-")
+}
+
+func hasMixedCaseSecret(v string) bool {
+	v = strings.Trim(v, `"'`)
+	if utf8.RuneCountInString(v) < 8 || utf8.RuneCountInString(v) > 128 {
+		return false
+	}
+	var upper, lower bool
+	for _, r := range v {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		}
+		if upper && lower {
+			return true
+		}
+	}
+	return false
+}
+
+func skipCredPair(m []string) bool {
+	if utf8.RuneCountInString(m[3]) > 64 {
+		return true
+	}
+	val := strings.Trim(m[7], `"'`)
+	if n := utf8.RuneCountInString(val); n < 4 || n > 128 {
+		return true
+	}
+	if notASecretValue(val) || credProseWords[strings.ToLower(val)] {
+		return true
+	}
+	// Bare "user <x> password <y>" with spaces only is too close to English
+	// prose ("for user alice password reset") unless at least one side uses an
+	// assignment delimiter (`:`, `=`, `—`, `–`, `-`).
+	if strings.EqualFold(m[1], "user") && !hasAssignDelim(m[2]) && !hasAssignDelim(m[5]) {
+		return true
+	}
+	return false
+}
+
+func skipCredRUProse(m []string) bool {
+	val := strings.Trim(m[4], `"'`)
+	if n := utf8.RuneCountInString(val); n < 6 || n > 128 {
+		return true
+	}
+	if notASecretValue(val) || credProseWords[strings.ToLower(val)] {
+		return true
+	}
+	if chosenSecret(val) {
+		return false
+	}
+	return !(hasAssignDelim(m[2]) && hasMixedCaseSecret(val))
 }
 
 type cliFlagSpans struct {

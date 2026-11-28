@@ -98,12 +98,14 @@ type repoSymbolMap struct {
 }
 
 const (
-	repoSymbolDiskMagic   = "DJSYMM01"
-	repoSymbolDiskTTL     = 60 * time.Second
-	repoSymbolDiskVersion = 3
-	repoSymbolDiskHdrLen  = 8 + 4 + 1 + 8
-	maxSymDiskStrings     = 4_000_000
-	maxSymDiskEntries     = 4_000_000
+	repoSymbolDiskMagic       = "DJSYMM01"
+	repoSymbolDiskTTL         = 24 * time.Hour
+	repoSymbolDiskFallbackTTL = 60 * time.Second
+	repoSymbolDiskVersion     = 3
+	repoSymbolDiskHdrLen      = 8 + 4 + 1 + 8
+	maxSymDiskStrings         = 4_000_000
+	maxSymDiskEntries         = 4_000_000
+	repoSymbolMtimeMaxFiles   = 4096
 )
 
 var (
@@ -115,6 +117,31 @@ var (
 	repoSymbolScanMinFilesBeforeDeadline       = 128
 	repoSymbolScanHook                   func(string)
 )
+
+func repoSymbolMtimeLimit() int {
+	return max(repoSymbolScanMaxFiles, repoSymbolMtimeMaxFiles)
+}
+
+func repoSymbolMapHasFullMtimeCoverage(cached repoSymbolMap) bool {
+	if len(cached.dirMtimes) == 0 || cached.capped {
+		return false
+	}
+	if cached.numFiles == 0 {
+		return true
+	}
+	return len(cached.fileMtimes) > 0 && len(cached.fileMtimes) >= cached.numFiles
+}
+
+func repoSymbolDiskExpired(cached repoSymbolMap) bool {
+	if cached.at.IsZero() {
+		return true
+	}
+	age := time.Since(cached.at)
+	if repoSymbolMapHasFullMtimeCoverage(cached) {
+		return age >= repoSymbolDiskTTL
+	}
+	return age >= repoSymbolDiskFallbackTTL
+}
 
 func repoSymbolMapMtimesMatch(cached repoSymbolMap) bool {
 	if len(cached.dirMtimes) == 0 {
@@ -139,7 +166,16 @@ func repoSymbolMapMtimesMatch(cached repoSymbolMap) bool {
 }
 
 func repoSymbolMapFresh(cached repoSymbolMap) bool {
-	if cached.at.IsZero() || time.Since(cached.at) >= 5*time.Second {
+	if cached.at.IsZero() {
+		return false
+	}
+	if repoSymbolMapHasFullMtimeCoverage(cached) {
+		if time.Since(cached.at) >= repoSymbolDiskTTL {
+			return false
+		}
+		return repoSymbolMapMtimesMatch(cached)
+	}
+	if time.Since(cached.at) >= 5*time.Second {
 		return false
 	}
 	return repoSymbolMapMtimesMatch(cached)
@@ -466,6 +502,9 @@ func parseRepoSymbolHeader(data []byte) (time.Time, bool) {
 	if time.Since(at) >= repoSymbolDiskTTL {
 		return time.Time{}, false
 	}
+	if data[12] == 1 && time.Since(at) >= repoSymbolDiskFallbackTTL {
+		return time.Time{}, false
+	}
 	return at, true
 }
 
@@ -612,7 +651,7 @@ func decodeRepoSymbolMap(data []byte, cwd string) (repoSymbolMap, bool) {
 	if cwd != "" {
 		cleanCWD = filepath.Clean(cwd)
 	}
-	return repoSymbolMap{
+	idx := repoSymbolMap{
 		at:         at,
 		cwd:        cleanCWD,
 		files:      files,
@@ -628,7 +667,11 @@ func decodeRepoSymbolMap(data []byte, cwd string) (repoSymbolMap, bool) {
 		fileSizes:  fileSizes,
 		numFiles:   numFiles,
 		capped:     data[12] == 1,
-	}, true
+	}
+	if repoSymbolDiskExpired(idx) {
+		return repoSymbolMap{}, false
+	}
+	return idx, true
 }
 
 func loadRepoSymbolMapFromDisk(dir, scanRoot, cwd string) (repoSymbolMap, bool) {
@@ -727,7 +770,7 @@ func loadRepoSymbolMap(cwd string) repoSymbolMap {
 		return nil
 	})
 	idx.numFiles = len(idx.files)
-	if idx.numFiles > 64 {
+	if idx.numFiles > repoSymbolMtimeLimit() {
 		idx.fileMtimes = nil
 		idx.fileSizes = nil
 	}
@@ -760,11 +803,9 @@ func indexWalkedRepoFileBounded(cwd, scanRoot, p string, d fs.DirEntry, idx *rep
 		rel = r2
 	}
 	info, infoErr := d.Info()
-	if len(idx.files) < 64 {
+	if infoErr != nil || d.Type()&fs.ModeSymlink != 0 {
 		if st, stErr := os.Stat(p); stErr == nil {
 			info, infoErr = st, nil
-			idx.fileMtimes[p] = st.ModTime().UnixNano()
-			idx.fileSizes[p] = st.Size()
 		}
 	}
 	maxFile := maxRepoSymbolFileBytes
@@ -773,6 +814,10 @@ func indexWalkedRepoFileBounded(cwd, scanRoot, p string, d fs.DirEntry, idx *rep
 			idx.capped = true
 			return false
 		}
+	}
+	if infoErr == nil && len(idx.files) < repoSymbolMtimeLimit() {
+		idx.fileMtimes[p] = info.ModTime().UnixNano()
+		idx.fileSizes[p] = info.Size()
 	}
 	rel = filepath.ToSlash(rel)
 	ext := filepath.Ext(d.Name())
@@ -1184,6 +1229,40 @@ func nonASCIIStemVariants(words []string) []string {
 	return stems
 }
 
+func promptHasExplicitRepoTargetCue(asked string) bool {
+	for tok := range strings.FieldsSeq(asked) {
+		cleaned := strings.Trim(tok, "\"'`(),:;!?[]{}<>")
+		if cleaned == "" {
+			continue
+		}
+		if colon := strings.IndexByte(cleaned, ':'); colon > 0 {
+			cleaned = cleaned[:colon]
+		}
+		if looksLikePromptFileRef(cleaned) {
+			return true
+		}
+		trimmedDir := strings.TrimSuffix(strings.TrimPrefix(cleaned, "./"), "/")
+		if strings.Contains(trimmedDir, "/") && !strings.HasPrefix(trimmedDir, "/") && !strings.Contains(trimmedDir, "://") && !strings.Contains(trimmedDir, "..") {
+			return true
+		}
+	}
+	for _, tok := range identifierTokens(asked) {
+		if len(tok) >= 6 && isSymbolLikeCaseOrUnderscore(tok) && !isCommonKeyword(strings.ToLower(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonASCIILetter(s string) bool {
+	for _, r := range s {
+		if r > 127 && unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // promptTaskTargetsLine maps natural-language module phrases, rare repository
 // identifiers, and historical prompt-to-edit correlations onto live repository
 // source files and their verified test recipes at Turn 0.
@@ -1191,8 +1270,11 @@ func promptTaskTargetsLine(dir, cwd, asked string, seen, skip map[string]bool) (
 	if cwd == "" || policy.SourceHintsOff() || !policy.Load().Allows(policy.ActivationAuto, "") {
 		return "", nil
 	}
-	asked = strings.TrimSpace(digest.StripHarnessBlocks(asked))
+	asked = strings.TrimSpace(stripAntigravityBoilerplate(digest.StripHarnessBlocks(asked)))
 	if asked == "" {
+		return "", nil
+	}
+	if !promptTermsWorthAsking(prompt.Terms(focusPromptForTaskRecall(asked))) && !promptHasExplicitRepoTargetCue(asked) {
 		return "", nil
 	}
 	focused, codeSpans, quotedPhrases := focusTaskPrompt(asked)
@@ -1506,6 +1588,7 @@ type taskScoreParams struct {
 	structRareCap     int
 	structVeryRareCap int
 	bodyRareCap       int
+	nonASCIIPrompt    bool
 }
 
 func collectCooccurNeighborVotes(dir, asked string, idx *repoSymbolMap, qWords, projSelf map[string]bool, structVeryRareCap int) map[string]int {
@@ -1650,21 +1733,24 @@ func scoreSingleRepoFile(f repoFileEntry, p *taskScoreParams) (float64, bool) {
 func scoreSessionBoostSignals(rel string, p *taskScoreParams, rareHits int, score float64, anchorHit bool) (float64, int, bool) {
 	baseScore := score
 	baseRare := rareHits
-	if addScore, addRare, anchor := evalSessionBoostTier(p.histBoost[rel], p.histSessions[rel], 3.8, 4.2, 11.0, rareHits, score); addScore > 0 || addRare > 0 {
+	hasGrounding := baseScore > 0 || baseRare > 0
+	if addScore, addRare, anchor := evalSessionBoostTier(p.histBoost[rel], p.histSessions[rel], 3.8, 4.2, 11.0, rareHits, score, hasGrounding, p.nonASCIIPrompt); addScore > 0 || addRare > 0 {
 		score += addScore
 		rareHits += addRare
 		if anchor {
 			anchorHit = true
 		}
 	}
-	if addScore, addRare, anchor := evalSessionBoostTier(p.bm25Boost[rel], p.bm25Sessions[rel], 4.0, 4.3, 10.5, rareHits, score); addScore > 0 || addRare > 0 {
+	if addScore, addRare, anchor := evalSessionBoostTier(p.bm25Boost[rel], p.bm25Sessions[rel], 4.0, 4.3, 10.5, rareHits, score, hasGrounding, p.nonASCIIPrompt); addScore > 0 || addRare > 0 {
 		score += addScore
 		rareHits += addRare
 		if anchor {
 			anchorHit = true
 		}
 	}
-	if !anchorHit && p.histSessions[rel] >= 1 && p.bm25Sessions[rel] >= 1 {
+	// Never fabricate anchorHit/rareHits from session history alone when the
+	// file has zero lexical, structural, or body overlap with the prompt.
+	if hasGrounding && !anchorHit && p.histSessions[rel] >= 1 && p.bm25Sessions[rel] >= 1 {
 		combined := p.histBoost[rel] + p.bm25Boost[rel]
 		if combined >= 5.2 {
 			anchorHit = true
@@ -1722,14 +1808,14 @@ func scoreCooccurVotes(f repoFileEntry, p *taskScoreParams, rareHits int) (addSc
 	return addScore, addRare, anchor
 }
 
-func evalSessionBoostTier(boost float64, sessions int, multiMin, singleMin, multiCap float64, rareHits int, curScore float64) (addScore float64, addRare int, anchor bool) {
+func evalSessionBoostTier(boost float64, sessions int, multiMin, singleMin, multiCap float64, rareHits int, curScore float64, hasGrounding, allowCrossScriptMulti bool) (addScore float64, addRare int, anchor bool) {
 	if boost <= 0 {
 		return 0, 0, false
 	}
 	switch {
-	case sessions >= 2 && boost >= multiMin:
+	case sessions >= 2 && boost >= multiMin && (hasGrounding || allowCrossScriptMulti):
 		return max(min(boost, multiCap), 6.5), 2, true
-	case sessions == 1 && boost >= singleMin:
+	case sessions == 1 && boost >= singleMin && hasGrounding:
 		return max(min(boost, 8.5), 6.4), 2, true
 	case rareHits >= 1 && boost >= 2.2:
 		return min(boost, 5.5), 1, true
@@ -2042,6 +2128,7 @@ func scoreTaskTargetCandidates(dir, cwd, asked, focused string, codeSpans, quote
 		structRareCap:     structRareCap,
 		structVeryRareCap: structVeryRareCap,
 		bodyRareCap:       bodyRareCap,
+		nonASCIIPrompt:    hasNonASCIILetter(focused) && len(extractPromptASCIIWords(focused)) == 0,
 	}
 	type cand struct {
 		rel   string
@@ -3173,6 +3260,9 @@ func bm25SessionTouchedBoost(dir, cwd, asked string, skip map[string]bool) (map[
 		if (skip != nil && skip[s.ID]) || s.Kind == "cron" {
 			continue
 		}
+		if !cwdAllowsWebResearchHarnesses(cwd) && isWebResearchHarness(s.Harness) {
+			continue
+		}
 		m, sc := 0, 0
 		if i < len(matched) {
 			m = matched[i]
@@ -3605,12 +3695,15 @@ func collectHistoricalMatchedDocs(dir, cwd string, qTerms []string, skip map[str
 		if (skip != nil && skip[m.ID]) || len(m.Touched) == 0 || !pol.Allows(policy.ActivationAuto, m.Project) {
 			continue
 		}
+		if !cwdAllowsWebResearchHarnesses(cwd) && isWebResearchHarness(m.Harness) {
+			continue
+		}
 		if len(projNames) > 0 && !slices.Contains(projNames, m.Project) {
 			continue
 		}
 		totalProj++
-		titleLow := strings.ToLower(m.Title)
-		hay := titleLow + " " + strings.ToLower(m.Settled)
+		titleLow := strings.ToLower(stripAntigravityBoilerplate(m.Title))
+		hay := titleLow + " " + strings.ToLower(stripAntigravityBoilerplate(m.Settled))
 		var hits []string
 		var tHits map[string]bool
 		for _, qt := range qTerms {
@@ -3764,10 +3857,28 @@ func historicalTitleTouchedBoost(dir, cwd, asked string, skip map[string]bool) (
 	return aggregateQualifiedHistBoosts(qualifiedDocs, fileSessionDF, hubFileCap)
 }
 
+func sessionBelongsToCwdProject(cwd, project string, projNames []string) bool {
+	if project == "" {
+		return len(projNames) == 0 && sources.RepoRoot(cwd) != ""
+	}
+	if len(projNames) > 0 {
+		for _, cand := range projNames {
+			if cand != "" && (strings.EqualFold(project, cand) || index.ProjectInScope(project, cand)) {
+				return true
+			}
+		}
+		return false
+	}
+	plain := sources.PlainProjectName(cwd)
+	return plain != "" && (strings.EqualFold(project, plain) || index.ProjectEndsWithSegment(project, plain))
+}
+
 func sessionActionMapLineForPrompt(dir, cwd, asked string, ss []model.Session, skip map[string]bool) string {
-	if dir == "" || cwd == "" || len(ss) == 0 {
+	if dir == "" || cwd == "" || len(ss) == 0 || safeScanRoot(cwd) == "" {
 		return ""
 	}
+	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	var idx repoSymbolMap
 	var byRel map[string]repoFileEntry
@@ -3780,8 +3891,20 @@ func sessionActionMapLineForPrompt(dir, cwd, asked string, ss []model.Session, s
 	pathMemo := &touchedPathMemo{}
 	var targets []string
 	for _, s := range ss {
+		if !allowWeb && isWebResearchHarness(s.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s.Project, projNames) {
+			continue
+		}
 		meta, ok := sessionMetaForTouched(dir, s)
 		if !ok || len(meta.Touched) == 0 {
+			continue
+		}
+		if !allowWeb && isWebResearchHarness(meta.Harness) {
+			continue
+		}
+		if meta.Project != "" && !sessionBelongsToCwdProject(cwd, meta.Project, projNames) {
 			continue
 		}
 		resolved, okT := filterAndRankTouchedTargetsWithDFMemo(cwd, &idx, &byRel, qWords, fileSessionDF, meta.Touched, 36, pathMemo)
@@ -3818,7 +3941,7 @@ func rankedTouchedConsensusLine(dir, cwd string, ranked []model.Session, matched
 }
 
 func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.Session, matched, strong []int, seen, skip map[string]bool) (string, string) {
-	if dir == "" || cwd == "" || len(ranked) == 0 {
+	if dir == "" || cwd == "" || len(ranked) == 0 || safeScanRoot(cwd) == "" {
 		return "", ""
 	}
 	fi, err := os.Stat(cwd)
@@ -3827,6 +3950,7 @@ func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.
 	}
 	pol := policy.Load()
 	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	fileSessionDF := projectFileSessionDF(dir, cwd, skip)
 	hubFileCap := projectHubFileCap(dir, cwd, skip)
@@ -3847,7 +3971,10 @@ func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.
 		if s.Kind == "cron" || !pol.Allows(policy.ActivationAuto, s.Project) {
 			continue
 		}
-		if len(projNames) > 0 && s.Project != "" && !slices.Contains(projNames, s.Project) {
+		if !allowWeb && isWebResearchHarness(s.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s.Project, projNames) {
 			continue
 		}
 		mCount, sCount := 0, 0
@@ -3958,7 +4085,11 @@ func allowTwoTermLeafMatch(qWords map[string]bool, touched []string, fileSession
 }
 
 func singleStrongSessionTouchedLineWithDF(dir, cwd, asked string, ranked []model.Session, matched, strong []int, seen, skip map[string]bool, pol policy.Policy, fileSessionDF map[string]int, hubFileCap int) (string, string) {
+	if safeScanRoot(cwd) == "" {
+		return "", ""
+	}
 	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	var symIdx repoSymbolMap
 	var byRel map[string]repoFileEntry
@@ -3969,7 +4100,10 @@ func singleStrongSessionTouchedLineWithDF(dir, cwd, asked string, ranked []model
 		if (skip != nil && skip[s0.ID]) || s0.Kind == "cron" || !pol.Allows(policy.ActivationAuto, s0.Project) {
 			continue
 		}
-		if len(projNames) > 0 && !slices.Contains(projNames, s0.Project) {
+		if !allowWeb && isWebResearchHarness(s0.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s0.Project, projNames) {
 			continue
 		}
 		m0, s0Count := 0, 0
@@ -4034,6 +4168,7 @@ func resolveRepoTouchedTargets(cwd string, touched []string) []string {
 func resolveRepoTouchedTargetsMemo(cwd string, touched []string, memo *touchedPathMemo) []string {
 	var primary, tests []string
 	seen := map[string]bool{}
+	cwdRepo := sources.RepoRoot(cwd)
 	for _, raw := range touched {
 		var rel string
 		if memo != nil {
@@ -4061,6 +4196,9 @@ func resolveRepoTouchedTargetsMemo(cwd string, touched []string, memo *touchedPa
 			continue
 		}
 		abs := filepath.Join(cwd, filepath.FromSlash(rel))
+		if fileRepo := sources.RepoRoot(filepath.Dir(abs)); fileRepo != "" && fileRepo != cwdRepo {
+			continue
+		}
 		var exists bool
 		if memo != nil {
 			if cached, ok := memo.exists[abs]; ok {
@@ -4110,7 +4248,10 @@ func formatLocalizedTargetsLine(dir, cwd, prefix string, targets []string, skip 
 			co = coupledCommitGuardForFiles(cwd, []string{primary})
 		}
 	}
-	ran := fileHookRanLineFor(dir, primary, inScope)
+	ran := fileHookRanLineFor(dir, primary, filterFocusedRanMetas(inScope))
+	if ran != "" && !ranMatchesFileTarget(cwd, primary, ran) {
+		ran = ""
+	}
 	if ran == "" {
 		_, fileSyms := fileHookSymbols(cwd, primary, "")
 		ran = siblingTestLineFor(cwd, primary, fileSyms)
@@ -4130,9 +4271,13 @@ func scopedFileSessionsForPrompt(dir, cwd, rel string, skip map[string]bool) []i
 	}
 	pol := policy.Load()
 	projects := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	var inScope []index.SessionMeta
 	for _, meta := range index.FileSessions(dir, rel) {
 		if skip != nil && skip[meta.ID] {
+			continue
+		}
+		if !allowWeb && isWebResearchHarness(meta.Harness) {
 			continue
 		}
 		if !pol.Allows(policy.ActivationAuto, meta.Project) {
