@@ -42,6 +42,7 @@ var facetNamespaces = map[string]bool{
 	"harness": true,
 	"lang":    true,
 	"kind":    true,
+	"topic":   true,
 }
 
 var genericDirs = map[string]bool{

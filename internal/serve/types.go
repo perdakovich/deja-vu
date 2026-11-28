@@ -62,7 +62,71 @@ type MetaResponse struct {
 	PolicyRule        string            `json:"policy_rule"`
 	ReadOnly          bool              `json:"read_only"`
 	TopicsAvailable   []string          `json:"topics_available"`
+	TopicsRail        []TopicRailItem   `json:"topics_rail,omitempty"`
 	IndexStamp        string            `json:"index_stamp"`
+}
+
+// TopicsRequest holds parameters for Engine.Topics (GET /api/topics).
+type TopicsRequest struct {
+	Query          string
+	Kind           string // ""|"all" (default), "emergent" (alias "auto"), "curated" (alias "5c"), "drifted"
+	Sort           string // ""|"activity" (default), "count", "drift", "recent"
+	IncludeSpawned bool
+}
+
+// TopicsResponse is the wire payload for GET /api/topics.
+type TopicsResponse struct {
+	Query           string         `json:"query"`
+	Kind            string         `json:"kind"`
+	Sort            string         `json:"sort"`
+	ElapsedMs       float64        `json:"elapsed_ms"`
+	Total           int            `json:"total"`
+	CuratedCount    int            `json:"curated_count"`
+	EmergentCount   int            `json:"emergent_count"`
+	DriftedCount    int            `json:"drifted_count"`
+	CoveredEpisodes int            `json:"covered_episodes"`
+	VisibleEpisodes int            `json:"visible_episodes"`
+	Topics          []TopicSummary `json:"topics"`
+}
+
+// TopicSummary is one curated 5C or emergent auto-discovered topic row.
+type TopicSummary struct {
+	Slug             string         `json:"slug"`
+	Title            string         `json:"title"`
+	Kind             string         `json:"kind"`                        // "curated" | "emergent"
+	Domain           string         `json:"domain,omitempty"`            // e.g. "infra", "code", "research", or 5C Domain
+	Query            string         `json:"query"`                       // always "+topic:<slug>"
+	Summary          string         `json:"summary"`                     // 1-line C1 summary or newest settled exemplar
+	LatestConclusion string         `json:"latest_conclusion,omitempty"` // newest substantive meta.Settled
+	EpisodeCount     int            `json:"episode_count"`
+	UniqueThreads    int            `json:"unique_threads"`
+	Recent7d         int            `json:"recent_7d"`
+	Recent30d        int            `json:"recent_30d"`
+	DriftCount       int            `json:"drift_count"`
+	CuratedUpdated   string         `json:"curated_updated,omitempty"`
+	LastActive       string         `json:"last_active"`
+	RelativeTime     string         `json:"relative_time"`
+	BurstLevel       int            `json:"burst_level"` // Kleinberg 3-state: 0=dormant, 1=steady, 2=burst
+	ActivityScore    float64        `json:"activity_score"`
+	Bins             []int          `json:"bins"` // len==12 weekly bins ending at now
+	Repos            []string       `json:"repos"`
+	Hosts            []string       `json:"hosts"`
+	Harnesses        []string       `json:"harnesses"`
+	SubsumedTags     []string       `json:"subsumed_tags"`
+	SignatureTerms   []string       `json:"signature_terms"`
+	TopFiles         []string       `json:"top_files"`
+	TopCommands      []string       `json:"top_commands"`
+	DriftEpisodes    []DriftEpisode `json:"drift_episodes,omitempty"`
+}
+
+// TopicRailItem is a compact curated or emergent topic entry for the facet rail.
+type TopicRailItem struct {
+	Slug       string `json:"slug"`
+	Kind       string `json:"kind"` // "curated" | "emergent"
+	Count      int    `json:"count"`
+	DriftCount int    `json:"drift_count"`
+	BurstLevel int    `json:"burst_level"`
+	Query      string `json:"query"` // "+topic:<slug>"
 }
 
 // SearchResponse is the wire payload for GET /api/search.
@@ -100,15 +164,18 @@ type FacetBucket struct {
 	Negated bool   `json:"negated"`
 }
 
-// TopicCard is a pinned 5C topic summary with drift tracking.
+// TopicCard is a pinned 5C or emergent topic summary with drift tracking.
 type TopicCard struct {
 	Slug          string         `json:"slug"`
 	Title         string         `json:"title"`
+	Kind          string         `json:"kind,omitempty"`
 	Domain        string         `json:"domain"`
 	Updated       string         `json:"updated"`
+	EpisodeCount  int            `json:"episode_count,omitempty"`
 	C1Summary     string         `json:"c1_summary"`
 	C3Invariants  []string       `json:"c3_invariants"`
 	C4Pointers    []string       `json:"c4_pointers"`
+	SubsumedTags  []string       `json:"subsumed_tags,omitempty"`
 	DriftCount    int            `json:"drift_count"`
 	DriftEpisodes []DriftEpisode `json:"drift_episodes"`
 }

@@ -135,6 +135,14 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 		writeJSON(w, http.StatusOK, e.Graph(req), isHead)
 	case "/api/notes":
 		writeJSON(w, http.StatusOK, e.NotesAndRecalls(), isHead)
+	case "/api/topics":
+		req := TopicsRequest{
+			Query:          q.Get("q"),
+			Kind:           q.Get("kind"),
+			Sort:           q.Get("sort"),
+			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
+		}
+		writeJSON(w, http.StatusOK, e.Topics(req), isHead)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found", isHead)
 	}

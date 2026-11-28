@@ -74,6 +74,7 @@ type catalogSnapshot struct {
 	dateEnd        string
 	topics         []parsedTopic
 	topicSlugs     []string
+	autoTopics     *autoTopicCatalog
 	rules          FacetRules
 }
 
@@ -221,6 +222,7 @@ func (e *Engine) Meta() MetaResponse {
 		PolicyRule:        s.policyRule,
 		ReadOnly:          e.cfg.ReadOnly,
 		TopicsAvailable:   topics,
+		TopicsRail:        s.autoTopics.railItems(),
 		IndexStamp:        s.stamp,
 	}
 }
@@ -305,6 +307,8 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 		}
 	}
 
+	autoTopics := buildAutoTopics(entries, topics, rules, e.now())
+
 	dateStart, dateEnd := "", ""
 	if len(entries) > 0 {
 		dateEnd = formatDay(entries[0].meta.Updated)
@@ -333,6 +337,7 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 		dateEnd:        dateEnd,
 		topics:         topics,
 		topicSlugs:     topicSlugs,
+		autoTopics:     autoTopics,
 		rules:          rules,
 	}, nil
 }

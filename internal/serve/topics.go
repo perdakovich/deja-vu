@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type parsedTopic struct {
@@ -19,13 +21,37 @@ type parsedTopic struct {
 	c3Invariants []string
 	c4Pointers   []string
 	aliases      []string
+	rawAliases   []string
+	c4Repos      []string
+	c4Hosts      []string
 }
 
 var (
 	topicHeadingRE   = regexp.MustCompile(`^##\s+(.*)$`)
 	mdListPrefixRE   = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+`)
 	fileSchemeLinkRE = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
+	c4RepoPathRE     = regexp.MustCompile(`(?i)/(?:projects|repos|workspaces)/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
+	c4SSHHostRE      = regexp.MustCompile(`(?i)\bssh\s+(?:-[a-z0-9]+\s+\S+\s+)*(?:[a-z0-9._-]+@)?([a-z0-9][a-z0-9._-]{1,40})\b`)
 )
+
+// builtInTopicAliases augments curated 5C cards with domain-specific bilingual
+// and tool aliases so cards like raypeat/browser/ltg-desktop match real sessions
+// without requiring manual edits to wiki/topics/*.md.
+var builtInTopicAliases = map[string][]string{
+	"raypeat":     {"ray peat", "рей пит", "рей питу", "рей пита", "рэй пит", "haidut", "raypeat.ru", "bioenergetic", "prometabolic", "cyproheptadine"},
+	"browser":     {"gb", "gb-desktop", "camoufox", "marionette", "gorge.sock", "webextension"},
+	"apinet":      {"apinet.cloud", "apinet-tg", "paperclip", "new-api"},
+	"ltg-desktop": {"psi_tab_unloader", "psi-tab-unloader", "tab governor", "ltg"},
+	"phasma":      {"austria", "unlock_austria"},
+	"gorge":       {"gorge_app", "gorge.db"},
+}
+
+// webArchiverMarkers identify genuine archiver-engineering sessions when
+// matching web-chat harnesses (gemini-web / ai-mode) against a curated topic
+// sharing the harness name.
+var webArchiverMarkers = []string{
+	"hnvqhb", "batchexecute", "gorge/gemini", "gemini-web.md", ".crv", "carve",
+}
 
 // cleanTopicFileLinks rewrites local `[label](file:///...)` Markdown links into
 // clean inline code “ `label` “ while preserving `**bold**`, “ `code` “,
@@ -102,6 +128,7 @@ func parseTopicMarkdown(fileSlug, body string, mtime time.Time) parsedTopic {
 	}
 	section := ""
 	var c1Lines []string
+	var rawC4Lines []string
 	for rawLine := range strings.SplitSeq(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, "# ") && section == "" {
@@ -127,8 +154,11 @@ func parseTopicMarkdown(fileSlug, body string, mtime time.Time) parsedTopic {
 				t.c3Invariants = append(t.c3Invariants, clipRunes(safeLine(cleanTopicFileLinks(item)), 220))
 			}
 		case "c4":
-			if item := extractTopicBullet(line); item != "" && len(t.c4Pointers) < 10 {
-				t.c4Pointers = append(t.c4Pointers, clipRunes(safeLine(cleanTopicFileLinks(item)), 220))
+			if item := extractTopicBullet(line); item != "" {
+				rawC4Lines = append(rawC4Lines, item)
+				if len(t.c4Pointers) < 10 {
+					t.c4Pointers = append(t.c4Pointers, clipRunes(safeLine(cleanTopicFileLinks(item)), 220))
+				}
 			}
 		}
 	}
@@ -138,7 +168,8 @@ func parseTopicMarkdown(fileSlug, body string, mtime time.Time) parsedTopic {
 	if t.updatedStr == "" && !t.updatedTime.IsZero() {
 		t.updatedStr = t.updatedTime.UTC().Format(time.RFC3339)
 	}
-	t.aliases = buildTopicAliases(t.slug, fileSlug)
+	t.c4Repos, t.c4Hosts = harvestC4Tokens(rawC4Lines, t.slug)
+	t.aliases = buildTopicAliases(t.slug, fileSlug, t.rawAliases)
 	return t
 }
 
@@ -164,7 +195,54 @@ func parseTopicMetaLine(t *parsedTopic, line string) {
 			t.updatedTime = parsed
 			t.updatedStr = val
 		}
+	case "aliases":
+		for raw := range strings.SplitSeq(val, ",") {
+			if a := strings.ToLower(strings.TrimSpace(raw)); a != "" {
+				t.rawAliases = append(t.rawAliases, a)
+			}
+		}
 	}
+}
+
+func harvestC4Tokens(lines []string, topicSlug string) (repos, hosts []string) {
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	seenRepo := make(map[string]bool)
+	seenHost := make(map[string]bool)
+	for _, line := range lines {
+		// Skip sibling-topic cross-references so one topic does not absorb another.
+		if strings.Contains(strings.ToLower(line), "sibling topic") {
+			continue
+		}
+		for _, m := range c4RepoPathRE.FindAllStringSubmatch(line, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			slug := cleanSlug(m[1])
+			if slug == "" || slug == "beanp" || isBlockedEmergentRepo(slug) || seenRepo[slug] {
+				continue
+			}
+			// Keep repo pointers that belong to this card's own slug/family.
+			if slug == topicSlug || strings.Contains(slug, topicSlug) || strings.Contains(topicSlug, slug) {
+				seenRepo[slug] = true
+				repos = append(repos, slug)
+			}
+		}
+		for _, m := range c4SSHHostRE.FindAllStringSubmatch(line, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			h := cleanHostToken(m[1], FacetRules{})
+			if h != "" && !seenHost[h] {
+				seenHost[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	slices.Sort(repos)
+	slices.Sort(hosts)
+	return repos, hosts
 }
 
 func parseTopicTime(s string) (time.Time, bool) {
@@ -206,7 +284,7 @@ func extractTopicBullet(line string) string {
 	return strings.TrimSpace(mdListPrefixRE.ReplaceAllString(line, ""))
 }
 
-func buildTopicAliases(slug, fileSlug string) []string {
+func buildTopicAliases(slug, fileSlug string, extra []string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	add := func(s string) {
@@ -221,15 +299,40 @@ func buildTopicAliases(slug, fileSlug string) []string {
 	if compact := strings.ReplaceAll(slug, "-", ""); compact != slug {
 		add(compact)
 	}
+	for _, a := range builtInTopicAliases[slug] {
+		add(a)
+	}
+	for _, a := range extra {
+		add(a)
+	}
 	return out
 }
 
 func (c *catalogSnapshot) matchTopic(pq ParsedQuery) *TopicCard {
+	// 1. Direct match via active +topic:<slug> facet (supports both curated and emergent).
+	for _, af := range pq.ActiveFacets {
+		if af.Negated || af.Namespace != "topic" {
+			continue
+		}
+		if c.autoTopics != nil {
+			if ts, ok := c.autoTopics.bySlug[af.Value]; ok {
+				if ts.Kind == "curated" {
+					if pt := c.findTopicByToken(ts.Slug); pt != nil {
+						return c.buildTopicCard(*pt)
+					}
+				}
+				return topicCardFromSummary(ts)
+			}
+		}
+		if pt := c.findTopicByToken(af.Value); pt != nil {
+			return c.buildTopicCard(*pt)
+		}
+	}
 	if len(c.topics) == 0 {
 		return nil
 	}
 	var matched *parsedTopic
-	// 1. Direct match via active repo: or host: facet.
+	// 2. Direct match via active repo: or host: facet.
 	for _, af := range pq.ActiveFacets {
 		if af.Negated || (af.Namespace != "repo" && af.Namespace != "host") {
 			continue
@@ -239,10 +342,18 @@ func (c *catalogSnapshot) matchTopic(pq ParsedQuery) *TopicCard {
 			break
 		}
 	}
-	// 2. Match via query terms.
+	// 3. Match via query terms (including adjacent bigrams like "ray peat").
 	if matched == nil {
 		for _, term := range pq.Terms {
 			if t := c.findTopicByToken(term); t != nil {
+				matched = t
+				break
+			}
+		}
+	}
+	if matched == nil && len(pq.Terms) >= 2 {
+		for i := range len(pq.Terms) - 1 {
+			if t := c.findTopicByToken(pq.Terms[i] + " " + pq.Terms[i+1]); t != nil {
 				matched = t
 				break
 			}
@@ -252,6 +363,30 @@ func (c *catalogSnapshot) matchTopic(pq ParsedQuery) *TopicCard {
 		return nil
 	}
 	return c.buildTopicCard(*matched)
+}
+
+func topicCardFromSummary(ts TopicSummary) *TopicCard {
+	pointers := make([]string, 0, len(ts.TopFiles)+len(ts.TopCommands))
+	for _, f := range ts.TopFiles {
+		pointers = append(pointers, "`"+f+"`")
+	}
+	for _, cmd := range ts.TopCommands {
+		pointers = append(pointers, "`$ "+cmd+"`")
+	}
+	return &TopicCard{
+		Slug:          ts.Slug,
+		Title:         ts.Title,
+		Kind:          ts.Kind,
+		Domain:        ts.Domain,
+		Updated:       ts.LastActive,
+		EpisodeCount:  ts.EpisodeCount,
+		SubsumedTags:  slices.Clone(ts.SubsumedTags),
+		C1Summary:     ts.Summary,
+		C3Invariants:  []string{},
+		C4Pointers:    pointers,
+		DriftCount:    ts.DriftCount,
+		DriftEpisodes: slices.Clone(ts.DriftEpisodes),
+	}
 }
 
 func (c *catalogSnapshot) findTopicByToken(tok string) *parsedTopic {
@@ -269,14 +404,16 @@ func (c *catalogSnapshot) findTopicByToken(tok string) *parsedTopic {
 
 func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 	var drift []*catalogEntry
+	episodeCount := 0
 	for _, e := range c.entries {
 		if e.isSpawned {
 			continue
 		}
-		if !t.updatedTime.IsZero() && !e.meta.Updated.After(t.updatedTime) {
+		if !entryMatchesTopic(e, t) {
 			continue
 		}
-		if entryMatchesTopic(e, t) {
+		episodeCount++
+		if !t.updatedTime.IsZero() && e.meta.Updated.After(t.updatedTime) {
 			drift = append(drift, e)
 		}
 	}
@@ -285,18 +422,28 @@ func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 	driftEps := make([]DriftEpisode, 0, shown)
 	for _, e := range drift[:shown] {
 		driftEps = append(driftEps, DriftEpisode{
-			ID:      safePath(e.meta.ID),
+			ID:      safeSessionID(e.meta.ID),
 			ShortID: e.shortID,
 			Harness: e.meta.Harness,
 			Title:   e.title,
 			Updated: formatRFC3339(e.meta.Updated),
 		})
 	}
+	var subsumed []string
+	if c.autoTopics != nil {
+		if ts, ok := c.autoTopics.bySlug[t.slug]; ok {
+			episodeCount = ts.EpisodeCount
+			subsumed = slices.Clone(ts.SubsumedTags)
+		}
+	}
 	return &TopicCard{
 		Slug:          t.slug,
 		Title:         t.title,
+		Kind:          "curated",
 		Domain:        t.domain,
 		Updated:       t.updatedStr,
+		EpisodeCount:  episodeCount,
+		SubsumedTags:  subsumed,
 		C1Summary:     t.c1Summary,
 		C3Invariants:  slices.Clone(t.c3Invariants),
 		C4Pointers:    slices.Clone(t.c4Pointers),
@@ -306,21 +453,99 @@ func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 }
 
 func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
+	isWebChat := e.meta.Harness == "gemini-web" || e.meta.Harness == "ai-mode"
+	// Prevent the 2,418-episode harness-repo false positive: imported Carve web
+	// chats carry repo:gemini-web / repo:ai-mode solely from their harness name.
+	if isWebChat && t.slug == e.meta.Harness {
+		for _, m := range webArchiverMarkers {
+			if strings.Contains(e.titleLow, m) || strings.Contains(e.settledLow, m) {
+				return true
+			}
+		}
+		return false
+	}
+
 	if e.facetSet["repo:"+t.slug] || e.facetSet["host:"+t.slug] {
 		return true
 	}
-	if strings.Contains(e.projectLow, t.slug) || strings.Contains(e.titleLow, t.slug) {
-		return true
-	}
-	for _, p := range e.touchedLow {
-		if strings.Contains(p, t.slug) {
+	for _, r := range t.c4Repos {
+		if e.facetSet["repo:"+r] {
 			return true
 		}
 	}
-	for _, cmd := range e.cmdsLow {
-		if strings.Contains(cmd, t.slug) {
+	for _, h := range t.c4Hosts {
+		if e.facetSet["host:"+h] {
 			return true
+		}
+	}
+
+	aliases := t.aliases
+	if len(aliases) == 0 && t.slug != "" {
+		aliases = []string{t.slug}
+	}
+	for _, alias := range aliases {
+		if !isWebChat && matchTopicAlias(e.projectLow, alias) {
+			return true
+		}
+		if matchTopicAlias(e.titleLow, alias) || matchTopicAlias(e.settledLow, alias) {
+			return true
+		}
+		for _, p := range e.touchedLow {
+			if matchTopicAlias(p, alias) {
+				return true
+			}
+		}
+		for _, cmd := range e.cmdsLow {
+			if matchTopicAlias(cmd, alias) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// matchTopicAlias matches alias inside already-lowercased text, enforcing
+// non-alphanumeric word boundaries for short aliases (<5 runes) so "gb" never
+// matches "rgb" and "ltg" never matches "altg".
+func matchTopicAlias(haystack, alias string) bool {
+	if haystack == "" || alias == "" {
+		return false
+	}
+	if utf8.RuneCountInString(alias) >= 5 {
+		return strings.Contains(haystack, alias)
+	}
+	return containsWordToken(haystack, alias)
+}
+
+func containsWordToken(haystack, token string) bool {
+	if haystack == "" || token == "" {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], token)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(token)
+		leftOK := pos == 0
+		if !leftOK {
+			r, _ := utf8.DecodeLastRuneInString(haystack[:pos])
+			leftOK = !isAlphaNumRune(r)
+		}
+		rightOK := end == len(haystack)
+		if !rightOK {
+			r, _ := utf8.DecodeRuneInString(haystack[end:])
+			rightOK = !isAlphaNumRune(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+func isAlphaNumRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
