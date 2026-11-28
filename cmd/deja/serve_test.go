@@ -220,10 +220,21 @@ func TestServeResumeResolver(t *testing.T) {
 	if aiInfo.OpenKind != "browser" || aiInfo.WebURL != "https://www.google.com/?udm=50&q=hello%20world" {
 		t.Errorf("ai-mode open info = %+v", aiInfo)
 	}
-	dsInfo := serveOpenResolver("deepseek", "ds-1234", "")
-	if dsInfo.OpenKind != "" {
-		t.Errorf("deepseek should not be natively openable, got %+v", dsInfo)
+	dsInfo := serveOpenResolver("deepseek", "session-a20697e2-1e66-453a-a946-2b0a9a2b173d", "")
+	if dsInfo.OpenKind != "browser" || dsInfo.OpenLabel != "Firefox · dsh" || dsInfo.WebURL != "http://127.0.0.1:3080/?session=a20697e2-1e66-453a-a946-2b0a9a2b173d" || !strings.Contains(dsInfo.ResumeCmd, "http://127.0.0.1:3080/?session=a20697e2-1e66-453a-a946-2b0a9a2b173d") {
+		t.Errorf("deepseek default open info = %+v", dsInfo)
 	}
+	t.Setenv("DEJA_DSH_URL", "http://127.0.0.1:13080/")
+	dsCustom := serveOpenResolver("deepseek", "ds-1234", "")
+	if dsCustom.OpenKind != "browser" || dsCustom.OpenLabel != "Firefox · dsh" || dsCustom.WebURL != "http://127.0.0.1:13080/?session=ds-1234" {
+		t.Errorf("deepseek custom DEJA_DSH_URL open info = %+v", dsCustom)
+	}
+	t.Setenv("DEJA_DSH_URL", "off")
+	dsDisabled := serveOpenResolver("deepseek", "ds-1234", "")
+	if dsDisabled.OpenKind != "" || !strings.Contains(dsDisabled.ResumeCmd, "deja show") {
+		t.Errorf("deepseek disabled DEJA_DSH_URL open info = %+v", dsDisabled)
+	}
+	t.Setenv("DEJA_DSH_URL", "")
 
 	for _, badID := range []string{"", "bad;id", "x\"><script>", "-flag"} {
 		if badCLI, badWeb := serveResumeResolver("antigravity", badID, ""); badCLI != "" || badWeb != "" {

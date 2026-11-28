@@ -253,6 +253,21 @@ func serveOpenResolver(harness, id, path string) serve.OpenInfo {
 			Argv:      []string{"agy", "--conversation", convID},
 		}
 	}
+	if strings.EqualFold(harness, "deepseek") {
+		webURL := serve.ResolveDSHWebURL(id)
+		if webURL == "" {
+			return serve.OpenInfo{
+				ResumeCmd: "deja show " + digest.Short(id),
+				ErrReason: "deepseek session has no resolvable DSH web URL",
+			}
+		}
+		return serve.OpenInfo{
+			OpenKind:  "browser",
+			OpenLabel: "Firefox · dsh",
+			ResumeCmd: serve.BrowserResumeCommand(runtime.GOOS, webURL),
+			WebURL:    webURL,
+		}
+	}
 
 	workdir, cmdline, err := resumeCommand(model.Session{Harness: harness, ID: id, Path: path})
 	if err != nil {
