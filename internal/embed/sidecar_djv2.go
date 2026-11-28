@@ -14,8 +14,9 @@ import (
 var magicDJV2 = [4]byte{'D', 'J', 'V', '2'}
 
 const (
-	djv2QuantAsymUINT8 uint8 = 1
-	djv2Align                = 64
+	djv2QuantAsymUINT8  uint8 = 1
+	djv2FlagSigmaScaled uint8 = 1 << 0
+	djv2Align                 = 64
 )
 
 func textHash128(text string) [16]byte {
@@ -94,25 +95,36 @@ func cosineAsymUINT8(q []float32, qSum, qNormSq float64, codes []uint8, minVal, 
 		vv := float64(dim) * vVal * vVal
 		return dot / math.Sqrt(qNormSq*vv)
 	}
-	var qDotC float32
-	var cSq uint32
-	var cSum uint32
+	q = q[:dim:dim]
+	codes = codes[:dim:dim]
+	var qDot0, qDot1, qDot2, qDot3 float32
+	var cSq0, cSq1 uint32
+	var cSum0, cSum1 uint32
 	i := 0
 	for ; i+3 < dim; i += 4 {
-		c0, c1, c2, c3 := codes[i], codes[i+1], codes[i+2], codes[i+3]
-		fc0, fc1, fc2, fc3 := float32(c0), float32(c1), float32(c2), float32(c3)
-		qDotC += q[i]*fc0 + q[i+1]*fc1 + q[i+2]*fc2 + q[i+3]*fc3
+		qw := q[i : i+4 : i+4]
+		cw := codes[i : i+4 : i+4]
+		c0, c1, c2, c3 := cw[0], cw[1], cw[2], cw[3]
+		qDot0 += qw[0] * float32(c0)
+		qDot1 += qw[1] * float32(c1)
+		qDot2 += qw[2] * float32(c2)
+		qDot3 += qw[3] * float32(c3)
 		u0, u1, u2, u3 := uint32(c0), uint32(c1), uint32(c2), uint32(c3)
-		cSum += u0 + u1 + u2 + u3
-		cSq += u0*u0 + u1*u1 + u2*u2 + u3*u3
+		cSum0 += u0 + u1
+		cSum1 += u2 + u3
+		cSq0 += u0*u0 + u1*u1
+		cSq1 += u2*u2 + u3*u3
 	}
 	for ; i < dim; i++ {
 		c := codes[i]
 		u := uint32(c)
-		qDotC += q[i] * float32(c)
-		cSum += u
-		cSq += u * u
+		qDot0 += q[i] * float32(c)
+		cSum0 += u
+		cSq0 += u * u
 	}
+	qDotC := (qDot0 + qDot1) + (qDot2 + qDot3)
+	cSum := cSum0 + cSum1
+	cSq := cSq0 + cSq1
 	mn := float64(minVal)
 	sc := (float64(maxVal) - mn) / 255.0
 	dot := mn*qSum + sc*float64(qDotC)
@@ -127,8 +139,8 @@ func cosineAsymUINT8(q []float32, qSum, qNormSq float64, codes []uint8, minVal, 
 	return dot / math.Sqrt(prod)
 }
 
-// computeCorpusSigma estimates the empirical Median Absolute Deviation (MAD) of
-// pairwise random cosine similarities across distinct vectors in the index.
+// computeCorpusSigma estimates the empirical Gaussian-equivalent SD (1.4826 * MAD)
+// of pairwise random cosine similarities across distinct vectors in the index.
 func computeCorpusSigma(unique [][]float32) float32 {
 	u := len(unique)
 	if u < 2 {
@@ -143,7 +155,7 @@ func computeCorpusSigma(unique [][]float32) float32 {
 			}
 		}
 	} else {
-		// Deterministic splitmix64 pair sampler so DJV2 builds are byte-reproducible.
+		// Deterministic splitmix64 pair sampler so sidecar builds are byte-reproducible.
 		state := uint64(0x9e3779b97f4a7c15) ^ uint64(u) //nolint:gosec // non-negative length
 		nextRand := func() uint64 {
 			state += 0x9e3779b97f4a7c15
@@ -174,10 +186,10 @@ func computeCorpusSigma(unique [][]float32) float32 {
 		devs[i] = math.Abs(c - med)
 	}
 	sort.Float64s(devs)
-	mad := medianSorted(devs)
-	if mad <= 0 {
+	sigma := madToSigma * medianSorted(devs)
+	if sigma <= 0 {
 		// On tiny discrete stores (e.g. N=3 where two pairs tie), the median
-		// deviation can hit 0 even when cosines vary; fall back to 0.6745 * SD.
+		// deviation can hit 0 even when cosines vary; fall back to 1.0 * SD.
 		var mean float64
 		for _, c := range samples {
 			mean += c
@@ -188,12 +200,12 @@ func computeCorpusSigma(unique [][]float32) float32 {
 			d := c - mean
 			sq += d * d
 		}
-		mad = 0.67448975 * math.Sqrt(sq/float64(len(samples)))
+		sigma = math.Sqrt(sq / float64(len(samples)))
 	}
-	if math.IsNaN(mad) || math.IsInf(mad, 0) || mad < 0 {
+	if math.IsNaN(sigma) || math.IsInf(sigma, 0) || sigma < 0 {
 		return 0
 	}
-	return float32(mad)
+	return float32(sigma)
 }
 
 func medianSorted(sorted []float64) float64 {
@@ -209,87 +221,28 @@ func medianSorted(sorted []float64) float64 {
 
 // writeDJV2Stream serializes Sidecar s in columnar DJV2 AsymUINT8 format.
 func writeDJV2Stream(w io.Writer, s Sidecar) error {
-	ver := s.Version
-	if ver == 0 {
-		ver = sidecarVersion
+	prep, err := prepareSidecarColumns(s)
+	if err != nil {
+		return err
 	}
-	dim := s.Dim
-	if dim == 0 && len(s.Vectors) > 0 {
-		dim = len(s.Vectors[0].Values)
-	}
-
-	// Intern session keys into a compact dictionary.
-	keyIndex := make(map[string]uint32, min(len(s.Vectors), 1024))
-	keys := make([]string, 0, min(len(s.Vectors), 1024))
-	keyIDs := make([]uint32, len(s.Vectors))
-	keyArenaLen := 0
-	for i, v := range s.Vectors {
-		id, ok := keyIndex[v.Key]
-		if !ok {
-			if len(v.Key) > math.MaxUint16 {
-				return errors.New("session key exceeds DJV2 limit")
-			}
-			id = uint32(len(keys)) //nolint:gosec // bounded by count <= 10M
-			keyIndex[v.Key] = id
-			keys = append(keys, v.Key)
-			keyArenaLen += len(v.Key)
-		}
-		keyIDs[i] = id
-	}
-
-	// Deduplicate identical passage texts by SHA256_128 textHash. When textHash is
-	// unset (e.g. raw Sidecar structs constructed directly in unit tests), keep one
-	// vector row per logical entry so file size depends strictly on record count.
-	vecByHash := make(map[[16]byte]uint32, len(s.Vectors))
-	uniqueVecs := make([][]float32, 0, len(s.Vectors))
-	vecIDs := make([]uint32, len(s.Vectors))
-	hashes := make([][16]byte, len(s.Vectors))
-	var zeroHash [16]byte
-
-	for i, v := range s.Vectors {
-		if dim > 0 && len(v.Values) != dim {
-			return errors.New("inconsistent vector dimension in sidecar")
-		}
-		h := v.textHash
-		hashes[i] = h
-		if len(v.Values) == 0 {
-			continue
-		}
-		if h != zeroHash {
-			if uid, ok := vecByHash[h]; ok {
-				vecIDs[i] = uid
-				continue
-			}
-			uid := uint32(len(uniqueVecs)) //nolint:gosec // bounded by len(s.Vectors)
-			vecByHash[h] = uid
-			uniqueVecs = append(uniqueVecs, v.Values)
-			vecIDs[i] = uid
-			continue
-		}
-		uid := uint32(len(uniqueVecs)) //nolint:gosec // bounded by len(s.Vectors)
-		uniqueVecs = append(uniqueVecs, v.Values)
-		vecIDs[i] = uid
-	}
-
-	sigma := s.corpusSigma
-	if sigma <= 0 && len(uniqueVecs) >= 2 && dim >= 2 {
-		sigma = computeCorpusSigma(uniqueVecs)
-	}
+	dim := prep.dim
+	keys := prep.keys
+	uniqueVecs := prep.uniqueVecs
 
 	cw := &countingErrWriter{w: w}
 	cw.write(magicDJV2[:])
-	cw.u16(ver)
+	cw.u16(prep.ver)
 	cw.u16(uint16(dim)) //nolint:gosec // dim <= 16384
 	cw.u8(djv2QuantAsymUINT8)
-	cw.u8(0) // flags
-	cw.f32(sigma)
+	cw.u8(djv2FlagSigmaScaled) // flags: corpusSigma is already 1.4826-scaled SD
+	cw.f32(prep.sigma)
 	cw.str(s.Model)
 	cw.str(s.Generation)
 	cw.u64(uint64(len(s.Vectors)))
 	cw.u64(uint64(s.Covered)) //nolint:gosec // non-negative count
 	cw.u64(uint64(len(uniqueVecs)))
-	cw.u32(uint32(len(keys)))    //nolint:gosec // bounded
-	cw.u32(uint32(keyArenaLen))  //nolint:gosec // bounded
+	cw.u32(uint32(len(keys)))       //nolint:gosec // bounded
+	cw.u32(uint32(prep.keyArenaLen)) //nolint:gosec // bounded
 
 	// Key lengths + contiguous key bytes.
 	buf := make([]byte, 0, max(4096, dim))
@@ -331,10 +284,10 @@ func writeDJV2Stream(w io.Writer, s Sidecar) error {
 		cw.write(buf)
 		buf = buf[:0]
 	}
-	for i := range hashes {
-		cw.write(hashes[i][:])
+	for i := range prep.hashes {
+		cw.write(prep.hashes[i][:])
 	}
-	for _, kid := range keyIDs {
+	for _, kid := range prep.keyIDs {
 		buf = binary.LittleEndian.AppendUint32(buf, kid)
 		if len(buf) >= 64<<10 {
 			cw.write(buf)
@@ -345,7 +298,7 @@ func writeDJV2Stream(w io.Writer, s Sidecar) error {
 		cw.write(buf)
 		buf = buf[:0]
 	}
-	for _, vid := range vecIDs {
+	for _, vid := range prep.vecIDs {
 		buf = binary.LittleEndian.AppendUint32(buf, vid)
 		if len(buf) >= 64<<10 {
 			cw.write(buf)
@@ -365,9 +318,6 @@ func writeDJV2Stream(w io.Writer, s Sidecar) error {
 
 	if len(uniqueVecs) > 0 && dim > 0 {
 		minMaxPairs := make([][2]float32, len(uniqueVecs))
-		codeRow := make([]uint8, dim)
-		// Quantize in two passes or buffer minMax + codes? Since UniqueVecs * 8 B is tiny
-		// (< 1.5 MB even for 180k vectors), quantize into codes or compute min/max first!
 		allCodes := make([]uint8, len(uniqueVecs)*dim)
 		workers := min(runtime.GOMAXPROCS(0), 8, max(1, len(uniqueVecs)/256))
 		if workers <= 1 {
@@ -393,7 +343,6 @@ func writeDJV2Stream(w io.Writer, s Sidecar) error {
 			}
 			wg.Wait()
 		}
-		_ = codeRow
 		for _, mm := range minMaxPairs {
 			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(mm[0]))
 			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(mm[1]))
@@ -445,7 +394,15 @@ func parseDJV2Bytes(data []byte) (djv2Parsed, error) {
 	if qkind != djv2QuantAsymUINT8 {
 		return djv2Parsed{}, errors.New("unsupported DJV2 quantization")
 	}
+	flags := data[9]
 	sigma := math.Float32frombits(binary.LittleEndian.Uint32(data[10:14]))
+	if math.IsNaN(float64(sigma)) || math.IsInf(float64(sigma), 0) || sigma < 0 {
+		sigma = 0
+	}
+	if sigma > 0 && (flags&djv2FlagSigmaScaled) == 0 {
+		// Legacy DJV2 stored raw unscaled MAD (~0.6745 * SD); scale to SD units.
+		sigma = float32(float64(sigma) * madToSigma)
+	}
 	pos := 14
 
 	readStr := func() (string, bool) {
@@ -475,18 +432,23 @@ func parseDJV2Bytes(data []byte) (djv2Parsed, error) {
 	count64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 	covered64 := binary.LittleEndian.Uint64(data[pos+8 : pos+16])
 	unique64 := binary.LittleEndian.Uint64(data[pos+16 : pos+24])
-	keyCount := int(binary.LittleEndian.Uint32(data[pos+24 : pos+28]))
-	keyArenaLen := int(binary.LittleEndian.Uint32(data[pos+28 : pos+32]))
+	keyCount64 := uint64(binary.LittleEndian.Uint32(data[pos+24 : pos+28]))
+	keyArenaLen64 := uint64(binary.LittleEndian.Uint32(data[pos+28 : pos+32]))
 	pos += 32
 
-	if count64 > 10_000_000 || unique64 > count64 {
+	if count64 > 10_000_000 || unique64 > count64 || covered64 > 100_000_000 {
 		return djv2Parsed{}, errors.New("invalid vector sidecar dimensions")
+	}
+	if keyCount64 > count64 || keyArenaLen64 > 128<<20 {
+		return djv2Parsed{}, errors.New("invalid DJV2 key table")
+	}
+	if int64(count64) > math.MaxInt/16 || int64(unique64)*int64(dim) > math.MaxInt-int64(pos) {
+		return djv2Parsed{}, errors.New("DJV2 sidecar exceeds addressable size")
 	}
 	count := int(count64)
 	unique := int(unique64)
-	if keyCount < 0 || keyCount > count || keyArenaLen < 0 || keyArenaLen > 128<<20 {
-		return djv2Parsed{}, errors.New("invalid DJV2 key table")
-	}
+	keyCount := int(keyCount64)
+	keyArenaLen := int(keyArenaLen64)
 	take := func(n int) ([]byte, bool) {
 		if n < 0 || pos > len(data)-n {
 			return nil, false
@@ -538,6 +500,18 @@ func parseDJV2Bytes(data []byte) (djv2Parsed, error) {
 	vecIDsB, ok := take(count * 4)
 	if !ok {
 		return djv2Parsed{}, errors.New("truncated DJV2 vecIDs")
+	}
+	for i := range count {
+		kid := int(binary.LittleEndian.Uint32(keyIDsB[i*4 : i*4+4]))
+		if kid >= len(keys) {
+			return djv2Parsed{}, errors.New("corrupt DJV2 key index")
+		}
+		if unique > 0 {
+			vid := int(binary.LittleEndian.Uint32(vecIDsB[i*4 : i*4+4]))
+			if vid >= unique {
+				return djv2Parsed{}, errors.New("corrupt DJV2 vector index")
+			}
+		}
 	}
 
 	if rem := pos % djv2Align; rem != 0 {
@@ -640,15 +614,9 @@ func readDJV2File(path string) (Sidecar, error) {
 
 	for i := range p.count {
 		kid := binary.LittleEndian.Uint32(p.keyIDsB[i*4 : i*4+4])
-		if int(kid) >= len(p.keys) {
-			return Sidecar{}, errors.New("corrupt DJV2 key index")
-		}
 		vid := binary.LittleEndian.Uint32(p.vecIDsB[i*4 : i*4+4])
 		var vals []float32
-		if p.dim > 0 {
-			if int(vid) >= p.uniqueVecs {
-				return Sidecar{}, errors.New("corrupt DJV2 vector index")
-			}
+		if p.dim > 0 && p.uniqueVecs > 0 {
 			base := int(vid) * p.dim
 			vals = floatArena[base : base+p.dim : base+p.dim]
 		}
@@ -667,121 +635,6 @@ func readDJV2File(path string) (Sidecar, error) {
 		}
 	}
 	return out, nil
-}
-
-// MmapSidecar provides zero-copy quantized AsymUINT8 access directly over an
-// mmap-backed DJV2 sidecar (~0.05 ms cold open, 0 float32 heap allocations).
-type MmapSidecar struct {
-	cleanup func() error
-	parsed  djv2Parsed
-	walVecs []Vector
-}
-
-// OpenMmap opens Path(dir) as a zero-copy mmap-backed DJV2 column store (plus
-// any uncommitted .vectors.wal delta). Caller must call Close when done.
-func OpenMmap(dir string) (*MmapSidecar, error) {
-	data, cleanup, err := mmapReadFile(Path(dir))
-	if err != nil {
-		return nil, err
-	}
-	p, err := parseDJV2Bytes(data)
-	if err != nil {
-		_ = cleanup()
-		return nil, err
-	}
-	walGen, walCov, walVecs, _ := readWAL(WALPath(dir), p.model, p.dim)
-	if walGen != "" {
-		p.gen = walGen
-	}
-	if walCov > p.covered {
-		p.covered = walCov
-	}
-	return &MmapSidecar{cleanup: cleanup, parsed: p, walVecs: walVecs}, nil
-}
-
-// Close releases the underlying mmap mapping.
-func (m *MmapSidecar) Close() error {
-	if m == nil || m.cleanup == nil {
-		return nil
-	}
-	fn := m.cleanup
-	m.cleanup = nil
-	return fn()
-}
-
-// CorpusSigma returns the empirical MAD of pairwise random cosines stored in the DJV2 header.
-func (m *MmapSidecar) CorpusSigma() float64 {
-	if m == nil || m.parsed.version < 2 || m.parsed.corpusSigma <= 0 {
-		return 0
-	}
-	return float64(m.parsed.corpusSigma)
-}
-
-// Count returns total logical records (base DJV2 + WAL).
-func (m *MmapSidecar) Count() int {
-	if m == nil {
-		return 0
-	}
-	return m.parsed.count + len(m.walVecs)
-}
-
-// UniqueCount returns unique quantized vector rows in the base DJV2 column.
-func (m *MmapSidecar) UniqueCount() int {
-	if m == nil {
-		return 0
-	}
-	return m.parsed.uniqueVecs
-}
-
-// MaxSessionCosines computes the best cosine per session directly over the
-// mmap-backed AsymUINT8 column without unpacking float32s.
-func (m *MmapSidecar) MaxSessionCosines(query []float32, allowKey func(string) bool) map[string]float64 {
-	if m == nil || m.parsed.dim == 0 || len(query) != m.parsed.dim {
-		return nil
-	}
-	var qSum, qNormSq float64
-	for _, x := range query {
-		fx := float64(x)
-		qSum += fx
-		qNormSq += fx * fx
-	}
-	if qNormSq == 0 {
-		return nil
-	}
-	dim := m.parsed.dim
-	uScores := make([]float64, m.parsed.uniqueVecs)
-	uComputed := make([]bool, m.parsed.uniqueVecs)
-	best := make(map[string]float64, 64)
-
-	for i := range m.parsed.count {
-		kid := binary.LittleEndian.Uint32(m.parsed.keyIDsB[i*4 : i*4+4])
-		key := m.parsed.keys[kid]
-		if allowKey != nil && !allowKey(key) {
-			continue
-		}
-		vid := int(binary.LittleEndian.Uint32(m.parsed.vecIDsB[i*4 : i*4+4]))
-		sc := uScores[vid]
-		if !uComputed[vid] {
-			mn := math.Float32frombits(binary.LittleEndian.Uint32(m.parsed.minMaxB[vid*8 : vid*8+4]))
-			mx := math.Float32frombits(binary.LittleEndian.Uint32(m.parsed.minMaxB[vid*8+4 : vid*8+8]))
-			sc = cosineAsymUINT8(query, qSum, qNormSq, m.parsed.codesB[vid*dim:(vid+1)*dim], mn, mx)
-			uScores[vid] = sc
-			uComputed[vid] = true
-		}
-		if prev, ok := best[key]; !ok || sc > prev {
-			best[key] = sc
-		}
-	}
-	for _, v := range m.walVecs {
-		if allowKey != nil && !allowKey(v.Key) {
-			continue
-		}
-		sc := Cosine(query, v.Values)
-		if prev, ok := best[v.Key]; !ok || sc > prev {
-			best[v.Key] = sc
-		}
-	}
-	return best
 }
 
 type countingErrWriter struct {

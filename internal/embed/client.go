@@ -33,6 +33,9 @@ type Client struct {
 	// nothing: a prefix someone chose is never second-guessed.
 	queryPrefixSet bool
 	sendInputType  bool
+	// VerifyCanary forces a live 1-vector canary cosine check on incremental
+	// EmbedIndex runs even for small/toy vector dimensions (< 128).
+	VerifyCanary bool
 }
 
 // autoQueryPrefix is what goes in front of a query embedded against vectors
@@ -42,30 +45,42 @@ type Client struct {
 // the matching half lands in the passage space and ranks by accident.
 const autoQueryPrefix = "Query: "
 
-// queryPrefixFor is the query prefix to use against s: the configured one,
-// or "Query: " when none was configured and s was made with "Document: ".
-func (c *Client) queryPrefixFor(s Sidecar) string {
+func (c *Client) queryPrefixForModel(storedModel string) string {
 	if c.QueryPrefix != "" || c.queryPrefixSet {
 		return c.QueryPrefix
 	}
 	if _, set := os.LookupEnv("DEJA_EMBED_QUERY_PREFIX"); set {
 		return c.QueryPrefix
 	}
-	if strings.HasSuffix(s.Model, "Document: ") || strings.HasSuffix(strings.TrimRight(s.Model, " "), "Document:") {
+	if strings.HasSuffix(storedModel, "Document: ") || strings.HasSuffix(strings.TrimRight(storedModel, " "), "Document:") {
 		return autoQueryPrefix
 	}
 	return c.QueryPrefix
 }
 
-// embedQueryFor embeds a query for comparison against s's vectors, with the
-// query prefix that pairs with the passage prefix they were made with.
-func (c *Client) embedQueryFor(ctx context.Context, s Sidecar, query string) ([]float32, error) {
-	if p := c.queryPrefixFor(s); p != c.QueryPrefix {
+// queryPrefixFor is the query prefix to use against s: the configured one,
+// or "Query: " when none was configured and s was made with "Document: ".
+func (c *Client) queryPrefixFor(s Sidecar) string {
+	return c.queryPrefixForModel(s.Model)
+}
+
+func (c *Client) embedQueryForModel(ctx context.Context, storedModel, query string) ([]float32, error) {
+	if p := c.queryPrefixForModel(storedModel); p != c.QueryPrefix {
 		paired := *c
 		paired.QueryPrefix = p
 		return paired.EmbedQuery(ctx, query)
 	}
 	return c.EmbedQuery(ctx, query)
+}
+
+// embedQueryFor embeds a query for comparison against s's vectors, with the
+// query prefix that pairs with the passage prefix they were made with.
+func (c *Client) embedQueryFor(ctx context.Context, s Sidecar, query string) ([]float32, error) {
+	return c.embedQueryForModel(ctx, s.Model, query)
+}
+
+func (c *Client) embedQueryForMmap(ctx context.Context, m *MmapSidecar, query string) ([]float32, error) {
+	return c.embedQueryForModel(ctx, m.Model(), query)
 }
 
 // Made reports whether the vectors of s came from this client's model and
@@ -77,13 +92,35 @@ func (c *Client) Made(s Sidecar) bool {
 	return s.Model == "" || s.Model == c.storedModel()
 }
 
-// MadeNote names the mismatch Made found, once per process.
-func (c *Client) MadeNote(s Sidecar) string {
+// MadeMmap reports whether the mmap-backed sidecar m came from this client's
+// model and passage prefix.
+func (c *Client) MadeMmap(m *MmapSidecar) bool {
+	if m == nil {
+		return true
+	}
+	model := m.Model()
+	return model == "" || model == c.storedModel()
+}
+
+func (c *Client) madeNoteFor(gotModel string) string {
 	if saidModelMismatch {
 		return ""
 	}
 	saidModelMismatch = true
-	return fmt.Sprintf("deja: the vector sidecar was made with %q, the embedder is set to %q — semantic search is off until `deja embed` runs with the same model and DEJA_EMBED_PASSAGE_PREFIX\n", s.Model, c.storedModel())
+	return fmt.Sprintf("deja: the vector sidecar was made with %q, the embedder is set to %q — semantic search is off until `deja embed` runs with the same model and DEJA_EMBED_PASSAGE_PREFIX\n", gotModel, c.storedModel())
+}
+
+// MadeNote names the mismatch Made found, once per process.
+func (c *Client) MadeNote(s Sidecar) string {
+	return c.madeNoteFor(s.Model)
+}
+
+// MadeNoteMmap names the mismatch MadeMmap found, once per process.
+func (c *Client) MadeNoteMmap(m *MmapSidecar) string {
+	if m == nil {
+		return ""
+	}
+	return c.madeNoteFor(m.Model())
 }
 
 var saidModelMismatch bool

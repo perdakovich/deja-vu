@@ -98,22 +98,16 @@ const (
 	// anisotropic models whose every vector sits in one cone.
 	fallbackSigmaSlope = 0.085
 	fallbackSigmaFloor = 0.015
-	// tailOnset and tailRamp place the evidence on the extreme-value scale:
-	// the largest of N draws of pure noise lands near tau_N standard
-	// deviations, so evidence starts at three quarters of it (where the
-	// Empirical-Bayes shrinkage already holds noise back) and reaches one
-	// at tau_N * (0.75 + 0.375).
-	tailOnset = 0.75
-	tailRamp  = 0.375
+	// tailOnset and tailRamp place the evidence on the canonical extreme-value
+	// scale under uninflated Empirical-Bayes SD units: evidence begins at
+	// tau_N = sqrt(2*ln N_sessions) and reaches 1.0 at 1.5 * tau_N.
+	tailOnset = 1.0
+	tailRamp  = 0.5
 	// evidenceCap bounds what one cosine can contribute: a passage far out
 	// in the tail is evidence, not proof.
 	evidenceCap = 1.5
-	// semanticShare is the weight of the vector leg. Chosen so the two legs
-	// have the same range — (1-w)*1 == w*evidenceCap — and neither can
-	// out-shout the other by scale alone. fused below divides the blend by
-	// its maximum, 2*(1-w), which leaves the order alone and puts the score
-	// in [0, 1]: (p + e/evidenceCap) / 2.
-	semanticShare = 1 / (1 + evidenceCap)
+	// ebPriorWeight is the Empirical-Bayes pseudo-count n0 in w = m / (m + n0).
+	ebPriorWeight = 64
 	// cohortSize is how many leading lexical hits a fresh, not-yet-embedded
 	// session borrows its semantic evidence from.
 	cohortSize = 5
@@ -129,7 +123,7 @@ type background struct {
 	med, sigma, tau float64
 }
 
-// corpusSigmaOf reads the corpus dispersion a sidecar records (DJV2), or
+// corpusSigmaOf reads the corpus dispersion a sidecar records (DJV2/DJV3), or
 // falls back to the slope rule when it records none or nothing usable.
 func corpusSigmaOf(s Sidecar, med float64) float64 {
 	if cs, ok := any(s).(interface{ CorpusSigma() float64 }); ok {
@@ -141,26 +135,40 @@ func corpusSigmaOf(s Sidecar, med float64) float64 {
 }
 
 // queryBackground measures the background over a deterministic stride sample
-// of the sidecar.
+// of unique passage vectors in the sidecar, calibrated with tau over sessions.
 func queryBackground(q []float32, s Sidecar) background {
-	n := len(s.Vectors)
+	var zeroHash [16]byte
+	seenHash := make(map[[16]byte]struct{}, min(len(s.Vectors), 1024))
+	uniqIdx := make([]int, 0, len(s.Vectors))
+	seenKeys := make(map[string]struct{}, min(len(s.Vectors), 256))
+	for i, v := range s.Vectors {
+		seenKeys[v.Key] = struct{}{}
+		if v.textHash != zeroHash {
+			if _, dup := seenHash[v.textHash]; dup {
+				continue
+			}
+			seenHash[v.textHash] = struct{}{}
+		}
+		uniqIdx = append(uniqIdx, i)
+	}
+	u := len(uniqIdx)
 	var sample []float64
-	if n >= ebMinSample {
-		stride := max(1, n/ebSample)
-		sample = make([]float64, 0, min(n, ebSample))
-		for i := 0; i < n && len(sample) < ebSample; i += stride {
-			sample = append(sample, Cosine(q, s.Vectors[i].Values))
+	if u >= ebMinSample {
+		stride := max(1, u/ebSample)
+		sample = make([]float64, 0, min(u, ebSample))
+		for i := 0; i < u && len(sample) < ebSample; i += stride {
+			sample = append(sample, Cosine(q, s.Vectors[uniqIdx[i]].Values))
 		}
 	}
 	med := 0.0
 	if len(sample) >= ebMinSample {
 		med = median(sample)
 	}
-	return newBackground(sample, n, corpusSigmaOf(s, med))
+	return newBackground(sample, len(seenKeys), corpusSigmaOf(s, med))
 }
 
 // newBackground is the background for a cosine sample drawn from a store of n
-// vectors, given the corpus dispersion. Split from the sampling so its
+// sessions, given the corpus dispersion. Split from the sampling so its
 // calibration can be checked on known distributions.
 func newBackground(sample []float64, n int, sigmaCorpus float64) background {
 	med, mad := 0.0, 0.0
@@ -181,11 +189,42 @@ func newBackground(sample []float64, n int, sigmaCorpus float64) background {
 	if !(sigmaCorpus > 0) || math.IsInf(sigmaCorpus, 0) {
 		sigmaCorpus = max(fallbackSigmaSlope*(1-med), fallbackSigmaFloor)
 	}
+	w := 0.0
+	if len(sample) >= ebMinSample {
+		w = float64(len(sample)) / float64(len(sample)+ebPriorWeight)
+	}
+	sigmaEB := math.Sqrt(w*mad*mad + (1.0-w)*sigmaCorpus*sigmaCorpus)
 	return background{
 		med:   med,
-		sigma: math.Sqrt(mad*mad + sigmaCorpus*sigmaCorpus),
+		sigma: sigmaEB,
 		tau:   math.Sqrt(2 * math.Log(float64(max(n, 2)))),
 	}
+}
+
+// sidakCosine applies closed-form Sidak extreme-value multiplicity debiasing
+// for a session with mUniq distinct passage vectors, mapping raw max cosine
+// onto an effective 1-draw normal scale:
+//
+//	z_adj = sgn(z) * sqrt(max(0, z^2 - 2*ln(mUniq)))
+func (b background) sidakCosine(cos float64, mUniq int) (cosAdj, zAdj float64) {
+	if b.sigma <= 0 || math.IsNaN(cos) {
+		return cos, 0
+	}
+	z := (cos - b.med) / b.sigma
+	if mUniq <= 1 {
+		return cos, z
+	}
+	z2 := z*z - 2.0*math.Log(float64(mUniq))
+	if z2 <= 0 {
+		return b.med, 0
+	}
+	zMag := math.Sqrt(z2)
+	if z < 0 {
+		zAdj = -zMag
+	} else {
+		zAdj = zMag
+	}
+	return b.med + zAdj*b.sigma, zAdj
 }
 
 // excess is how far a cosine stands above the EVT noise onset 0.75*tau_N in
@@ -250,17 +289,63 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	for _, h := range hits {
 		wanted[h.Session.Key()] = true
 	}
-	// A session is as close as its closest record.
-	cosines := make(map[string]float64, len(wanted))
+	extraWanted := make(map[string]bool, len(extra))
+	for _, h := range extra {
+		extraWanted[h.Session.Key()] = true
+	}
+	// A session is as close as its closest record, counting distinct vectors per session for Sidak.
+	cosines := make(map[string]float64, len(wanted)+len(extra))
+	uniqCounts := make(map[string]int, len(wanted)+len(extra))
+	var zeroHash [16]byte
+	seenByKey := make(map[string]map[[16]byte]struct{}, len(wanted)+len(extra))
 	for _, v := range sidecar.Vectors {
-		if !wanted[v.Key] {
+		if len(v.Values) == 0 || (!wanted[v.Key] && !extraWanted[v.Key]) {
 			continue
+		}
+		if v.textHash != zeroHash {
+			hm := seenByKey[v.Key]
+			if hm == nil {
+				hm = make(map[[16]byte]struct{})
+				seenByKey[v.Key] = hm
+			}
+			if _, dup := hm[v.textHash]; !dup {
+				hm[v.textHash] = struct{}{}
+				uniqCounts[v.Key]++
+			}
+		} else {
+			uniqCounts[v.Key]++
 		}
 		c := Cosine(q, v.Values)
 		if old, ok := cosines[v.Key]; !ok || c > old {
 			cosines[v.Key] = c
 		}
 	}
+	return fuseHybridScored(hits, extra, bg, cosines, uniqCounts)
+}
+
+func fuseHybridScored(hits, extra []search.Hit, bg background, cosines map[string]float64, uniqCounts map[string]int) []search.Hit {
+	cosAdj := make(map[string]float64, len(cosines))
+	for k, c := range cosines {
+		adj, _ := bg.sidakCosine(c, uniqCounts[k])
+		cosAdj[k] = adj
+	}
+	type extraSidak struct {
+		cAdj, zAdj float64
+	}
+	extraAdj := make([]extraSidak, len(extra))
+	for i, h := range extra {
+		k := h.Session.Key()
+		var cAdj, zAdj float64
+		if rawC, ok := cosines[k]; ok {
+			// Recompute Sidak once from raw cosine so SemanticSearchMmap/SemanticSearch
+			// extras are never penalized by -2 ln M_s twice.
+			cAdj, zAdj = bg.sidakCosine(rawC, uniqCounts[k])
+		} else {
+			cAdj, zAdj = bg.sidakCosine(h.Score, 1)
+		}
+		extraAdj[i] = extraSidak{cAdj: cAdj, zAdj: zAdj}
+	}
+
 	// Normalize lexical strength cleanly against max(lexStrength) scaled by
 	// topCov (the best query-term coverage achieved on the page). Never divide
 	// a low-coverage rank-20 hit by its tiny LexCov — doing so inflated rawMax
@@ -289,11 +374,11 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	// flatline against a hard cap and stay strictly affine-invariant across
 	// embedding cones.
 	maxExcess := 0.0
-	for _, c := range cosines {
+	for _, c := range cosAdj {
 		maxExcess = max(maxExcess, bg.excess(c))
 	}
-	for _, h := range extra {
-		maxExcess = max(maxExcess, bg.excess(h.Score))
+	for _, ea := range extraAdj {
+		maxExcess = max(maxExcess, bg.excess(ea.cAdj))
 	}
 	ramp := max(tailRamp*bg.tau, maxExcess)
 	// A candidate whose session has no vectors yet — indexed since the last
@@ -306,7 +391,7 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	// order stands.
 	cohort, cohortN := 0.0, 0
 	for i := range min(cohortSize, len(hits)) {
-		if c, ok := cosines[hits[i].Session.Key()]; ok {
+		if c, ok := cosAdj[hits[i].Session.Key()]; ok {
 			cohort += min(bg.evidenceWithRamp(c, ramp), 1.0)
 			cohortN++
 		}
@@ -325,7 +410,7 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 	for i, h := range hits {
 		p := pLex(h)
 		e := 0.0
-		if c, ok := cosines[h.Session.Key()]; ok {
+		if c, ok := cosAdj[h.Session.Key()]; ok {
 			e = min(bg.evidenceWithRamp(c, ramp), 1.0)
 		} else if cohortN > 0 {
 			e = min(p, cohort)
@@ -333,9 +418,14 @@ func fuseHybrid(hits, extra []search.Hit, q []float32, sidecar Sidecar) []search
 		all = append(all, scored{h, fused(p, e), i})
 	}
 	for i, h := range extra {
-		// The vector leg's score is the record's cosine.
-		e := min(bg.evidenceWithRamp(h.Score, ramp), 1.0)
-		all = append(all, scored{h, fused(0, e), len(hits) + i})
+		ea := extraAdj[i]
+		e := min(bg.evidenceWithRamp(ea.cAdj, ramp), 1.0)
+		score := fused(0, e)
+		if bg.sigma > 0 && bg.tau >= 2.0 && ea.zAdj >= 1.25*bg.tau {
+			rescueLift := 0.20 * min(max((ea.zAdj-1.25*bg.tau)/(0.25*bg.tau), 0), 1.0) * e
+			score += rescueLift
+		}
+		all = append(all, scored{h, score, len(hits) + i})
 	}
 	sort.SliceStable(all, func(i, j int) bool {
 		if d := all[i].score - all[j].score; math.Abs(d) > fuseEpsilon {
@@ -385,8 +475,9 @@ func strongLexical(hits []search.Hit, q string) bool {
 const strongMargin = 0.30
 
 // namesSomethingConcrete reports whether a query carries a quoted phrase, a
-// camelCase identifier, or a symbol- or path-shaped token with a letter in it.
-// A bare number or version is a value, not a name.
+// camelCase identifier, or a concrete symbol- or path-shaped token with a letter in it.
+// Natural-language hyphenated prose (e.g. "из-за", "read-only", "8-bit", "utf-8")
+// and bare numbers or flags are NOT treated as concrete symbols.
 func namesSomethingConcrete(q string) bool {
 	terms, phrases := search.QueryParts(q)
 	if len(phrases) > 0 {
@@ -402,11 +493,38 @@ func namesSomethingConcrete(q string) bool {
 		if strings.HasPrefix(t, "-") {
 			continue
 		}
-		if search.SymbolShaped(t) && strings.ContainsFunc(t, unicode.IsLetter) {
+		if isConcreteSymbolToken(t) {
 			return true
 		}
 	}
 	return false
+}
+
+// isConcreteSymbolToken returns true for real code symbols, paths, versions with
+// letters, and alphanumeric identifiers while rejecting natural-language hyphenated
+// prose ("из-за", "какой-то", "по-моему", "read-only", "end-to-end") and width
+// modifiers ("8-bit", "16-bit", "32-bit", "64-bit", "utf-8").
+func isConcreteSymbolToken(t string) bool {
+	if !strings.ContainsFunc(t, unicode.IsLetter) {
+		return false
+	}
+	if strings.ContainsAny(t, "_/.:=$") || hasInnerCamelCase(t) {
+		return true
+	}
+	if strings.ContainsRune(t, '-') {
+		for _, seg := range strings.Split(t, "-") {
+			if seg == "" {
+				continue
+			}
+			hasLetter := strings.ContainsFunc(seg, unicode.IsLetter)
+			hasDigit := strings.ContainsFunc(seg, unicode.IsDigit)
+			if (hasLetter && hasDigit) || hasInnerCamelCase(seg) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.ContainsFunc(t, unicode.IsDigit)
 }
 
 // hasInnerCamelCase reports whether tok has an uppercase letter after a

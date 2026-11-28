@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,6 +112,202 @@ func openRecordLog(dir string) (*os.File, *recordTables, error) {
 		return nil, nil, err
 	}
 	return f, t, nil
+}
+
+// RecordSnapshot pins a single coherent index generation via os.OpenRoot (dirfd)
+// and holds records.bin open across WalkRecords and ReadRecordsAt on POSIX so a
+// concurrent swapIndexDir + clearParked cycle cannot shift offsets mid-run.
+type RecordSnapshot struct {
+	mu     sync.RWMutex
+	dir    string
+	gen    string
+	tables *recordTables
+	f      *os.File // pinned open on !windows; closed between calls on windows
+	closed bool
+}
+
+func openIndexRoot(dir string) (*os.Root, error) {
+	r, err := os.OpenRoot(dir)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return r, err
+	}
+	probe := filepath.Join(dir, "manifest.gob")
+	for range swapWindowTries {
+		inFlight := swapInFlight(probe)
+		if r2, oerr := os.OpenRoot(dir); oerr == nil {
+			return r2, nil
+		}
+		if !inFlight {
+			return nil, err
+		}
+		waitOutSwapWindow()
+	}
+	return nil, err
+}
+
+// OpenRecordSnapshot opens a coherent generation snapshot of dir's manifest and
+// record log. Callers must call Close when finished.
+func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
+	if err := ensureVaultUnlocked(dir); err != nil {
+		return nil, err
+	}
+	root, err := openIndexRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	// Open records.bin first so missing/unreadable log errors surface matching
+	// openRecordLog / WalkRecords expectations before manifest handling.
+	rf, err := root.Open("records.bin")
+	if err != nil {
+		return nil, err
+	}
+	mf, err := root.Open("manifest.gob")
+	if err != nil {
+		_ = rf.Close()
+		return nil, err
+	}
+	manifestDecodes.Add(1)
+	var core manifestCore
+	decErr := gob.NewDecoder(bufio.NewReader(mf)).Decode(&core) //nolint:gosec,nolintlint // decodes the index's own manifest
+	_ = mf.Close()
+	if decErr != nil {
+		_ = rf.Close()
+		return nil, fmt.Errorf("read manifest.gob: %w", decErr)
+	}
+	gen := core.Generation
+	if gen == "" {
+		gen = core.BuiltAt.UTC().Format(time.RFC3339Nano)
+	}
+	gen = gen + "+" + strconv.FormatInt(core.RecordsSize, 10)
+	tables := tablesFromStrings(core.RecordStrings)
+	tables.dead = core.DeadRecords
+
+	if runtime.GOOS == "windows" {
+		_ = rf.Close()
+		rf = nil
+	}
+	return &RecordSnapshot{
+		dir:    dir,
+		gen:    gen,
+		tables: tables,
+		f:      rf,
+	}, nil
+}
+
+// Close releases the pinned records.bin descriptor. Idempotent.
+func (s *RecordSnapshot) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.f != nil {
+		err := s.f.Close()
+		s.f = nil
+		return err
+	}
+	return nil
+}
+
+// Generation returns the exact generation string pinned when the snapshot was opened.
+func (s *RecordSnapshot) Generation() string {
+	if s == nil {
+		return ""
+	}
+	return s.gen
+}
+
+func (s *RecordSnapshot) openFileLocked() (*os.File, func(), error) {
+	if s.f != nil {
+		return s.f, func() {}, nil
+	}
+	curGen, err := Generation(s.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if curGen != s.gen {
+		return nil, nil, fmt.Errorf("index generation changed (%s -> %s)", s.gen, curGen)
+	}
+	f, err := openIndexFile(filepath.Join(s.dir, "records.bin"))
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() { _ = f.Close() }, nil
+}
+
+// WalkRecords streams every live record in the pinned snapshot in offset order
+// without altering the underlying file cursor.
+func (s *RecordSnapshot) WalkRecords(fn func(OffsetRecord) error) error {
+	if s == nil {
+		return errors.New("nil record snapshot")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return errors.New("record snapshot closed")
+	}
+	f, release, err := s.openFileLocked()
+	if err != nil {
+		return err
+	}
+	defer release()
+	atomic.AddInt64(&recordLogScans, 1)
+	w := newLogWalk(io.NewSectionReader(f, 0, math.MaxInt64), s.tables, 0)
+	for {
+		off, payload, err := w.next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		r, err := decodeRecord(payload, s.tables)
+		if err != nil {
+			return err
+		}
+		if r.Key == "" {
+			continue
+		}
+		if err := fn(OffsetRecord{Offset: off, Record: r}); err != nil {
+			return err
+		}
+	}
+}
+
+// ReadRecordsAt reads the records at the given byte offsets from the pinned snapshot.
+func (s *RecordSnapshot) ReadRecordsAt(offsets []int64) ([]OffsetRecord, error) {
+	if s == nil {
+		return nil, errors.New("nil record snapshot")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, errors.New("record snapshot closed")
+	}
+	if len(offsets) == 0 {
+		return nil, nil
+	}
+	f, release, err := s.openFileLocked()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	sorted := slices.Clone(offsets)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	out := make([]OffsetRecord, 0, len(sorted))
+	err = eachOffsetRecordAtInRoles(f, sorted, s.tables, nil, func(off int64, r Record) {
+		if r.Key != "" {
+			out = append(out, OffsetRecord{Offset: off, Record: r})
+		}
+	})
+	return out, err
 }
 
 // logWalk reads the record log in order, handing back each live record's

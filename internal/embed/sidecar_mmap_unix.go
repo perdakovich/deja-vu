@@ -34,6 +34,7 @@ func mmapReadFile(path string) (data []byte, cleanup func() error, err error) {
 		b, rerr := os.ReadFile(path)
 		return b, func() error { return nil }, rerr
 	}
+	madviseMmap(mapped)
 	return mapped, func() error {
 		return syscall.Munmap(mapped)
 	}, nil

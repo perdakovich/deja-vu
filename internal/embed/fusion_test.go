@@ -153,15 +153,15 @@ func TestEBTailZIsConeAndAffineInvariant(t *testing.T) {
 	}
 }
 
-// The calibration the fusion is built on: evidence starts at 0.75 tau and
-// reaches 1 at 1.125 tau, capped at 1.5.
+// The calibration the fusion is built on: evidence starts at 1.0 tau and
+// reaches 1 at 1.5 tau, capped at 1.5.
 func TestEBTailZCalibration(t *testing.T) {
 	b := background{med: 0.3, sigma: 0.05, tau: math.Sqrt(2 * math.Log(1000))}
 	at := func(z float64) float64 { return b.evidence(b.med + z*b.sigma) }
-	if got := at(0.75 * b.tau); math.Abs(got) > 1e-9 {
+	if got := at(1.0 * b.tau); math.Abs(got) > 1e-9 {
 		t.Fatalf("onset: %v", got)
 	}
-	if got := at(1.125 * b.tau); math.Abs(got-1) > 1e-9 {
+	if got := at(1.5 * b.tau); math.Abs(got-1) > 1e-9 {
 		t.Fatalf("unit point: %v", got)
 	}
 	if got := at(10 * b.tau); got != evidenceCap {

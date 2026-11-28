@@ -145,7 +145,11 @@ func appendWALBatch(dir, model, gen string, dim, covered int, batch []Vector) er
 	if _, err := f.Write(body); err != nil {
 		return err
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	invalidateReadMemo()
+	return nil
 }
 
 // readWAL replays valid CRC32-verified frames from walPath matching wantModel and wantDim.

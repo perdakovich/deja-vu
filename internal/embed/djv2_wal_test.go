@@ -52,16 +52,16 @@ func TestDJV1BackwardCompatibilityAndCorpusSigmaContract(t *testing.T) {
 		t.Fatalf("DJV1 vectors corrupted: %+v", djv1Car.Vectors)
 	}
 
-	// 2. Columnar DJV2 writes magic "DJV2", computes non-zero CorpusSigma(), and round-trips via mmap.
-	if err := write(dir, orig); err != nil {
+	// 2. Columnar DJV2 (explicit writeDJV2) and DJV3 (default write) compute non-zero CorpusSigma() and round-trip via mmap.
+	if err := writeDJV2(dir, orig); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(Path(dir))
+	rawV2, err := os.ReadFile(Path(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw[:4]) != "DJV2" {
-		t.Fatalf("magic = %q, want DJV2", string(raw[:4]))
+	if string(rawV2[:4]) != "DJV2" {
+		t.Fatalf("writeDJV2 magic = %q, want DJV2", string(rawV2[:4]))
 	}
 	djv2Car, err := Read(dir)
 	if err != nil {
@@ -71,12 +71,30 @@ func TestDJV1BackwardCompatibilityAndCorpusSigmaContract(t *testing.T) {
 		t.Fatalf("DJV2 CorpusSigma() = %v, want > 0", djv2Car.CorpusSigma())
 	}
 
+	if err := write(dir, orig); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw[:4]) != "DJV3" {
+		t.Fatalf("magic = %q, want DJV3", string(raw[:4]))
+	}
+	djv3Car, err := Read(dir)
+	if err != nil {
+		t.Fatalf("Read DJV3: %v", err)
+	}
+	if djv3Car.CorpusSigma() <= 0 {
+		t.Fatalf("DJV3 CorpusSigma() = %v, want > 0", djv3Car.CorpusSigma())
+	}
+
 	mm, err := OpenMmap(dir)
 	if err != nil {
 		t.Fatalf("OpenMmap: %v", err)
 	}
 	defer func() { _ = mm.Close() }()
-	if mm.CorpusSigma() != djv2Car.CorpusSigma() || mm.Count() != 3 {
+	if mm.CorpusSigma() != djv3Car.CorpusSigma() || mm.Count() != 3 {
 		t.Fatalf("MmapSidecar mismatch: sigma=%v count=%d", mm.CorpusSigma(), mm.Count())
 	}
 	scores := mm.MaxSessionCosines([]float32{0.8, 0.6, 0, 0}, nil)
@@ -291,15 +309,23 @@ func TestDJV2Top1RecallParityAndSizeCompression(t *testing.T) {
 	if err := writeDJV1(djv1Dir, car); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeDJV2(djv2Dir, car); err != nil {
+		t.Fatal(err)
+	}
+	st1, _ := os.Stat(Path(djv1Dir))
+	stV2, _ := os.Stat(Path(djv2Dir))
+	ratioV2 := float64(st1.Size()) / float64(stV2.Size())
+	if ratioV2 < 3.6 {
+		t.Fatalf("DJV2 compression ratio = %.2fx (%d B vs %d B), want >= 3.6x", ratioV2, st1.Size(), stV2.Size())
+	}
 	if err := write(djv2Dir, car); err != nil {
 		t.Fatal(err)
 	}
 
-	st1, _ := os.Stat(Path(djv1Dir))
 	st2, _ := os.Stat(Path(djv2Dir))
 	ratio := float64(st1.Size()) / float64(st2.Size())
-	if ratio < 3.6 {
-		t.Fatalf("DJV2 compression ratio = %.2fx (%d B vs %d B), want >= 3.6x", ratio, st1.Size(), st2.Size())
+	if ratio < 3.4 {
+		t.Fatalf("DJV3 compression ratio = %.2fx (%d B vs %d B), want >= 3.4x", ratio, st1.Size(), st2.Size())
 	}
 
 	readV2, err := Read(djv2Dir)

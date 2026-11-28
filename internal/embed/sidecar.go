@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/index"
@@ -185,6 +187,9 @@ type Sidecar struct {
 	Version     uint16
 	djv2        bool
 	corpusSigma float32
+	canaryIdent uint64
+	canaryHash  [16]byte
+	canaryVec   []float32
 }
 
 // CorpusSigma returns the empirical MAD of pairwise random cosine similarities
@@ -274,7 +279,20 @@ type embedRecRef struct {
 type pendingTextGroup struct {
 	hash         [16]byte
 	sampleOffset int64
+	sampleIdent  uint64
 	records      []embedRecRef
+}
+
+func vecNormSq(v []float32) float64 {
+	var sq float64
+	for _, x := range v {
+		fx := float64(x)
+		sq += fx * fx
+	}
+	if math.IsNaN(sq) || math.IsInf(sq, 0) {
+		return 0
+	}
+	return sq
 }
 
 // EmbedIndex embeds the index's records through client and writes the sidecar.
@@ -282,19 +300,16 @@ type pendingTextGroup struct {
 // trust policy withholds off the wire to an external endpoint. A nil keep
 // embeds every record.
 //
-// Records are streamed via index.WalkRecords so multi-hundred-MB record logs
-// never materialize all raw message strings simultaneously in the Go heap;
-// passage texts are fetched per batch via index.ReadRecordsAt.
+// Records are streamed via index.RecordSnapshot (os.OpenRoot + pinned records.bin
+// descriptor) so concurrent index swaps cannot shift batch offsets mid-run.
 func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) { //nolint:revive // the name is used from cmd/deja
-	gen, err := index.Generation(dir)
+	snap, err := index.OpenRecordSnapshot(dir)
 	if err != nil {
-		// Match previous error behaviour on missing/corrupt record log by
-		// surfacing openRecordLog errors first if manifest is missing.
-		if walkErr := index.WalkRecords(dir, func(index.OffsetRecord) error { return nil }); walkErr != nil {
-			return Sidecar{}, fmt.Errorf("read index records: %w", walkErr)
-		}
-		return Sidecar{}, err
+		return Sidecar{}, fmt.Errorf("read index records: %w", err)
 	}
+	defer func() { _ = snap.Close() }()
+
+	gen := snap.Generation()
 	storedModel := client.storedModel()
 	baseCar, baseErr := readFile(Path(dir))
 	old, _ := readFileWithWAL(dir)
@@ -306,7 +321,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	needV2Ident := old.Version == 2
 
 	var metas []embedRecMeta
-	if walkErr := index.WalkRecords(dir, func(r index.OffsetRecord) error {
+	if walkErr := snap.WalkRecords(func(r index.OffsetRecord) error {
 		if keep != nil && !keep(r.Record) {
 			return nil
 		}
@@ -315,10 +330,10 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if needV2Ident {
 			idOld = oldIdentFn(r.Record)
 		}
-		nonEmpty := strings.TrimSpace(r.Record.Text) != ""
+		prepared, nonEmpty := prepareEmbedText(r.Record.Text)
 		var th [16]byte
 		if nonEmpty {
-			th = textHash128(truncate(r.Record.Text))
+			th = textHash128(prepared)
 		}
 		// Copy Key only if it somehow aliases a transient buffer; recordTables
 		// already interns session keys, keeping len(metas) ~64 B/record.
@@ -426,6 +441,69 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 
 	totalKeptRecords := len(metas)
 	dedupReused, uniqueGroups := planPendingMetaByTextHash(metas, covered, vecByTextHash)
+
+	// Canary subspace verification: detect silent model/quant/pooling changes
+	// under the same model string (e.g. vid <= 15,050 schism) without extra
+	// HTTP calls on toy unit tests (dim < 128 unless client.VerifyCanary is true).
+	if len(kept) > 0 && (client.VerifyCanary || (len(uniqueGroups) > 0 && old.Dim >= 128)) {
+		var canaryRec Vector
+		var storedCanary []float32
+		foundCanary := false
+		if old.canaryIdent != 0 {
+			for _, kv := range kept {
+				if kv.Ident == old.canaryIdent && len(kv.Values) == old.Dim {
+					canaryRec = kv
+					if len(old.canaryVec) == old.Dim && vecNormSq(old.canaryVec) > 0 {
+						storedCanary = old.canaryVec
+					} else {
+						storedCanary = kv.Values
+					}
+					foundCanary = true
+					break
+				}
+			}
+		}
+		if !foundCanary {
+			for _, kv := range kept {
+				if len(kv.Values) == old.Dim && vecNormSq(kv.Values) > 0 {
+					canaryRec = kv
+					storedCanary = kv.Values
+					foundCanary = true
+					break
+				}
+			}
+		}
+		if foundCanary && vecNormSq(storedCanary) > 0 {
+			loaded, cerr := snap.ReadRecordsAt([]int64{canaryRec.Offset})
+			if cerr != nil {
+				return Sidecar{}, fmt.Errorf("read canary record: %w", cerr)
+			}
+			if len(loaded) == 1 && RecordIdent(loaded[0].Record) == canaryRec.Ident {
+				if cTxt, ok := prepareEmbedText(loaded[0].Record.Text); ok {
+					cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
+					if eerr != nil {
+						return Sidecar{}, eerr
+					}
+					if len(cVecs) != 1 || len(cVecs[0]) != old.Dim || Cosine(cVecs[0], storedCanary) < canaryMinCosine {
+						// Subspace schism detected: discard stale vectors and re-embed cleanly.
+						kept = nil
+						canAppendWAL = false
+						baseErr = os.ErrNotExist
+						newDim := 0
+						vecByTextHash = make(map[[16]byte][]float32, len(metas))
+						if len(cVecs) == 1 && len(cVecs[0]) > 0 {
+							newDim = len(cVecs[0])
+							vecByTextHash[canaryRec.textHash] = cVecs[0]
+						}
+						old = Sidecar{Version: sidecarVersion, djv2: true, Dim: newDim}
+						covered = make(map[uint64]bool, len(metas))
+						dedupReused, uniqueGroups = planPendingMetaByTextHash(metas, covered, vecByTextHash)
+					}
+				}
+			}
+		}
+	}
+
 	metas = nil
 	covered = nil
 
@@ -440,7 +518,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if canAppendWAL || wroteBaseStub {
 			return nil
 		}
-		if baseErr == nil && baseCar.djv2 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
+		if baseErr == nil && baseCar.djv2 && len(baseCar.Vectors) == 0 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
 			wroteBaseStub = true
 			return nil
 		}
@@ -498,7 +576,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		for i, g := range batchGroups {
 			sampleOffsets[i] = g.sampleOffset
 		}
-		loaded, rerr := index.ReadRecordsAt(dir, sampleOffsets)
+		loaded, rerr := snap.ReadRecordsAt(sampleOffsets)
 		if rerr != nil {
 			if len(old.Vectors) > 0 {
 				old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
@@ -508,15 +586,22 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			}
 			return Sidecar{}, fmt.Errorf("read batch records: %w", rerr)
 		}
-		textByOff := make(map[int64]string, len(loaded))
+		recByOff := make(map[int64]index.Record, len(loaded))
 		for _, r := range loaded {
-			textByOff[r.Offset] = truncate(r.Record.Text)
+			recByOff[r.Offset] = r.Record
 		}
 		texts := make([]string, n)
 		for i, g := range batchGroups {
-			txt, ok := textByOff[g.sampleOffset]
+			r, ok := recByOff[g.sampleOffset]
 			if !ok {
 				return Sidecar{}, fmt.Errorf("missing record at offset %d during embed", g.sampleOffset)
+			}
+			if RecordIdent(r) != g.sampleIdent {
+				return Sidecar{}, fmt.Errorf("record identity mismatch at offset %d during embed", g.sampleOffset)
+			}
+			txt, tok := prepareEmbedText(r.Text)
+			if !tok {
+				return Sidecar{}, fmt.Errorf("record at offset %d empty after hygiene filter", g.sampleOffset)
 			}
 			texts[i] = client.PassagePrefix + txt
 		}
@@ -624,6 +709,7 @@ func planPendingMetaByTextHash(
 		groups = append(groups, pendingTextGroup{
 			hash:         m.TextHash,
 			sampleOffset: m.Offset,
+			sampleIdent:  m.Ident,
 			records:      []embedRecRef{ref},
 		})
 	}
@@ -635,7 +721,7 @@ func planPendingMetaByTextHash(
 func toEmbed(recs []index.OffsetRecord, covered map[uint64]bool) []index.OffsetRecord {
 	var pending []index.OffsetRecord
 	for _, r := range recs {
-		if strings.TrimSpace(r.Record.Text) == "" {
+		if _, ok := prepareEmbedText(r.Record.Text); !ok {
 			continue
 		}
 		id := RecordIdent(r.Record)
@@ -672,6 +758,119 @@ func truncate(s string) string {
 	return string(r[:limit-12]) + "\n[truncated]"
 }
 
+func prepareEmbedText(raw string) (string, bool) {
+	cleaned := stripThinkingForEmbed(raw)
+	if !isEmbeddableText(cleaned) {
+		return "", false
+	}
+	return truncate(cleaned), true
+}
+
+// stripThinkingForEmbed removes leading chain-of-thought blocks ([Thinking],
+// <think>/<thinking>, ::: thoughts) before the 2000-rune truncate cutoff so
+// transcripts embed their actual answers instead of truncated preambles.
+func stripThinkingForEmbed(s string) string {
+	cur := strings.TrimSpace(s)
+	for range 4 {
+		low := strings.ToLower(cur)
+		switch {
+		case strings.HasPrefix(low, "[thinking]"):
+			rest := strings.TrimLeft(cur[len("[thinking]"):], " \t\r\n")
+			if rest == "" {
+				return ""
+			}
+			if idx := strings.Index(strings.ToLower(rest), "\n[answer]"); idx >= 0 {
+				after := strings.TrimLeft(rest[idx+len("\n[answer]"):], " \t\r\n")
+				if after != "" {
+					cur = after
+					continue
+				}
+			}
+			if idx := strings.Index(rest, "\n---\n"); idx >= 0 {
+				after := strings.TrimSpace(rest[idx+len("\n---\n"):])
+				if after != "" {
+					cur = after
+					continue
+				}
+			}
+			if idx := strings.Index(rest, "\n\n"); idx >= 0 {
+				after := strings.TrimSpace(rest[idx+2:])
+				if after != "" {
+					cur = after
+					continue
+				}
+			}
+			return rest
+		case strings.HasPrefix(low, "<think>"), strings.HasPrefix(low, "<thinking>"):
+			openLen := len("<think>")
+			closeTag := "</think>"
+			if strings.HasPrefix(low, "<thinking>") {
+				openLen = len("<thinking>")
+				closeTag = "</thinking>"
+			}
+			rest := cur[openLen:]
+			if end := strings.Index(strings.ToLower(rest), closeTag); end >= 0 {
+				after := strings.TrimSpace(rest[end+len(closeTag):])
+				if after != "" {
+					cur = after
+					continue
+				}
+				return strings.TrimSpace(rest[:end])
+			}
+			return strings.TrimSpace(rest)
+		case strings.HasPrefix(low, "::: thoughts"):
+			nl := strings.IndexByte(cur, '\n')
+			if nl < 0 {
+				return ""
+			}
+			rest := cur[nl+1:]
+			// Find closing ":::" line.
+			lines := strings.Split(rest, "\n")
+			closeIdx := -1
+			for i, ln := range lines {
+				if strings.TrimSpace(ln) == ":::" {
+					closeIdx = i
+					break
+				}
+			}
+			if closeIdx >= 0 {
+				after := strings.TrimSpace(strings.Join(lines[closeIdx+1:], "\n"))
+				if after != "" {
+					cur = after
+					continue
+				}
+				return strings.TrimSpace(strings.Join(lines[:closeIdx], "\n"))
+			}
+			return strings.TrimSpace(rest)
+		default:
+			return cur
+		}
+	}
+	return cur
+}
+
+func isEmbeddableText(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.ContainsFunc(trimmed, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+		return false
+	}
+	rc := utf8.RuneCountInString(trimmed)
+	if rc < 6 {
+		return false
+	}
+	if rc < 12 &&
+		!strings.ContainsFunc(trimmed, unicode.IsSpace) &&
+		!strings.ContainsFunc(trimmed, unicode.IsDigit) &&
+		!strings.ContainsAny(trimmed, "_/.:-=") &&
+		!hasInnerCamelCase(trimmed) {
+		return false
+	}
+	return true
+}
+
 // readMemo keeps the last sidecar parsed by this process. One search reads the
 // file for the rerank and again for the semantic tier, and parsing a few hundred
 // megabytes twice is seconds the second time buys nothing for. It is valid for
@@ -694,6 +893,7 @@ func invalidateReadMemo() {
 	readMemo.Lock()
 	readMemo.path = ""
 	readMemo.Unlock()
+	invalidateMmapMemo()
 }
 
 // touchMemo restarts the idle clock; readMemo must be locked.
@@ -779,6 +979,10 @@ func readFile(path string) (Sidecar, error) {
 		_ = f.Close()
 		return Sidecar{}, errors.New("invalid vector sidecar")
 	}
+	if got == magicDJV3 {
+		_ = f.Close()
+		return readDJV3File(path)
+	}
 	if got == magicDJV2 {
 		_ = f.Close()
 		return readDJV2File(path)
@@ -846,9 +1050,23 @@ func readDJV1Body(r io.Reader) (Sidecar, error) {
 	return out, nil
 }
 
-// write publishes the compacted DJV2 sidecar in one atomic step and retires any
+// write publishes the compacted DJV3 sidecar in one atomic step and retires any
 // superseded .vectors.wal once the new base file is durable.
 func write(dir string, s Sidecar) error {
+	invalidateReadMemo()
+	s.djv2 = true
+	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
+		return writeDJV3Stream(w, s)
+	}); err != nil {
+		return err
+	}
+	_ = os.Remove(WALPath(dir))
+	return nil
+}
+
+// writeDJV2 publishes a legacy DJV2 AsymUINT8 sidecar, retained for explicit
+// backward-compatibility and size-parity tests.
+func writeDJV2(dir string, s Sidecar) error {
 	invalidateReadMemo()
 	s.djv2 = true
 	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {

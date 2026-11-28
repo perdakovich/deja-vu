@@ -343,29 +343,52 @@ func hitMatch(hit search.Hit, best, heldNotes map[string]match, floor float64) m
 	return best[hit.Session.Key()]
 }
 
-func effectiveSemanticFloor(modelName string, candidates map[string]match) float64 {
+func effectiveSemanticFloorFromScores(modelName string, scores []float64) float64 {
 	low := strings.ToLower(modelName)
 	for _, family := range []string{"voyage", "text-embedding-3", "embed-english", "embed-multilingual", "embed-v", "jina-embeddings"} {
 		if strings.Contains(low, family) {
 			return lowCosineFloor
 		}
 	}
-	if len(candidates) >= 8 {
-		scores := make([]float64, 0, len(candidates))
-		for _, c := range candidates {
-			scores = append(scores, c.score)
-		}
-		sort.Float64s(scores)
-		if p50 := scores[len(scores)/2]; p50 < 0.35 {
+	if len(scores) >= 8 {
+		cp := slices.Clone(scores)
+		sort.Float64s(cp)
+		if p50 := cp[len(cp)/2]; p50 < 0.35 {
 			return max(lowCosineFloor, p50+0.20)
 		}
 	}
 	return semanticFloor
 }
 
+func effectiveSemanticFloor(modelName string, candidates map[string]match) float64 {
+	scores := make([]float64, 0, len(candidates))
+	for _, c := range candidates {
+		scores = append(scores, c.score)
+	}
+	return effectiveSemanticFloorFromScores(modelName, scores)
+}
+
 func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session, find func(Vector) (index.Record, bool)) ([]search.Hit, map[string]match, map[string]match, float64) {
 	candidates := make(map[string]match)
+	var zeroHash [16]byte
+	seenByKey := make(map[string]map[[16]byte]struct{})
+	uniqCounts := make(map[string]int)
 	for _, vector := range sidecar.Vectors {
+		if len(vector.Values) > 0 {
+			if vector.textHash != zeroHash {
+				hm := seenByKey[vector.Key]
+				if hm == nil {
+					hm = make(map[[16]byte]struct{})
+					seenByKey[vector.Key] = hm
+				}
+				if _, dup := hm[vector.textHash]; !dup {
+					hm[vector.textHash] = struct{}{}
+					uniqCounts[vector.Key]++
+				}
+			} else {
+				uniqCounts[vector.Key]++
+			}
+		}
 		session, ok := byKey[vector.Key]
 		if !ok {
 			continue
@@ -383,12 +406,24 @@ func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[s
 		}
 	}
 	floor := effectiveSemanticFloor(sidecar.Model, candidates)
-	if len(sidecar.Vectors) >= 32 && sidecar.Dim >= 16 {
-		bg := queryBackground(query, sidecar)
+	useEB := len(sidecar.Vectors) >= 32 && sidecar.Dim >= 16
+	var bg background
+	if useEB {
+		bg = queryBackground(query, sidecar)
 		if bg.sigma > 0 && bg.tau > 0 {
 			floor = bg.med + tailOnset*bg.tau*bg.sigma
 		}
 	}
+	if useEB && bg.sigma > 0 {
+		for key, m := range candidates {
+			m.score, _ = bg.sidakCosine(m.score, uniqCounts[key])
+			candidates[key] = m
+		}
+	}
+	return finalizeSemanticRank(o, candidates, floor)
+}
+
+func finalizeSemanticRank(o search.Options, candidates map[string]match, floor float64) ([]search.Hit, map[string]match, map[string]match, float64) {
 	best := make(map[string]match)
 	heldNotes := make(map[string]match)
 	for key, m := range candidates {

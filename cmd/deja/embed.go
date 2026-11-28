@@ -163,13 +163,14 @@ func maybeRerank(dir string, hits []search.Hit, o search.Options, notice *os.Fil
 	if o.Regex || o.NoEmbed || embedOff() {
 		return hits
 	}
-	sidecar, err := embed.Read(dir)
+	m, err := embed.OpenMmapCached(dir)
 	if err != nil {
 		fmt.Fprint(notice, unreadableSidecarNote(dir, err))
 		return hits
 	}
+	defer func() { _ = m.Close() }()
 	saidSidecarUnreadable = false
-	if embed.Stale(dir, sidecar) {
+	if embed.StaleMmap(dir, m) {
 		fmt.Fprint(notice, staleSidecarNote())
 		return hits
 	}
@@ -179,15 +180,15 @@ func maybeRerank(dir string, hits []search.Hit, o search.Options, notice *os.Fil
 		fmt.Fprintln(notice, "deja: semantic rerank unavailable; using lexical order")
 		return hits
 	}
-	if !client.Made(sidecar) {
-		fmt.Fprint(notice, client.MadeNote(sidecar))
+	if !client.MadeMmap(m) {
+		fmt.Fprint(notice, client.MadeNoteMmap(m))
 		return hits
 	}
 	// The client waits up to two minutes for a batch while indexing; a query
 	// keeps the half minute it always had.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, fused, err := embed.RerankAndFuse(ctx, dir, hits, o, sidecar, client)
+	out, fused, err := embed.RerankAndFuseMmap(ctx, dir, hits, o, m, client)
 	if err != nil {
 		fmt.Fprintln(notice, "deja: semantic rerank failed; using lexical order")
 		return hits
@@ -211,13 +212,14 @@ func maybeSemantic(dir string, hits []search.Hit, o search.Options, notice *os.F
 	if len(hits) != 0 || o.Regex || o.NoEmbed || embedOff() {
 		return hits, false
 	}
-	sidecar, err := embed.Read(dir)
+	m, err := embed.OpenMmapCached(dir)
 	if err != nil {
 		fmt.Fprint(notice, unreadableSidecarNote(dir, err))
 		return hits, false
 	}
+	defer func() { _ = m.Close() }()
 	saidSidecarUnreadable = false
-	if embed.Stale(dir, sidecar) {
+	if embed.StaleMmap(dir, m) {
 		fmt.Fprint(notice, staleSidecarNote())
 		return hits, false
 	}
@@ -226,13 +228,13 @@ func maybeSemantic(dir string, hits []search.Hit, o search.Options, notice *os.F
 	if err != nil {
 		return hits, false
 	}
-	if !client.Made(sidecar) {
-		fmt.Fprint(notice, client.MadeNote(sidecar))
+	if !client.MadeMmap(m) {
+		fmt.Fprint(notice, client.MadeNoteMmap(m))
 		return hits, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := embed.SemanticSearch(ctx, dir, o, sidecar, client)
+	out, err := embed.SemanticSearchMmap(ctx, dir, o, m, client)
 	if err != nil || len(out) == 0 {
 		return hits, false
 	}
