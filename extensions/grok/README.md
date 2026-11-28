@@ -48,7 +48,7 @@ plugin runs the same hooks.
 ## What you get
 
 The MCP server, with the one tool deja serves everywhere: `deja`, called with
-a mode of `recall`, `context`, `blame`, `fix`, `how`, `orient`, `remember` or `handoff`.
+a mode of `recall`, `context`, `blame`, `fix`, `how`, `orient`, `remember`, `handoff` or `inspect`.
 
 The `deja-history` skill, so the agent knows the CLI contract when the tools are
 not reachable.

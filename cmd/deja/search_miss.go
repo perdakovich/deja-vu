@@ -743,9 +743,10 @@ func checkHarness(name *string) error {
 
 // knownRoles is the set `--role` accepts. It lists the documented spellings the
 // help text prints plus "tool-output", the stored form "tool" is an alias for —
-// both reach tool records, so both must be accepted.
+// both reach tool records, so both must be accepted. "dialogue" matches user
+// and assistant conversational turns without tool/command/edit noise.
 var knownRoles = []string{
-	"user", "assistant", "tool", sources.RoleToolOutput,
+	"user", "assistant", "dialogue", "tool", sources.RoleToolOutput,
 	sources.RoleFiles, sources.RoleCommand, sources.RoleEdit, sources.RoleSummary,
 }
 
@@ -774,6 +775,12 @@ func checkRole(role string) error {
 func emptyRoleNote(dir, role string) string {
 	if role == "" {
 		return ""
+	}
+	if role == "dialogue" {
+		if index.HasRecordOfRole(dir, "user") || index.HasRecordOfRole(dir, "assistant") {
+			return ""
+		}
+		return fmt.Sprintf("deja: this index holds no %s records at all — the harnesses it read do not write them, or wrote none yet\n", role)
 	}
 	stored := role
 	if role == "tool" {

@@ -255,6 +255,21 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name: "inspect",
+		Flags: []FlagSpec{
+			{Name: "--view", TakesValue: true},
+			{Name: "--role", TakesValue: true},
+			{Name: "--filter", TakesValue: true},
+			{Name: "--tool", TakesValue: true},
+			{Name: "--fields", TakesValue: true},
+			{Name: "--cursor", TakesValue: true},
+			{Name: "--offset", TakesValue: true},
+			{Name: "--limit", TakesValue: true},
+			{Name: "--harness", TakesValue: true},
+			{Name: "--json"},
+		},
+	},
+	{
 		Name: "install",
 		Flags: []FlagSpec{
 			{Name: "--all"},
@@ -736,6 +751,21 @@ type mcpHandoffArgs struct {
 	Project string `json:"project"`
 }
 
+type mcpInspectArgs struct {
+	Target  string    `json:"target"`
+	Harness string    `json:"harness"`
+	Project string    `json:"project"`
+	View    string    `json:"view"`
+	Cursor  string    `json:"cursor"`
+	Offset  mcpNumber `json:"offset"`
+	Filter  string    `json:"filter"`
+	Role    string    `json:"role"`
+	Tool    string    `json:"tool"`
+	Fields  string    `json:"fields"`
+	Limit   mcpNumber `json:"limit"`
+	JSON    bool      `json:"json"`
+}
+
 // mcpModeSpec is the single metadata record for each mode exposed on the MCP `deja` tool.
 type mcpModeSpec struct {
 	Mode           string
@@ -825,6 +855,16 @@ var mcpModeSpecs = []mcpModeSpec{
 		AcceptsProject: true,
 		AcceptsHarness: true,
 		ArgsType:       reflect.TypeFor[mcpHandoffArgs](),
+	},
+	{
+		Mode:           "inspect",
+		Target:         "inspect",
+		Summary:        "session views (q: id; view: state|spine|lineage|timeline|effects|resources).",
+		QField:         "target",
+		AcceptsProject: true,
+		AcceptsHarness: true,
+		AcceptsLimit:   true,
+		ArgsType:       reflect.TypeFor[mcpInspectArgs](),
 	},
 }
 

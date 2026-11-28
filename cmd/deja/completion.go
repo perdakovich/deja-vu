@@ -191,6 +191,19 @@ _deja_completion() {
         index)
             COMPREPLY=( $(compgen -W "--rebuild -rebuild --quiet -quiet" -- "$cur") )
             ;;
+        inspect)
+            if [[ "$prev" == "--view" ]]; then
+                COMPREPLY=( $(compgen -W "session state spine compactions timeline lineage resources effects" -- "$cur") )
+            elif [[ "$prev" == "--role" ]]; then
+                COMPREPLY=( $(compgen -W "%ROLES%" -- "$cur") )
+            elif [[ "$prev" == "--harness" ]]; then
+                COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
+            elif [[ "$prev" == "--filter" || "$prev" == "--tool" || "$prev" == "--fields" || "$prev" == "--cursor" || "$prev" == "--offset" || "$prev" == "--limit" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--view --role --filter --tool --fields --cursor --offset --limit --harness --json" -- "$cur") )
+            fi
+            ;;
         install)
             COMPREPLY=( $(compgen -W "$install_targets --no-guidance --no-index --no-mcp --force" -- "$cur") )
             ;;
@@ -466,6 +479,7 @@ _deja() {
     'help:print the command reference'
     'index:build or refresh the index'
     'init:encrypt the memory store and personal notes at rest'
+    'inspect:inspect a session state, spine, lineage and effects'
     'install:wire deja into an agent'
     'last:list recent sessions'
     'lock:seal the index archive and evict the encryption key'
@@ -563,6 +577,9 @@ _deja() {
       ;;
     index)
       _arguments '--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet[say nothing when it worked]' '-quiet[say nothing when it worked]'
+      ;;
+    inspect)
+      _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--harness=[filter by harness]:harness:($harnesses)' '--json[print JSON]' '1:session target:'
       ;;
     install)
       _arguments '--no-guidance[skip guidance files]' '--no-index[skip indexing]' '--no-mcp[skip MCP server entry]' '--force[replace edited guidance files]' "1:target:($install_targets)"
@@ -798,6 +815,16 @@ complete -c deja -n '__fish_seen_subcommand_from hook-session-end' -l json
 complete -c deja -n '__fish_seen_subcommand_from help' -a '%COMMANDS%'
 complete -c deja -n '__fish_seen_subcommand_from index' -l rebuild
 complete -c deja -n '__fish_seen_subcommand_from index' -l quiet -d 'Say nothing when it worked'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l view -r -a 'session state spine compactions timeline lineage resources effects' -d 'Projection view'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l role -r -a '%ROLES%' -d 'Filter by role'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l filter -r -d 'Substring filter'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l tool -r -d 'Filter by tool'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l fields -r -d 'Resource fields'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l cursor -r -d 'Pagination cursor'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l offset -r -d 'Pagination offset'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l limit -r -d 'Maximum items'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l harness -r -a '%HARNESSES%' -d 'Filter by harness'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from install uninstall' -a '%INSTALL_TARGETS% --all --auto'
 complete -c deja -n '__fish_seen_subcommand_from install uninstall' -l no-guidance
 complete -c deja -n '__fish_seen_subcommand_from install' -l no-index -d 'Skip indexing'
@@ -994,6 +1021,13 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             }
             'hook-session-end' { @('--json') }
             'index' { @('--rebuild', '-rebuild', '--quiet', '-quiet') }
+            'inspect' {
+                if ($previous -eq '--view') { @('session', 'state', 'spine', 'compactions', 'timeline', 'lineage', 'resources', 'effects') }
+                elseif ($previous -eq '--role') { $roles }
+                elseif ($previous -eq '--harness') { $harnesses }
+                elseif ($previous -in @('--filter', '--tool', '--fields', '--cursor', '--offset', '--limit')) { @() }
+                else { @('--view', '--role', '--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--harness', '--json') }
+            }
             'install' { $installTargets + @('--no-guidance', '--no-index', '--no-mcp', '--force') }
             'uninstall' { $installTargets + @('--no-guidance') }
             'last' {

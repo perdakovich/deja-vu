@@ -1,0 +1,426 @@
+package inspect
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
+)
+
+func setupInspectTestEnv(t *testing.T, stores string) (tmp, claudeRoot, aimodeRoot, agRoot string) {
+	t.Helper()
+	tmp = t.TempDir()
+	claudeRoot = filepath.Join(tmp, "claude")
+	aimodeRoot = filepath.Join(tmp, "ai-mode")
+	agRoot = filepath.Join(tmp, "antigravity")
+	for _, d := range []string{
+		filepath.Join(claudeRoot, "-work-proj"),
+		aimodeRoot,
+		filepath.Join(agRoot, "brain"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k, v := range map[string]string{
+		"HOME":                 tmp,
+		"USERPROFILE":          tmp,
+		"XDG_CONFIG_HOME":      filepath.Join(tmp, "cfg"),
+		"XDG_DATA_HOME":        filepath.Join(tmp, "data"),
+		"XDG_STATE_HOME":       filepath.Join(tmp, "state"),
+		"DEJA_POLICY_FILE":     filepath.Join(tmp, "cfg", "deja", "policy.json"),
+		"DEJA_CLAUDE_ROOT":     claudeRoot,
+		"DEJA_AIMODE_ROOT":     aimodeRoot,
+		"DEJA_GEMINI_WEB_ROOT": filepath.Join(tmp, "gemini-web"),
+		"DEJA_ANTIGRAVITY_ROOT": agRoot,
+		"DEJA_CARVE_ROOTS":     "",
+		"DEJA_STORES":          stores,
+	} {
+		t.Setenv(k, v)
+	}
+	return tmp, claudeRoot, aimodeRoot, agRoot
+}
+
+func TestInspectViewsAcrossHarnessesWithoutDSHCoupling(t *testing.T) {
+	tmp, claudeRoot, aimodeRoot, _ := setupInspectTestEnv(t, "claude,ai-mode")
+	t.Setenv("DEJA_CARVE_INCLUDE_THOUGHTS", "1")
+	t.Setenv("DEJA_CARVE_INCLUDE_SOURCES", "1")
+
+	crv := strings.Join([]string{
+		"---yaml",
+		"id: bb9aa9d83616c76c",
+		"source: google-ai-mode",
+		`title: "Minecraft Horizon"`,
+		`created_at: "2026-11-24T12:00:00Z"`,
+		"---",
+		"",
+		`{#turn-1 date="2026-11-24T12:00:00Z"}`,
+		`::: turn [#1 id="t1"]`,
+		"::: user",
+		"minecraft horizon rust server",
+		":::",
+		"::: thoughts",
+		"Internal chain of thought about Rust servers that should not pollute spine excerpts.",
+		":::",
+		"::: model",
+		"Horizon is an open-source Rust server https://example.com/horizon",
+		":::",
+		":::",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(aimodeRoot, "horizon.crv"), []byte(crv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also seed a Claude session with commands, edits, tool error, and compaction summary.
+	claudeLines := []string{
+		`{"type":"user","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:00:00Z","message":{"role":"user","content":"Fix cache invalidation bug"}}`,
+		`{"type":"assistant","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"go test ./internal/cache"}}]}}`,
+		`{"type":"user","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:01:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"--- FAIL: TestCacheEvict\nerror: exit status 1"}]}}`,
+		`{"type":"assistant","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:02:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/work/proj/cache.go","old_string":"ttl := 0","new_string":"ttl := 30"}}]}}`,
+		`{"type":"assistant","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:03:00Z","message":{"role":"assistant","content":"<thinking>double checking ttl</thinking>Raised default TTL to 30s in cache.go."}}`,
+		`{"type":"user","isCompactSummary":true,"sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:04:00Z","message":{"role":"user","content":"Milestone 1: Fixed cache TTL to 30s and verified tests."}}`,
+		`{"type":"user","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:05:00Z","message":{"role":"user","content":"Now add metrics export"}}`,
+		`{"type":"assistant","sessionId":"cl-parent-01","cwd":"/work/proj","timestamp":"2026-11-24T10:06:00Z","message":{"role":"assistant","content":"Added Prometheus cache hit/miss counters."}}`,
+	}
+	if err := os.WriteFile(filepath.Join(claudeRoot, "-work-proj", "cl-parent-01.jsonl"), []byte(strings.Join(claudeLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prefix resolution without specifying harness across all 8 views.
+	for _, view := range []string{"session", "state", "spine", "timeline", "resources", "lineage", "effects", "compactions"} {
+		resp, err := Run(dir, Options{Target: "bb9aa9d8", View: view})
+		if err != nil {
+			t.Fatalf("view %s failed: %v", view, err)
+		}
+		if resp.Target.Harness != "ai-mode" || resp.Target.ID != "bb9aa9d83616c76c" {
+			t.Fatalf("view %s resolved target = %+v", view, resp.Target)
+		}
+	}
+
+	// State view on ai-mode strips [Thinking] noise cleanly.
+	stateResp, err := Run(dir, Options{Target: "deja://session/ai-mode:bb9aa9d8", View: "state"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stateResp.State == nil || len(stateResp.State.LiveTail) != 1 {
+		t.Fatalf("unexpected state view: %+v", stateResp.State)
+	}
+	turn0 := stateResp.State.LiveTail[0]
+	if turn0.UserPrompt != "minecraft horizon rust server" {
+		t.Errorf("user prompt = %q", turn0.UserPrompt)
+	}
+	if strings.Contains(turn0.AssistantAnswer, "[Thinking]") || strings.Contains(turn0.AssistantAnswer, "Internal chain of thought") {
+		t.Errorf("[Thinking] leaked into state view answer: %q", turn0.AssistantAnswer)
+	}
+	if !strings.Contains(turn0.AssistantAnswer, "open-source Rust server") {
+		t.Errorf("missing real answer in state view: %q", turn0.AssistantAnswer)
+	}
+
+	// Resources view extracts URLs with fields filter.
+	resResp, err := Run(dir, Options{Target: "bb9aa9d8", View: "resources", Fields: "urls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resResp.Resources == nil || len(resResp.Resources.URLs) != 1 || resResp.Resources.URLs[0] != "https://example.com/horizon" {
+		t.Fatalf("unexpected resources URLs: %+v", resResp.Resources)
+	}
+	if len(resResp.Resources.Tools) != 0 || len(resResp.Resources.Files) != 0 {
+		t.Errorf("fields=urls should omit tools/files, got %+v", resResp.Resources)
+	}
+
+	// Claude session: verify state splits compactions vs live tail, strips <thinking>, and effects/timeline work.
+	clState, err := Run(dir, Options{Target: "cl-parent-01", View: "state"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clState.State == nil || clState.State.TotalCompacted != 1 || len(clState.State.LiveTail) != 1 {
+		t.Fatalf("unexpected claude state: %+v", clState.State)
+	}
+	if clState.State.LiveTail[0].UserPrompt != "Now add metrics export" {
+		t.Errorf("unexpected live tail prompt: %+v", clState.State.LiveTail[0])
+	}
+
+	clSpine, err := Run(dir, Options{Target: "cl-parent-01", View: "spine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clSpine.Spine == nil || clSpine.Spine.TotalTurns != 2 {
+		t.Fatalf("unexpected claude spine: %+v", clSpine.Spine)
+	}
+	if strings.Contains(clSpine.Spine.Turns[0].AssistantAnswer, "<thinking>") {
+		t.Errorf("<thinking> leaked into spine answer: %q", clSpine.Spine.Turns[0].AssistantAnswer)
+	}
+	if clSpine.Spine.Turns[0].AssistantAnswer != "Raised default TTL to 30s in cache.go." {
+		t.Errorf("turn 1 answer = %q", clSpine.Spine.Turns[0].AssistantAnswer)
+	}
+
+	// Timeline with --role dialogue excludes tool/command/edit/summary records.
+	tlDialogue, err := Run(dir, Options{Target: "cl-parent-01", View: "timeline", Role: "dialogue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tlDialogue.Timeline == nil || len(tlDialogue.Timeline.Items) == 0 {
+		t.Fatalf("expected dialogue items in timeline")
+	}
+	for _, it := range tlDialogue.Timeline.Items {
+		if it.Role != model.RoleUser && it.Role != model.RoleAssistant {
+			t.Errorf("timeline --role dialogue returned non-dialogue role %q: %+v", it.Role, it)
+		}
+	}
+
+	// Effects with --tool bash filters to bash effects only.
+	effBash, err := Run(dir, Options{Target: "cl-parent-01", View: "effects", Tool: "bash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effBash.Effects == nil || len(effBash.Effects.Items) == 0 {
+		t.Fatalf("expected bash effects")
+	}
+	for _, it := range effBash.Effects.Items {
+		if it.Tool != "bash" {
+			t.Errorf("effects --tool bash returned tool %q", it.Tool)
+		}
+	}
+
+	// Unknown view returns an error.
+	if _, err := Run(dir, Options{Target: "cl-parent-01", View: "bogus-view"}); err == nil {
+		t.Fatal("expected error on unknown view")
+	}
+}
+
+func TestStripThinkingNoise(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "carve thinking prefix",
+			in:   "[Thinking]\nstep 1\nstep 2\n\nFinal answer here.",
+			want: "Final answer here.",
+		},
+		{
+			name: "carve thinking only",
+			in:   "[Thinking]\njust thoughts, no answer",
+			want: "",
+		},
+		{
+			name: "fenced thoughts block",
+			in:   "::: thoughts\nhidden reasoning\n:::\n\nVisible reply.",
+			want: "Visible reply.",
+		},
+		{
+			name: "xml thinking tag",
+			in:   "<thinking>plan A\nplan B</thinking>\nClean output.",
+			want: "Clean output.",
+		},
+		{
+			name: "plain text unchanged",
+			in:   "Ordinary response with no tags.",
+			want: "Ordinary response with no tags.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripThinkingNoise(tc.in); got != tc.want {
+				t.Errorf("StripThinkingNoise(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveParentPrecedenceAndSyncIsolation(t *testing.T) {
+	// 1. Explicit Parent always wins over OrigID.
+	if got := effectiveParent("child-1", "antigravity", "parent-new", "orig-old", "swarm", "", "proj"); got != "parent-new" {
+		t.Errorf("Parent precedence = %q, want parent-new", got)
+	}
+	// 2. Migrated Antigravity swarm/artifact with Parent set and OrigID empty.
+	if got := effectiveParent("swarm-abc", "antigravity", "abc", "", "swarm", "", "proj"); got != "abc" {
+		t.Errorf("migrated swarm Parent = %q, want abc", got)
+	}
+	// 3. Legacy Antigravity artifact/swarm with Parent empty falls back to OrigID.
+	if got := effectiveParent("artifact-abc-plan", "antigravity", "", "abc", "", "", "proj"); got != "abc" {
+		t.Errorf("legacy artifact OrigID fallback = %q, want abc", got)
+	}
+	if got := effectiveParent("swarm-abc", "antigravity", "", "abc", "", "", "proj"); got != "abc" {
+		t.Errorf("legacy swarm OrigID fallback = %q, want abc", got)
+	}
+	// 4. Spawned kind with legacy OrigID fallback.
+	if got := effectiveParent("sub-1", "claude", "", "parent-1", model.KindSubagent, "", "proj"); got != "parent-1" {
+		t.Errorf("spawned OrigID fallback = %q, want parent-1", got)
+	}
+	// 5. Synced peer session MUST NEVER treat OrigID as a parent!
+	if got := effectiveParent("imported-deadbeef", "claude", "", "orig-parent", "", "laptop", "imported:laptop/proj"); got != "" {
+		t.Errorf("synced session falsely used OrigID as parent: %q", got)
+	}
+	if got := effectiveParent("imported-deadbeef", "antigravity", "", "orig-parent", model.KindSubagent, "laptop", "imported:laptop/proj"); got != "" {
+		t.Errorf("synced subagent falsely used OrigID as parent: %q", got)
+	}
+	// 6. Promoted note MUST NEVER treat OrigID as a parent!
+	if got := effectiveParent("imported-note1", model.NotesHarness, "", model.PromotedNoteID("claude:s1"), "", "", "proj"); got != "" {
+		t.Errorf("promoted note falsely used OrigID as parent: %q", got)
+	}
+	// 7. Regular non-spawned session with OrigID MUST NOT infer a parent.
+	if got := effectiveParent("regular-1", "claude", "", "orig-1", "", "", "proj"); got != "" {
+		t.Errorf("regular session falsely used OrigID as parent: %q", got)
+	}
+}
+
+func TestInspectLineageParentAndLegacyFallback(t *testing.T) {
+	tmp, _, _, agRoot := setupInspectTestEnv(t, "antigravity")
+	convID := "11111111-2222-3333-4444-555555555555"
+	childID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	// Parent Antigravity conversation transcript.
+	parentDir := filepath.Join(agRoot, "brain", convID, ".system_generated", "logs")
+	subDir := filepath.Join(agRoot, "brain", convID, ".system_generated", "subagents")
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parentTranscript := strings.Join([]string{
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-25T10:00:00Z","content":"Coordinate swarm migration"}`,
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T10:01:00Z","content":"Spawning worker and writing plan artifact."}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(parentDir, "transcript.jsonl"), []byte(parentTranscript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy Antigravity swarm board (sets OrigID = convID in c7c4f6b4, migrated to Parent = convID by Pod 3).
+	swarmDir := filepath.Join(agRoot, "brain", convID, ".system_generated", "swarm")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	boardLine := `{"seq":1,"agent":"worker","text":"Completed step 1","time":"2026-11-25 10:02:00"}` + "\n"
+	if err := os.WriteFile(filepath.Join(swarmDir, "board.jsonl"), []byte(boardLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Native Antigravity child session with Parent = convID via subagents descriptor.
+	childDir := filepath.Join(agRoot, "brain", childID, ".system_generated", "logs")
+	if err := os.MkdirAll(childDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, childID+".json"), []byte(`{"subagentDescriptor":{"typeName":"swarm","role":"worker"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	childTranscript := strings.Join([]string{
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T10:03:00Z","content":"Subagent report ready."}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(childDir, "transcript.jsonl"), []byte(childTranscript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	lin, err := Run(dir, Options{Target: convID, View: "lineage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lin.Lineage == nil {
+		t.Fatal("expected non-nil LineageView")
+	}
+	foundSwarm, foundSubagent := false, false
+	for _, ch := range lin.Lineage.Children {
+		if ch.ID == "swarm-"+convID {
+			foundSwarm = true
+		}
+		if ch.ID == childID {
+			foundSubagent = true
+		}
+	}
+	if !foundSwarm || !foundSubagent {
+		t.Errorf("expected both swarm-%s and subagent %s in parent lineage children, got %+v", convID, childID, lin.Lineage.Children)
+	}
+
+	// Inspecting the swarm board itself should report ParentSession = convID.
+	swarmLin, err := Run(dir, Options{Target: "swarm-" + convID, View: "lineage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swarmLin.Lineage == nil || swarmLin.Lineage.ParentSession != convID {
+		t.Errorf("swarm ParentSession = %+v, want %s", swarmLin.Lineage, convID)
+	}
+}
+
+func TestInspectPolicyActivationAndDiagnose(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	rec := `{"type":"user","sessionId":"pol-sess-1","cwd":"/work/proj","timestamp":"2026-11-24T10:00:00Z","message":{"role":"user","content":"secret rollout plan"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(claudeRoot, "-work-proj", "pol-sess-1.jsonl"), []byte(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	polPath := os.Getenv("DEJA_POLICY_FILE")
+	if err := os.MkdirAll(filepath.Dir(polPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(polPath, []byte(`{"activations":{"inspect":{"local":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// policy.Diagnose must recognize "inspect" as a valid activation.
+	exists, unknown, err := policy.Diagnose()
+	if !exists || err != nil || len(unknown) != 0 {
+		t.Fatalf("Diagnose with inspect activation: exists=%v unknown=%v err=%v", exists, unknown, err)
+	}
+	if policy.Load().AllowsEgress("work/proj") {
+		t.Errorf("AllowsEgress must deny when inspect activation denies local")
+	}
+
+	resp, err := Run(dir, Options{Target: "pol-sess-1", View: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Completeness != CompletenessUnknown || resp.Notice != withheldNotice || resp.Session != nil {
+		t.Fatalf("expected withheld response under inspect deny policy, got %+v", resp)
+	}
+}
+
+func TestModelRoleMatchesDialogue(t *testing.T) {
+	if !model.RoleMatches(model.RoleUser, "dialogue") {
+		t.Error("dialogue must match user")
+	}
+	if !model.RoleMatches(model.RoleAssistant, "dialogue") {
+		t.Error("dialogue must match assistant")
+	}
+	for _, work := range []string{model.RoleTool, model.RoleToolOutput, model.RoleCommand, model.RoleEdit, model.RoleFiles, model.RoleSummary, model.RoleWrote} {
+		if model.RoleMatches(work, "dialogue") {
+			t.Errorf("dialogue must NOT match work role %q", work)
+		}
+	}
+	// Ensure buildSpine handles developer-only subagent turns without user prompts.
+	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	devSess := model.Session{
+		ID:      "dev-worker-1",
+		Harness: "antigravity",
+		Messages: []model.Message{
+			{Role: "developer", Text: "Analyze .rodata layout", Time: now},
+			{Role: sources.RoleCommand, Text: "readelf -S bin", Time: now.Add(time.Second)},
+			{Role: model.RoleAssistant, Text: "[Thinking]\nchecking sections\n\nVerified .rodata at 51.9%", Time: now.Add(2 * time.Second)},
+		},
+	}
+	sp := buildSpine(devSess, "")
+	if sp.TotalTurns != 1 || sp.Turns[0].UserPrompt != "Analyze .rodata layout" || sp.Turns[0].AssistantAnswer != "Verified .rodata at 51.9%" || sp.Turns[0].ToolCallCount != 1 {
+		t.Fatalf("unexpected developer spine: %+v", sp)
+	}
+}

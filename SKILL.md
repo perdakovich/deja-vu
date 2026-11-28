@@ -25,6 +25,7 @@ When the MCP server is wired, expose one tool, `deja`, with a `mode` matched to 
 - `context` — full digest of the best-matching session with code changes once a hit looks relevant.
 - `remember` — save one settled, self-contained decision when corrected by the user or after uncovering a non-obvious gotcha.
 - `handoff` — save or pick up an active task snapshot when switching agents (`id` or harness name).
+- `inspect` — structural views of one session (`session`, `state`, `spine`, `lineage`, `timeline`, `effects`, `resources`).
 
 ## CLI fallback
 

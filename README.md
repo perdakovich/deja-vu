@@ -199,6 +199,7 @@ Reference: [CLI commands](https://vshulcz.github.io/deja-vu/guide/commands.html)
 | `orient` | Empty or project topic | `project?`, `limit?` | Frequent project commands and active files. |
 | `remember` | Fact or decision | `project?`, `tags?` | Persists note locally, or into `.deja/memory.jsonl` with `repo:` / `repo:rejected` / `repo:gotcha`. |
 | `handoff` | Session id or harness name | `harness?` | Structured task packet to resume in another agent. |
+| `inspect` | Session id or `harness:id` | `view?`, `harness?`, `filter?`, `offset?`, `limit?` | Structural session views (`session`, `state`, `spine`, `lineage`, `timeline`, `effects`, `resources`). |
 
 </details>
 

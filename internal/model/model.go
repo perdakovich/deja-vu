@@ -68,10 +68,14 @@ func IsWorkRole(role string) bool {
 
 // RoleMatches reports whether a stored message role satisfies a --role filter.
 // `--role tool` is what `deja help` documents while "tool-output" is what is
-// stored, so both spellings match.
+// stored, so both spellings match. `--role dialogue` matches conversational
+// user and assistant turns, excluding tool/command/edit work records.
 func RoleMatches(stored, want string) bool {
 	if stored == want {
 		return true
+	}
+	if want == "dialogue" {
+		return stored == RoleUser || stored == RoleAssistant
 	}
 	return want == RoleTool && stored == RoleToolOutput
 }

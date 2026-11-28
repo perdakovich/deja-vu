@@ -451,6 +451,7 @@ func dejaTool() map[string]any {
 				"limit":   map[string]any{"type": "number", "description": "Max sessions or turns."},
 				"offset":  map[string]any{"type": "number", "description": "Paging offset (recall) or verbatim turn start (context)."},
 				"filter":  map[string]any{"type": "string", "description": "Role or text filter for verbatim context turns."},
+				"view":    map[string]any{"type": "string", "description": "Inspect view: session, state, spine, lineage, timeline, effects, resources."},
 			},
 			"required": []string{"mode"},
 		},
@@ -497,6 +498,7 @@ var qAliases = map[string][]string{
 	"what":    {"q", "command", "cmd", "query"},
 	"text":    {"q", "fact", "note", "content", "query"},
 	"session": {"q", "session_id", "id", "query"},
+	"target":  {"q", "session_id", "session", "id", "query"},
 }
 
 func nonEmptyJSONValue(raw json.RawMessage) bool {
@@ -789,13 +791,20 @@ func collectRecallBatchQueries(primary string, qs []string) []string {
 func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int, clientName, connID string) (string, error) {
 	var a struct {
 		Mode string `json:"mode"`
+		View string `json:"view"`
 	}
 	if err := decodeToolArgs("deja", raw, &a); err != nil {
 		return "", err
 	}
 	mode := strings.ToLower(strings.TrimSpace(a.Mode))
 	if mode == "" || mode == "auto" {
-		mode = inferAutoMCPMode(raw)
+		if strings.TrimSpace(a.View) != "" {
+			mode = "inspect"
+		} else {
+			mode = inferAutoMCPMode(raw)
+		}
+	} else if strings.TrimSpace(a.View) != "" && (mode == "context" || mode == "digest" || mode == "recall_context") {
+		mode = "inspect"
 	}
 	target, ok := dispatcherModes[mode]
 	if !ok {
@@ -931,6 +940,37 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 		return recordedMCPAnswerFor(dir, connID, usage.KindOrient, func() (string, int, error) { return mcpOrient(dir, name, raw) })
 	case "handoff":
 		return recordedMCPAnswerFor(dir, connID, usage.KindHandoff, func() (string, int, error) { return mcpHandoff(dir, name, raw) })
+	case "inspect":
+		var a mcpInspectArgs
+		if err := decodeToolArgs(name, raw, &a); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(a.Target) == "" {
+			return "", argErrorf("target required")
+		}
+		if line := buildingNowForAgent(dir); line != "" {
+			return frameRecall(line), nil
+		}
+		text, resolvedID, resolvedProject, err := runMCPInspect(dir, clientName, a)
+		if err != nil {
+			return "", err
+		}
+		if !a.JSON {
+			text = frameRecall(strings.TrimRight(text, "\n"))
+		}
+		if served != nil {
+			*served = 1
+		}
+		var ids []string
+		if resolvedID != "" {
+			ids = []string{resolvedID}
+		}
+		var projects []string
+		if resolvedProject != "" {
+			projects = []string{resolvedProject}
+		}
+		usage.RecordServedFromInto(dir, "inspect", text, connID, 1, 0, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+		return text, nil
 	case "remember":
 		var a mcpRememberArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
