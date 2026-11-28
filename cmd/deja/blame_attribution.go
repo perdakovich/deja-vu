@@ -50,10 +50,11 @@ type lineAnswerJSON struct {
 }
 
 type lineCommitJSON struct {
-	SHA     string `json:"sha"`
-	Subject string `json:"subject,omitempty"`
-	Author  string `json:"author,omitempty"`
-	When    string `json:"when,omitempty"`
+	SHA      string `json:"sha,omitempty"`
+	ChangeID string `json:"change_id,omitempty"`
+	Subject  string `json:"subject,omitempty"`
+	Author   string `json:"author,omitempty"`
+	When     string `json:"when,omitempty"`
 }
 
 type lineSessionJSON struct {
@@ -69,12 +70,15 @@ type lineSessionJSON struct {
 // runs.
 const lineAnswerKind = "deja.blame-line"
 
-// The two rules, named in the output rather than implied by which field is set:
-// replacing the text a commit deleted proves the session made that change,
-// having written the line only proves it wrote it once before the commit.
+// The attribution rules, named in the output rather than implied by which field
+// is set: replacing the text a commit deleted proves the session made that
+// change, having written the line proves it wrote it before the commit, and
+// change_id proves the session worked on this file and recorded the exact
+// immutable Jujutsu Change-ID.
 const (
 	lineRuleReplaced = "replaced"
 	lineRuleWrote    = "wrote"
+	lineRuleChangeID = "change_id"
 )
 
 func buildLineAnswer(target search.BlameTarget, c lineCommit, a lineAuthor, found bool, why string) lineAnswerJSON {
@@ -85,16 +89,17 @@ func buildLineAnswer(target search.BlameTarget, c lineCommit, a lineAuthor, foun
 		Line:          target.Line,
 		Why:           why,
 	}
-	if c.SHA != "" {
+	if c.hasIdentity() {
 		commit := &lineCommitJSON{
-			SHA: c.SHA,
+			SHA:      c.SHA,
+			ChangeID: search.SafeLine(c.ChangeID),
 			// A commit subject and author name are free text from a repository
 			// deja did not write, the same as a transcript's.
 			Subject: search.SafeLine(firstLine(c.Subject)),
 			Author:  search.SafeLine(c.Author),
 		}
-		if !c.When.IsZero() {
-			commit.When = c.When.UTC().Format(time.RFC3339)
+		if when := c.displayWhen(); !when.IsZero() {
+			commit.When = when.UTC().Format(time.RFC3339)
 		}
 		out.Commit = commit
 	}
@@ -102,10 +107,7 @@ func buildLineAnswer(target search.BlameTarget, c lineCommit, a lineAuthor, foun
 		return out
 	}
 	out.Attributed = true
-	out.Rule = lineRuleReplaced
-	if a.Wrote {
-		out.Rule = lineRuleWrote
-	}
+	out.Rule = lineAuthorRule(a)
 	out.Matched = search.SafeLine(a.Matched)
 	out.SaidBefore = search.SafeLine(a.Said)
 	out.Session = &lineSessionJSON{
@@ -116,6 +118,17 @@ func buildLineAnswer(target search.BlameTarget, c lineCommit, a lineAuthor, foun
 		Ctx:     "deja ctx " + shortID(a.Session.ID),
 	}
 	return out
+}
+
+func lineAuthorRule(a lineAuthor) string {
+	switch {
+	case a.Wrote:
+		return lineRuleWrote
+	case a.ChangeIDMatch:
+		return lineRuleChangeID
+	default:
+		return lineRuleReplaced
+	}
 }
 
 func writeLineAnswerJSON(w io.Writer, answer lineAnswerJSON) error {
@@ -172,10 +185,7 @@ const gitNoteRef = "deja"
 // rules are not equally strong, and it ends with the command that opens the
 // session — the note is a pointer to evidence, not a substitute for it.
 func gitNoteBody(target search.BlameTarget, a lineAuthor) string {
-	rule := lineRuleReplaced
-	if a.Wrote {
-		rule = lineRuleWrote
-	}
+	rule := lineAuthorRule(a)
 	var b strings.Builder
 	fmt.Fprintf(&b, "deja: %s:%d written in %s · %s · %s (rule: %s)\n",
 		target.Base, target.Line, search.SafeLine(a.Session.Harness), shortID(a.Session.ID),

@@ -3,8 +3,10 @@ package search
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
 func bridgeSession(id string, texts ...string) model.Session {
@@ -103,4 +105,182 @@ func TestRareBridgeCapsTwoMonotoneAndSkipsRejected(t *testing.T) {
 			t.Fatalf("scores non-monotone at %d: %v > %v", i, got[i].Score, got[i-1].Score)
 		}
 	}
+}
+
+func TestRareBridgeTwoHopAssociativeAndTypedChannels(t *testing.T) {
+	t.Run("2-hop h1->mid->hop2 via touched file and error signature", func(t *testing.T) {
+		h1 := bridgeSession("h1", "pgbouncer pool timeout diagnostics")
+		h1.Touched = []string{"/repo/internal/pool/retry.go", "/repo/go.mod"}
+		h2 := bridgeSession("h2", "pgbouncer pool metrics")
+		h2.Touched = []string{"/repo/go.mod"} // generic go.mod must NOT bridge!
+		h3 := bridgeSession("h3", "pgbouncer systemd config")
+		n1 := bridgeSession("n1", "filler one")
+		n2 := bridgeSession("n2", "filler two")
+
+		// mid does NOT mention uncovered term "vaultsync", but shares retry.go with h1
+		// and shares an error signature with hop2!
+		mid := model.Session{
+			ID:      "mid",
+			Harness: "claude",
+			Project: "p",
+			Touched: []string{`C:\src\internal\pool\retry.go`},
+			Messages: []model.Message{
+				{Role: "user", Text: "investigating socket stall"},
+				{Role: model.RoleToolOutput, Text: "listen tcp 127.0.0.1:8080: bind: address already in use"},
+			},
+		}
+		// hop2 shares error signature with mid (different port masked!) and holds uncovered "vaultsync".
+		hop2 := model.Session{
+			ID:      "hop2",
+			Harness: "claude",
+			Project: "p",
+			Messages: []model.Message{
+				{Role: model.RoleToolOutput, Text: "listen tcp 127.0.0.1:9090: bind: address already in use"},
+				{Role: "assistant", Text: "reverted vaultsync listener clash"},
+			},
+		}
+		// genericStranger only shares generic go.mod with h1/h2 -> must NOT bridge!
+		genericStranger := bridgeSession("gen", "vaultsync unrelated cleanup")
+		genericStranger.Touched = []string{"/other/go.mod", "/other/README.md"}
+
+		hits := []Hit{
+			{Session: h1, Score: 8},
+			{Session: h2, Score: 7},
+			{Session: h3, Score: 6},
+			{Session: n1, Score: 5},
+			{Session: n2, Score: 4},
+			{Session: genericStranger, Score: 3},
+			{Session: mid, Score: 2},
+			{Session: hop2, Score: 1},
+		}
+		got := RareBridge(hits, []string{"pgbouncer", "pool", "vaultsync"}, nil)
+		if got[3].Session.ID != "hop2" {
+			t.Fatalf("slot #4 = %s, want 2-hop bridged hop2 (order: %v)", got[3].Session.ID, hitIDs(got))
+		}
+		for i := range 5 {
+			if got[i].Session.ID == "gen" {
+				t.Fatalf("generic go.mod/README.md stranger leaked into top-5: %v", hitIDs(got))
+			}
+		}
+	})
+
+	t.Run("CoOpenEdges and Parent lineage bridge deeper hit", func(t *testing.T) {
+		now := time.Now().UTC()
+		h1 := bridgeSession("h1", "pgbouncer pool tuning")
+		h2 := bridgeSession("h2", "pgbouncer metrics")
+		h3 := bridgeSession("h3", "pgbouncer limits")
+		n1 := bridgeSession("n1", "filler")
+		n2 := bridgeSession("n2", "filler")
+
+		child := model.Session{
+			ID:      "child",
+			Harness: "claude",
+			Project: "p",
+			Parent:  "h1",
+			Messages: []model.Message{
+				{Role: "user", Text: "subagent found vaultsync rollback fix", Time: now},
+			},
+		}
+		coHop := bridgeSession("cohop", "vaultsync daemon restart details")
+
+		hits := []Hit{
+			{Session: h1, Score: 7},
+			{Session: h2, Score: 6},
+			{Session: h3, Score: 5},
+			{Session: n1, Score: 4},
+			{Session: n2, Score: 3},
+			{Session: child, Score: 2},
+			{Session: coHop, Score: 1},
+		}
+		coOpens := []usage.CoOpenEdge{
+			{A: "h2", B: "cohop", Weight: 0.9, Count: 2},
+		}
+		got := RareBridgeWithCoOpen(hits, []string{"pgbouncer", "pool", "vaultsync"}, nil, coOpens)
+		if (got[3].Session.ID != "child" && got[3].Session.ID != "cohop") ||
+			(got[4].Session.ID != "child" && got[4].Session.ID != "cohop") {
+			t.Fatalf("expected child and cohop at slots #4/#5, got %v", hitIDs(got))
+		}
+	})
+
+	t.Run("Twin OrigKey and Opening hash bridge while rejected midpoint is blocked", func(t *testing.T) {
+		openAt := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+		h1 := model.Session{
+			ID:      "h1",
+			Harness: "claude",
+			Project: "p",
+			Messages: []model.Message{
+				{Role: model.RoleUser, Text: "pgbouncer pool saturated during deploy", Time: openAt},
+			},
+		}
+		h2 := bridgeSession("h2", "pgbouncer pool metrics")
+		h3 := bridgeSession("h3", "pgbouncer limits")
+		n1 := bridgeSession("n1", "filler")
+		n2 := bridgeSession("n2", "filler")
+
+		// Rejected midpoint bridges h2 (MID_1111) -> rejMid (MID_1111, MID_2222) -> hopRej (MID_2222):
+		// because rejMid is rejected, it must NOT act as a 2-hop stepping stone!
+		rejMid := model.Session{
+			ID:        "rejMid",
+			Harness:   "claude",
+			Project:   "p",
+			Lifecycle: model.LifecycleRejected,
+			Messages: []model.Message{
+				{Role: "user", Text: "MID_1111 bridged to MID_2222"},
+			},
+		}
+		h2.Messages = append(h2.Messages, model.Message{Role: "user", Text: "MID_1111 check"})
+		hopViaRejected := bridgeSession("hopRej", "MID_2222 vaultsync fix")
+
+		// Forked session shares Opening (same harness + exact first user turn + timestamp) with h1.
+		forked := model.Session{
+			ID:      "forked",
+			Harness: "claude",
+			Project: "p",
+			Messages: []model.Message{
+				{Role: model.RoleUser, Text: "pgbouncer pool saturated during deploy", Time: openAt},
+				{Role: "assistant", Text: "vaultsync fix applied"},
+			},
+		}
+		// Twin session via OrigKey bridges to h3.
+		h3.Harness = "codex"
+		h3.ID = "h3-orig"
+		twinHop := model.Session{
+			ID:      "twin",
+			Harness: "codex",
+			Project: "p",
+			OrigID:  "h3-orig",
+			Messages: []model.Message{
+				{Role: "assistant", Text: "vaultsync twin notes"},
+			},
+		}
+		hits := []Hit{
+			{Session: h1, Score: 9},
+			{Session: h2, Score: 8},
+			{Session: h3, Score: 7},
+			{Session: n1, Score: 6},
+			{Session: n2, Score: 5},
+			{Session: rejMid, Score: 4, Lifecycle: model.LifecycleRejected},
+			{Session: hopViaRejected, Score: 3},
+			{Session: forked, Score: 2},
+			{Session: twinHop, Score: 1},
+		}
+		got := RareBridge(hits, []string{"pgbouncer", "pool", "vaultsync"}, nil)
+		if (got[3].Session.ID != "forked" && got[3].Session.ID != "twin") ||
+			(got[4].Session.ID != "forked" && got[4].Session.ID != "twin") {
+			t.Fatalf("slots #4/#5 = %v, want forked and twin (and NEVER hopRej)", hitIDs(got))
+		}
+		for i := range 5 {
+			if got[i].Session.ID == "hopRej" {
+				t.Fatalf("hopRej bridged through rejected midpoint: %v", hitIDs(got))
+			}
+		}
+	})
+}
+
+func hitIDs(hits []Hit) []string {
+	ids := make([]string, len(hits))
+	for i, h := range hits {
+		ids[i] = h.Session.ID
+	}
+	return ids
 }

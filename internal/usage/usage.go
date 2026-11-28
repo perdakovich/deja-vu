@@ -21,10 +21,13 @@ import (
 // Event kinds. Search is tracked too but statusline only counts memory
 // served to agents (recall, context, hook).
 const (
-	KindRecall  = "recall"
-	KindContext = "recall_context"
-	KindHook    = "hook"
-	KindSearch  = "search"
+	KindRecall       = "recall"
+	KindContext      = "recall_context"
+	KindInspect      = "inspect"
+	KindShow         = "show"
+	KindContextShort = "context"
+	KindHook         = "hook"
+	KindSearch       = "search"
 	// KindBlame is the MCP blame tool. It answers the agent like recall does,
 	// and it is the largest thing the server hands over — whole sessions
 	// rather than budgeted snippets — so leaving it out understated what the
@@ -91,7 +94,7 @@ const (
 // (#1907).
 func servedKind(kind string) bool {
 	switch kind {
-	case KindRecall, KindContext, KindBlame, KindResource:
+	case KindRecall, KindContext, KindInspect, KindBlame, KindResource:
 		return true
 	}
 	return false
@@ -615,9 +618,11 @@ func rotate(p string) {
 	}
 	all := read(p)
 	var keep []Event
-	for _, e := range all {
+	keepMask := make([]bool, len(all))
+	for i, e := range all {
 		if e.Time.After(cutoff) {
 			keep = append(keep, e)
+			keepMask[i] = true
 		}
 	}
 	if len(keep) == len(all) {
@@ -629,14 +634,24 @@ func rotate(p string) {
 		// Stable, so two events written in the same second keep the order they
 		// were written in — that order is the only thing separating them, and
 		// `deja log` prints it.
-		byTime := append([]Event(nil), all...)
-		sort.SliceStable(byTime, func(i, j int) bool { return byTime[i].Time.After(byTime[j].Time) })
-		if len(byTime) > keepAtLeast {
-			byTime = byTime[:keepAtLeast]
+		order := make([]int, len(all))
+		for i := range all {
+			order[i] = i
 		}
-		sort.SliceStable(byTime, func(i, j int) bool { return byTime[i].Time.Before(byTime[j].Time) })
-		keep = byTime
+		sort.SliceStable(order, func(i, j int) bool { return all[order[i]].Time.After(all[order[j]].Time) })
+		if len(order) > keepAtLeast {
+			order = order[:keepAtLeast]
+		}
+		for _, idx := range order {
+			keepMask[idx] = true
+		}
+		sort.SliceStable(order, func(i, j int) bool { return all[order[i]].Time.Before(all[order[j]].Time) })
+		keep = make([]Event, len(order))
+		for i, idx := range order {
+			keep[i] = all[idx]
+		}
 	}
+	foldDroppedIntoACTR(p, all, keepMask)
 	// One buffer, then one atomic replace. The temp name used to be derived
 	// from the log's own path, and this is the one writer in deja with no lock
 	// at all by design — two rotations at once shared that name and could
@@ -751,7 +766,7 @@ func WornSessionsSince(indexDir string, since time.Time) map[string]int {
 		// same number fed wornBoost, which surfaced it more (#3173). The
 		// ceiling in wornBoost bounded that loop; it did not make the number
 		// mean what the word says.
-		if e.Kind != KindRecall && e.Kind != KindContext && e.Kind != KindBlame {
+		if e.Kind != KindRecall && e.Kind != KindContext && e.Kind != KindInspect && e.Kind != KindBlame {
 			continue
 		}
 		for _, id := range e.SessionIDs {
@@ -765,9 +780,10 @@ func WornSessionsSince(indexDir string, since time.Time) map[string]int {
 }
 
 // WornSessionsForRanking counts, per session id, how often an agent explicitly
-// opened a session inside the retention window: a context read, a resource
-// read, or a blame that named a single session. Ranking reads this rather
-// than WornSessions.
+// opened a session inside the retention window: a context read, an inspect, a
+// show, a resource read, or a blame that named a single session, deduplicated
+// across 30-minute caller episodes to prevent pagination bursts from inflating
+// counts. Ranking reads this rather than WornSessions.
 //
 // A recall listing is not an open. It serves ten sessions and the agent reads
 // one, and the listing is most of the log — 94.1% of the counted events on a
@@ -783,17 +799,44 @@ func WornSessionsForRanking(indexDir string) map[string]int {
 }
 
 // WornSessionsForRankingSince is WornSessionsForRanking for the opens after
-// since.
+// since, deduplicated within episodeWindow (30m) per (sessionID, callerKey).
 func WornSessionsForRankingSince(indexDir string, since time.Time) map[string]int {
-	out := map[string]int{}
+	var opens []Event
 	for _, e := range read(Path(indexDir)) {
 		if !since.IsZero() && !e.Time.After(since) {
 			continue
 		}
-		if !explicitOpen(e) {
+		if !explicitOpen(e) || len(e.SessionIDs) == 0 {
 			continue
 		}
+		opens = append(opens, e)
+	}
+	if len(opens) == 0 {
+		return nil
+	}
+	sort.SliceStable(opens, func(i, j int) bool {
+		return opens[i].Time.Before(opens[j].Time)
+	})
+	type episodeKey struct {
+		sessionID string
+		callerKey string
+	}
+	lastOpen := make(map[episodeKey]time.Time, len(opens))
+	out := make(map[string]int)
+	for _, e := range opens {
+		ck := callerEpisodeKey(e)
+		seenInEvent := make(map[string]bool, len(e.SessionIDs))
 		for _, id := range e.SessionIDs {
+			if seenInEvent[id] {
+				continue
+			}
+			seenInEvent[id] = true
+			k := episodeKey{sessionID: id, callerKey: ck}
+			if prev, ok := lastOpen[k]; ok && !e.Time.After(prev.Add(episodeWindow)) {
+				lastOpen[k] = e.Time
+				continue
+			}
+			lastOpen[k] = e.Time
 			out[id]++
 		}
 	}
@@ -810,7 +853,7 @@ func explicitOpen(e Event) bool {
 		return false
 	}
 	switch e.Kind {
-	case KindContext, KindResource:
+	case KindContext, KindInspect, KindShow, KindContextShort, KindResource:
 		return true
 	case KindBlame:
 		return len(e.SessionIDs) == 1
