@@ -128,7 +128,7 @@ func synthesizeTitle(meta index.SessionMeta, cmds []string) (title, rawTitle str
 	if proj != "" {
 		return clipRunes("Session in "+proj, 100), rawTitle
 	}
-	return "Session " + digest.Short(safePath(meta.ID)), rawTitle
+	return "Session " + digest.Short(safeSessionID(meta.ID)), rawTitle
 }
 
 // refineTitleFromMessages improves a weak fallback title using the first
@@ -334,8 +334,8 @@ func makeChildSummaries(children []*catalogEntry, limit int) []ChildSummary {
 			kind = model.KindSubagent
 		}
 		out = append(out, ChildSummary{
-			ID:      safePath(c.meta.ID),
-			ShortID: digest.Short(safePath(c.meta.ID)),
+			ID:      safeSessionID(c.meta.ID),
+			ShortID: digest.Short(safeSessionID(c.meta.ID)),
 			Harness: c.meta.Harness,
 			Agent:   safeLine(c.meta.Agent),
 			Title:   c.title,

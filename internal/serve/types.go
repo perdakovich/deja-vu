@@ -302,7 +302,20 @@ type RecallItem struct {
 	Digest   string   `json:"digest"`
 }
 
-var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+var (
+	safeIDPattern         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	antigravityUUIDPrefix = regexp.MustCompile(`^artifact-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})-`)
+)
+
+// NormalizeAntigravityID extracts the parent 36-char conversation UUID when id
+// is an indexed Antigravity artifact key ("artifact-<uuid>-<slug>").
+func NormalizeAntigravityID(id string) string {
+	id = strings.TrimSpace(id)
+	if m := antigravityUUIDPrefix.FindStringSubmatch(id); len(m) == 2 {
+		return m[1]
+	}
+	return id
+}
 
 // DefaultResumeResolver provides a safe fallback CLI resume command and local
 // web URL when Config.Resume is nil. Unsafe or empty IDs return empty strings
@@ -315,7 +328,8 @@ func DefaultResumeResolver(harness, id, _ string) (cliCmd, webURL string) {
 	shortID := digest.Short(id)
 	switch strings.ToLower(strings.TrimSpace(harness)) {
 	case "antigravity":
-		return "agy -r " + id, "https://127.0.0.1:41997/?cascadeId=" + id
+		convID := NormalizeAntigravityID(id)
+		return "agy -r " + convID, "https://127.0.0.1:41997/?cascadeId=" + convID
 	case "claude":
 		return "claude --resume " + id, ""
 	case "codex":
@@ -342,6 +356,8 @@ func redactMask(s string) string {
 func safeLine(s string) string { return search.SafeLine(redactMask(s)) }
 
 func safePath(s string) string { return search.SafePath(redactMask(s)) }
+
+func safeSessionID(s string) string { return search.SafePath(s) }
 
 func safeText(s string) string { return search.SafeText(redactMask(s)) }
 

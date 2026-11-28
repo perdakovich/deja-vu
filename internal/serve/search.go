@@ -611,7 +611,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 	resumeCmd, webURL := e.cfg.Resume(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
 
 	return EpisodeSummary{
-		ID:             safePath(ent.meta.ID),
+		ID:             safeSessionID(ent.meta.ID),
 		ShortID:        ent.shortID,
 		Harness:        ent.meta.Harness,
 		HarnessColor:   ent.harnessColor,
@@ -1299,7 +1299,7 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 	if ent.parentKey != "" {
 		if p, exists := snap.byKey[ent.parentKey]; exists {
 			parent = &ParentSummary{
-				ID:      safePath(p.meta.ID),
+				ID:      safeSessionID(p.meta.ID),
 				ShortID: p.shortID,
 				Harness: p.meta.Harness,
 				Title:   p.title,
@@ -1319,7 +1319,7 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 	resumeCmd, webURL := e.cfg.Resume(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
 
 	return SessionResponse{
-		ID:                   safePath(ent.meta.ID),
+		ID:                   safeSessionID(ent.meta.ID),
 		ShortID:              ent.shortID,
 		Harness:              ent.meta.Harness,
 		HarnessColor:         ent.harnessColor,

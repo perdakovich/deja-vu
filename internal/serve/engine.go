@@ -369,7 +369,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 	projSafe := safePath(meta.Project)
 	return &catalogEntry{
 		key:            meta.Key(),
-		shortID:        digest.Short(safePath(meta.ID)),
+		shortID:        digest.Short(safeSessionID(meta.ID)),
 		meta:           meta,
 		title:          title,
 		rawTitle:       rawTitle,

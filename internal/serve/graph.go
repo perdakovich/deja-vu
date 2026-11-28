@@ -139,7 +139,7 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 	plottedInLane := make(map[string]int, len(laneIDs))
 	for _, ent := range inLanes {
 		lane := entryLane[ent.key]
-		id := safePath(ent.meta.ID)
+		id := safeSessionID(ent.meta.ID)
 		nodeByKey[ent.key] = ent
 		nodeIDByKey[ent.key] = id
 		plottedInLane[lane]++
