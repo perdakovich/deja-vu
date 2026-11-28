@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>deja serve</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <a href="/" class="brand" id="brand-home" title="Reset search and filters">
+      <svg class="mark" viewBox="0 0 24 22" width="20" height="18" aria-hidden="true">{{MARK_READY}}</svg>
+      <span class="brand-word">deja</span>
+      <span class="brand-mode">serve</span>
+    </a>
+
+    <button
+      type="button"
+      id="toggle-facets"
+      class="ctrl-btn is-active"
+      aria-pressed="true"
+      title="Toggle facet rail (f)"
+    >Facets</button>
+
+    <form id="search-form" class="search-box" role="search">
+      <span class="search-glyph" aria-hidden="true">/</span>
+      <input
+        id="search-input"
+        type="search"
+        name="q"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Search sessions"
+        placeholder="search sessions — +repo:apinet +host:jenkem since:7d"
+      >
+      <div class="search-slot">
+        <span id="search-stats" class="search-stats" aria-live="polite"></span>
+        <button type="button" id="search-clear" class="slot-clear" aria-label="Clear query" hidden>×</button>
+        <kbd class="kbd-cap" id="search-kbd" aria-hidden="true">/</kbd>
+      </div>
+    </form>
+
+    <nav class="view-tabs" role="tablist" aria-label="View">
+      <button
+        type="button"
+        class="view-tab is-active"
+        role="tab"
+        id="tab-btn-episodes"
+        aria-selected="true"
+        aria-controls="view-episodes"
+        data-view="episodes"
+      >Sessions</button>
+      <button
+        type="button"
+        class="view-tab"
+        role="tab"
+        id="tab-btn-graph"
+        aria-selected="false"
+        aria-controls="view-graph"
+        data-view="graph"
+      >Timeline</button>
+      <button
+        type="button"
+        class="view-tab"
+        role="tab"
+        id="tab-btn-notes"
+        aria-selected="false"
+        aria-controls="view-notes"
+        data-view="notes"
+      >Notes</button>
+    </nav>
+
+    <div class="cockpit-controls">
+      <div class="seg-group" role="group" aria-label="Sort order">
+        <button type="button" class="seg-btn is-active" data-sort="relevance" id="sort-relevance">Best</button>
+        <button type="button" class="seg-btn" data-sort="date" id="sort-date">Newest</button>
+      </div>
+
+      <button
+        type="button"
+        id="toggle-spawned"
+        class="ctrl-btn"
+        aria-pressed="false"
+        title="Include standalone subagent sessions"
+      >Subagents</button>
+
+      <button
+        type="button"
+        id="help-trigger"
+        class="ctrl-btn ctrl-help"
+        aria-label="Keys and filters"
+        title="Keys &amp; filters (?)"
+      >?</button>
+    </div>
+  </header>
+
+  <div class="shell" id="shell">
+    <!-- VIEW 1: SESSIONS -->
+    <div id="view-episodes" class="episodes-layout" role="tabpanel" aria-labelledby="tab-btn-episodes">
+      <aside id="facet-rail" class="facet-rail" aria-label="Facet filters">
+        <div class="rail-head">
+          <span class="rail-title">Facets</span>
+          <span class="rail-hint">click + · alt −</span>
+        </div>
+        <div id="meta-summary" class="meta-summary"></div>
+        <div id="facet-container" class="facet-container"></div>
+      </aside>
+
+      <main id="results-main" class="results-main">
+        <div id="filter-bar" class="filter-bar" hidden></div>
+        <div id="policy-notice" class="policy-notice" hidden></div>
+        <section id="topic-banner" class="topic-banner" aria-label="Pinned topic card" hidden></section>
+        <div id="episodes-stream" class="episodes-stream" role="list" aria-label="Sessions"></div>
+        <div id="load-more-wrap" class="load-more-wrap" hidden>
+          <button type="button" id="load-more-btn" class="ctrl-btn">Load more</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- VIEW 2: TIMELINE -->
+    <section id="view-graph" class="graph-layout" role="tabpanel" aria-labelledby="tab-btn-graph" hidden>
+      <div class="graph-toolbar">
+        <div class="graph-toolbar-left">
+          <h1 class="pane-heading">Timeline</h1>
+          <span id="graph-summary" class="graph-summary"></span>
+        </div>
+        <div class="graph-toolbar-right">
+          <div class="seg-group" role="group" aria-label="Time horizon">
+            <button type="button" class="seg-btn" data-days="14">14d</button>
+            <button type="button" class="seg-btn" data-days="30">30d</button>
+            <button type="button" class="seg-btn is-active" data-days="90">90d</button>
+            <button type="button" class="seg-btn" data-days="180">180d</button>
+          </div>
+        </div>
+      </div>
+      <div id="graph-legend" class="graph-legend"></div>
+      <div id="graph-stage" class="graph-stage">
+        <svg id="swimlane-svg" class="swimlane-svg" role="img" aria-label="Repository timeline and session lineage"></svg>
+      </div>
+    </section>
+
+    <!-- VIEW 3: NOTES -->
+    <section id="view-notes" class="notes-layout" role="tabpanel" aria-labelledby="tab-btn-notes" hidden>
+      <div class="notes-col">
+        <div class="pane-head-row">
+          <h1 class="pane-heading">Promoted decisions</h1>
+          <span id="notes-meta" class="pane-sub"></span>
+        </div>
+        <div class="seg-group notes-state-bar" id="notes-state-filter" role="group" aria-label="Filter decisions by state">
+          <button type="button" class="seg-btn is-active" data-note-state="all">All</button>
+          <button type="button" class="seg-btn" data-note-state="accepted">Accepted</button>
+          <button type="button" class="seg-btn" data-note-state="superseded">Superseded</button>
+          <button type="button" class="seg-btn" data-note-state="stale">Stale</button>
+          <button type="button" class="seg-btn" data-note-state="rejected">Rejected</button>
+        </div>
+        <div id="notes-list" class="notes-list"></div>
+      </div>
+
+      <div class="notes-col">
+        <div class="pane-head-row">
+          <h2 class="pane-heading">Recall log</h2>
+          <span id="recalls-meta" class="pane-sub"></span>
+        </div>
+        <div id="recalls-list" class="recalls-list"></div>
+      </div>
+    </section>
+
+    <!-- SHARED SPLIT-PANE SESSION READER -->
+    <aside id="turn-reader" class="turn-reader" aria-label="Session reader" hidden>
+      <div class="reader-head">
+        <div class="reader-title-row">
+          <span id="reader-harness" class="harness-tag"></span>
+          <h2 id="reader-title" class="reader-title"></h2>
+          <button type="button" id="reader-close" class="ctrl-btn reader-close" aria-label="Close reader (Esc)">Esc</button>
+        </div>
+        <div class="reader-bar-row">
+          <div id="reader-meta" class="reader-meta"></div>
+          <div class="reader-actions">
+            <div id="reader-match-nav" class="reader-match-nav" hidden>
+              <span id="reader-match-pos" class="match-pos">0 / 0</span>
+              <button type="button" id="reader-prev-match" class="ghost-btn" title="Previous hit (p)">↑</button>
+              <button type="button" id="reader-next-match" class="ghost-btn" title="Next hit (n)">↓</button>
+            </div>
+            <button type="button" id="reader-fold-work" class="ctrl-btn is-active" aria-pressed="true" title="Toggle tool steps (t)">Fold tools</button>
+            <a id="reader-web-link" class="ctrl-btn ctrl-accent" target="_blank" rel="noopener noreferrer" hidden>agy-web ↗</a>
+            <button type="button" id="reader-copy-resume" class="ctrl-btn">Copy resume</button>
+            <button type="button" id="reader-copy-id" class="ghost-btn">ID</button>
+          </div>
+        </div>
+        <div id="reader-lineage" class="reader-lineage" hidden></div>
+      </div>
+      <div id="reader-turns" class="reader-turns"></div>
+    </aside>
+  </div>
+
+  <footer class="colophon">
+    <span id="colophon-status">deja serve · local, nothing leaves this machine</span>
+    <span class="colophon-keys" aria-label="Keyboard shortcuts">
+      <span class="keycap-item"><kbd>/</kbd> search</span>
+      <span class="keycap-item"><kbd>j</kbd><kbd>k</kbd> select</span>
+      <span class="keycap-item"><kbd>↵</kbd> read</span>
+      <span class="keycap-item"><kbd>n</kbd><kbd>p</kbd> hits</span>
+      <span class="keycap-item"><kbd>f</kbd> facets</span>
+      <span class="keycap-item"><kbd>t</kbd> tools</span>
+      <span class="keycap-item"><kbd>c</kbd> resume</span>
+      <span class="keycap-item"><kbd>?</kbd> keys</span>
+    </span>
+  </footer>
+
+  <div id="spark-tooltip" class="spark-tooltip" role="tooltip" hidden></div>
+  <div id="graph-tooltip" class="graph-tooltip" role="tooltip" hidden></div>
+  <div id="status-pill" class="status-pill" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="help-dialog" class="help-dialog" aria-labelledby="help-dialog-title">
+    <div class="dialog-head">
+      <h2 id="help-dialog-title" class="pane-heading">Keys &amp; filters</h2>
+      <button type="button" id="help-close" class="ctrl-btn">Esc</button>
+    </div>
+    <div class="dialog-grid">
+      <div class="dialog-block">
+        <h3 class="dialog-sub">Keys</h3>
+        <dl class="key-list">
+          <div><dt><kbd>/</kbd> or <kbd>Ctrl+K</kbd></dt><dd>Focus search input</dd></div>
+          <div><dt><kbd>j</kbd> / <kbd>k</kbd> or <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Select next / previous session</dd></div>
+          <div><dt><kbd>Enter</kbd></dt><dd>Open session reader at first dialogue match</dd></div>
+          <div><dt><kbd>n</kbd> / <kbd>p</kbd> (<kbd>N</kbd>)</dt><dd>Next / previous matched turn in reader</dd></div>
+          <div><dt><kbd>t</kbd></dt><dd>Toggle folded tool steps in reader</dd></div>
+          <div><dt><kbd>f</kbd></dt><dd>Toggle facet rail or split-reader facet drawer</dd></div>
+          <div><dt><kbd>c</kbd></dt><dd>Copy resume command for selected session</dd></div>
+          <div><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>Switch Sessions · Timeline · Notes</dd></div>
+          <div><dt><kbd>Esc</kbd></dt><dd>Blur input or close reader / dialog</dd></div>
+        </dl>
+      </div>
+      <div class="dialog-block">
+        <h3 class="dialog-sub">Filters</h3>
+        <dl class="key-list">
+          <div><dt><code>+repo:apinet</code></dt><dd>Require repository or project</dd></div>
+          <div><dt><code>+host:jenkem</code></dt><dd>Require remote target host</dd></div>
+          <div><dt><code>-harness:claude</code></dt><dd>Exclude agent (<code>Alt+Click</code> or <code>−</code>)</dd></div>
+          <div><dt><code>+lang:go</code></dt><dd>Require touched file language</dd></div>
+          <div><dt><code>+kind:edits</code></dt><dd>Filter <code>edits</code>, <code>swarm</code>, <code>notes</code>, <code>preserved</code>, <code>spawned</code></dd></div>
+          <div><dt><code>since:7d</code></dt><dd>Bound recency (<code>7d</code>, <code>30d</code>, <code>YYYY-MM-DD</code>)</dd></div>
+        </dl>
+      </div>
+    </div>
+  </dialog>
+
+  <template id="tpl-mark-nothing">
+    <svg class="empty-cat" viewBox="0 0 24 22" width="42" height="38" aria-hidden="true">{{MARK_NOTHING}}</svg>
+  </template>
+  <template id="tpl-mark-asleep">
+    <svg class="empty-cat" viewBox="0 0 24 22" width="42" height="38" aria-hidden="true">{{MARK_ASLEEP}}</svg>
+  </template>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
