@@ -1324,6 +1324,8 @@
 
   /* ── Booru Query Tokenizer & Facet Toggler ── */
 
+  const KNOWN_FACET_NS = new Set(['repo', 'host', 'harness', 'lang', 'kind', 'topic', 'since']);
+
   function tokenizeQuery(q) {
     const tokens = [];
     const re = /([+-]?[a-zA-Z]+:"[^"]*"|[+-]?[a-zA-Z]+:\S+|"[^"]*"|\S+)/g;
@@ -1338,10 +1340,12 @@
         if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
           val = val.slice(1, -1);
         }
-        tokens.push({ raw, isFacet: true, neg: sign === '-', ns, val });
-      } else {
-        tokens.push({ raw, isFacet: false });
+        if (KNOWN_FACET_NS.has(ns) && val.length > 0 && !(ns === 'since' && sign === '-')) {
+          tokens.push({ raw, isFacet: true, neg: sign === '-', ns, val });
+          continue;
+        }
       }
+      tokens.push({ raw, isFacet: false });
     }
     return tokens;
   }
@@ -2611,29 +2615,22 @@
 
   function hottestTurnForEpisode(ep) {
     const snippets = Array.isArray(ep.snippets) ? ep.snippets : [];
-    const hits = Array.isArray(ep.turn_hits) ? ep.turn_hits : [];
-
-    // Prefer top dialogue snippet turn so clicking the row lands on the quoted excerpt.
-    for (const sn of snippets) {
-      if (isDialogueRole(sn.role) && sn.turn_index !== undefined) {
-        return sn.turn_index;
-      }
+    if (snippets.length && snippets[0].turn_index !== undefined) {
+      return snippets[0].turn_index;
     }
 
+    const hits = Array.isArray(ep.turn_hits) ? ep.turn_hits : [];
     let bestDialogue = null;
     let bestAny = null;
     for (const h of hits) {
       if (!bestAny || (h.score || 0) > (bestAny.score || 0)) {
         bestAny = h;
       }
-      if (isDialogueHitObj(h)) {
-        if (!bestDialogue || (h.score || 0) > (bestDialogue.score || 0)) {
-          bestDialogue = h;
-        }
+      if (isDialogueHitObj(h) && (!bestDialogue || (h.score || 0) > (bestDialogue.score || 0))) {
+        bestDialogue = h;
       }
     }
     if (bestDialogue) return bestDialogue.turn_index;
-    if (snippets.length && snippets[0].turn_index !== undefined) return snippets[0].turn_index;
     return bestAny ? bestAny.turn_index : undefined;
   }
 
@@ -3291,7 +3288,12 @@
   function computeActiveHitList(rawHits) {
     if (!Array.isArray(rawHits) || !rawHits.length) return [];
     if (!state.reader.foldWork) return rawHits;
-    const diagOrInline = rawHits.filter((h) => h.isDialogue || h.isInlineFold);
+    const diagOrInline = rawHits.filter(
+      (h) =>
+        h.isDialogue ||
+        h.isInlineFold ||
+        (h.workStartTurn !== undefined && state.reader.expandedWorkGroups.has(h.workStartTurn))
+    );
     return diagOrInline.length > 0 ? diagOrInline : rawHits;
   }
 
@@ -3375,13 +3377,26 @@
 
   function findHitCursorForTurn(hitList, targetTurn, preferFold) {
     if (!hitList.length || targetTurn === null || targetTurn === undefined) return hitList.length ? 0 : -1;
+    const pickBest = (pred) => {
+      let best = -1;
+      let bestLen = -1;
+      for (let i = 0; i < hitList.length; i++) {
+        if (!pred(hitList[i])) continue;
+        const l = hitList[i].spanLen || 0;
+        if (best === -1 || l > bestLen) {
+          best = i;
+          bestLen = l;
+        }
+      }
+      return best;
+    };
     if (preferFold) {
-      const foldIdx = hitList.findIndex((h) => h.turnIndex === targetTurn && !h.isDialogue);
+      const foldIdx = pickBest((h) => h.turnIndex === targetTurn && !h.isDialogue);
       if (foldIdx !== -1) return foldIdx;
     }
-    const proseIdx = hitList.findIndex((h) => h.turnIndex === targetTurn && h.isDialogue);
+    const proseIdx = pickBest((h) => h.turnIndex === targetTurn && h.isDialogue);
     if (proseIdx !== -1) return proseIdx;
-    const anyIdx = hitList.findIndex((h) => h.turnIndex === targetTurn);
+    const anyIdx = pickBest((h) => h.turnIndex === targetTurn);
     return anyIdx !== -1 ? anyIdx : 0;
   }
 
@@ -3507,11 +3522,16 @@
         jumpTurn = turnAliasMap.get(Number(jumpTurn));
       }
       if (jumpTurn === undefined || jumpTurn === null) {
-        jumpTurn = dialogueMatched.length
-          ? dialogueMatched[0]
-          : allMatched.length
-          ? allMatched[0]
-          : null;
+        const srvBest = typeof sess.best_matched_turn === 'number' && currentQ ? sess.best_matched_turn : null;
+        const mappedBest = srvBest !== null && turnAliasMap.has(srvBest) ? turnAliasMap.get(srvBest) : srvBest;
+        jumpTurn =
+          mappedBest !== null && allMatched.includes(mappedBest)
+            ? mappedBest
+            : dialogueMatched.length
+            ? dialogueMatched[0]
+            : allMatched.length
+            ? allMatched[0]
+            : null;
       } else if (displayMessages.length > 0 && !displayMessages.some((m) => m.turn_index === jumpTurn)) {
         // On capped marathon sessions (messages_capped=true), snap to nearest retained turn.
         let nearest = displayMessages[0].turn_index;
@@ -4032,6 +4052,7 @@
               ensureOpen: null,
               getContainer: () => proseDiv,
               spanIdx: sIdx,
+              spanLen: proseSpans[sIdx][1] - proseSpans[sIdx][0],
             });
           }
         }
@@ -4044,6 +4065,7 @@
               ensureOpen: thFold.ensureOpen,
               getContainer: () => thFold.bodyWrap,
               spanIdx: sIdx,
+              spanLen: thSpans[sIdx][1] - thSpans[sIdx][0],
             });
           }
         }
@@ -4056,6 +4078,7 @@
               ensureOpen: srcFold.ensureOpen,
               getContainer: () => srcFold.bodyWrap,
               spanIdx: sIdx,
+              spanLen: srcSpans[sIdx][1] - srcSpans[sIdx][0],
             });
           }
         }
@@ -4087,6 +4110,7 @@
               ensureOpen: null,
               getContainer: () => bodyDiv,
               spanIdx: sIdx,
+              spanLen: richSpans[sIdx][1] - richSpans[sIdx][0],
             });
           }
         } else if (isMatch) {
@@ -4470,9 +4494,11 @@
               turnIndex: rTurnIdx,
               isDialogue: false,
               isInlineFold: false,
+              workStartTurn: startTurn,
               ensureOpen,
               getContainer: () => document.getElementById(`reader-turn-${rTurnIdx}`),
               spanIdx: rSpans.length > 0 ? sIdx : -1,
+              spanLen: rSpans.length > 0 ? rSpans[sIdx][1] - rSpans[sIdx][0] : 0,
             });
           }
         }
@@ -5878,6 +5904,23 @@
       input.addEventListener('input', () => {
         state.q = input.value;
         scheduleSearch(false, false);
+      });
+      input.addEventListener('paste', (ev) => {
+        const raw = ev.clipboardData && typeof ev.clipboardData.getData === 'function'
+          ? ev.clipboardData.getData('text/plain')
+          : '';
+        if (!raw || !/[\r\n]/.test(raw)) return;
+        ev.preventDefault();
+        const clean = raw.replace(/\s+/g, ' ').trim();
+        const cur = input.value || '';
+        const s = typeof input.selectionStart === 'number' ? input.selectionStart : cur.length;
+        const e = typeof input.selectionEnd === 'number' ? input.selectionEnd : cur.length;
+        const pre = cur.slice(0, s);
+        const post = cur.slice(e);
+        const ins = `${pre && !/\s$/.test(pre) && clean ? ' ' : ''}${clean}${post && !/^\s/.test(post) && clean ? ' ' : ''}`;
+        input.value = `${pre}${ins}${post}`;
+        state.q = input.value;
+        scheduleSearch(true, true);
       });
       input.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape') {
