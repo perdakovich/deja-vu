@@ -195,11 +195,34 @@ func TestServeResumeResolver(t *testing.T) {
 	}
 
 	cli, web := serveResumeResolver("antigravity", "83f04dd3-793a-4252-8991-8b596ac67a46", "")
-	if cli != "agy -r 83f04dd3-793a-4252-8991-8b596ac67a46" {
+	if cli != "agy --conversation 83f04dd3-793a-4252-8991-8b596ac67a46" &&
+		cli != "wrapthrone agy --conversation 83f04dd3-793a-4252-8991-8b596ac67a46" {
 		t.Errorf("antigravity cli = %q", cli)
 	}
 	if web != "https://127.0.0.1:41997/?cascadeId=83f04dd3-793a-4252-8991-8b596ac67a46" {
 		t.Errorf("antigravity web = %q", web)
+	}
+	info := serveOpenResolver("antigravity", "83f04dd3-793a-4252-8991-8b596ac67a46", "")
+	if info.OpenKind != "terminal" || info.OpenLabel != "st · agy" || !strings.HasPrefix(info.TermURI, "term://") {
+		t.Errorf("antigravity open info = %+v", info)
+	}
+
+	// Web/Carve harnesses resolve to browser OpenInfo.
+	gemInfo := serveOpenResolver("gemini-web", "002dde103f4dc54a", "")
+	if gemInfo.OpenKind != "browser" || gemInfo.WebURL != "https://gemini.google.com/app/002dde103f4dc54a" || !strings.Contains(gemInfo.ResumeCmd, "https://gemini.google.com/app/002dde103f4dc54a") {
+		t.Errorf("gemini-web open info = %+v", gemInfo)
+	}
+	aiCRV := filepath.Join(t.TempDir(), "ai.crv")
+	if err := os.WriteFile(aiCRV, []byte("---yaml\ncanonical_url: \"https://www.google.com/?udm=50&q=hello%20world\"\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aiInfo := serveOpenResolver("ai-mode", "002c4ee901eeb9a6", aiCRV)
+	if aiInfo.OpenKind != "browser" || aiInfo.WebURL != "https://www.google.com/?udm=50&q=hello%20world" {
+		t.Errorf("ai-mode open info = %+v", aiInfo)
+	}
+	dsInfo := serveOpenResolver("deepseek", "ds-1234", "")
+	if dsInfo.OpenKind != "" {
+		t.Errorf("deepseek should not be natively openable, got %+v", dsInfo)
 	}
 
 	for _, badID := range []string{"", "bad;id", "x\"><script>", "-flag"} {
@@ -300,6 +323,10 @@ func TestServeCommandEphemeralE2EAndReadOnly(t *testing.T) {
 	listenCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	var out bytes.Buffer
+	origLauncher := serveLauncher
+	mockL := &fakeResumeLauncher{resp: serve.OpenResponse{OK: true, Action: "spawned", Target: "terminal", Label: "opened in st"}}
+	serveLauncher = mockL
+	t.Cleanup(func() { serveLauncher = origLauncher })
 	go func() {
 		errCh <- serveUntil(dir, []string{"--addr", "127.0.0.1:0", "--no-open", "--read-only", "--topics-dir", topicsDir}, &out, stopCh, func(u string) {
 			listenCh <- u
@@ -372,6 +399,35 @@ func TestServeCommandEphemeralE2EAndReadOnly(t *testing.T) {
 	postStatus, _, _ := doServeTestReq(t, client, http.MethodPost, baseURL+"/api/search", nil, "")
 	if postStatus != http.StatusMethodNotAllowed {
 		t.Errorf("POST /api/search status = %d, want 405", postStatus)
+	}
+
+	// POST /api/open without X-Deja-Action header must be rejected with 403.
+	openNoHdrReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/api/open", strings.NewReader(`{"harness":"claude","id":"s1"}`))
+	openNoHdrResp, err := client.Do(openNoHdrReq)
+	if err != nil {
+		t.Fatalf("POST /api/open no header: %v", err)
+	}
+	_ = openNoHdrResp.Body.Close()
+	if openNoHdrResp.StatusCode != http.StatusForbidden {
+		t.Errorf("POST /api/open without X-Deja-Action status = %d, want 403", openNoHdrResp.StatusCode)
+	}
+
+	// Valid POST /api/open with X-Deja-Action: open succeeds even in --read-only mode (via mock launcher).
+	openReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/api/open", strings.NewReader(`{"harness":"claude","id":"s1","target":"auto"}`))
+	openReq.Header.Set("Content-Type", "application/json")
+	openReq.Header.Set("X-Deja-Action", "open")
+	openReq.Header.Set("Origin", baseURL)
+	openResp, err := client.Do(openReq)
+	if err != nil {
+		t.Fatalf("POST /api/open valid: %v", err)
+	}
+	openBody, _ := io.ReadAll(openResp.Body)
+	_ = openResp.Body.Close()
+	if openResp.StatusCode != http.StatusOK {
+		t.Errorf("POST /api/open valid status = %d, body = %s", openResp.StatusCode, string(openBody))
+	}
+	if len(mockL.specs) != 1 || mockL.specs[0].ID != "s1" {
+		t.Errorf("mock launcher specs = %+v, want s1", mockL.specs)
 	}
 
 	close(stopCh)

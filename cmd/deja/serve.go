@@ -20,6 +20,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/serve"
 )
@@ -50,6 +51,7 @@ var (
 	serveInteractive   = func() bool { return briefWanted(os.Stdout) }
 	serveBrowserOpener = openInBrowser
 	serveBuilder       = buildDefaultServeRuntime
+	serveLauncher      serve.Launcher
 )
 
 func parseServeFlags(args []string) (serveOptions, error) {
@@ -195,29 +197,99 @@ func fallbackHarnessResume(harness, id, path string) (string, string) {
 	return "", ""
 }
 
-func serveResumeResolver(harness, id, path string) (string, string) {
+func hasWrapthroneBinary() bool {
+	if _, err := proc.LookPath("wrapthrone"); err == nil {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if fi, statErr := os.Stat(filepath.Join(home, ".local", "bin", "wrapthrone")); statErr == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityServeResumeCmd(id string) string {
+	if hasWrapthroneBinary() {
+		return "wrapthrone agy --conversation " + id
+	}
+	return "agy --conversation " + id
+}
+
+func serveOpenResolver(harness, id, path string) serve.OpenInfo {
 	harness = strings.TrimSpace(harness)
 	id = strings.TrimSpace(id)
 	path = strings.TrimSpace(path)
+
+	if serve.IsWebHarness(harness) {
+		webURL, container := serve.ResolveWebSession(harness, id, path)
+		if webURL == "" {
+			return serve.OpenInfo{
+				ResumeCmd: "deja show " + digest.Short(id),
+				ErrReason: fmt.Sprintf("%s session has no resolvable web URL", harness),
+			}
+		}
+		return serve.OpenInfo{
+			OpenKind:  "browser",
+			OpenLabel: "Firefox · " + strings.ToLower(harness),
+			ResumeCmd: serve.BrowserResumeCommand(runtime.GOOS, webURL),
+			WebURL:    webURL,
+			Container: container,
+		}
+	}
+
 	if id == "" || !resumeIDPattern.MatchString(id) {
-		return "", ""
+		return serve.OpenInfo{ErrReason: "session id contains unsupported characters"}
 	}
-	if harness == "antigravity" {
-		return "agy -r " + id, "https://127.0.0.1:41997/?cascadeId=" + id
+	if strings.EqualFold(harness, "antigravity") {
+		convID := serve.NormalizeAntigravityID(id)
+		cmd := antigravityServeResumeCmd(convID)
+		return serve.OpenInfo{
+			OpenKind:  "terminal",
+			OpenLabel: "st · agy",
+			ResumeCmd: cmd,
+			WebURL:    "https://127.0.0.1:41997/?cascadeId=" + convID,
+			TermURI:   serve.BuildTermURI(cmd),
+			Argv:      []string{"agy", "--conversation", convID},
+		}
 	}
+
 	workdir, cmdline, err := resumeCommand(model.Session{Harness: harness, ID: id, Path: path})
 	if err != nil {
 		if fbDir, fbCmd := fallbackHarnessResume(harness, id, path); fbCmd != "" {
-			line, _ := resumeLine(runtime.GOOS, fbDir, fbCmd)
-			return line, ""
+			workdir, cmdline, err = fbDir, fbCmd, nil
 		}
-		return "deja show " + digest.Short(id), ""
+	}
+	if err != nil {
+		return serve.OpenInfo{
+			ResumeCmd: "deja show " + digest.Short(id),
+			ErrReason: err.Error(),
+		}
 	}
 	if workdir == "" && existingDir(path) != "" && harnessUsesWorkspaceCWD(harness) {
 		workdir = path
 	}
 	line, _ := resumeLine(runtime.GOOS, workdir, cmdline)
-	return line, ""
+	parts, parseErr := resumeArgv(cmdline)
+	if parseErr != nil || len(parts) == 0 {
+		return serve.OpenInfo{
+			ResumeCmd: line,
+			ErrReason: "unable to parse resume command",
+		}
+	}
+	return serve.OpenInfo{
+		OpenKind:  "terminal",
+		OpenLabel: "st · " + filepath.Base(parts[0]),
+		ResumeCmd: line,
+		TermURI:   serve.BuildTermURI(line),
+		WorkDir:   workdir,
+		Argv:      parts,
+	}
+}
+
+func serveResumeResolver(harness, id, path string) (string, string) {
+	info := serveOpenResolver(harness, id, path)
+	return info.ResumeCmd, info.WebURL
 }
 
 func serveListenURL(boundAddr, requestedAddr string) string {
@@ -395,6 +467,8 @@ func buildDefaultServeRuntime(dir string, opts serveOptions, token string) (serv
 		ReadOnly:     opts.readOnly,
 		Token:        token,
 		Resume:       serveResumeResolver,
+		Open:         serveOpenResolver,
+		Launcher:     serveLauncher,
 	})
 	if err != nil {
 		return serveRuntime{}, err
