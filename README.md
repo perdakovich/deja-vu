@@ -57,7 +57,7 @@ Coding agents already persist transcripts to local JSONL and SQLite stores (`~/.
 
 ## Interactive search
 
-Running `deja` without arguments opens a terminal search over uncommitted-change sessions and project history (`deja brief` prints a plain-text summary; `deja view` generates a standalone local HTML explorer — [live demo](https://vshulcz.github.io/deja-vu/view/)).
+Running `deja` without arguments opens a terminal search over uncommitted-change sessions and project history (`deja brief` prints a plain-text summary; `deja serve` runs the live local web search, facet, and lineage explorer; `deja view` generates a standalone local HTML explorer — [live demo](https://vshulcz.github.io/deja-vu/view/)).
 
 <p align="center"><img src="https://raw.githubusercontent.com/vshulcz/deja-vu/main/assets/tui.gif" width="720" alt="Interactive terminal search and cross-agent handoff"></p>
 
@@ -167,6 +167,7 @@ $ deja "jwt refresh token"
 | `deja share <id>` | Export a redacted session digest for sharing. |
 | `deja sync export\|import\|ssh` | Watermarked, idempotent append-only history sync between machines. |
 | `deja repo candidates\|add` | Curate sanitized repository notes into `.deja/memory.jsonl`. |
+| `deja serve` | Live local HTTP search, Booru facet explorer, topic drift radar, and lineage swimlane UI (`--addr`, `--read-only`, `--topics-dir`). |
 | `deja view` / `deja stats` | Generate a local standalone HTML explorer (`deja view`), audit history telemetry, or export profile heatmaps (`deja stats --card`, [PNG converter](https://vshulcz.github.io/deja-vu/card/)). |
 | `deja secrets [--scrub]` | Report or scrub secret matches in source transcripts. |
 | `deja rules [sync\|candidates]` | Sync standing rules from `~/.config/deja/rules.md` or inspect correction turns. |
