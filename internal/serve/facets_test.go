@@ -163,7 +163,6 @@ func TestExtractSessionFacetsAndTransducers(t *testing.T) {
 	for _, want := range []string{
 		"repo:apinet",
 		"repo:gateway",
-		"repo:tmp-ai",
 		"host:apinet",
 		"host:jenkem",
 		"host:archbox",
@@ -180,6 +179,9 @@ func TestExtractSessionFacetsAndTransducers(t *testing.T) {
 		if !slices.Contains(facets, want) {
 			t.Errorf("facets %v missing %q", facets, want)
 		}
+	}
+	if slices.Contains(facets, "repo:tmp-ai") {
+		t.Errorf("blocked umbrella workspace pseudo-repo 'repo:tmp-ai' must not be emitted: %v", facets)
 	}
 
 	// ToolCalls edit signal even when Touched is empty.

@@ -161,6 +161,7 @@ Updated: 2026-11-10T00:00:00Z
 func TestTrackAStructuralDiscoveryAndSandersonCroftSubsumption(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
+	cardTime := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	apinetCard := parseTopicMarkdown("apinet", `# TOPIC: apinet
 Topic: apinet
 Domain: infra
@@ -168,7 +169,7 @@ Updated: 2026-11-20T00:00:00Z
 
 ## 1. Context (C1)
 Commercial AI gateway running on apinet VPS.
-`, now)
+`, cardTime)
 	browserCard := parseTopicMarkdown("browser", `# TOPIC: browser
 Topic: browser
 Domain: tooling
@@ -176,7 +177,7 @@ Updated: 2026-11-20T00:00:00Z
 
 ## 1. Context (C1)
 Firefox automation via gb.
-`, now)
+`, cardTime)
 
 	var entries []*catalogEntry
 	// 1. Curated apinet: 5 episodes with host:apinet on 3 of them (P(apinet|host:apinet)=1.0, |apinet|>|host:apinet|).
@@ -560,7 +561,12 @@ func TestEngineTopicsAPIGaloisParityRedactionAndConcurrency(t *testing.T) {
 
 	// Curated card with an older timestamp so newer sessions create drift.
 	cardBody := "# TOPIC: apinet\nTopic: apinet\nDomain: infra\nUpdated: 2026-11-15T00:00:00Z\n\n## 1. Context (C1)\nCommercial API gateway.\n"
-	if err := os.WriteFile(filepath.Join(topicsDir, "apinet.md"), []byte(cardBody), 0o644); err != nil {
+	cardPath := filepath.Join(topicsDir, "apinet.md")
+	if err := os.WriteFile(cardPath, []byte(cardBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	headerTime := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(cardPath, headerTime, headerTime); err != nil {
 		t.Fatal(err)
 	}
 

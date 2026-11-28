@@ -118,9 +118,11 @@ type snippetCacheEntry struct {
 type Engine struct {
 	cfg Config
 
-	mu     sync.RWMutex
-	snap   *catalogSnapshot
-	closed bool
+	reloadMu sync.Mutex
+	mu       sync.RWMutex
+	snap     *catalogSnapshot
+	snapPtr  atomic.Pointer[catalogSnapshot]
+	closed   bool
 
 	cacheMu           sync.Mutex
 	searchCache       []searchCacheEntry
@@ -145,20 +147,28 @@ type Engine struct {
 // Close releases any open mmap-backed DJV2 vector sidecar and idle HTTP
 // connections held by Engine. It is safe to call multiple times.
 func (e *Engine) Close() error {
+	e.reloadMu.Lock()
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		e.reloadMu.Unlock()
 		return nil
 	}
 	e.closed = true
+	cur := e.snapPtr.Load()
+	if cur == nil {
+		cur = e.snap
+	}
 	var prevVec *sidecarHandle
-	if e.snap != nil {
-		prevVec = e.snap.vec
-		shallow := *e.snap
+	if cur != nil {
+		prevVec = cur.vec
+		shallow := *cur
 		shallow.vec = nil
 		e.snap = &shallow
+		e.snapPtr.Store(&shallow)
 	}
 	e.mu.Unlock()
+	e.reloadMu.Unlock()
 
 	e.bgWG.Wait()
 	e.clearCaches()
@@ -196,11 +206,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cfg:      cfg,
 		semBgSem: make(chan struct{}, 1),
 	}
-	snap, err := e.loadSnapshot()
+	snap, err := e.loadSnapshotWithPrev(nil)
 	if err != nil {
 		return nil, err
 	}
 	e.snap = snap
+	e.snapPtr.Store(snap)
 	return e, nil
 }
 
@@ -215,15 +226,16 @@ func baseVecStamp(s string) string {
 
 // ReloadIfStale checks the index manifest, topics directory, policy file, and
 // DJV2 vector sidecar mtimes and atomically swaps the in-memory catalog only
-// when something changed, retiring any superseded mmap handle cleanly.
+// when something changed, building the next snapshot completely outside e.mu
+// so concurrent HTTP readers experience zero lock contention.
 func (e *Engine) ReloadIfStale() error {
 	idxStamp := index.Stamp(e.cfg.IndexDir)
 	topStamp := topicsDirStamp(e.cfg.TopicsDir)
 	polStamp := policyFileStamp()
 	vecStamp := vectorsSidecarStamp(e.cfg.IndexDir)
 
+	cur := e.snapshot()
 	e.mu.RLock()
-	cur := e.snap
 	isClosed := e.closed
 	e.mu.RUnlock()
 	if isClosed {
@@ -233,45 +245,85 @@ func (e *Engine) ReloadIfStale() error {
 		return nil
 	}
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
+	e.reloadMu.Lock()
+	e.mu.RLock()
+	isClosed = e.closed
+	e.mu.RUnlock()
+	if isClosed {
+		e.reloadMu.Unlock()
 		return nil
 	}
-	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp && e.snap.vecStamp == vecStamp {
-		e.mu.Unlock()
+
+	cur = e.snapshot()
+	idxStamp = index.Stamp(e.cfg.IndexDir)
+	topStamp = topicsDirStamp(e.cfg.TopicsDir)
+	polStamp = policyFileStamp()
+	vecStamp = vectorsSidecarStamp(e.cfg.IndexDir)
+	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
+		e.reloadMu.Unlock()
 		return nil
 	}
-	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp &&
-		e.snap.vec != nil && baseVecStamp(e.snap.vecStamp) == baseVecStamp(vecStamp) && baseVecStamp(vecStamp) != "" {
+
+	// WAL-only fast path: reopen sidecar handle outside e.mu and swap atomically.
+	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp &&
+		cur.vec != nil && baseVecStamp(cur.vecStamp) == baseVecStamp(vecStamp) && baseVecStamp(vecStamp) != "" {
 		nextVec := openSidecarHandle(e.cfg.IndexDir)
 		if nextVec != nil {
-			prevVec := e.snap.vec
-			shallow := *e.snap
+			shallow := *cur
 			shallow.vec = nextVec
 			shallow.vecStamp = nextVec.stamp
+			e.mu.Lock()
+			if e.closed {
+				e.mu.Unlock()
+				e.reloadMu.Unlock()
+				_ = nextVec.retire()
+				return nil
+			}
+			prevVec := cur.vec
 			e.snap = &shallow
+			e.snapPtr.Store(&shallow)
 			e.mu.Unlock()
+			e.reloadMu.Unlock()
 			if prevVec != nil {
 				_ = prevVec.retire()
 			}
 			return nil
 		}
 	}
-	next, err := e.loadSnapshot()
+
+	// Build the entire next snapshot outside e.mu so readers never stall.
+	next, err := e.loadSnapshotWithPrev(cur)
 	if err != nil {
-		e.mu.Unlock()
+		e.reloadMu.Unlock()
 		return err
 	}
-	prev := e.snap
-	indexOrPolicyChanged := prev == nil || prev.stamp != next.stamp || prev.policyStamp != next.policyStamp
-	e.snap = next
-	if indexOrPolicyChanged {
-		e.clearCaches()
-	}
-	e.mu.Unlock()
 
-	if prev != nil && prev.vec != nil {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		e.reloadMu.Unlock()
+		if next.vec != nil && (cur == nil || next.vec != cur.vec) {
+			_ = next.vec.retire()
+		}
+		return nil
+	}
+	prev := e.snapPtr.Load()
+	if prev == nil {
+		prev = e.snap
+	}
+	policyChanged := prev == nil || prev.policyStamp != next.policyStamp
+	indexChanged := prev == nil || prev.stamp != next.stamp
+	e.snap = next
+	e.snapPtr.Store(next)
+	e.mu.Unlock()
+	e.reloadMu.Unlock()
+
+	if policyChanged {
+		e.clearCaches()
+	} else if indexChanged {
+		e.clearSearchAndSnippetCaches()
+	}
+	if prev != nil && prev.vec != nil && prev.vec != next.vec {
 		_ = prev.vec.retire()
 	}
 	return nil
@@ -281,8 +333,8 @@ func (e *Engine) ReloadIfStale() error {
 // and launches at most one background ReloadIfStale pass when on-disk stamps
 // change, preventing synchronous manifest rebuild stalls on HTTP requests.
 func (e *Engine) TriggerReloadIfStaleAsync() error {
+	cur := e.snapshot()
 	e.mu.RLock()
-	cur := e.snap
 	closed := e.closed
 	e.mu.RUnlock()
 	if closed {
@@ -317,6 +369,9 @@ func (e *Engine) TriggerReloadIfStaleAsync() error {
 }
 
 func (e *Engine) snapshot() *catalogSnapshot {
+	if s := e.snapPtr.Load(); s != nil {
+		return s
+	}
 	e.mu.RLock()
 	s := e.snap
 	e.mu.RUnlock()
@@ -328,6 +383,13 @@ func (e *Engine) clearCaches() {
 	e.searchCache = nil
 	e.sessionCache = nil
 	e.sessionCacheBytes = 0
+	e.snippetCache = nil
+	e.cacheMu.Unlock()
+}
+
+func (e *Engine) clearSearchAndSnippetCaches() {
+	e.cacheMu.Lock()
+	e.searchCache = nil
 	e.snippetCache = nil
 	e.cacheMu.Unlock()
 }
@@ -370,6 +432,58 @@ func (e *Engine) Meta() MetaResponse {
 }
 
 func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
+	return e.loadSnapshotWithPrev(nil)
+}
+
+func rollupChildSignalsForFacets(ent *catalogEntry) (index.SessionMeta, []string) {
+	meta := ent.meta
+	seenTouched := make(map[string]bool, len(meta.Touched)+len(ent.childEntries)*2)
+	touched := make([]string, 0, len(meta.Touched)+len(ent.childEntries)*2)
+	for _, p := range meta.Touched {
+		if !seenTouched[p] {
+			seenTouched[p] = true
+			touched = append(touched, p)
+		}
+	}
+	seenCmds := make(map[string]bool, len(ent.commands)+len(ent.childEntries)*2)
+	cmds := make([]string, 0, len(ent.commands)+len(ent.childEntries)*2)
+	for _, c := range ent.commands {
+		if !seenCmds[c] {
+			seenCmds[c] = true
+			cmds = append(cmds, c)
+		}
+	}
+	childEdited := false
+	for _, child := range ent.childEntries {
+		for _, p := range child.meta.Touched {
+			if !seenTouched[p] {
+				seenTouched[p] = true
+				touched = append(touched, p)
+			}
+		}
+		for _, c := range child.commands {
+			if !seenCmds[c] {
+				seenCmds[c] = true
+				cmds = append(cmds, c)
+			}
+		}
+		if !childEdited && hasEditSignal(child.meta) {
+			childEdited = true
+		}
+	}
+	meta.Touched = touched
+	if childEdited && !hasEditSignal(meta) {
+		cloned := maps.Clone(meta.ToolCalls)
+		if cloned == nil {
+			cloned = make(map[string]int, 1)
+		}
+		cloned["child_edit"] = 1
+		meta.ToolCalls = cloned
+	}
+	return meta, cmds
+}
+
+func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, error) {
 	dir := e.cfg.IndexDir
 	metas, err := index.AllMeta(dir)
 	if err != nil {
@@ -432,7 +546,12 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 	collapsedCount := 0
 	preservedCount := 0
 	for _, ent := range entries {
-		facets, primaryRepo := extractSessionFacets(ent.meta, ent.commands, ent.isSpawned, ent.isPreserved, len(ent.childEntries), rules)
+		effectiveMeta := ent.meta
+		effectiveCmds := ent.commands
+		if !ent.isSpawned && len(ent.childEntries) > 0 {
+			effectiveMeta, effectiveCmds = rollupChildSignalsForFacets(ent)
+		}
+		facets, primaryRepo := extractSessionFacets(effectiveMeta, effectiveCmds, ent.isSpawned, ent.isPreserved, len(ent.childEntries), rules)
 		ent.facets = facets
 		ent.primaryRepo = primaryRepo
 		ent.facetSet = make(map[string]bool, len(facets))
@@ -449,12 +568,20 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 		}
 	}
 
-	vec := openSidecarHandle(dir)
+	curVecStamp := vectorsSidecarStamp(dir)
+	var vec *sidecarHandle
+	if prev != nil && prev.vec != nil && curVecStamp != "" && prev.vecStamp == curVecStamp && prev.vec.acquire() {
+		vec = prev.vec
+		defer func() { _ = vec.release() }()
+	}
+	if vec == nil {
+		vec = openSidecarHandle(dir)
+	}
 	vecDir := ""
 	if vec != nil {
 		vecDir = dir
 	}
-	autoTopics := buildAutoTopicsWithVectors(entries, topics, rules, e.now(), true, vecDir)
+	autoTopics := buildAutoTopicsWithSidecar(entries, topics, rules, e.now(), true, vecDir, vec)
 
 	dateStart, dateEnd := "", ""
 	if len(entries) > 0 {
@@ -469,7 +596,7 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 	if vec != nil {
 		vecStamp = vec.stamp
 	} else {
-		vecStamp = vectorsSidecarStamp(dir)
+		vecStamp = curVecStamp
 	}
 	return &catalogSnapshot{
 		stamp:          index.Stamp(dir),
@@ -734,7 +861,21 @@ func (e *Engine) putSessionCache(cacheKey string, s model.Session, ok bool) {
 }
 
 func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model.Session, bool, error) {
-	cacheKey := stamp + "\x00" + harness + ":" + id
+	ver := stamp
+	if snap := e.snapshot(); snap != nil {
+		var ent *catalogEntry
+		if harness != "" {
+			ent = snap.byKey[harness+":"+id]
+		} else if list := snap.byID[id]; len(list) == 1 {
+			ent = list[0]
+		}
+		if ent != nil {
+			ver = strconv.FormatInt(ent.meta.Updated.UnixNano(), 10) + ":" +
+				strconv.Itoa(ent.meta.Words) + ":" +
+				strconv.Itoa(ent.meta.Counted)
+		}
+	}
+	cacheKey := ver + "\x00" + harness + ":" + id
 	if s, ok, hit := e.getSessionCache(cacheKey); hit {
 		return s, ok, nil
 	}

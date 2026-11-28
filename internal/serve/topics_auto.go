@@ -65,12 +65,13 @@ type topicCandidate struct {
 }
 
 var (
-	branchPrefixRE  = regexp.MustCompile(`(?i)^(?:\[artifact\]\s*|(?:branch|ветвь)\s*[•·:\-]\s*|branched\s+)+`)
-	bracketDateRE   = regexp.MustCompile(`\[\d{1,2}/\d{1,2}/\d{2,4}\]`)
-	urlStripRE      = regexp.MustCompile(`https?://\S+`)
-	siteOpRE        = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
-	hexSlugRE       = regexp.MustCompile(`^(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
-	homeFlattenedRE = regexp.MustCompile(`^home-[a-z0-9]+-`)
+	branchPrefixRE   = regexp.MustCompile(`(?i)^(?:\[artifact\]\s*|(?:branch|ветвь)\s*[•·:\-]\s*|branched\s+)+`)
+	bracketDateRE    = regexp.MustCompile(`\[\d{1,2}/\d{1,2}/\d{2,4}\]`)
+	urlStripRE       = regexp.MustCompile(`https?://\S+`)
+	siteOpRE         = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
+	hexSlugRE        = regexp.MustCompile(`^(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
+	homeFlattenedRE  = regexp.MustCompile(`^home-[a-z0-9]+-`)
+	redactedMarkerRE = regexp.MustCompile(`(?i)\[redacted(?::[^\]]*)?\]`)
 )
 
 var blockedEmergentRepos = map[string]bool{
@@ -123,6 +124,9 @@ var topicBoilerplateSubstrings = []string{
 	"word: pong",
 	"new tab",
 	"untitled",
+	"you are pupa",
+	"you are the **",
+	"[peer agent message",
 }
 
 // weakTopicUnigrams are generic nouns/modifiers that may participate in specific
@@ -137,8 +141,8 @@ var weakTopicUnigrams = map[string]bool{
 	"case": true, "cases": true, "point": true, "state": true,
 	"model": true, "models": true, "flash": true, "pro": true,
 	"arch": true, "linux": true, "gemini": true, "claude": true,
-	"архитектура": true, "модель": true, "модели": true, "режим": true,
-	"эффект": true, "эффекты": true, "окно": true, "окна": true,
+	"архитектура": true, "архитектур": true, "модель": true, "модели": true, "модел": true,
+	"режим": true, "эффект": true, "эффекты": true, "окно": true, "окна": true, "окн": true,
 }
 
 var broadCrossAttachBlock = map[string]bool{
@@ -187,6 +191,7 @@ var topicStopWords = map[string]bool{
 	"out": true, "figure": true, "map": true, "codebase": true, "ideation": true,
 	"artifact": true, "artifacts": true, "tier": true, "exactly": true,
 	"read": true, "reading": true, "write": true, "writing": true,
+	"redacted": true,
 	// Russian functional & conversational filler stopwords
 	"это": true, "как": true, "что": true, "для": true, "или": true, "при": true,
 	"про": true, "без": true, "под": true, "над": true, "через": true, "между": true,
@@ -251,10 +256,13 @@ func (e *Engine) Topics(req TopicsRequest) TopicsResponse {
 	cat := snap.autoTopics
 	if cat == nil || cat.dayKey != formatDay(now) {
 		vecDir := ""
-		if snap.vec != nil {
+		var activeVec *sidecarHandle
+		if snap.vec != nil && snap.vec.acquire() {
+			activeVec = snap.vec
 			vecDir = e.cfg.IndexDir
+			defer func() { _ = activeVec.release() }()
 		}
-		cat = buildAutoTopicsWithVectors(snap.entries, snap.topics, snap.rules, now, false, vecDir)
+		cat = buildAutoTopicsWithSidecar(snap.entries, snap.topics, snap.rules, now, false, vecDir, activeVec)
 	}
 
 	kind := normalizeTopicsKind(req.Kind)
@@ -448,7 +456,11 @@ func buildAutoTopicsWithStamp(entries []*catalogEntry, curated []parsedTopic, ru
 	return buildAutoTopicsWithVectors(entries, curated, rules, now, stampFacets, "")
 }
 
-func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, _ FacetRules, now time.Time, stampFacets bool, indexDir string) *autoTopicCatalog {
+func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, rules FacetRules, now time.Time, stampFacets bool, indexDir string) *autoTopicCatalog {
+	return buildAutoTopicsWithSidecar(entries, curated, rules, now, stampFacets, indexDir, nil)
+}
+
+func buildAutoTopicsWithSidecar(entries []*catalogEntry, curated []parsedTopic, _ FacetRules, now time.Time, stampFacets bool, indexDir string, vec *sidecarHandle) *autoTopicCatalog {
 	docs, globalBins, totalUniqueThreads := prepareTopicDocs(entries, now)
 
 	// 1. Curated 5C topics.
@@ -464,7 +476,7 @@ func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, 
 			claimedForB[i] = true
 		}
 	}
-	trackBCands := discoverLexicalTopics(docs, curatedCands, trackACands, claimedForB, totalUniqueThreads, indexDir)
+	trackBCands := discoverLexicalTopics(docs, curatedCands, trackACands, claimedForB, totalUniqueThreads, indexDir, vec)
 
 	// Combine all candidates with guaranteed unique ASCII-clean slugs.
 	allCands := make([]*topicCandidate, 0, len(curatedCands)+len(trackACands)+len(trackBCands))
@@ -500,6 +512,8 @@ func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, 
 	// stamp topic:<slug> facets, and compute coverage.
 	covered := make([]bool, len(docs))
 	docTopicCount := make([]int, len(docs))
+	dirtyFacets := make([]*catalogEntry, 0, len(docs)/4)
+	dirtySeen := make(map[*catalogEntry]bool, len(docs)/4)
 	for _, c := range allCands {
 		for _, docIdx := range c.docIndices {
 			docTopicCount[docIdx]++
@@ -512,9 +526,25 @@ func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, 
 				if ent.facetSet == nil {
 					ent.facetSet = make(map[string]bool, 4)
 				}
-				ent.facetSet[tok] = true
+				if !ent.facetSet[tok] {
+					ent.facetSet[tok] = true
+					ent.facets = append(ent.facets, tok)
+					if !dirtySeen[ent] {
+						dirtySeen[ent] = true
+						dirtyFacets = append(dirtyFacets, ent)
+					}
+				} else if !slices.Contains(ent.facets, tok) {
+					ent.facets = append(ent.facets, tok)
+					if !dirtySeen[ent] {
+						dirtySeen[ent] = true
+						dirtyFacets = append(dirtyFacets, ent)
+					}
+				}
 			}
 		}
+	}
+	for _, ent := range dirtyFacets {
+		slices.SortFunc(ent.facets, compareFacetToken)
 	}
 
 	matOrder := make([]int, len(allCands))
@@ -597,7 +627,7 @@ func prepareTopicDocs(entries []*catalogEntry, now time.Time) ([]topicDoc, [topi
 		if ent.isSpawned {
 			continue
 		}
-		isWeb := ent.meta.Harness == "gemini-web" || ent.meta.Harness == "ai-mode"
+		isWeb := IsWebHarness(ent.meta.Harness)
 		cleaned, hints := cleanTitleForTopics(ent.title)
 		cleanedLow := ""
 		if cleaned == ent.title && cleaned != "" {
@@ -625,8 +655,21 @@ func prepareTopicDocs(entries []*catalogEntry, now time.Time) ([]topicDoc, [topi
 			globalBins[wb]++
 		}
 		var dirStems []string
-		if !isWeb && len(ent.touchedLow) > 0 {
-			dirStems = extractWorkstreamDirStems(ent.touchedLow)
+		if !isWeb {
+			if len(ent.childEntries) == 0 {
+				if len(ent.touchedLow) > 0 {
+					dirStems = extractWorkstreamDirStems(ent.touchedLow)
+				}
+			} else {
+				allTouched := make([]string, 0, len(ent.touchedLow)+len(ent.childEntries)*2)
+				allTouched = append(allTouched, ent.touchedLow...)
+				for _, child := range ent.childEntries {
+					allTouched = append(allTouched, child.touchedLow...)
+				}
+				if len(allTouched) > 0 {
+					dirStems = extractWorkstreamDirStems(allTouched)
+				}
+			}
 		}
 		docs = append(docs, topicDoc{
 			entry:         ent,
@@ -874,7 +917,7 @@ type lexicalTermStats struct {
 	surfaceFreq map[string]int
 }
 
-func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, claimed []bool, totalUniqueThreads int, indexDir string) []*topicCandidate {
+func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, claimed []bool, totalUniqueThreads int, indexDir string, vec *sidecarHandle) []*topicCandidate {
 	pool, repPool := collectLexicalPool(docs, claimed)
 	nPoolThreads := len(repPool)
 	if nPoolThreads < 4 {
@@ -887,7 +930,7 @@ func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, c
 	}
 
 	avgClassMass := max(12.0, globalTokenMass/float64(max(1, nPoolThreads))*6.0)
-	return selectAndAttachLexicalTopics(docs, curated, trackA, hotUni, hotBi, avgClassMass, indexDir)
+	return selectAndAttachLexicalTopics(docs, curated, trackA, hotUni, hotBi, avgClassMass, indexDir, vec)
 }
 
 func collectLexicalPool(docs []topicDoc, claimed []bool) (pool, repPool []int) {
@@ -1034,7 +1077,7 @@ func mineHotLexicalTerms(docs []topicDoc, pool, repPool []int, totalUniqueThread
 	return hotUni, hotBi, globalTokenMass
 }
 
-func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, hotUni, hotBi map[string]*lexicalTermStats, avgClassMass float64, indexDir string) []*topicCandidate {
+func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, hotUni, hotBi map[string]*lexicalTermStats, avgClassMass float64, indexDir string, vec *sidecarHandle) []*topicCandidate {
 	type scoredTerm struct {
 		key        string
 		surface    string
@@ -1080,7 +1123,7 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 	})
 
 	preMergeCap := topicMaxEmergentResearch
-	if strings.TrimSpace(indexDir) != "" {
+	if vec != nil || strings.TrimSpace(indexDir) != "" {
 		preMergeCap = topicMaxEmergentResearch * 2
 	}
 
@@ -1150,8 +1193,8 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		})
 	}
 
-	if strings.TrimSpace(indexDir) != "" && len(accepted) >= 2 {
-		accepted = mergeCrossLingualTopicCandidates(docs, accepted, indexDir)
+	if (vec != nil || strings.TrimSpace(indexDir) != "") && len(accepted) >= 2 {
+		accepted = mergeCrossLingualTopicCandidates(docs, accepted, indexDir, vec)
 	}
 	if len(accepted) > topicMaxEmergentResearch {
 		accepted = accepted[:topicMaxEmergentResearch]
@@ -1206,14 +1249,19 @@ func containsCyrillicRune(s string) bool {
 	return false
 }
 
-func mergeCrossLingualTopicCandidates(docs []topicDoc, cands []*topicCandidate, indexDir string) []*topicCandidate {
+func mergeCrossLingualTopicCandidates(docs []topicDoc, cands []*topicCandidate, indexDir string, vec *sidecarHandle) []*topicCandidate {
 	wantedKeys := make(map[string]bool, len(cands)*6)
 	for _, c := range cands {
 		for idx := range c.docSet {
 			wantedKeys[docs[idx].entry.key] = true
 		}
 	}
-	sessionVecs := loadDJV2SessionMeanVectors(indexDir, wantedKeys)
+	var sessionVecs map[string][]float32
+	if vec != nil {
+		sessionVecs = vec.sessionMeanVectors(indexDir, wantedKeys)
+	} else {
+		sessionVecs = loadDJV2SessionMeanVectors(indexDir, wantedKeys)
+	}
 	if len(sessionVecs) < 2 {
 		return cands
 	}
@@ -1702,7 +1750,7 @@ func computeClassTFIDF(docs []topicDoc, cands []*topicCandidate) [][]string {
 		titleLow := strings.ToLower(c.title)
 		scoredList := make([]scored, 0, len(tf))
 		for term, val := range tf {
-			if term == slugLow || term == titleLow {
+			if term == slugLow || term == titleLow || termContainsSecretOrRedacted(term) {
 				continue
 			}
 			gf := max(1.0, globalFreq[term])
@@ -1723,14 +1771,18 @@ func computeClassTFIDF(docs []topicDoc, cands []*topicCandidate) [][]string {
 			if len(picked) >= topicMaxSignatureTerms {
 				break
 			}
-			picked = append(picked, safeLine(et))
+			cleanET := safeLine(et)
+			if cleanET != "" && !termContainsSecretOrRedacted(strings.ToLower(cleanET)) {
+				picked = append(picked, cleanET)
+			}
 		}
 		for _, sc := range scoredList {
 			if len(picked) >= topicMaxSignatureTerms {
 				break
 			}
-			if !slices.Contains(picked, sc.term) {
-				picked = append(picked, safeLine(sc.term))
+			cleanTerm := safeLine(sc.term)
+			if cleanTerm != "" && !termContainsSecretOrRedacted(strings.ToLower(cleanTerm)) && !slices.Contains(picked, cleanTerm) {
+				picked = append(picked, cleanTerm)
 			}
 		}
 		out[i] = picked
@@ -2294,7 +2346,7 @@ func extractWorkstreamDirStems(touchedLow []string) []string {
 	seen := make(map[string]bool, 4)
 	var out []string
 	add := func(raw string) {
-		s := cleanSlug(raw)
+		s := canonicalRepoAlias(cleanSlug(raw))
 		if s == "" || len(s) < 2 || genericSubDirStems[s] || isBlockedEmergentRepo(s) || langFromPath(raw) != "" {
 			return
 		}
@@ -2338,6 +2390,9 @@ func tokenizeTopicText(low string) []string {
 	if low == "" {
 		return nil
 	}
+	if strings.Contains(low, "[redacted") {
+		low = redactedMarkerRE.ReplaceAllString(low, " ")
+	}
 	var out []string
 	start := -1
 	emit := func(end int) {
@@ -2350,7 +2405,7 @@ func tokenizeTopicText(low string) []string {
 		if tok == "c" && (strings.HasSuffix(raw, "++") || strings.HasSuffix(raw, "#")) {
 			tok = raw
 		}
-		if tok == "" || isPureDigits(tok) || topicStopWords[tok] {
+		if tok == "" || isPureDigits(tok) || topicStopWords[tok] || isLikelySecretOrHashToken(tok) {
 			return
 		}
 		if utf8.RuneCountInString(tok) < 3 && !shortTechWhitelist[tok] {
@@ -2371,6 +2426,95 @@ func tokenizeTopicText(low string) []string {
 	return out
 }
 
+func termContainsSecretOrRedacted(term string) bool {
+	if term == "" {
+		return false
+	}
+	if strings.Contains(term, "[redacted") || strings.Contains(term, "redacted") {
+		return true
+	}
+	for w := range strings.FieldsSeq(term) {
+		if isLikelySecretOrHashToken(w) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLikelySecretOrHashToken(tok string) bool {
+	if tok == "" || shortTechWhitelist[tok] {
+		return false
+	}
+	if tok == "redacted" || strings.Contains(tok, "[redacted") {
+		return true
+	}
+	n := 0
+	letters := 0
+	digits := 0
+	hexChars := 0
+	transitions := 0
+	prevKind := 0 // 1=letter, 2=digit
+	for _, r := range tok {
+		n++
+		if unicode.IsDigit(r) {
+			digits++
+			hexChars++
+			if prevKind == 1 {
+				transitions++
+			}
+			prevKind = 2
+		} else if unicode.IsLetter(r) {
+			letters++
+			if (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+				hexChars++
+			}
+			if prevKind == 2 {
+				transitions++
+			}
+			prevKind = 1
+		}
+	}
+	// Pure hex hashes/UUID chunks (>= 8 chars with digits+hex, or >= 16 hex chars).
+	if n >= 8 && hexChars == n && ((digits > 0 && letters > 0) || n >= 16) {
+		return true
+	}
+	// Mixed letters+digits >= 8 chars: reject passwords / random tokens while keeping
+	// natural tech names like windows7, windows11, ubuntu24, python312, sha256.
+	if n >= 8 && digits > 0 && letters > 0 {
+		if transitions >= 2 || digits >= 4 {
+			return true
+		}
+		if n >= 12 && tokenShannonEntropy(tok) >= 3.5 {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenShannonEntropy(s string) float64 {
+	var counts [128]int
+	total := 0
+	for i := range len(s) {
+		b := s[i]
+		if b < 128 {
+			counts[b]++
+			total++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	inv := 1.0 / float64(total)
+	ent := 0.0
+	for _, c := range counts {
+		if c > 0 {
+			p := float64(c) * inv
+			ent -= p * math.Log2(p)
+		}
+	}
+	return ent
+}
+
 func extractTokenBigrams(toks []string) []string {
 	if len(toks) < 2 {
 		return nil
@@ -2389,11 +2533,188 @@ func extractTokenBigrams(toks []string) []string {
 	return out
 }
 
+// russianInflectionSuffixes are ordered strictly longest-first (in runes) for
+// Porter/Snowball-style Russian inflectional stemming inside the RV region.
+var russianInflectionSuffixes = [][]rune{
+	[]rune("остью"),
+	[]rune("иями"), []rune("ость"), []rune("ости"),
+	[]rune("ами"), []rune("ями"), []rune("ого"), []rune("его"),
+	[]rune("ому"), []rune("ему"), []rune("ыми"), []rune("ими"),
+	[]rune("иям"), []rune("иях"), []rune("ием"), []rune("ией"),
+	[]rune("иев"), []rune("ете"), []rune("ите"), []rune("ешь"), []rune("ишь"),
+	[]rune("ах"), []rune("ях"), []rune("ов"), []rune("ев"), []rune("ей"),
+	[]rune("ам"), []rune("ям"), []rune("ом"), []rune("ем"), []rune("ой"),
+	[]rune("ую"), []rune("юю"), []rune("ия"), []rune("ии"), []rune("ие"),
+	[]rune("ые"), []rune("ая"), []rune("яя"), []rune("ое"), []rune("ее"),
+	[]rune("ий"), []rune("ый"), []rune("ым"), []rune("им"), []rune("ых"),
+	[]rune("их"), []rune("ою"), []rune("ею"), []rune("ию"), []rune("ью"),
+	[]rune("ья"), []rune("ье"), []rune("ть"), []rune("ти"), []rune("ла"),
+	[]rune("ли"), []rune("ло"), []rune("ет"), []rune("ут"), []rune("ют"),
+	[]rune("ит"), []rune("ат"), []rune("ят"),
+	[]rune("а"), []rune("я"), []rune("о"), []rune("е"),
+	[]rune("ы"), []rune("и"), []rune("у"), []rune("ю"),
+	[]rune("ь"), []rune("й"),
+}
+
+func isRussianVowel(r rune) bool {
+	switch r {
+	case 'а', 'е', 'и', 'о', 'у', 'ы', 'э', 'ю', 'я':
+		return true
+	}
+	return false
+}
+
+func hasRuneSuffix(rs, suf []rune) bool {
+	if len(rs) < len(suf) {
+		return false
+	}
+	off := len(rs) - len(suf)
+	for i, r := range suf {
+		if rs[off+i] != r {
+			return false
+		}
+	}
+	return true
+}
+
+// stemRussianWord applies a zero-dependency Porter/Snowball-style Russian
+// suffix stemmer over the RV region (after the first Cyrillic vowel), keeping
+// at least 3 Cyrillic runes in the stem.
+func stemRussianWord(tok string) string {
+	rs := []rune(tok)
+	if len(rs) < 4 {
+		return tok
+	}
+	for i, r := range rs {
+		if r == 'ё' {
+			rs[i] = 'е'
+		}
+	}
+	rv := -1
+	for i, r := range rs {
+		if isRussianVowel(r) {
+			rv = i + 1
+			break
+		}
+	}
+	if rv < 0 || rv >= len(rs) {
+		return string(rs)
+	}
+	const minStem = 3
+
+	// Step 1: strip reflexive -ся / -сь inside RV.
+	if len(rs)-2 >= rv && len(rs)-2 >= minStem &&
+		rs[len(rs)-2] == 'с' && (rs[len(rs)-1] == 'я' || rs[len(rs)-1] == 'ь') {
+		rs = rs[:len(rs)-2]
+	}
+
+	// Step 2: strip longest matching adjectival/verb/noun inflectional ending in RV.
+	for _, suf := range russianInflectionSuffixes {
+		rem := len(rs) - len(suf)
+		if rem >= rv && rem >= minStem && hasRuneSuffix(rs, suf) {
+			// Guard infinitive -ть / -ти against noun stems ending in -т/-ть
+			// (память/памяти/памятью -> памят, сеть/сети -> сет, нефть/нефти -> нефт).
+			if len(suf) == 2 && suf[0] == 'т' {
+				prev := rs[rem-1]
+				if suf[1] == 'ь' && (!isRussianVowel(prev) || (prev == 'я' && len(rs) < 7)) {
+					continue
+				}
+				if suf[1] == 'и' && prev != 'й' && prev != 'з' {
+					continue
+				}
+			}
+			rs = rs[:rem]
+			break
+		}
+	}
+
+	// Step 3: strip trailing -ость/-ости or soft sign / -и when remaining stem >= 3.
+	if len(rs)-4 >= rv && len(rs)-4 >= minStem && hasRuneSuffix(rs, []rune("ость")) {
+		rs = rs[:len(rs)-4]
+	} else if len(rs)-1 >= rv && len(rs)-1 >= minStem && (rs[len(rs)-1] == 'и' || rs[len(rs)-1] == 'ь') {
+		rs = rs[:len(rs)-1]
+	}
+	return string(rs)
+}
+
+var englishPluralExceptions = map[string]bool{
+	"windows": true, "devops": true, "mlops": true, "aiops": true,
+	"series": true, "species": true, "mars": true, "news": true,
+	"linux": true, "macos": true, "bios": true, "cmos": true,
+	"redis": true, "nginx": true, "emacs": true, "postgres": true,
+	"kubernetes": true, "jenkins": true, "prometheus": true, "iptables": true,
+	"systemd": true, "status": true, "focus": true, "virus": true,
+	"bonus": true, "corpus": true, "campus": true, "nexus": true,
+	"analysis": true, "thesis": true, "basis": true, "crisis": true,
+	"axis": true, "paris": true, "physics": true, "maths": true,
+	"economics": true, "electronics": true, "genetics": true, "ethics": true,
+	"politics": true, "statistics": true, "dynamics": true, "analytics": true,
+	"metrics": true, "graphics": true, "mechanics": true, "bioenergetics": true,
+	"epigenetics": true, "probiotics": true, "antibiotics": true,
+	"class": true, "glass": true, "grass": true, "pass": true, "mass": true,
+	"loss": true, "boss": true, "less": true, "this": true, "thus": true,
+	"plus": true, "bus": true, "gas": true, "yes": true, "its": true,
+	"his": true, "was": true, "has": true, "does": true, "goes": true,
+	"lens": true, "always": true, "sometimes": true, "perhaps": true,
+	"towards": true, "across": true, "process": true, "access": true,
+	"address": true, "express": true, "stress": true, "chess": true,
+	"press": true, "canvas": true, "atlas": true, "alias": true,
+	"bias": true, "chaos": true, "cosmos": true, "ethos": true,
+	"logos": true, "pathos": true, "k8s": true, "aws": true, "dns": true,
+	"tls": true, "css": true, "rss": true, "vps": true, "ios": true,
+	"dos": true, "fps": true, "tts": true, "uds": true, "zfs": true, "nfs": true,
+}
+
+var englishIESKeepE = map[string]string{
+	"movies":   "movie",
+	"cookies":  "cookie",
+	"calories": "calorie",
+	"zombies":  "zombie",
+	"caches":   "cache",
+	"niches":   "niche",
+	"aches":    "ache",
+	"psyches":  "psyche",
+}
+
+func foldEnglishPlural(tok string) string {
+	n := len(tok)
+	if n < 4 || tok[n-1] != 's' || englishPluralExceptions[tok] {
+		return tok
+	}
+	for i := range n {
+		if tok[i] < 'a' || tok[i] > 'z' {
+			return tok
+		}
+	}
+	if mapped, ok := englishIESKeepE[tok]; ok {
+		return mapped
+	}
+	if strings.HasSuffix(tok, "ss") || strings.HasSuffix(tok, "us") || strings.HasSuffix(tok, "is") ||
+		strings.HasSuffix(tok, "ics") || strings.HasSuffix(tok, "ness") || strings.HasSuffix(tok, "less") ||
+		strings.HasSuffix(tok, "ous") {
+		return tok
+	}
+	if n >= 5 && strings.HasSuffix(tok, "ies") {
+		prev := tok[n-4]
+		if prev != 'a' && prev != 'e' && prev != 'i' && prev != 'o' && prev != 'u' {
+			return tok[:n-3] + "y"
+		}
+	}
+	if n >= 5 && (strings.HasSuffix(tok, "ches") || strings.HasSuffix(tok, "shes") ||
+		strings.HasSuffix(tok, "xes") || strings.HasSuffix(tok, "zzes") || strings.HasSuffix(tok, "sses")) {
+		return tok[:n-2]
+	}
+	return tok[:n-1]
+}
+
 func foldClusterToken(tok string) string {
 	if mapped, ok := canonicalTokenFold[tok]; ok {
 		return mapped
 	}
-	return tok
+	if containsCyrillicRune(tok) {
+		return stemRussianWord(tok)
+	}
+	return foldEnglishPlural(tok)
 }
 
 func isPureDigits(s string) bool {

@@ -58,6 +58,9 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 		if !ent.meta.Updated.IsZero() && ent.meta.Updated.Before(cutoff) {
 			continue
 		}
+		if !pq.AsOfTime.IsZero() && !ent.meta.Updated.IsZero() && ent.meta.Updated.After(pq.AsOfTime) {
+			continue
+		}
 		if !matchesFacetAndTimeFilters(ent, pq) {
 			continue
 		}
@@ -70,6 +73,23 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 		entryLane[ent.key] = laneID
 		laneCandidates[laneID] = append(laneCandidates[laneID], ent)
 		candidates = append(candidates, ent)
+	}
+
+	// Unify duplicate "topic:<slug>" swimlanes into "repo:<slug>" whenever both
+	// exist so identical projects (e.g. apinet, phasma) never split across lanes.
+	for id, ents := range laneCandidates {
+		slug, ok := strings.CutPrefix(id, "topic:")
+		if !ok || slug == "" {
+			continue
+		}
+		repoLane := "repo:" + slug
+		if len(laneCandidates[repoLane]) > 0 {
+			laneCandidates[repoLane] = append(laneCandidates[repoLane], ents...)
+			for _, ent := range ents {
+				entryLane[ent.key] = repoLane
+			}
+			delete(laneCandidates, id)
+		}
 	}
 
 	// Rank top lanes by activity count; keep repo:unscoped strictly last.

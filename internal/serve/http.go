@@ -196,6 +196,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			Limit:          parseQueryInt(q.Get("limit")),
 			Offset:         parseQueryInt(q.Get("offset")),
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
+			AsOf:           q.Get("as_of"),
 		}
 		writeJSON(w, http.StatusOK, e.Search(req), isHead)
 	case "/api/session":

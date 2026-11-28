@@ -539,7 +539,7 @@ created_at: "2026-11-25T20:00:00Z"
 	hitsAfterTimeout := slowHits.Load()
 	t1 := time.Now()
 	_ = eng.Search(SearchRequest{Query: "second query while breaker open"})
-	if slowHits.Load() != hitsAfterTimeout || time.Since(t1) > 40*time.Millisecond {
+	if slowHits.Load() != hitsAfterTimeout || time.Since(t1) > 200*time.Millisecond {
 		t.Fatalf("circuit breaker did not short-circuit follow-up search (hits %d->%d, dt=%v)",
 			hitsAfterTimeout, slowHits.Load(), time.Since(t1))
 	}

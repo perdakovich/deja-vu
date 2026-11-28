@@ -36,6 +36,8 @@ type ParsedQuery struct {
 	ActiveFacets []ActiveFacet
 	SinceRaw     string
 	SinceTime    time.Time
+	AsOfRaw      string
+	AsOfTime     time.Time
 }
 
 var facetNamespaces = map[string]bool{
@@ -121,8 +123,10 @@ var scpFlagsWithArg = map[string]bool{
 }
 
 var (
-	validHostRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
-	slugCleanRE = regexp.MustCompile(`[^a-z0-9._-]+`)
+	validHostRE   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
+	slugCleanRE   = regexp.MustCompile(`[^a-z0-9._-]+`)
+	dotWorktreeRE = regexp.MustCompile(`^\.([a-z0-9][a-z0-9._-]*)-wt$`)
+	podWorktreeRE = regexp.MustCompile(`^pod[1-6]-[a-z0-9._-]+$`)
 )
 
 func loadFacetRules(explicitPath string) FacetRules {
@@ -289,6 +293,11 @@ func ParseQuery(raw string, now time.Time, rules FacetRules) ParsedQuery {
 			pq.SinceTime = sinceTime
 			continue
 		}
+		if rawAsOf, asOfTime, ok := parseAsOfToken(tok.value, now); ok {
+			pq.AsOfRaw = rawAsOf
+			pq.AsOfTime = asOfTime
+			continue
+		}
 		freeParts = append(freeParts, tok.value)
 	}
 	pq.FreeText = strings.TrimSpace(strings.Join(freeParts, " "))
@@ -380,29 +389,66 @@ func parseSinceToken(tok string, now time.Time) (string, time.Time, bool) {
 	if !ok || !strings.EqualFold(strings.TrimPrefix(ns, "+"), "since") {
 		return "", time.Time{}, false
 	}
-	val = strings.TrimSpace(val)
+	val = strings.Trim(strings.TrimSpace(val), `"`)
 	if val == "" {
 		return "", time.Time{}, false
 	}
 	if t, err := time.Parse("2006-01-02", val); err == nil {
 		return val, t.UTC(), true
 	}
-	low := strings.ToLower(val)
-	if len(low) >= 2 {
-		unit := low[len(low)-1]
-		numStr := low[:len(low)-1]
-		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
-			switch unit {
-			case 'h':
-				return low, now.Add(-time.Duration(n) * time.Hour), true
-			case 'd':
-				return low, now.AddDate(0, 0, -n), true
-			case 'w':
-				return low, now.AddDate(0, 0, -n*7), true
-			case 'm':
-				return low, now.AddDate(0, -n, 0), true
-			}
-		}
+	if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
+		return val, t.UTC(), true
+	}
+	return parseRelativeTimeOffset(val, now)
+}
+
+func parseAsOfToken(tok string, now time.Time) (string, time.Time, bool) {
+	ns, val, ok := strings.Cut(tok, ":")
+	if !ok {
+		return "", time.Time{}, false
+	}
+	nsClean := strings.TrimPrefix(ns, "+")
+	if !strings.EqualFold(nsClean, "as_of") && !strings.EqualFold(nsClean, "until") {
+		return "", time.Time{}, false
+	}
+	return parseAsOfSpec(val, now)
+}
+
+func parseAsOfSpec(val string, now time.Time) (string, time.Time, bool) {
+	val = strings.Trim(strings.TrimSpace(val), `"`)
+	if val == "" {
+		return "", time.Time{}, false
+	}
+	if t, err := time.Parse("2006-01-02", val); err == nil {
+		eod := time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 999999999, time.UTC)
+		return val, eod, true
+	}
+	if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
+		return val, t.UTC(), true
+	}
+	return parseRelativeTimeOffset(val, now)
+}
+
+func parseRelativeTimeOffset(val string, now time.Time) (string, time.Time, bool) {
+	low := strings.ToLower(strings.TrimSpace(val))
+	if len(low) < 2 {
+		return "", time.Time{}, false
+	}
+	unit := low[len(low)-1]
+	numStr := low[:len(low)-1]
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 {
+		return "", time.Time{}, false
+	}
+	switch unit {
+	case 'h':
+		return low, now.Add(-time.Duration(n) * time.Hour), true
+	case 'd':
+		return low, now.AddDate(0, 0, -n), true
+	case 'w':
+		return low, now.AddDate(0, 0, -n*7), true
+	case 'm':
+		return low, now.AddDate(0, -n, 0), true
 	}
 	return "", time.Time{}, false
 }
@@ -509,31 +555,51 @@ func extractSessionFacets(meta index.SessionMeta, cmds []string, isSpawned, isPr
 		return val
 	}
 
+	addRepo := func(rawVal string) string {
+		val := strings.ToLower(strings.TrimSpace(rawVal))
+		if val == "" {
+			return ""
+		}
+		ns, resolved := rules.resolveAlias("repo", val)
+		if resolved == "" {
+			return ""
+		}
+		if ns == "repo" && isBlockedEmergentRepo(resolved) {
+			return ""
+		}
+		tok := ns + ":" + resolved
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+		if ns == "repo" {
+			return resolved
+		}
+		return ""
+	}
+
 	// 1. repo: from touched file paths first (more accurate when session ran in /tmp/ai or ~),
-	// then from meta.BareProject().
+	// then from meta.BareProject(). Never emit blocked umbrella/scratch pseudo-repos.
 	reposFromTouched := extractReposFromPaths(meta.Touched)
 	for _, r := range reposFromTouched {
-		v := add("repo", r)
+		v := addRepo(r)
 		if primaryRepo == "" && v != "" {
 			primaryRepo = v
 		}
 	}
-	if projRepo := repoSlugFromProject(meta.BareProject()); projRepo != "" &&
+	bareProj := meta.BareProject()
+	projRepo := repoSlugFromProject(bareProj)
+	if projRepo != "" &&
 		!(IsWebHarness(meta.Harness) && (strings.EqualFold(projRepo, meta.Harness) || IsWebHarness(projRepo))) {
-		// Keep a non-generic project slug first unless touched paths already
-		// pinpointed concrete project repos from a scratch dir like tmp/ai.
-		if isScratchProject(meta.BareProject()) {
-			if primaryRepo == "" {
-				primaryRepo = add("repo", projRepo)
-			} else {
-				add("repo", projRepo)
-			}
-		} else {
-			v := add("repo", projRepo)
+		if !isScratchProject(bareProj) && !isBlockedEmergentRepo(projRepo) {
+			v := addRepo(projRepo)
 			if v != "" {
 				primaryRepo = v
 			}
 		}
+	}
+	if primaryRepo == "" && !IsWebHarness(meta.Harness) && isWorkspaceRootProject(bareProj, projRepo) {
+		add("kind", "workspace")
 	}
 
 	// 2. host: from executed commands and sync origin machine.
@@ -612,33 +678,92 @@ func isScratchProject(proj string) bool {
 	return p == "" || p == "tmp/ai" || p == "tmp" || p == "~" || p == "home" || p == "root"
 }
 
+func isWorkspaceRootProject(bareProj, projRepo string) bool {
+	p := strings.ToLower(strings.Trim(strings.ReplaceAll(bareProj, `\`, "/"), "/"))
+	if p == "" {
+		return false
+	}
+	if isScratchProject(p) {
+		return true
+	}
+	switch projRepo {
+	case "tmp-ai", "huuh", "tmp", "home", "root":
+		return true
+	}
+	parts := strings.Split(p, "/")
+	return len(parts) == 2 && (parts[0] == "home" || parts[0] == "users")
+}
+
+func canonicalRepoAlias(slug string) string {
+	switch slug {
+	case "deja", "deja-vu-inspect", "logovo-deja":
+		return "deja-vu"
+	}
+	return slug
+}
+
+func worktreeRepoFromParts(parts []string, lowPath string) string {
+	for i, raw := range parts {
+		seg := strings.ToLower(strings.TrimSpace(raw))
+		if seg == "" {
+			continue
+		}
+		// Match /.deja-wt/<branch> or /.<repo>-wt/<branch>.
+		if m := dotWorktreeRE.FindStringSubmatch(seg); len(m) == 2 {
+			if slug := canonicalRepoAlias(cleanSlug(m[1])); slug != "" && !genericDirs[slug] {
+				return slug
+			}
+		}
+		// Match /wt/pod[1-6]-<branch> or /wt/<branch> containing deja-vu package paths.
+		if seg == "wt" && i+1 < len(parts) {
+			branch := strings.ToLower(strings.TrimSpace(parts[i+1]))
+			if podWorktreeRE.MatchString(branch) ||
+				strings.Contains(lowPath, "/internal/serve/") ||
+				strings.Contains(lowPath, "/internal/index/") ||
+				strings.Contains(lowPath, "/internal/embed/") ||
+				strings.Contains(lowPath, "/cmd/deja/") {
+				return "deja-vu"
+			}
+		}
+		// Map known deja-vu scratch clones directly to deja-vu.
+		if seg == "deja-vu-inspect" || seg == "logovo-deja" {
+			return "deja-vu"
+		}
+	}
+	return ""
+}
+
 func repoSlugFromProject(proj string) string {
 	p := strings.Trim(strings.ReplaceAll(strings.TrimSpace(proj), `\`, "/"), "/")
 	if p == "" {
 		return ""
 	}
 	parts := strings.Split(p, "/")
+	lowPath := "/" + strings.ToLower(p) + "/"
+	if wt := worktreeRepoFromParts(parts, lowPath); wt != "" {
+		return wt
+	}
 	// Look for explicit container parent like Projects/<repo> or .deja-wt/<branch>.
 	for i := range len(parts) - 1 {
 		seg := strings.ToLower(parts[i])
 		if projectContainerDirs[seg] {
-			if slug := cleanSlug(parts[i+1]); slug != "" && !genericDirs[slug] {
+			if slug := canonicalRepoAlias(cleanSlug(parts[i+1])); slug != "" && !genericDirs[slug] {
 				return slug
 			}
 		}
 	}
-	// Special-case tmp/ai so scratch sessions stay filterable.
+	// Special-case tmp/ai so scratch sessions stay identifiable for workspace checks.
 	if strings.EqualFold(p, "tmp/ai") {
 		return "tmp-ai"
 	}
 	// Otherwise walk from leaf backwards to the first non-generic segment.
 	for _, seg := range slices.Backward(parts) {
-		slug := cleanSlug(seg)
+		slug := canonicalRepoAlias(cleanSlug(seg))
 		if slug != "" && !genericDirs[slug] && !strings.HasPrefix(seg, ".") {
 			return slug
 		}
 	}
-	return cleanSlug(parts[len(parts)-1])
+	return canonicalRepoAlias(cleanSlug(parts[len(parts)-1]))
 }
 
 func extractReposFromPaths(paths []string) []string {
@@ -649,6 +774,11 @@ func extractReposFromPaths(paths []string) []string {
 	for _, raw := range paths {
 		p := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
 		parts := strings.Split(p, "/")
+		lowPath := strings.ToLower(p)
+		if wt := worktreeRepoFromParts(parts, lowPath); wt != "" {
+			counts[wt]++
+			continue
+		}
 		for i := range len(parts) - 1 {
 			seg := strings.ToLower(parts[i])
 			if projectContainerDirs[seg] && i+2 < len(parts) {
@@ -659,7 +789,7 @@ func extractReposFromPaths(paths []string) []string {
 				if strings.HasPrefix(cand, ".") || langFromPath(cand) != "" {
 					continue
 				}
-				if slug := cleanSlug(cand); slug != "" && !genericDirs[slug] {
+				if slug := canonicalRepoAlias(cleanSlug(cand)); slug != "" && !genericDirs[slug] {
 					counts[slug]++
 					break
 				}
@@ -670,7 +800,7 @@ func extractReposFromPaths(paths []string) []string {
 				if strings.HasPrefix(cand, ".") || langFromPath(cand) != "" {
 					continue
 				}
-				if slug := cleanSlug(cand); slug != "" && !genericDirs[slug] {
+				if slug := canonicalRepoAlias(cleanSlug(cand)); slug != "" && !genericDirs[slug] {
 					counts[slug]++
 					break
 				}

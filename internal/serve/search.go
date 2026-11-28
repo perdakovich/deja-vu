@@ -6,12 +6,14 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -35,10 +37,12 @@ const (
 )
 
 type scoredEpisode struct {
-	entry   *catalogEntry
-	score   float64
-	reasons []string
-	loaded  *model.Session
+	entry         *catalogEntry
+	score         float64
+	reasons       []string
+	loaded        *model.Session
+	matchedCount  int
+	fallbackChild *scoredEpisode
 }
 
 // Search executes a Booru-faceted, Action-Authority ranked search over the
@@ -62,11 +66,17 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	}
 
 	pq := ParseQuery(req.Query, now, snap.rules)
+	if pq.AsOfTime.IsZero() && strings.TrimSpace(req.AsOf) != "" {
+		if rawAsOf, asOfTime, ok := parseAsOfValue(req.AsOf, now); ok {
+			pq.AsOfRaw = rawAsOf
+			pq.AsOfTime = asOfTime
+		}
+	}
 	includeSpawned := req.IncludeSpawned || hasExplicitSpawnedFacet(pq.ActiveFacets)
 
 	// Step 0: Fast in-memory facet & time pre-filter (~0.1 ms). If zero catalog
-	// entries match the active facets/since filter, skip all disk & embedding I/O.
-	hasFilters := len(pq.ActiveFacets) > 0 || !pq.SinceTime.IsZero()
+	// entries match the active facets/since/as_of filter, skip all disk & embedding I/O.
+	hasFilters := len(pq.ActiveFacets) > 0 || !pq.SinceTime.IsZero() || !pq.AsOfTime.IsZero()
 	eligibleEntries := snap.entries
 	var visibleEligibleByKey map[string]*catalogEntry
 	if hasFilters {
@@ -89,6 +99,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 				Terms:            pq.Terms,
 				ActiveFacets:     pq.ActiveFacets,
 				Since:            pq.SinceRaw,
+				AsOf:             pq.AsOfRaw,
 				Sort:             sortMode,
 				IncludeSpawned:   includeSpawned,
 				ElapsedMs:        elapsedMs,
@@ -143,6 +154,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			Terms:            pq.Terms,
 			ActiveFacets:     pq.ActiveFacets,
 			Since:            pq.SinceRaw,
+			AsOf:             pq.AsOfRaw,
 			Sort:             sortMode,
 			IncludeSpawned:   includeSpawned,
 			ElapsedMs:        elapsedMs,
@@ -156,15 +168,19 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		}
 	}
 
+	effPQ := pq
+	effPQ.Terms = filterSubstantiveTerms(pq.Terms)
+
 	// Step 1: Run trigram-safe full-text lookup + warm catalog scoring FIRST so
 	// crisp code/identifier queries never block on cold :8090 GPU batches while
 	// conceptual/cross-lingual queries with weak lexical hits get a full rescue budget.
-	textHits, msgHits := e.lookupTextHits(snap.stamp, pq)
+	textHits, msgHits, sessionIDF := e.lookupTextHitsWithIDF(snap.stamp, effPQ)
 
 	var termCatalogDF map[string]int
-	if len(pq.Terms) >= 3 {
-		termCatalogDF = countCatalogTermDF(snap.entries, pq.Terms)
+	if len(effPQ.Terms) >= 2 {
+		termCatalogDF = countCatalogAndHitsDF(snap.entries, effPQ.Terms, msgHits)
 	}
+	termWeights := computeQueryTermWeights(snap.visibleCount, effPQ.Terms, termCatalogDF, sessionIDF)
 
 	type preScored struct {
 		lexScore      float64
@@ -180,6 +196,9 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	substantiveLexCount := 0
 	topLexScore := 0.0
 	hasExactHit := false
+	countedVisible := make(map[string]bool, 32)
+	countedCollapsedParents := make(map[string]bool, 16)
+	isCodeQuery := queryHasCodeSymbol(effPQ)
 
 	for i, ent := range eligibleEntries {
 		var loadedPtr *model.Session
@@ -194,7 +213,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			mhCopy := mh
 			preHits = &mhCopy
 		}
-		det := scoreEntryDetailed(ent, preHits, pq, now)
+		det := scoreEntryDetailedWithIDF(ent, preHits, effPQ, termWeights, now)
 		lexPre[i] = preScored{
 			lexScore:      det.score,
 			lexReasons:    det.reasons,
@@ -205,27 +224,60 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			loneAction:    det.loneAction,
 			loaded:        loadedPtr,
 		}
-		if det.score > 0 && (includeSpawned || !ent.isSpawned) && hasSubstantiveReason(det.reasons) {
-			if det.exactMatched {
-				hasExactHit = true
-			}
-			if len(pq.Terms) < 3 || det.phraseMatched || det.matchedCount >= 2 || (det.loneAction && termCatalogDF[det.loneTerm] <= 5) {
-				substantiveLexCount++
-				if det.score > topLexScore {
-					topLexScore = det.score
+		if det.score > 0 && hasSubstantiveReason(det.reasons) {
+			qualifies := len(effPQ.Terms) < 3 || det.phraseMatched || det.matchedCount >= 2 || (det.loneAction && termCatalogDF[det.loneTerm] <= 5)
+			if includeSpawned || !ent.isSpawned {
+				if det.exactMatched {
+					hasExactHit = true
+				}
+				if qualifies {
+					if !countedVisible[ent.key] {
+						countedVisible[ent.key] = true
+						if !countedCollapsedParents[ent.key] {
+							substantiveLexCount++
+						}
+					}
+					if det.score > topLexScore {
+						topLexScore = det.score
+					}
+				}
+			} else if ent.collapsedUnder != "" && det.score >= 4.0 {
+				if rootEnt, ok := snap.byKey[ent.collapsedUnder]; ok && !rootEnt.isSpawned && matchesFacetAndTimeFilters(rootEnt, effPQ) {
+					if det.exactMatched {
+						hasExactHit = true
+					}
+					if qualifies {
+						if !countedVisible[ent.collapsedUnder] && !countedCollapsedParents[ent.collapsedUnder] {
+							countedCollapsedParents[ent.collapsedUnder] = true
+							substantiveLexCount++
+						}
+						propMult := 0.60
+						propCap := 18.0
+						if isCodeQuery || det.exactMatched {
+							propMult = 0.85
+							propCap = 45.0
+						}
+						propEst := min(propCap, math.Round(det.score*propMult*10.0)/10.0)
+						if propEst > topLexScore {
+							topLexScore = propEst
+						}
+					}
 				}
 			}
 		}
 	}
 
 	strongLexical := hasExactHit || (substantiveLexCount >= 5 && topLexScore >= 22.0)
-	cacheOnly := hasExactHit || (len(pq.Terms) == 1 && len(pq.Phrases) == 0 && isCodeSymbolQuery(pq.Terms[0], pq.Raw) && substantiveLexCount > 0)
-	semHits := e.lookupSemanticHits(snap, pq, visibleEligibleByKey, strongLexical, cacheOnly)
+	cacheOnly := hasExactHit || (len(effPQ.Terms) == 1 && len(effPQ.Phrases) == 0 && isCodeSymbolQuery(effPQ.Terms[0], effPQ.FreeText) && substantiveLexCount > 0)
+	semHits := e.lookupSemanticHits(snap, effPQ, visibleEligibleByKey, strongLexical, cacheOnly)
+	hasSubstantiveLex := substantiveLexCount > 0
 
 	allMatched := make([]scoredEpisode, 0, 64)
 	visibleMatched := make([]scoredEpisode, 0, 64)
 	visibleIdxByKey := make(map[string]int, 64)
 	parentBoost := make(map[string]float64)
+	parentUnmatchedProp := make(map[string]float64)
+	bestChildByParent := make(map[string]scoredEpisode)
 
 	for i, ent := range eligibleEntries {
 		lp := lexPre[i]
@@ -236,7 +288,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		// Multi-word 1-of-N lexical dilution filter: on >=3 terms without phrase
 		// match or semantic support, drop single-word collisions ("architecture",
 		// "sleep") unless that lone word is a rare action anchor in the catalog.
-		if score > 0 && len(pq.Terms) >= 3 && !lp.phraseMatched && !hasSem && lp.matchedCount == 1 {
+		if score > 0 && len(effPQ.Terms) >= 3 && !lp.phraseMatched && !hasSem && lp.matchedCount == 1 {
 			if !lp.loneAction || termCatalogDF[lp.loneTerm] > 5 {
 				score = 0
 				reasons = nil
@@ -249,16 +301,17 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			if sortMode == "date" && substantiveLexCount > 0 && score <= 0 {
 				continue
 			}
-			score, reasons = fuseLexicalAndSemantic(ent, score, reasons, sh, now)
+			score, reasons = fuseLexicalAndSemanticWithContext(ent, score, reasons, sh, now, hasSubstantiveLex)
 		}
 		if score <= 0 {
 			continue
 		}
 		se := scoredEpisode{
-			entry:   ent,
-			score:   score,
-			reasons: reasons,
-			loaded:  lp.loaded,
+			entry:        ent,
+			score:        score,
+			reasons:      reasons,
+			loaded:       lp.loaded,
+			matchedCount: lp.matchedCount,
 		}
 		allMatched = append(allMatched, se)
 		if includeSpawned || !ent.isSpawned {
@@ -269,32 +322,61 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			if boost > parentBoost[ent.collapsedUnder] {
 				parentBoost[ent.collapsedUnder] = boost
 			}
+			propMult := 0.60
+			propCap := 18.0
+			if isCodeQuery || lp.exactMatched {
+				propMult = 0.85
+				propCap = 45.0
+			}
+			propScore := max(boost, min(propCap, math.Round(lp.lexScore*propMult*10.0)/10.0))
+			if propScore > parentUnmatchedProp[ent.collapsedUnder] {
+				parentUnmatchedProp[ent.collapsedUnder] = propScore
+			}
+			if prev, ok := bestChildByParent[ent.collapsedUnder]; !ok || se.score > prev.score {
+				bestChildByParent[ent.collapsedUnder] = se
+			}
 		}
 	}
 
 	// Propagate bounded boost from substantive lexical collapsed child matches to
 	// their visible root parent episode (never injecting unmatched parents in sort=date).
 	for rootKey, boost := range parentBoost {
+		var childCopy *scoredEpisode
+		if bestChild, ok := bestChildByParent[rootKey]; ok {
+			c := bestChild
+			childCopy = &c
+		}
 		if idx, ok := visibleIdxByKey[rootKey]; ok {
 			visibleMatched[idx].score = math.Round((visibleMatched[idx].score+boost)*10.0) / 10.0
 			if !slices.Contains(visibleMatched[idx].reasons, "swarm") {
 				visibleMatched[idx].reasons = append(visibleMatched[idx].reasons, "swarm")
 			}
+			if visibleMatched[idx].fallbackChild == nil && childCopy != nil {
+				visibleMatched[idx].fallbackChild = childCopy
+			}
 		} else if sortMode != "date" {
-			if rootEnt, ok := snap.byKey[rootKey]; ok && !rootEnt.isSpawned && matchesFacetAndTimeFilters(rootEnt, pq) {
+			if rootEnt, ok := snap.byKey[rootKey]; ok && !rootEnt.isSpawned && matchesFacetAndTimeFilters(rootEnt, effPQ) {
+				propScore := max(boost, parentUnmatchedProp[rootKey])
+				matchedCount := 0
+				if childCopy != nil {
+					matchedCount = childCopy.matchedCount
+				}
 				visibleIdxByKey[rootKey] = len(visibleMatched)
 				visibleMatched = append(visibleMatched, scoredEpisode{
-					entry:   rootEnt,
-					score:   boost,
-					reasons: []string{"swarm"},
+					entry:         rootEnt,
+					score:         propScore,
+					reasons:       []string{"swarm"},
+					matchedCount:  matchedCount,
+					fallbackChild: childCopy,
 				})
 			}
 		}
 	}
 
-	// Sort visible episodes by Action-Authority score (with thread-duplicate
-	// diversity decay so branched/shard clones never monopolize Top 5) or newest first.
+	// Sort visible episodes by Action-Authority score (applying ViewAsOf temporal
+	// supersession and thread-duplicate diversity decay) or newest first.
 	if sortMode == "relevance" {
+		applyServeViewAsOf(visibleMatched, effPQ)
 		applyThreadDiversityDecay(visibleMatched)
 		slices.SortFunc(visibleMatched, func(a, b scoredEpisode) int {
 			if c := cmp.Compare(b.score, a.score); c != 0 {
@@ -327,7 +409,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	pageEnd := min(pageStart+limit, len(visibleMatched))
 	pageSlice := visibleMatched[pageStart:pageEnd]
 
-	episodes := e.buildEpisodePage(snap, pageSlice, pq, now)
+	episodes := e.buildEpisodePage(snap, pageSlice, effPQ, now)
 
 	elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
 	return SearchResponse{
@@ -336,6 +418,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		Terms:            pq.Terms,
 		ActiveFacets:     pq.ActiveFacets,
 		Since:            pq.SinceRaw,
+		AsOf:             pq.AsOfRaw,
 		Sort:             sortMode,
 		IncludeSpawned:   includeSpawned,
 		ElapsedMs:        elapsedMs,
@@ -441,25 +524,187 @@ func hasSubstantiveReason(reasons []string) bool {
 // by extracting >= 3-byte alphanumeric/identifier runs and dropping high-DF
 // stop words and standalone punctuation/dashes/gutters ("—", "│", "18–22") that
 // would otherwise contain zero trigrams and trigger full records.bin scans.
-func lexicalIndexQuery(pq ParsedQuery) string {
-	parts := make([]string, 0, len(pq.Phrases)+len(pq.Terms))
-	seen := make(map[string]bool, len(pq.Terms))
-	for _, p := range pq.Phrases {
-		if p = strings.TrimSpace(p); len(p) >= 3 {
-			parts = append(parts, `"`+p+`"`)
-		}
+var hyphenatedStopWords = map[string]bool{
+	"из-за": true, "из-под": true,
+	"по-моему": true, "по-твоему": true, "по-своему": true,
+	"по-прежнему": true, "по-видимому": true, "по-настоящему": true,
+	"какой-то": true, "какая-то": true, "какое-то": true, "какие-то": true,
+	"кого-то": true, "кому-то": true, "кем-то": true,
+	"почему-то": true, "зачем-то": true, "отчего-то": true,
+	"куда-то": true, "откуда-то": true,
+	"где-то": true, "когда-то": true,
+	"что-то": true, "чего-то": true, "чему-то": true, "чем-то": true,
+	"кто-то": true, "кого-либо": true, "что-либо": true, "кто-либо": true,
+	"как-то": true, "как-нибудь": true, "кто-нибудь": true, "что-нибудь": true,
+	"какой-нибудь": true, "где-нибудь": true, "когда-нибудь": true,
+	"кое-что": true, "кое-кто": true, "кое-как": true,
+	"все-таки": true, "всё-таки": true, "то-то": true,
+	"во-первых": true, "во-вторых": true,
+}
+
+func filterSubstantiveTerms(terms []string) []string {
+	if len(terms) == 0 {
+		return nil
 	}
-	for _, raw := range pq.Terms {
-		for _, tok := range strings.FieldsFunc(foldString(raw), func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
-		}) {
-			if tok = strings.Trim(tok, "_"); len(tok) >= 3 && !queryStopWords[tok] && !seen[tok] {
-				seen[tok] = true
-				parts = append(parts, tok)
+	out := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if hyphenatedStopWords[foldString(t)] {
+			continue
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return terms
+	}
+	return out
+}
+
+func isNumericOrResolutionToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(tok, func(r rune) bool {
+		return r == 'x' || r == '×'
+	})
+	if len(parts) == 0 {
+		return false
+	}
+	// Single pure-digit token ("1920", "2026") or multi-part resolution ("1920x1080", "1280x720").
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for _, r := range p {
+			if !unicode.IsDigit(r) {
+				return false
 			}
 		}
 	}
+	return true
+}
+
+func countAlphabeticRunes(tok string) int {
+	n := 0
+	for _, r := range tok {
+		if unicode.IsLetter(r) {
+			n++
+		}
+	}
+	return n
+}
+
+func lexicalIndexQuery(pq ParsedQuery) string {
+	type lexCandidate struct {
+		text      string
+		isNumRes  bool
+		score     int
+		order     int
+	}
+
+	phrases := make([]string, 0, len(pq.Phrases))
+	for _, p := range pq.Phrases {
+		if p = strings.TrimSpace(p); len(p) >= 3 {
+			phrases = append(phrases, `"`+p+`"`)
+		}
+	}
+
+	seen := make(map[string]bool, len(pq.Terms))
+	cands := make([]lexCandidate, 0, len(pq.Terms))
+	hasAlphaTerm := len(phrases) > 0
+
+	for _, raw := range pq.Terms {
+		foldedRaw := foldString(raw)
+		if hyphenatedStopWords[foldedRaw] {
+			continue
+		}
+		for _, tok := range strings.FieldsFunc(foldedRaw, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+		}) {
+			tok = strings.Trim(tok, "_")
+			if len(tok) < 3 || queryStopWords[tok] || seen[tok] {
+				continue
+			}
+			seen[tok] = true
+			numRes := isNumericOrResolutionToken(tok)
+			if !numRes && countAlphabeticRunes(tok) >= 3 {
+				hasAlphaTerm = true
+			}
+			sig := len([]rune(tok))
+			if strings.ContainsRune(tok, '_') {
+				sig += 4
+			}
+			if !numRes && countAlphabeticRunes(tok) > 0 && strings.ContainsAny(tok, "0123456789") {
+				sig += 2
+			}
+			cands = append(cands, lexCandidate{
+				text:     tok,
+				isNumRes: numRes,
+				score:    sig,
+				order:    len(cands),
+			})
+		}
+	}
+
+	filtered := make([]lexCandidate, 0, len(cands))
+	for _, c := range cands {
+		if hasAlphaTerm && c.isNumRes {
+			continue
+		}
+		c.order = len(filtered)
+		filtered = append(filtered, c)
+	}
+
+	const maxLexTokens = 8
+	budget := maxLexTokens - len(phrases)
+	if budget < 0 {
+		phrases = phrases[:maxLexTokens]
+		budget = 0
+	}
+	if len(filtered) > budget && budget > 0 {
+		top := append([]lexCandidate(nil), filtered...)
+		slices.SortFunc(top, func(a, b lexCandidate) int {
+			if c := cmp.Compare(b.score, a.score); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.order, b.order)
+		})
+		keep := make([]bool, len(filtered))
+		for i := 0; i < budget; i++ {
+			keep[top[i].order] = true
+		}
+		kept := make([]lexCandidate, 0, budget)
+		for i, c := range filtered {
+			if keep[i] {
+				kept = append(kept, c)
+			}
+		}
+		filtered = kept
+	} else if budget == 0 {
+		filtered = nil
+	}
+
+	parts := make([]string, 0, len(phrases)+len(filtered))
+	parts = append(parts, phrases...)
+	for _, c := range filtered {
+		parts = append(parts, c.text)
+	}
 	return strings.Join(parts, " ")
+}
+
+func hasInnerCamelCase(tok string) bool {
+	runes := []rune(strings.TrimSpace(tok))
+	if len(runes) < 3 {
+		return false
+	}
+	for i := 1; i < len(runes); i++ {
+		if unicode.IsUpper(runes[i]) && unicode.IsLower(runes[i-1]) {
+			return true
+		}
+		if i+1 < len(runes) && (unicode.IsUpper(runes[i-1]) || unicode.IsDigit(runes[i-1])) && unicode.IsUpper(runes[i]) && unicode.IsLower(runes[i+1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func isCodeSymbolQuery(term, rawQuery string) bool {
@@ -467,6 +712,9 @@ func isCodeSymbolQuery(term, rawQuery string) bool {
 		return true
 	}
 	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return false
+	}
 	hasUpper := false
 	hasLower := false
 	for _, r := range trimmed {
@@ -476,29 +724,96 @@ func isCodeSymbolQuery(term, rawQuery string) bool {
 			hasLower = true
 		}
 	}
-	return hasUpper && !hasLower && len(trimmed) >= 3
+	if hasUpper && !hasLower && len(trimmed) >= 3 {
+		return true
+	}
+	for _, w := range strings.Fields(trimmed) {
+		w = strings.Trim(w, `"'()[]{},;!?`)
+		if hasInnerCamelCase(w) {
+			return true
+		}
+	}
+	return false
+}
+
+func queryHasCodeSymbol(pq ParsedQuery) bool {
+	if isCodeSymbolQuery("", pq.FreeText) {
+		return true
+	}
+	for _, t := range pq.Terms {
+		if isCodeSymbolQuery(t, pq.FreeText) {
+			return true
+		}
+	}
+	return false
+}
+
+func entryTitleText(ent *catalogEntry) string {
+	if ent.title != "" {
+		return ent.title
+	}
+	return ent.titleLow
+}
+
+func entryRawTitleText(ent *catalogEntry) string {
+	if ent.rawTitle != "" {
+		return ent.rawTitle
+	}
+	return ent.rawTitleLow
+}
+
+func entryProjectText(ent *catalogEntry) string {
+	if ent.projectSafe != "" {
+		return ent.projectSafe
+	}
+	return ent.projectLow
 }
 
 func countCatalogTermDF(entries []*catalogEntry, terms []string) map[string]int {
+	return countCatalogAndHitsDF(entries, terms, nil)
+}
+
+func countCatalogAndHitsDF(entries []*catalogEntry, terms []string, msgHits map[string]messageScoreHits) map[string]int {
 	df := make(map[string]int, len(terms))
+	if len(terms) == 0 {
+		return df
+	}
 	for _, ent := range entries {
 		if ent.isSpawned {
 			continue
 		}
+		var matchedTerms map[string]bool
+		if msgHits != nil {
+			matchedTerms = msgHits[ent.key].matchedTerms
+		}
+		titleText := entryTitleText(ent)
+		projText := entryProjectText(ent)
+		touched := ent.touchedSafe
+		if len(touched) == 0 {
+			touched = ent.touchedLow
+		}
+		cmds := ent.commands
+		if len(cmds) == 0 {
+			cmds = ent.cmdsLow
+		}
 		for _, term := range terms {
-			if containsTermFold(ent.titleLow, term) || containsTermFold(ent.settledLow, term) || containsTermFold(ent.projectLow, term) {
+			if (matchedTerms != nil && matchedTerms[term]) ||
+				containsTermFold(titleText, term) ||
+				containsTermFold(ent.settledLow, term) ||
+				containsTermFold(ent.noteLow, term) ||
+				containsTermFold(projText, term) {
 				df[term]++
 				continue
 			}
 			hit := false
-			for _, p := range ent.touchedLow {
+			for _, p := range touched {
 				if containsTermFold(p, term) {
 					hit = true
 					break
 				}
 			}
 			if !hit {
-				for _, c := range ent.cmdsLow {
+				for _, c := range cmds {
 					if containsTermFold(c, term) {
 						hit = true
 						break
@@ -511,6 +826,195 @@ func countCatalogTermDF(entries []*catalogEntry, terms []string) map[string]int 
 		}
 	}
 	return df
+}
+
+func computeQueryTermWeights(visibleN int, terms []string, df map[string]int, sessionIDF map[string]float64) map[string]float64 {
+	weights := make(map[string]float64, len(terms))
+	if len(terms) == 0 {
+		return weights
+	}
+	if len(terms) == 1 {
+		weights[terms[0]] = 1.0
+		return weights
+	}
+	n := float64(visibleN)
+	if n < 1 {
+		n = 1
+	}
+	rawIDF := make([]float64, len(terms))
+	sumIDF := 0.0
+	for i, term := range terms {
+		d := float64(df[term])
+		if d > n {
+			d = n
+		}
+		idf := math.Log(1.0 + (n-d+0.5)/(d+0.5))
+		if sessionIDF != nil {
+			if sidf, ok := sessionIDF[foldString(term)]; ok && sidf > 0 && (d == 0 || sidf < idf) {
+				idf = sidf
+			} else if sidf, ok := sessionIDF[term]; ok && sidf > 0 && (d == 0 || sidf < idf) {
+				idf = sidf
+			}
+		}
+		if idf < 0 {
+			idf = 0
+		}
+		rawIDF[i] = idf
+		sumIDF += idf
+	}
+	meanIDF := sumIDF / float64(len(terms))
+	if meanIDF <= 1e-9 {
+		for _, term := range terms {
+			weights[term] = 1.0
+		}
+		return weights
+	}
+	for i, term := range terms {
+		w := rawIDF[i] / meanIDF
+		if w < 0.30 {
+			w = 0.30
+		} else if w > 2.80 {
+			w = 2.80
+		}
+		weights[term] = w
+	}
+	return weights
+}
+
+func parseAsOfValue(raw string, now time.Time) (string, time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", time.Time{}, false
+	}
+	if len(raw) == len("2006-01-02") {
+		if t, err := time.Parse("2006-01-02", raw); err == nil {
+			return raw, t.UTC().Add(24*time.Hour - time.Nanosecond), true
+		}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		utc := t.UTC()
+		return utc.Format(time.RFC3339), utc, true
+	}
+	rel := strings.TrimPrefix(strings.ToLower(raw), "-")
+	if len(rel) >= 2 {
+		unit := rel[len(rel)-1]
+		numStr := rel[:len(rel)-1]
+		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+			var t time.Time
+			switch unit {
+			case 'h':
+				t = now.UTC().Add(-time.Duration(n) * time.Hour)
+			case 'd':
+				t = now.UTC().AddDate(0, 0, -n)
+			case 'w':
+				t = now.UTC().AddDate(0, 0, -7*n)
+			case 'm':
+				t = now.UTC().AddDate(0, -n, 0)
+			}
+			if !t.IsZero() {
+				return raw, t, true
+			}
+		}
+	}
+	return "", time.Time{}, false
+}
+
+var archivalQueryKeywords = []string{
+	"originally", "initial", "initially", "before", "used to", "previous",
+	"previously", "old", "deprecated", "history", "historical", "archive",
+	"раньше", "изначально", "первоначально", "ранее", "старый", "старая",
+	"старое", "история", "архив", "прежде",
+}
+
+func isArchivalServeQuery(q string) bool {
+	if strings.TrimSpace(q) == "" {
+		return false
+	}
+	for _, kw := range archivalQueryKeywords {
+		if containsWordTermFold(q, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func concretePrimaryRepo(ent *catalogEntry) string {
+	if ent == nil {
+		return ""
+	}
+	p := strings.TrimSpace(ent.projectLow)
+	switch p {
+	case "", "~", ".", "/", "/tmp", "/root":
+		return ""
+	}
+	return p
+}
+
+func isDemotedLifecycle(lc string) bool {
+	switch strings.ToLower(strings.TrimSpace(lc)) {
+	case model.LifecycleSuperseded, model.LifecycleRejected, model.LifecycleStale:
+		return true
+	}
+	return false
+}
+
+func applyServeViewAsOf(episodes []scoredEpisode, pq ParsedQuery) {
+	if len(episodes) == 0 || strings.TrimSpace(pq.FreeText) == "" || isArchivalServeQuery(pq.FreeText) {
+		return
+	}
+	bestRepoAuthority := make(map[string]scoredEpisode)
+	for i := range episodes {
+		ep := &episodes[i]
+		if ep.entry == nil || ep.score <= 0 {
+			continue
+		}
+		lc := strings.ToLower(strings.TrimSpace(ep.entry.meta.Lifecycle))
+		if isDemotedLifecycle(lc) {
+			ep.score *= 0.25
+			continue
+		}
+		// Lift accepted notes & decisions slightly so verified knowledge rises over contradicted drafts.
+		if lc == model.LifecycleAccepted || (ep.entry.noteLow != "" && lc != model.LifecycleStale) {
+			ep.score *= 1.15
+		}
+		if lc == model.LifecycleAccepted || ep.entry.noteLow != "" || ep.entry.settledLow != "" {
+			if repo := concretePrimaryRepo(ep.entry); repo != "" {
+				cur, ok := bestRepoAuthority[repo]
+				if !ok || ep.entry.meta.Updated.After(cur.entry.meta.Updated) ||
+					(ep.entry.meta.Updated.Equal(cur.entry.meta.Updated) && ep.score > cur.score) {
+					bestRepoAuthority[repo] = *ep
+				}
+			}
+		}
+	}
+	// Guarantee newer same-repo authorities are not outranked by contradicted sources in that repo.
+	for i := range episodes {
+		ep := &episodes[i]
+		if ep.entry == nil || !isDemotedLifecycle(ep.entry.meta.Lifecycle) {
+			continue
+		}
+		repo := concretePrimaryRepo(ep.entry)
+		if repo == "" {
+			continue
+		}
+		if auth, ok := bestRepoAuthority[repo]; ok && auth.entry.meta.Updated.After(ep.entry.meta.Updated) {
+			if capScore := auth.score * 0.85; ep.score > capScore {
+				ep.score = capScore
+			}
+		}
+	}
+	slices.SortFunc(episodes, func(a, b scoredEpisode) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if a.entry.meta.Updated.After(b.entry.meta.Updated) {
+			return -1
+		}
+		if b.entry.meta.Updated.After(a.entry.meta.Updated) {
+			return 1
+		}
+		return cmp.Compare(a.entry.key, b.entry.key)
+	})
 }
 
 func applyThreadDiversityDecay(episodes []scoredEpisode) {
@@ -562,36 +1066,42 @@ func canonicalThreadDedupKey(ent *catalogEntry) string {
 }
 
 func (e *Engine) lookupTextHits(stamp string, pq ParsedQuery) (map[string]model.Session, map[string]messageScoreHits) {
+	hits, mhMap, _ := e.lookupTextHitsWithIDF(stamp, pq)
+	return hits, mhMap
+}
+
+func (e *Engine) lookupTextHitsWithIDF(stamp string, pq ParsedQuery) (map[string]model.Session, map[string]messageScoreHits, map[string]float64) {
 	lexQuery := lexicalIndexQuery(pq)
 	if lexQuery == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cacheKey := stamp + "\x00" + lexQuery + "\x00" + foldString(pq.FreeText) + "\x00" + strings.Join(pq.Terms, "\x1f") + "\x00" + strings.Join(pq.Phrases, "\x1f")
 	if mh, ok := e.getSearchCache(cacheKey); ok {
-		return nil, mh
+		return nil, mh, nil
 	}
 	res, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
 		Query:      lexQuery,
 		Window:     searchPoolWindow,
 		Activation: policy.ActivationSearch,
 	})
+	if err != nil {
+		return nil, nil, nil
+	}
 	hits := make(map[string]model.Session, min(len(res.Sessions), 64))
 	mhMap := make(map[string]messageScoreHits, len(res.Sessions))
-	if err == nil {
-		litRunes := literalQueryRunes(pq.FreeText)
-		for i, s := range res.Sessions {
-			k := s.Key()
-			mt := make(map[string]bool, len(pq.Terms))
-			mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, litRunes, mt)
-			mh.matchedTerms = mt
-			mhMap[k] = mh
-			if i < 64 || mh.exactMatched {
-				hits[k] = s
-			}
+	litRunes := literalQueryRunes(pq.FreeText)
+	for i, s := range res.Sessions {
+		k := s.Key()
+		mt := make(map[string]bool, len(pq.Terms))
+		mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, litRunes, mt)
+		mh.matchedTerms = mt
+		mhMap[k] = mh
+		if i < 64 || mh.exactMatched {
+			hits[k] = s
 		}
 	}
 	e.putSearchCache(cacheKey, mhMap)
-	return hits, mhMap
+	return hits, mhMap, res.SessionIDF
 }
 
 func hasExplicitSpawnedFacet(facets []ActiveFacet) bool {
@@ -606,6 +1116,14 @@ func hasExplicitSpawnedFacet(facets []ActiveFacet) bool {
 func matchesFacetAndTimeFilters(ent *catalogEntry, pq ParsedQuery) bool {
 	if !pq.SinceTime.IsZero() && ent.meta.Updated.Before(pq.SinceTime) {
 		return false
+	}
+	if !pq.AsOfTime.IsZero() {
+		if !ent.meta.Updated.IsZero() && ent.meta.Updated.After(pq.AsOfTime) {
+			return false
+		}
+		if !ent.meta.Started.IsZero() && ent.meta.Started.After(pq.AsOfTime) {
+			return false
+		}
 	}
 	for _, af := range pq.ActiveFacets {
 		tok := af.Namespace + ":" + af.Value
@@ -645,20 +1163,52 @@ type entryScoreDetails struct {
 	loneAction    bool
 }
 
+func bm25fSat(tf, k1 float64) float64 {
+	if tf <= 0 {
+		return 0
+	}
+	return (tf * (k1 + 1.0)) / (tf + k1)
+}
+
 func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery, now time.Time) (float64, []string) {
 	det := scoreEntryDetailed(ent, pre, pq, now)
 	return det.score, det.reasons
 }
 
 func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery, now time.Time) entryScoreDetails {
+	return scoreEntryDetailedWithIDF(ent, pre, pq, nil, now)
+}
+
+func scoreEntryDetailedWithIDF(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery, termWeights map[string]float64, now time.Time) entryScoreDetails {
 	terms := pq.Terms
 	if len(terms) == 0 && len(pq.Phrases) == 0 {
 		return entryScoreDetails{}
 	}
+	termW := func(term string) float64 {
+		if termWeights != nil {
+			if w := termWeights[term]; w > 0 {
+				return w
+			}
+		}
+		return 1.0
+	}
+
 	matchedTerms := make(map[string]bool, len(terms))
 	actionTerms := make(map[string]bool, len(terms))
-	reasonSet := make(map[string]bool, 6)
+	reasonSet := make(map[string]bool, 8)
 	addReason := func(r string) { reasonSet[r] = true }
+
+	touched := ent.touchedSafe
+	if len(touched) == 0 {
+		touched = ent.touchedLow
+	}
+	cmds := ent.commands
+	if len(cmds) == 0 {
+		cmds = ent.cmdsLow
+	}
+	titleText := entryTitleText(ent)
+	rawTitleText := entryRawTitleText(ent)
+	projectText := entryProjectText(ent)
 
 	fileScore := 0.0
 	cmdScore := 0.0
@@ -666,17 +1216,21 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	projectScore := 0.0
 	userScore := 0.0
 	assistantScore := 0.0
+	summaryScore := 0.0
 	toolScore := 0.0
 	phraseMatched := false
 
 	for _, term := range terms {
+		w := termW(term)
+
 		// 1. Touched / Edited File Paths (10x + basename bonus).
 		fileHit := false
 		baseHit := false
-		for i, p := range ent.touchedLow {
+		for i, p := range touched {
 			if containsTermFold(p, term) {
 				fileHit = true
-				if i < len(ent.touchedBaseLow) && containsTermFold(ent.touchedBaseLow[i], term) {
+				baseName := path.Base(strings.ReplaceAll(p, `\`, "/"))
+				if containsTermFold(baseName, term) || (i < len(ent.touchedBaseLow) && containsTermFold(ent.touchedBaseLow[i], term)) {
 					baseHit = true
 				}
 			}
@@ -685,26 +1239,38 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 			matchedTerms[term] = true
 			actionTerms[term] = true
 			addReason("file")
-			fileScore += 10.0
+			fileScore += 10.0 * w
 			if baseHit {
-				fileScore += 2.0
+				fileScore += 2.0 * w
 			}
 		}
 
 		// 2. Executed Commands / SSH Hosts (8x).
-		for _, c := range ent.cmdsLow {
+		cmdHitCount := 0
+		for _, c := range cmds {
 			if containsTermFold(c, term) {
-				matchedTerms[term] = true
-				actionTerms[term] = true
-				addReason("cmd")
-				cmdScore += 8.0
-				break
+				cmdHitCount++
 			}
 		}
+		if cmdHitCount > 0 {
+			matchedTerms[term] = true
+			actionTerms[term] = true
+			addReason("cmd")
+			cmdScore += 8.0 * w * bm25fSat(float64(min(cmdHitCount, 3)), 1.5)
+		}
 
-		// 3. Title / Settled / Notes (6x).
-		if containsTermFold(ent.titleLow, term) || containsTermFold(ent.rawTitleLow, term) ||
-			containsTermFold(ent.settledLow, term) || containsTermFold(ent.noteLow, term) {
+		// 3. Title / Settled / Notes (6x across subfields with BM25F saturation).
+		titleFields := 0
+		if containsTermFold(titleText, term) || containsTermFold(rawTitleText, term) {
+			titleFields++
+		}
+		if containsTermFold(ent.settledLow, term) {
+			titleFields++
+		}
+		if containsTermFold(ent.noteLow, term) {
+			titleFields++
+		}
+		if titleFields > 0 {
 			matchedTerms[term] = true
 			actionTerms[term] = true
 			if ent.isNote {
@@ -712,15 +1278,15 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 			} else {
 				addReason("title")
 			}
-			titleScore += 6.0
+			titleScore += 6.0 * w * bm25fSat(float64(titleFields), 1.2)
 		}
 
 		// 4. Project name (5x).
-		if containsTermFold(ent.projectLow, term) {
+		if containsTermFold(projectText, term) {
 			matchedTerms[term] = true
 			actionTerms[term] = true
 			addReason("project")
-			projectScore += 5.0
+			projectScore += 5.0 * w
 		}
 	}
 
@@ -737,23 +1303,28 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	}
 	if litRunes := literalQueryRunes(pq.FreeText); len(litRunes) > 0 {
 		litStr := string(litRunes)
-		if containsTermFold(ent.titleLow, litStr) || containsTermFold(ent.settledLow, litStr) || containsTermFold(ent.noteLow, litStr) {
+		if containsTermFold(titleText, litStr) || containsTermFold(ent.settledLow, litStr) || containsTermFold(ent.noteLow, litStr) {
 			exactMatched = true
 			markCatalogPhrase(12.0)
 		}
 	}
 	for _, phrase := range pq.Phrases {
-		if containsTermFold(ent.titleLow, phrase) || containsTermFold(ent.settledLow, phrase) || containsTermFold(ent.noteLow, phrase) {
+		if containsTermFold(titleText, phrase) || containsTermFold(ent.settledLow, phrase) || containsTermFold(ent.noteLow, phrase) {
 			markCatalogPhrase(8.0)
 		}
 	}
 
-	// 5. Loaded transcript turns (User 4x, Assistant 2.5x, Command 8x, Edit/Files 3x, Tool Output 0.15x).
+	// 5. Loaded transcript turns (Command 8x, User 4x, Assistant 2.5x, Summary 2.0x, Edit/Files 3x, Tool Output 0.15x).
 	clusterBonus := 0.0
 	exactInDialogue := exactMatched
 	if pre != nil {
 		for term := range pre.matchedTerms {
 			matchedTerms[term] = true
+		}
+		for term, th := range pre.byTerm {
+			if th.cmd+th.file+th.user+th.assistant+th.summary+th.tool > 0 {
+				matchedTerms[term] = true
+			}
 		}
 		if pre.phraseMatched {
 			phraseMatched = true
@@ -765,29 +1336,75 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 				exactInDialogue = true
 			}
 		}
-		if pre.cmdHits > 0 && cmdScore == 0 {
+
+		effCmdHits := float64(pre.cmdHits)
+		effFileHits := float64(pre.fileHits)
+		effUserHits := float64(pre.userHits)
+		effAssistantHits := float64(pre.assistantHits)
+		effSummaryHits := float64(pre.summaryHits)
+		effToolHits := float64(pre.toolHits)
+		if len(pre.byTerm) > 0 && len(terms) > 0 {
+			var wCmd, wFile, wUser, wAst, wSum, wTool float64
+			for _, term := range terms {
+				th, ok := pre.byTerm[term]
+				if !ok {
+					continue
+				}
+				w := termW(term)
+				wCmd += w * bm25fSat(float64(th.cmd), 1.5)
+				wFile += w * bm25fSat(float64(th.file), 1.5)
+				wUser += w * bm25fSat(float64(th.user), 1.5)
+				wAst += w * bm25fSat(float64(th.assistant), 1.5)
+				wSum += w * bm25fSat(float64(th.summary), 1.5)
+				wTool += w * bm25fSat(float64(th.tool), 1.5)
+			}
+			if pre.cmdHits > 0 {
+				effCmdHits = max(wCmd, 0.35*float64(min(pre.cmdHits, 2)))
+			}
+			if pre.fileHits > 0 {
+				effFileHits = max(wFile, 0.35*float64(min(pre.fileHits, 2)))
+			}
+			if pre.userHits > 0 {
+				effUserHits = max(wUser, 0.35*float64(min(pre.userHits, 2)))
+			}
+			if pre.assistantHits > 0 {
+				effAssistantHits = max(wAst, 0.35*float64(min(pre.assistantHits, 2)))
+			}
+			if pre.summaryHits > 0 {
+				effSummaryHits = max(wSum, 0.35*float64(min(pre.summaryHits, 2)))
+			}
+			if pre.toolHits > 0 {
+				effToolHits = max(wTool, 0.25)
+			}
+		}
+
+		if effCmdHits > 0 && cmdScore == 0 {
 			addReason("cmd")
-			cmdScore += min(24.0, 8.0*float64(pre.cmdHits))
+			cmdScore += min(24.0, 8.0*effCmdHits)
 		}
-		if pre.fileHits > 0 && fileScore == 0 {
+		if effFileHits > 0 && fileScore == 0 {
 			addReason("file")
-			fileScore += min(9.0, 3.0*float64(pre.fileHits))
+			fileScore += min(9.0, 3.0*effFileHits)
 		}
-		if pre.userHits > 0 {
+		if effUserHits > 0 {
 			addReason("user")
-			userScore = min(20.0, 4.0*(1.0+math.Log1p(float64(pre.userHits))))
+			userScore = min(20.0, 4.0*(1.0+math.Log1p(effUserHits)))
 		}
-		if pre.assistantHits > 0 {
+		if effAssistantHits > 0 {
 			addReason("assistant")
-			base := 2.5 * (1.0 + math.Log1p(float64(pre.assistantHits)))
+			base := 2.5 * (1.0 + math.Log1p(effAssistantHits))
 			if pre.assistantFinalHits > 0 {
 				base *= 1.3
 			}
 			assistantScore = min(15.0, base)
 		}
-		if pre.toolHits > 0 {
+		if effSummaryHits > 0 {
+			addReason("summary")
+			summaryScore = min(12.0, 2.0*(1.0+math.Log1p(effSummaryHits)))
+		}
+		if effToolHits > 0 {
 			addReason("tool")
-			toolScore = min(2.0, 0.15*(1.0+math.Log1p(float64(pre.toolHits))))
+			toolScore = min(2.0, 0.15*(1.0+math.Log1p(effToolHits)))
 		}
 		if len(terms) >= 2 && pre.bestDistinct >= 2 {
 			cov := min(float64(pre.bestDistinct)/float64(len(terms)), 1.0)
@@ -809,7 +1426,7 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 		titleScore += 3.0
 	}
 
-	rawScore := fileScore + cmdScore + titleScore + projectScore + userScore + assistantScore + toolScore
+	rawScore := fileScore + cmdScore + titleScore + projectScore + userScore + assistantScore + summaryScore + toolScore
 	if rawScore <= 0 && !exactMatched {
 		return entryScoreDetails{}
 	}
@@ -831,10 +1448,23 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 		rawScore *= 1.25
 	}
 
-	// Multi-term coverage multiplier rewards sessions matching all query terms.
+	// Multi-term IDF-weighted coverage multiplier rewards sessions matching rare anchor terms.
 	coverage := 1.0
 	if len(terms) > 0 {
-		coverage = min(float64(len(matchedTerms))/float64(len(terms)), 1.0)
+		totalW := 0.0
+		matchedW := 0.0
+		for _, term := range terms {
+			w := termW(term)
+			totalW += w
+			if matchedTerms[term] {
+				matchedW += w
+			}
+		}
+		if totalW > 0 {
+			coverage = min(matchedW/totalW, 1.0)
+		} else {
+			coverage = min(float64(len(matchedTerms))/float64(len(terms)), 1.0)
+		}
 	}
 	rawScore *= 0.4 + 0.6*coverage
 
@@ -848,7 +1478,7 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	finalScore := math.Round(rawScore*recency*10.0) / 10.0
 
 	orderedReasons := make([]string, 0, len(reasonSet))
-	for _, r := range []string{"exact", "file", "cmd", "note", "title", "project", "user", "assistant", "tool"} {
+	for _, r := range []string{"exact", "file", "cmd", "note", "title", "project", "user", "assistant", "summary", "tool"} {
 		if reasonSet[r] {
 			orderedReasons = append(orderedReasons, r)
 		}
@@ -872,21 +1502,32 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	}
 }
 
-// fuseLexicalAndSemantic blends calibrated DJV2 cosine tail evidence and
-// Reciprocal Rank Fusion with Action-Authority lexical scores so exact
-// file/command/identifier hits remain #1 while conceptual and cross-lingual
-// RU<->EN queries rescue high-cosine episodes with zero verbatim token overlap.
+// fuseLexicalAndSemantic blends calibrated DJV2 cosine tail evidence and RRF
+// with Action-Authority lexical scores via Bruch [0,1] Convex Combination.
 func fuseLexicalAndSemantic(ent *catalogEntry, lexScore float64, lexReasons []string, sh semanticHit, now time.Time) (float64, []string) {
+	return fuseLexicalAndSemanticWithContext(ent, lexScore, lexReasons, sh, now, true)
+}
+
+func fuseLexicalAndSemanticWithContext(ent *catalogEntry, lexScore float64, lexReasons []string, sh semanticHit, now time.Time, hasSubstantiveLex bool) (float64, []string) {
+	semNorm := min(1.0, max(0.0, 0.70*sh.ev+0.30*sh.rrf))
+	alpha := 0.35
+	if hasSubstantiveLex {
+		alpha = 0.65
+	}
 	if lexScore > 0 {
-		boost := 4.5*sh.ev + 3.0*sh.rrf
-		if !hasSubstantiveReason(lexReasons) {
-			boost *= 0.15
-		}
+		lexNorm := lexScore / (lexScore + 20.0)
+		cc := alpha*lexNorm + (1.0-alpha)*semNorm
 		outReasons := lexReasons
 		if !slices.Contains(outReasons, "semantic") {
 			outReasons = append(slices.Clone(lexReasons), "semantic")
 		}
-		return math.Round((lexScore+boost)*10.0) / 10.0, outReasons
+		if !hasSubstantiveReason(lexReasons) {
+			// Passive "tool" mentions stay strictly bounded <= 3.0 even with strong semantic signal.
+			fused := min(3.0, lexScore+1.5*cc)
+			return math.Round(fused*10.0) / 10.0, outReasons
+		}
+		fused := lexScore + (1.0-alpha)*14.0*semNorm + 4.0*cc
+		return math.Round(fused*10.0) / 10.0, outReasons
 	}
 	if !sh.canRescue {
 		return 0, nil
@@ -896,11 +1537,22 @@ func fuseLexicalAndSemantic(ent *catalogEntry, lexScore float64, lexReasons []st
 		ageDays = now.Sub(ent.meta.Updated).Hours() / 24.0
 	}
 	recency := 1.0 + 0.25/(1.0+ageDays/14.0)
-	rawRescue := 4.0 + 13.5*sh.ev + 4.5*sh.rrf
-	if sh.rank <= 3 && sh.ev >= 0.75 && sh.z >= 3.2 {
-		rawRescue += 3.0
+	cc := (1.0 - alpha) * semNorm
+	var rawRescue float64
+	if hasSubstantiveLex {
+		// When substantive lexical hits already exist, bound zero-lex semantic rescue below strong lexical hits.
+		rawRescue = min(8.5, 2.0+18.0*cc)
+	} else {
+		rawRescue = 4.0 + 26.0*cc
+		if sh.rank <= 3 && sh.ev >= 0.75 && sh.z >= 3.2 {
+			rawRescue += 2.5
+		}
 	}
-	return math.Round(rawRescue*recency*10.0) / 10.0, []string{"semantic"}
+	fused := math.Round(rawRescue*recency*10.0) / 10.0
+	if hasSubstantiveLex && fused > 9.5 {
+		fused = 9.5
+	}
+	return fused, []string{"semantic"}
 }
 
 func stripCarveEnvelopeForConclusion(harness string, msgs []model.Message) []model.Message {
@@ -933,10 +1585,20 @@ func stripCarveEnvelopeForConclusion(harness string, msgs []model.Message) []mod
 	return out
 }
 
+type termRoleHits struct {
+	user      int
+	assistant int
+	summary   int
+	cmd       int
+	file      int
+	tool      int
+}
+
 type messageScoreHits struct {
 	userHits           int
 	assistantHits      int
 	assistantFinalHits int
+	summaryHits        int
 	toolHits           int
 	cmdHits            int
 	fileHits           int
@@ -947,13 +1609,22 @@ type messageScoreHits struct {
 	bestOrdered        int
 	bestSpan           int
 	matchedTerms       map[string]bool
+	byTerm             map[string]termRoleHits
 }
 
 func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes []rune, matchedTerms map[string]bool) messageScoreHits {
 	var out messageScoreHits
+	if matchedTerms == nil {
+		matchedTerms = make(map[string]bool, len(terms))
+	}
+	out.matchedTerms = matchedTerms
 	nMsgs := len(msgs)
 	termRunes := foldTermRunes(terms)
 	phraseRunes := foldTermRunes(phrases)
+	prepTerms := prepareQueryTerms(terms)
+	if len(terms) > 0 {
+		out.byTerm = make(map[string]termRoleHits, len(terms))
+	}
 	for idx, msg := range msgs {
 		if msg.Role == model.RoleWrote || strings.TrimSpace(msg.Text) == "" {
 			continue
@@ -962,15 +1633,19 @@ func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes
 		if (msg.Role == model.RoleToolOutput || msg.Role == model.RoleTool) && len(text) > 32768 {
 			text = text[:32768]
 		}
+		orig := []rune(text)
+		norm := foldRunes(orig)
 		turnMatched := 0
-		for _, term := range terms {
-			if containsFoldFast(text, term) {
-				matchedTerms[term] = true
+		turnCounts := make([]int, len(prepTerms))
+		for ti, pt := range prepTerms {
+			if c := countPreparedTermRunes(orig, norm, pt, 8); c > 0 {
+				matchedTerms[pt.raw] = true
 				turnMatched++
+				turnCounts[ti] = c
 			}
 		}
-		for _, phrase := range phrases {
-			if containsFoldFast(text, phrase) {
+		for _, pr := range phraseRunes {
+			if indexBoundedPhraseRunes(orig, norm, pr, 0) >= 0 {
 				out.phraseMatched = true
 				turnMatched++
 			}
@@ -1004,38 +1679,107 @@ func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes
 		switch msg.Role {
 		case model.RoleCommand:
 			out.cmdHits += turnMatched
+			for ti, c := range turnCounts {
+				if c > 0 {
+					th := out.byTerm[prepTerms[ti].raw]
+					th.cmd += c
+					out.byTerm[prepTerms[ti].raw] = th
+				}
+			}
 		case model.RoleFiles, model.RoleEdit:
 			out.fileHits += turnMatched
+			for ti, c := range turnCounts {
+				if c > 0 {
+					th := out.byTerm[prepTerms[ti].raw]
+					th.file += c
+					out.byTerm[prepTerms[ti].raw] = th
+				}
+			}
+		case model.RoleSummary:
+			if isEcho {
+				out.toolHits += turnMatched
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.tool += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
+			} else {
+				out.summaryHits += turnMatched
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.summary += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
+			}
 		case model.RoleUser:
 			if isEcho {
 				out.toolHits += turnMatched
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.tool += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
 			} else {
 				out.userHits += turnMatched
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.user += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
 			}
 		case model.RoleAssistant:
 			if isEcho {
 				out.toolHits += turnMatched
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.tool += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
 			} else {
 				out.assistantHits += turnMatched
 				if idx*5 >= nMsgs*4 {
 					out.assistantFinalHits++
 				}
+				for ti, c := range turnCounts {
+					if c > 0 {
+						th := out.byTerm[prepTerms[ti].raw]
+						th.assistant += c
+						out.byTerm[prepTerms[ti].raw] = th
+					}
+				}
 			}
 		default:
 			out.toolHits += turnMatched
+			for ti, c := range turnCounts {
+				if c > 0 {
+					th := out.byTerm[prepTerms[ti].raw]
+					th.tool += c
+					out.byTerm[prepTerms[ti].raw] = th
+				}
+			}
 		}
 	}
 	return out
 }
 
 func isSelfRecallOrEcho(role, text string) bool {
-	if role == model.RoleToolOutput || role == model.RoleTool || role == model.RoleSummary {
+	if role == model.RoleToolOutput || role == model.RoleTool {
 		return true
 	}
 	if indexFoldASCII(text, "<deja-recall>", 0) >= 0 || indexFoldASCII(text, "&lt;deja-recall&gt;", 0) >= 0 {
 		return true
 	}
-	if role == model.RoleAssistant {
+	if role == model.RoleAssistant || role == model.RoleSummary {
 		return false
 	}
 	return digest.IsAgentArtifact(text) ||
@@ -1060,6 +1804,9 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 	needsHydrate := pq.FreeText != "" || isWeakTitle(ent.rawTitle) || strings.TrimSpace(ent.meta.Settled) == ""
 	if needsHydrate {
 		snipKey := snap.stamp + "\x00" + strings.ToLower(strings.TrimSpace(pq.FreeText)) + "\x00" + ent.key
+		if se.fallbackChild != nil && se.fallbackChild.entry != nil {
+			snipKey += "\x00fc:" + se.fallbackChild.entry.key
+		}
 		if cached, ok := e.getSnippetCache(snipKey); ok {
 			title = cached.title
 			conclusion = cached.conclusion
@@ -1083,12 +1830,22 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 					snippets, turnHits, toolMatchCount = extractSnippetsAndTurnHitsForQuery(title, msgs, pq.FreeText, pq.Terms, pq.Phrases)
 				}
 			}
-			if pq.FreeText == "" || len(snippets) == 0 {
-				strippedMsgs := stripCarveEnvelopeForConclusion(ent.meta.Harness, msgs)
-				conclusion = extractConclusion(ent.meta.Settled, strippedMsgs, title)
-				if conclusion == "" && pq.FreeText != "" {
-					conclusion = extractUserFallbackConclusion(strippedMsgs, title)
+			if len(snippets) == 0 && pq.FreeText != "" && se.fallbackChild != nil && se.fallbackChild.entry != nil {
+				var childMsgs []model.Message
+				fc := se.fallbackChild
+				if fc.loaded != nil && len(fc.loaded.Messages) > 0 {
+					childMsgs = fc.loaded.Messages
+				} else if cfull, cok, cerr := e.loadSessionCached(snap.stamp, fc.entry.meta.Harness, fc.entry.meta.ID, fc.entry.meta.Path); cerr == nil && cok {
+					childMsgs = cfull.Messages
 				}
+				if len(childMsgs) > 0 {
+					snippets, turnHits, toolMatchCount = extractSnippetsAndTurnHitsForQuery(fc.entry.title, childMsgs, pq.FreeText, pq.Terms, pq.Phrases)
+				}
+			}
+			strippedMsgs := stripCarveEnvelopeForConclusion(ent.meta.Harness, msgs)
+			conclusion = extractConclusion(ent.meta.Settled, strippedMsgs, title)
+			if conclusion == "" && len(snippets) == 0 && pq.FreeText != "" {
+				conclusion = extractUserFallbackConclusion(strippedMsgs, title)
 			}
 			e.putSnippetCache(snipKey, snippetCacheValue{
 				title:          title,
@@ -1189,6 +1946,7 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 	litRunes := literalQueryRunes(freeText)
 	termRunes := foldTermRunes(terms)
 	phraseRunes := foldTermRunes(phrases)
+	prepTerms := prepareQueryTerms(terms)
 
 	type candTurn struct {
 		idx   int
@@ -1201,6 +1959,7 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		bestUser      *candTurn
 		bestUserDup   *candTurn
 		bestAssistant *candTurn
+		bestSummary   *candTurn
 		bestFallback  *candTurn
 		turnHits      = make([]TurnHit, 0, 16)
 		toolMatches   = 0
@@ -1214,15 +1973,22 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		if (m.Role == model.RoleToolOutput || m.Role == model.RoleTool) && len(scanText) > 32768 {
 			scanText = scanText[:32768]
 		}
-		hits := countTermMatches(scanText, terms, phrases)
+		orig := []rune(scanText)
+		norm := foldRunes(orig)
+		hits := 0
+		distinct := 0
+		for _, pr := range phraseRunes {
+			hits += countBoundedPhraseRunes(orig, norm, pr, 64)
+		}
+		for _, pt := range prepTerms {
+			c := countPreparedTermRunes(orig, norm, pt, 64)
+			if c > 0 {
+				distinct++
+				hits += c
+			}
+		}
 		if hits == 0 {
 			continue
-		}
-		distinct := 0
-		for _, t := range terms {
-			if containsFoldFast(scanText, t) {
-				distinct++
-			}
 		}
 		isEcho := isSelfRecallOrEcho(m.Role, m.Text)
 		isDialogue := (m.Role == model.RoleUser || m.Role == model.RoleAssistant) && !isEcho
@@ -1242,7 +2008,7 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 			Score:      tScore,
 			IsDialogue: isDialogue,
 		})
-		if m.Role == model.RoleToolOutput || m.Role == model.RoleTool || m.Role == model.RoleSummary {
+		if m.Role == model.RoleToolOutput || m.Role == model.RoleTool {
 			toolMatches++
 		}
 		c := candTurn{idx: i, role: m.Role, text: m.Text, score: tScore, exact: isExact}
@@ -1264,6 +2030,11 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 					bestAssistant = &cc
 				}
 			}
+		case m.Role == model.RoleSummary && !isEcho:
+			if bestSummary == nil || c.score > bestSummary.score || (c.score == bestSummary.score && c.idx > bestSummary.idx) {
+				cc := c
+				bestSummary = &cc
+			}
 		default:
 			if bestFallback == nil || c.score > bestFallback.score {
 				cc := c
@@ -1281,6 +2052,10 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 	if bestAssistant != nil {
 		chosen = append(chosen, *bestAssistant)
 		topDialogue = max(topDialogue, bestAssistant.score)
+	}
+	if len(chosen) == 0 && bestSummary != nil {
+		chosen = append(chosen, *bestSummary)
+		topDialogue = max(topDialogue, bestSummary.score)
 	}
 	if len(chosen) == 0 && bestUserDup != nil {
 		chosen = append(chosen, *bestUserDup)
@@ -1333,7 +2108,8 @@ func isHeadlineDuplicateTurn(title, raw string, terms, phrases []string, litRune
 	if !repeatsHeadline(title, cleaned) {
 		return false
 	}
-	sp := bestClusterSpan(foldRunes([]rune(cleaned)), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
+	orig := []rune(cleaned)
+	sp := bestClusterSpanOrig(orig, foldRunes(orig), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
 	return sp.start <= 60
 }
 
@@ -1350,6 +2126,8 @@ func turnRoleWeight(role string, isEcho bool) float64 {
 		return 3.0
 	case model.RoleAssistant:
 		return 2.5
+	case model.RoleSummary:
+		return 2.0
 	default:
 		return 0.15
 	}
@@ -1400,7 +2178,7 @@ func buildKWICSnippetWithLit(raw string, terms, phrases []string, litRunes []run
 	if len(runes) <= kwicWindowRunes {
 		return collapsed, utf16Highlights(collapsed, terms, hlPhrases)
 	}
-	sp := bestClusterSpan(foldRunes(runes), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
+	sp := bestClusterSpanOrig(runes, foldRunes(runes), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
 	matchIdx := max(sp.start, 0)
 	start := max(0, matchIdx-kwicWindowRunes/5)
 	end := start + kwicWindowRunes
@@ -1472,7 +2250,8 @@ type clusterSpan struct {
 type termOcc struct{ pos, end, ti int }
 
 func evalTurnCluster(text string, numTerms int, termRunes, phraseRunes [][]rune, litRunes []rune) (clusterSpan, bool, float64) {
-	sp := bestClusterSpan(foldRunes([]rune(cleanSnippetMarkdown(text, nil, nil))), termRunes, phraseRunes, litRunes)
+	orig := []rune(cleanSnippetMarkdown(text, nil, nil))
+	sp := bestClusterSpanOrig(orig, foldRunes(orig), termRunes, phraseRunes, litRunes)
 	isExact := sp.exact || (numTerms >= 4 && sp.distinct == numTerms && sp.ordered == numTerms-1 && sp.end-sp.start <= 20*numTerms)
 	bonus := 0.0
 	if isExact {
@@ -1484,19 +2263,22 @@ func evalTurnCluster(text string, numTerms int, termRunes, phraseRunes [][]rune,
 	return sp, isExact, bonus
 }
 
-// bestClusterSpan finds the tightest, highest-coverage rune cluster of query
-// terms/phrases inside norm using a single two-pointer sliding window, checking
-// literal multi-word spans and explicit phrases first.
 func bestClusterSpan(norm []rune, termRunes, phraseRunes [][]rune, litRunes []rune) clusterSpan {
+	return bestClusterSpanOrig(nil, norm, termRunes, phraseRunes, litRunes)
+}
+
+// bestClusterSpanOrig finds the tightest, highest-coverage rune cluster of query
+// terms/phrases inside norm using word-bounded matching and Russian inflections.
+func bestClusterSpanOrig(orig, norm []rune, termRunes, phraseRunes [][]rune, litRunes []rune) clusterSpan {
 	if len(litRunes) > 0 {
-		if pos := indexRunes(norm, litRunes, 0); pos >= 0 {
+		if pos := indexBoundedPhraseRunes(orig, norm, litRunes, 0); pos >= 0 {
 			n := max(len(termRunes), 1)
 			return clusterSpan{start: pos, end: pos + len(litRunes), distinct: n, ordered: max(0, n-1), exact: true}
 		}
 	}
 	phraseStart, phraseEnd := -1, -1
 	for _, pr := range phraseRunes {
-		if pos := indexRunes(norm, pr, 0); pos >= 0 && (phraseStart < 0 || pos < phraseStart) {
+		if pos := indexBoundedPhraseRunes(orig, norm, pr, 0); pos >= 0 && (phraseStart < 0 || pos < phraseStart) {
 			phraseStart, phraseEnd = pos, pos+len(pr)
 		}
 	}
@@ -1506,13 +2288,14 @@ func bestClusterSpan(norm []rune, termRunes, phraseRunes [][]rune, litRunes []ru
 
 	occs := make([]termOcc, 0, len(termRunes)*4)
 	for ti, tr := range termRunes {
-		for from, count := 0, 0; count < 256 && from <= len(norm)-len(tr); count++ {
-			pos := indexRunes(norm, tr, from)
+		pt := prepareTermRuneMatcherFromFold(string(tr), tr)
+		for from, count := 0, 0; count < 256 && from < len(norm); count++ {
+			pos, end := indexPreparedTermRunes(orig, norm, pt, from)
 			if pos < 0 {
 				break
 			}
-			occs = append(occs, termOcc{pos: pos, end: pos + len(tr), ti: ti})
-			from = pos + 1
+			occs = append(occs, termOcc{pos: pos, end: end, ti: ti})
+			from = max(end, pos+1)
 		}
 	}
 	if len(occs) == 0 {
@@ -1579,9 +2362,8 @@ func bestClusterSpan(norm []rune, termRunes, phraseRunes [][]rune, litRunes []ru
 }
 
 // utf16Highlights computes sorted, non-overlapping [start, end] UTF-16
-// code-unit ranges matching terms or phrases in text (case- and ё/е-folded).
-// Offsets align 1:1 with JavaScript String.prototype.slice(start, end) across
-// ASCII, Cyrillic, CJK, and astral emoji.
+// code-unit ranges matching terms or phrases in text using word-bounded and
+// Russian-inflection-aware matching (case- and ё/е-folded).
 func utf16Highlights(text string, terms, phrases []string) [][2]int {
 	if text == "" || (len(terms) == 0 && len(phrases) == 0) {
 		return [][2]int{}
@@ -1601,36 +2383,69 @@ func utf16Highlights(text string, terms, phrases []string) [][2]int {
 	}
 	u16[len(runes)] = pos16
 
-	needles := make([][]rune, 0, len(phrases)+len(terms))
+	type hlNeedle struct {
+		isPhrase bool
+		fold     []rune
+		pt       preparedTerm
+	}
+	needles := make([]hlNeedle, 0, len(phrases)+len(terms))
 	seen := make(map[string]bool)
-	addNeedle := func(s string) {
+	addPhrase := func(s string) {
 		nr := foldRunes([]rune(strings.TrimSpace(s)))
 		if len(nr) == 0 {
 			return
 		}
-		key := string(nr)
+		key := "P:" + string(nr)
 		if !seen[key] {
 			seen[key] = true
-			needles = append(needles, nr)
+			needles = append(needles, hlNeedle{isPhrase: true, fold: nr})
+		}
+	}
+	addTerm := func(s string) {
+		pt := prepareTermRuneMatcher(s)
+		if len(pt.fold) == 0 {
+			return
+		}
+		key := "T:" + string(pt.fold)
+		if !seen[key] {
+			seen[key] = true
+			needles = append(needles, hlNeedle{pt: pt})
 		}
 	}
 	for _, p := range phrases {
-		addNeedle(p)
+		addPhrase(p)
 	}
 	for _, t := range terms {
-		addNeedle(t)
+		addTerm(t)
 	}
 
 	var spans [][2]int
-	for _, needle := range needles {
+	for _, n := range needles {
+		if n.isPhrase {
+			from := 0
+			for from <= len(norm)-len(n.fold) {
+				idx := indexBoundedPhraseRunes(runes, norm, n.fold, from)
+				if idx < 0 {
+					break
+				}
+				end := idx + len(n.fold)
+				if end > idx && end <= len(runes) {
+					spans = append(spans, [2]int{u16[idx], u16[end]})
+				}
+				from = max(end, idx+1)
+			}
+			continue
+		}
 		from := 0
-		for from <= len(norm)-len(needle) {
-			idx := indexRunes(norm, needle, from)
+		for from < len(norm) {
+			idx, end := indexPreparedTermRunes(runes, norm, n.pt, from)
 			if idx < 0 {
 				break
 			}
-			spans = append(spans, [2]int{u16[idx], u16[idx+len(needle)]})
-			from = idx + len(needle)
+			if end > idx && end <= len(runes) {
+				spans = append(spans, [2]int{u16[idx], u16[end]})
+			}
+			from = max(end, idx+1)
 		}
 	}
 	if len(spans) == 0 {
@@ -1678,14 +2493,504 @@ func foldString(s string) string {
 	return b.String()
 }
 
+var validRussianInflectionTails = map[string]bool{
+	"":     true,
+	"а":    true,
+	"я":    true,
+	"у":    true,
+	"ю":    true,
+	"ы":    true,
+	"и":    true,
+	"е":    true,
+	"о":    true,
+	"ь":    true,
+	"ой":   true,
+	"ей":   true,
+	"ый":   true,
+	"ий":   true,
+	"ое":   true,
+	"ее":   true,
+	"ая":   true,
+	"яя":   true,
+	"ые":   true,
+	"ие":   true,
+	"ую":   true,
+	"юю":   true,
+	"ом":   true,
+	"ем":   true,
+	"ым":   true,
+	"им":   true,
+	"ам":   true,
+	"ям":   true,
+	"ах":   true,
+	"ях":   true,
+	"ов":   true,
+	"ев":   true,
+	"ою":   true,
+	"ею":   true,
+	"ью":   true,
+	"ия":   true,
+	"ию":   true,
+	"ии":   true,
+	"ых":   true,
+	"их":   true,
+	"ого":  true,
+	"его":  true,
+	"ому":  true,
+	"ему":  true,
+	"ами":  true,
+	"ями":  true,
+	"ыми":  true,
+	"ими":  true,
+	"иям":  true,
+	"ием":  true,
+	"иях":  true,
+	"ией":  true,
+	"ьего": true,
+	"ьему": true,
+	"иями": true,
+}
+
+var cyrillicStemEndings4 = []string{"иями", "ьего", "ьему"}
+var cyrillicStemEndings3 = []string{"ами", "ями", "иям", "ием", "иях", "ого", "его", "ому", "ему", "ыми", "ими"}
+var cyrillicStemEndings2 = []string{
+	"ия", "ие", "ий", "ии", "ию", "ья", "ье", "ью",
+	"ая", "яя", "ое", "ее", "ые", "ой", "ей", "ый",
+	"ую", "юю", "ом", "ем", "ым", "им", "ам", "ям",
+	"ах", "ях", "ов", "ев", "ых", "их", "ою", "ею",
+}
+
+func isRussianLowerRune(r rune) bool {
+	return (r >= 'а' && r <= 'я') || r == 'ё'
+}
+
+func isCyrillicVowel(r rune) bool {
+	switch r {
+	case 'а', 'е', 'ё', 'и', 'о', 'у', 'ы', 'э', 'ю', 'я':
+		return true
+	}
+	return false
+}
+
+func cyrillicQueryStemRunes(fold []rune) []rune {
+	if len(fold) < 4 {
+		return nil
+	}
+	for _, r := range fold {
+		if !isRussianLowerRune(r) {
+			return nil
+		}
+	}
+	s := string(fold)
+	if len(fold) >= 8 {
+		for _, suf := range cyrillicStemEndings4 {
+			if strings.HasSuffix(s, suf) {
+				stem := fold[:len(fold)-4]
+				if len(stem) >= 4 {
+					return stem
+				}
+			}
+		}
+	}
+	if len(fold) >= 7 {
+		for _, suf := range cyrillicStemEndings3 {
+			if strings.HasSuffix(s, suf) {
+				stem := fold[:len(fold)-3]
+				if len(stem) >= 4 {
+					return stem
+				}
+			}
+		}
+	}
+	if len(fold) >= 6 {
+		for _, suf := range cyrillicStemEndings2 {
+			if strings.HasSuffix(s, suf) {
+				stem := fold[:len(fold)-2]
+				if len(stem) >= 4 {
+					return stem
+				}
+			}
+		}
+	}
+	if len(fold) >= 5 {
+		last := fold[len(fold)-1]
+		prev := fold[len(fold)-2]
+		switch last {
+		case 'а', 'я', 'у', 'ю', 'ы', 'и', 'е', 'ь':
+			if !isCyrillicVowel(prev) {
+				return fold[:len(fold)-1]
+			}
+		case 'о':
+			if len(fold) >= 6 && !isCyrillicVowel(prev) {
+				return fold[:len(fold)-1]
+			}
+		}
+	}
+	if !isCyrillicVowel(fold[len(fold)-1]) {
+		return fold
+	}
+	return nil
+}
+
+type preparedTerm struct {
+	raw  string
+	fold []rune
+	stem []rune
+}
+
+func prepareTermRuneMatcher(raw string) preparedTerm {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return preparedTerm{raw: raw}
+	}
+	fold := foldRunes([]rune(trimmed))
+	return prepareTermRuneMatcherFromFold(raw, fold)
+}
+
+func prepareTermRuneMatcherFromFold(raw string, fold []rune) preparedTerm {
+	if len(fold) == 0 {
+		return preparedTerm{raw: raw}
+	}
+	return preparedTerm{
+		raw:  raw,
+		fold: fold,
+		stem: cyrillicQueryStemRunes(fold),
+	}
+}
+
+func prepareQueryTerms(terms []string) []preparedTerm {
+	out := make([]preparedTerm, 0, len(terms))
+	for _, t := range terms {
+		pt := prepareTermRuneMatcher(t)
+		if len(pt.fold) > 0 {
+			out = append(out, pt)
+		}
+	}
+	return out
+}
+
+func isWordBoundaryLeft(orig, norm []rune, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	ref := norm
+	if len(orig) == len(norm) {
+		ref = orig
+	}
+	prev := ref[pos-1]
+	cur := ref[pos]
+	if !isAlphaNumRune(prev) {
+		return true
+	}
+	if cjkfold.Unspaced(cur) || cjkfold.Unspaced(prev) {
+		return true
+	}
+	if len(orig) == len(norm) {
+		pOrig := orig[pos-1]
+		cOrig := orig[pos]
+		if (unicode.IsLower(pOrig) || unicode.IsDigit(pOrig)) && unicode.IsUpper(cOrig) {
+			return true
+		}
+		if pos+1 < len(orig) && unicode.IsUpper(pOrig) && unicode.IsUpper(cOrig) && unicode.IsLower(orig[pos+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWordBoundaryRight(orig, norm []rune, end int) bool {
+	if end >= len(norm) {
+		return true
+	}
+	ref := norm
+	if len(orig) == len(norm) {
+		ref = orig
+	}
+	last := ref[end-1]
+	next := ref[end]
+	if !isAlphaNumRune(next) {
+		return true
+	}
+	if cjkfold.Unspaced(last) || cjkfold.Unspaced(next) {
+		return true
+	}
+	if len(orig) == len(norm) {
+		lOrig := orig[end-1]
+		nOrig := orig[end]
+		if (unicode.IsLower(lOrig) || unicode.IsDigit(lOrig)) && unicode.IsUpper(nOrig) {
+			return true
+		}
+		if end+1 < len(orig) && unicode.IsUpper(lOrig) && unicode.IsUpper(nOrig) && unicode.IsLower(orig[end+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func runeSliceEqual(a, b []rune) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexBoundedPhraseRunes(orig, norm, needle []rune, start int) int {
+	n := len(needle)
+	if n == 0 || start+n > len(norm) {
+		return -1
+	}
+	needLeft := isAlphaNumRune(needle[0])
+	needRight := isAlphaNumRune(needle[n-1])
+	for pos := start; pos <= len(norm)-n; {
+		idx := indexRunes(norm, needle, pos)
+		if idx < 0 {
+			return -1
+		}
+		end := idx + n
+		if (!needLeft || isWordBoundaryLeft(orig, norm, idx)) &&
+			(!needRight || isWordBoundaryRight(orig, norm, end)) {
+			return idx
+		}
+		pos = idx + 1
+	}
+	return -1
+}
+
+func countBoundedPhraseRunes(orig, norm, needle []rune, limit int) int {
+	if len(needle) == 0 {
+		return 0
+	}
+	n := 0
+	for pos := 0; pos <= len(norm)-len(needle) && n < limit; {
+		idx := indexBoundedPhraseRunes(orig, norm, needle, pos)
+		if idx < 0 {
+			break
+		}
+		n++
+		pos = idx + len(needle)
+	}
+	return n
+}
+
+func indexPreparedTermRunes(orig, norm []rune, pt preparedTerm, start int) (int, int) {
+	if len(pt.fold) == 0 || start >= len(norm) {
+		return -1, -1
+	}
+	needLeft := isAlphaNumRune(pt.fold[0])
+	needRight := isAlphaNumRune(pt.fold[len(pt.fold)-1])
+	if len(pt.stem) == 0 {
+		n := len(pt.fold)
+		for pos := start; pos <= len(norm)-n; {
+			idx := indexRunes(norm, pt.fold, pos)
+			if idx < 0 {
+				return -1, -1
+			}
+			end := idx + n
+			if (!needLeft || isWordBoundaryLeft(orig, norm, idx)) &&
+				(!needRight || isWordBoundaryRight(orig, norm, end)) {
+				return idx, end
+			}
+			pos = idx + 1
+		}
+		return -1, -1
+	}
+
+	stemLen := len(pt.stem)
+	for pos := start; pos <= len(norm)-stemLen; {
+		idx := indexRunes(norm, pt.stem, pos)
+		if idx < 0 {
+			return -1, -1
+		}
+		if !needLeft || isWordBoundaryLeft(orig, norm, idx) {
+			tailStart := idx + stemLen
+			end := tailStart
+			for end < len(norm) && end-tailStart <= 5 && isRussianLowerRune(norm[end]) {
+				end++
+			}
+			if end-tailStart <= 4 && isWordBoundaryRight(orig, norm, end) {
+				if runeSliceEqual(norm[idx:end], pt.fold) || validRussianInflectionTails[string(norm[tailStart:end])] {
+					return idx, end
+				}
+			}
+			if foldEnd := idx + len(pt.fold); foldEnd <= len(norm) &&
+				runeSliceEqual(norm[idx:foldEnd], pt.fold) &&
+				(!needRight || isWordBoundaryRight(orig, norm, foldEnd)) {
+				return idx, foldEnd
+			}
+		}
+		pos = idx + 1
+	}
+	return -1, -1
+}
+
+func countPreparedTermRunes(orig, norm []rune, pt preparedTerm, limit int) int {
+	if len(pt.fold) == 0 {
+		return 0
+	}
+	n := 0
+	for pos := 0; pos < len(norm) && n < limit; {
+		idx, end := indexPreparedTermRunes(orig, norm, pt, pos)
+		if idx < 0 {
+			break
+		}
+		n++
+		pos = max(end, idx+1)
+	}
+	return n
+}
+
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIIUpperByte(b byte) bool { return b >= 'A' && b <= 'Z' }
+func isASCIILowerByte(b byte) bool { return b >= 'a' && b <= 'z' }
+func isASCIIDigitByte(b byte) bool { return b >= '0' && b <= '9' }
+
+func isWordBoundaryLeftASCII(hay string, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	p, c := hay[pos-1], hay[pos]
+	if !isASCIIAlphaNumByte(p) {
+		return true
+	}
+	if (isASCIILowerByte(p) || isASCIIDigitByte(p)) && isASCIIUpperByte(c) {
+		return true
+	}
+	return pos+1 < len(hay) && isASCIIUpperByte(p) && isASCIIUpperByte(c) && isASCIILowerByte(hay[pos+1])
+}
+
+func isWordBoundaryRightASCII(hay string, end int) bool {
+	if end >= len(hay) {
+		return true
+	}
+	l, n := hay[end-1], hay[end]
+	if !isASCIIAlphaNumByte(n) {
+		return true
+	}
+	if (isASCIILowerByte(l) || isASCIIDigitByte(l)) && isASCIIUpperByte(n) {
+		return true
+	}
+	return end+1 < len(hay) && isASCIIUpperByte(l) && isASCIIUpperByte(n) && isASCIILowerByte(hay[end+1])
+}
+
+func containsBoundedASCII(hay, needle string) bool {
+	if needle == "" || len(hay) < len(needle) {
+		return false
+	}
+	var stack [64]byte
+	var low []byte
+	if len(needle) <= len(stack) {
+		low = stack[:len(needle)]
+	} else {
+		low = make([]byte, len(needle))
+	}
+	for i := range len(needle) {
+		b := needle[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		low[i] = b
+	}
+	needLeft := isASCIIAlphaNumByte(low[0])
+	needRight := isASCIIAlphaNumByte(low[len(low)-1])
+	n := len(low)
+	limit := len(hay) - n
+	first := low[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	for pos := 0; pos <= limit; pos++ {
+		c := hay[pos]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			hc := hay[pos+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != low[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		end := pos + n
+		if needLeft && pos > 0 {
+			if b := hay[pos-1]; b < 0x80 {
+				if !isWordBoundaryLeftASCII(hay, pos) {
+					continue
+				}
+			} else {
+				prev, _ := utf8.DecodeLastRuneInString(hay[:pos])
+				if isAlphaNumRune(prev) && !cjkfold.Unspaced(prev) && !(unicode.IsLower(prev) && isASCIIUpperByte(hay[pos])) {
+					continue
+				}
+			}
+		}
+		if needRight && end < len(hay) {
+			if b := hay[end]; b < 0x80 {
+				if !isWordBoundaryRightASCII(hay, end) {
+					continue
+				}
+			} else {
+				next, _ := utf8.DecodeRuneInString(hay[end:])
+				if isAlphaNumRune(next) && !cjkfold.Unspaced(next) && !(isASCIILowerByte(hay[end-1]) && unicode.IsUpper(next)) {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func containsWordTermFold(hay, term string) bool {
+	term = strings.TrimSpace(term)
+	if hay == "" || term == "" {
+		return false
+	}
+	if isASCII(term) {
+		return containsBoundedASCII(hay, term)
+	}
+	pt := prepareTermRuneMatcher(term)
+	if len(pt.fold) == 0 {
+		return false
+	}
+	orig := []rune(hay)
+	norm := foldRunes(orig)
+	idx, _ := indexPreparedTermRunes(orig, norm, pt, 0)
+	return idx >= 0
+}
+
 func containsTermFold(hayLow, term string) bool {
+	term = strings.TrimSpace(term)
 	if term == "" || hayLow == "" {
 		return false
 	}
 	if isASCII(term) {
-		return strings.Contains(hayLow, term)
+		return containsBoundedASCII(hayLow, term)
 	}
-	return strings.Contains(foldString(hayLow), foldString(term))
+	if strings.ContainsAny(term, " \t\n\r") {
+		nr := foldRunes([]rune(term))
+		if len(nr) == 0 {
+			return false
+		}
+		orig := []rune(hayLow)
+		return indexBoundedPhraseRunes(orig, foldRunes(orig), nr, 0) >= 0
+	}
+	return containsWordTermFold(hayLow, term)
 }
 
 func isASCII(s string) bool {
@@ -1785,33 +3090,19 @@ func indexRunes(hay, needle []rune, start int) int {
 }
 
 func countTermMatches(text string, terms, phrases []string) int {
-	total := 0
-	var folded string
-	getFolded := func() string {
-		if folded == "" {
-			folded = foldString(text)
-		}
-		return folded
+	if text == "" || (len(terms) == 0 && len(phrases) == 0) {
+		return 0
 	}
+	orig := []rune(text)
+	norm := foldRunes(orig)
+	total := 0
 	for _, p := range phrases {
-		if p == "" {
-			continue
-		}
-		if isASCII(p) {
-			total += countFoldASCII(text, p)
-		} else {
-			total += strings.Count(getFolded(), foldString(p))
-		}
+		pr := foldRunes([]rune(strings.TrimSpace(p)))
+		total += countBoundedPhraseRunes(orig, norm, pr, 256)
 	}
 	for _, t := range terms {
-		if t == "" {
-			continue
-		}
-		if isASCII(t) {
-			total += countFoldASCII(text, t)
-		} else {
-			total += strings.Count(getFolded(), foldString(t))
-		}
+		pt := prepareTermRuneMatcher(t)
+		total += countPreparedTermRunes(orig, norm, pt, 256)
 	}
 	return total
 }
@@ -1948,7 +3239,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 			isWorkFlags[i] = true
 			continue
 		}
-		isWork := model.IsWorkRole(m.Role) || isSelfRecallOrEcho(m.Role, m.Text)
+		isEcho := isSelfRecallOrEcho(m.Role, m.Text)
+		isWork := model.IsWorkRole(m.Role) || isEcho
 		isWorkFlags[i] = isWork
 		safeBody := clipMessageBodyForHarness(ent.meta.Harness, safeText(m.Text), 16000)
 		redactedBodies[i] = safeBody
@@ -1961,7 +3253,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 				} else {
 					dialogueMatched = append(dialogueMatched, i)
 				}
-				tScore := turnRoleWeight(m.Role, isWork) * (1.0 + math.Log1p(float64(hits)))
+				tScore := turnRoleWeight(m.Role, isEcho) * (1.0 + math.Log1p(float64(hits)))
 				if len(pq.Terms) >= 2 || len(litRunes) > 0 || len(phraseRunes) > 0 {
 					_, _, bonus := evalTurnCluster(safeBody, len(pq.Terms), termRunes, phraseRunes, litRunes)
 					tScore += bonus

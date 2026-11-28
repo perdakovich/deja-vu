@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -40,18 +41,20 @@ const (
 	semanticMADToSigma         = 1.4826
 	semanticFallbackSlope      = 0.085
 	semanticFallbackFloor      = 0.015
-	semanticTailOnset          = 0.75
-	semanticTailRamp           = 0.375
+	semanticTailOnset          = 1.0
+	semanticTailRamp           = 0.5
 	semanticMinCosine          = 0.28
 	semanticRescueMinCosine    = 0.31
-	semanticRescueTauShare     = 0.82
+	semanticRescueTauShare     = 1.05
 	semanticRescueZFloor       = 2.45
 	crossLingualTopicCosine    = 0.84
 	djv2AlignBytes             = 64
+	exactSessionMeansByteLimit = 4 << 20
 )
 
 var (
 	djv2FileMagic = [4]byte{'D', 'J', 'V', '2'}
+	djv3FileMagic = [4]byte{'D', 'J', 'V', '3'}
 	djw2FileMagic = [4]byte{'D', 'J', 'W', '2'}
 	dwalFrameTag  = [4]byte{'D', 'W', 'A', 'L'}
 )
@@ -92,7 +95,20 @@ type embedSettings struct {
 	sendInputType bool
 }
 
-// sidecarHandle manages a reference-counted mmap-backed DJV2 vector sidecar so
+type passageSampleRow struct {
+	minVal float32
+	maxVal float32
+	codes  []byte
+}
+
+type quantizedSessionMean struct {
+	minVal float32
+	maxVal float32
+	codes  []byte
+	exact  []float32
+}
+
+// sidecarHandle manages a reference-counted mmap-backed DJV2/DJV3 vector sidecar so
 // concurrent Search calls never race with ReloadIfStale or Close unmapping.
 type sidecarHandle struct {
 	mu      sync.Mutex
@@ -100,21 +116,29 @@ type sidecarHandle struct {
 	retired bool
 	closed  bool
 
-	mmap        *embed.MmapSidecar
-	stamp       string
-	storedModel string
-	baseModel   string
-	docPrefix   string
-	dim         int
-	corpusSigma float64
-	count       int
-	uniqueCount int
+	mmap              *embed.MmapSidecar
+	stamp             string
+	storedModel       string
+	baseModel         string
+	docPrefix         string
+	dim               int
+	isDJV3            bool
+	corpusSigma       float64
+	count             int
+	uniqueCount       int
+	passageSample     []passageSampleRow
+	sessionUniqueVecs map[string]int
+	sessionMeans      map[string]quantizedSessionMean
+
+	meanVecMu    sync.Mutex
+	meanVecCache map[string][]float32
 }
 
 type djv2HeaderMeta struct {
 	version     uint16
 	dim         int
 	storedModel string
+	isDJV3      bool
 }
 
 func semanticEmbedTimeoutFor(strongLexical bool) (time.Duration, bool) {
@@ -175,11 +199,22 @@ func readDJV2Header(path string) (djv2HeaderMeta, bool) {
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return djv2HeaderMeta{}, false
 	}
-	if [4]byte(hdr[:4]) != djv2FileMagic {
+	magic := [4]byte(hdr[:4])
+	if magic != djv2FileMagic && magic != djv3FileMagic {
 		return djv2HeaderMeta{}, false
 	}
 	ver := binary.LittleEndian.Uint16(hdr[4:6])
 	dim := int(binary.LittleEndian.Uint16(hdr[6:8]))
+	if magic == djv3FileMagic {
+		if ver < 1 || ver > 4 || dim <= 0 || dim > 16384 {
+			return djv2HeaderMeta{}, false
+		}
+		return djv2HeaderMeta{
+			version: ver,
+			dim:     dim,
+			isDJV3:  true,
+		}, true
+	}
 	qkind := hdr[8]
 	if ver < 1 || ver > 3 || dim <= 0 || dim > 16384 || qkind != 1 {
 		return djv2HeaderMeta{}, false
@@ -203,13 +238,356 @@ func readDJV2Header(path string) (djv2HeaderMeta, bool) {
 	}, true
 }
 
+type djv2ParsedView struct {
+	meta              djv2HeaderMeta
+	passageSample     []passageSampleRow
+	sessionUniqueVecs map[string]int
+	sessionMeans      map[string]quantizedSessionMean
+}
+
+func readStreamString(r *bufio.Reader, pos *int64) (string, bool) {
+	var lb [4]byte
+	if _, err := io.ReadFull(r, lb[:]); err != nil {
+		return "", false
+	}
+	*pos += 4
+	n := int(binary.LittleEndian.Uint32(lb[:]))
+	if n < 0 || n > 1<<20 {
+		return "", false
+	}
+	if n == 0 {
+		return "", true
+	}
+	sb := make([]byte, n)
+	if _, err := io.ReadFull(r, sb); err != nil {
+		return "", false
+	}
+	*pos += int64(n)
+	return string(sb), true
+}
+
+func discardStreamN(r *bufio.Reader, n int64, pos *int64) bool {
+	if n <= 0 {
+		return true
+	}
+	written, err := io.CopyN(io.Discard, r, n)
+	*pos += written
+	return err == nil && written == n
+}
+
+func parseDJV2SinglePassView(dir string) (djv2ParsedView, bool) {
+	f, err := os.Open(embed.Path(dir))
+	if err != nil {
+		return djv2ParsedView{}, false
+	}
+	defer func() { _ = f.Close() }()
+
+	br := bufio.NewReaderSize(f, 256<<10)
+	var hdr [14]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return djv2ParsedView{}, false
+	}
+	magic := [4]byte(hdr[:4])
+	if magic != djv2FileMagic && magic != djv3FileMagic {
+		return djv2ParsedView{}, false
+	}
+	ver := binary.LittleEndian.Uint16(hdr[4:6])
+	dim := int(binary.LittleEndian.Uint16(hdr[6:8]))
+	if magic == djv3FileMagic {
+		if ver < 1 || ver > 4 || dim <= 0 || dim > 16384 {
+			return djv2ParsedView{}, false
+		}
+		return djv2ParsedView{
+			meta: djv2HeaderMeta{
+				version: ver,
+				dim:     dim,
+				isDJV3:  true,
+			},
+		}, true
+	}
+	qkind := hdr[8]
+	if ver < 1 || ver > 3 || dim <= 0 || dim > 16384 || qkind != 1 {
+		return djv2ParsedView{}, false
+	}
+	pos := int64(14)
+
+	storedModel, ok := readStreamString(br, &pos)
+	if !ok {
+		return djv2ParsedView{}, false
+	}
+	if _, ok := readStreamString(br, &pos); !ok {
+		return djv2ParsedView{}, false
+	}
+
+	var countsB [32]byte
+	if _, err := io.ReadFull(br, countsB[:]); err != nil {
+		return djv2ParsedView{}, false
+	}
+	pos += 32
+
+	count64 := binary.LittleEndian.Uint64(countsB[0:8])
+	unique64 := binary.LittleEndian.Uint64(countsB[16:24])
+	keyCount := int(binary.LittleEndian.Uint32(countsB[24:28]))
+	keyArenaLen := int(binary.LittleEndian.Uint32(countsB[28:32]))
+	if count64 > 10_000_000 || unique64 > count64 || keyCount < 0 || keyCount > int(count64) || keyArenaLen < 0 || keyArenaLen > 128<<20 {
+		return djv2ParsedView{}, false
+	}
+	count := int(count64)
+	unique := int(unique64)
+
+	out := djv2ParsedView{
+		meta: djv2HeaderMeta{
+			version:     ver,
+			dim:         dim,
+			storedModel: storedModel,
+		},
+		sessionUniqueVecs: make(map[string]int, max(keyCount, 16)),
+	}
+
+	var keys []string
+	var sumsByKid [][]float32
+	if count > 0 && unique > 0 && keyCount > 0 {
+		keyLensB := make([]byte, keyCount*2)
+		if _, err := io.ReadFull(br, keyLensB); err != nil {
+			return djv2ParsedView{}, false
+		}
+		pos += int64(len(keyLensB))
+
+		keyArenaB := make([]byte, keyArenaLen)
+		if _, err := io.ReadFull(br, keyArenaB); err != nil {
+			return djv2ParsedView{}, false
+		}
+		pos += int64(len(keyArenaB))
+
+		keys = make([]string, keyCount)
+		kOff := 0
+		for i := range keyCount {
+			kl := int(binary.LittleEndian.Uint16(keyLensB[i*2 : i*2+2]))
+			if kOff+kl > len(keyArenaB) {
+				return djv2ParsedView{}, false
+			}
+			keys[i] = string(keyArenaB[kOff : kOff+kl])
+			kOff += kl
+		}
+		if kOff != len(keyArenaB) {
+			return djv2ParsedView{}, false
+		}
+
+		// Skip offsets (8B), idents (8B), hashes (16B) = 32B per record sequentially.
+		if !discardStreamN(br, int64(count)*32, &pos) {
+			return djv2ParsedView{}, false
+		}
+
+		keyIDsB := make([]byte, count*4)
+		if _, err := io.ReadFull(br, keyIDsB); err != nil {
+			return djv2ParsedView{}, false
+		}
+		pos += int64(len(keyIDsB))
+
+		vecIDsB := make([]byte, count*4)
+		if _, err := io.ReadFull(br, vecIDsB); err != nil {
+			return djv2ParsedView{}, false
+		}
+		pos += int64(len(vecIDsB))
+
+		if rem := pos % djv2AlignBytes; rem != 0 {
+			if !discardStreamN(br, djv2AlignBytes-rem, &pos) {
+				return djv2ParsedView{}, false
+			}
+		}
+
+		// Build unique (vid, kid) pairs sorted by vid so we stream minMax & codes in one forward pass.
+		pairs := make([]uint64, 0, count)
+		for i := range count {
+			kid := binary.LittleEndian.Uint32(keyIDsB[i*4 : i*4+4])
+			vid := binary.LittleEndian.Uint32(vecIDsB[i*4 : i*4+4])
+			if int(kid) >= keyCount || int(vid) >= unique {
+				continue
+			}
+			pairs = append(pairs, (uint64(vid)<<32)|uint64(kid))
+		}
+		slices.Sort(pairs)
+		uniqPairs := pairs[:0]
+		uniqCounts := make([]int, keyCount)
+		for _, p := range pairs {
+			if len(uniqPairs) > 0 && uniqPairs[len(uniqPairs)-1] == p {
+				continue
+			}
+			uniqPairs = append(uniqPairs, p)
+			kid := int(uint32(p))
+			uniqCounts[kid]++
+		}
+		for kid, k := range keys {
+			if uniqCounts[kid] > 0 {
+				out.sessionUniqueVecs[k] = uniqCounts[kid]
+			}
+		}
+
+		minMaxB := make([]byte, unique*8)
+		if _, err := io.ReadFull(br, minMaxB); err != nil {
+			return djv2ParsedView{}, false
+		}
+		pos += int64(len(minMaxB))
+
+		stride := max(1, unique/semanticSampleCap)
+		out.passageSample = make([]passageSampleRow, 0, min(unique, semanticSampleCap))
+		sumsByKid = make([][]float32, keyCount)
+		codeBuf := make([]byte, dim)
+		vals := make([]float32, dim)
+		pairIdx := 0
+
+		for vid := range unique {
+			if _, err := io.ReadFull(br, codeBuf); err != nil {
+				return djv2ParsedView{}, false
+			}
+			mn := math.Float32frombits(binary.LittleEndian.Uint32(minMaxB[vid*8 : vid*8+4]))
+			mx := math.Float32frombits(binary.LittleEndian.Uint32(minMaxB[vid*8+4 : vid*8+8]))
+			if vid%stride == 0 && len(out.passageSample) < semanticSampleCap {
+				codesCopy := make([]byte, dim)
+				copy(codesCopy, codeBuf)
+				out.passageSample = append(out.passageSample, passageSampleRow{
+					minVal: mn,
+					maxVal: mx,
+					codes:  codesCopy,
+				})
+			}
+
+			firstIdx := pairIdx
+			for pairIdx < len(uniqPairs) && int(uniqPairs[pairIdx]>>32) == vid {
+				pairIdx++
+			}
+			if pairIdx > firstIdx {
+				dequantizeDJV2Row(codeBuf, mn, mx, vals)
+				var normSq float64
+				for _, v := range vals {
+					fv := float64(v)
+					normSq += fv * fv
+				}
+				if normSq > 0 && !math.IsNaN(normSq) && !math.IsInf(normSq, 0) {
+					inv := float32(1.0 / math.Sqrt(normSq))
+					for d := range dim {
+						vals[d] *= inv
+					}
+					for _, p := range uniqPairs[firstIdx:pairIdx] {
+						kid := int(uint32(p))
+						acc := sumsByKid[kid]
+						if acc == nil {
+							acc = make([]float32, dim)
+							sumsByKid[kid] = acc
+						}
+						for d := range dim {
+							acc[d] += vals[d]
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sumsByKey := make(map[string][]float64, len(keys))
+	for kid, acc := range sumsByKid {
+		if acc == nil {
+			continue
+		}
+		facc := make([]float64, dim)
+		for d, v := range acc {
+			facc[d] = float64(v)
+		}
+		sumsByKey[keys[kid]] = facc
+		sumsByKid[kid] = nil
+	}
+
+	// Single WAL read: incorporate WAL vectors into sessionUniqueVecs, passageSample, and sessionMeans.
+	walSeenHash := make(map[string]map[[16]byte]bool)
+	var zeroHash [16]byte
+	readDJW2WAL(embed.WALPath(dir), storedModel, dim, func(key string, th [16]byte, vals []float32) {
+		isUnique := true
+		if th != zeroHash {
+			seen := walSeenHash[key]
+			if seen == nil {
+				seen = make(map[[16]byte]bool, 4)
+				walSeenHash[key] = seen
+			}
+			if seen[th] {
+				isUnique = false
+			} else {
+				seen[th] = true
+			}
+		}
+		if !isUnique {
+			return
+		}
+		out.sessionUniqueVecs[key]++
+		if len(out.passageSample) < semanticSampleCap {
+			codes := make([]byte, dim)
+			mn, mx := quantizeDJV2Row(vals, codes)
+			out.passageSample = append(out.passageSample, passageSampleRow{
+				minVal: mn,
+				maxVal: mx,
+				codes:  codes,
+			})
+		}
+		var normSq float64
+		for _, v := range vals {
+			fv := float64(v)
+			normSq += fv * fv
+		}
+		if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+			return
+		}
+		inv := 1.0 / math.Sqrt(normSq)
+		acc := sumsByKey[key]
+		if acc == nil {
+			acc = make([]float64, dim)
+			sumsByKey[key] = acc
+		}
+		for d, v := range vals {
+			acc[d] += float64(v) * inv
+		}
+	})
+
+	if len(sumsByKey) > 0 {
+		keepExact := len(sumsByKey)*dim*4 <= exactSessionMeansByteLimit
+		out.sessionMeans = make(map[string]quantizedSessionMean, len(sumsByKey))
+		vecBuf := make([]float32, dim)
+		for key, acc := range sumsByKey {
+			var normSq float64
+			for _, v := range acc {
+				normSq += v * v
+			}
+			if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+				continue
+			}
+			inv := 1.0 / math.Sqrt(normSq)
+			for d, v := range acc {
+				vecBuf[d] = float32(v * inv)
+			}
+			if keepExact {
+				exact := make([]float32, dim)
+				copy(exact, vecBuf)
+				out.sessionMeans[key] = quantizedSessionMean{exact: exact}
+			} else {
+				codes := make([]byte, dim)
+				mn, mx := quantizeDJV2Row(vecBuf, codes)
+				out.sessionMeans[key] = quantizedSessionMean{
+					minVal: mn,
+					maxVal: mx,
+					codes:  codes,
+				}
+			}
+		}
+	}
+
+	return out, true
+}
+
 func openSidecarHandle(dir string) *sidecarHandle {
 	for range 2 {
 		stamp := vectorsSidecarStamp(dir)
 		if stamp == "" {
 			return nil
 		}
-		hdr, ok := readDJV2Header(embed.Path(dir))
+		view, ok := parseDJV2SinglePassView(dir)
 		if !ok {
 			return nil
 		}
@@ -226,18 +604,22 @@ func openSidecarHandle(dir string) *sidecarHandle {
 			_ = mm.Close()
 			continue
 		}
-		baseModel, docPrefix, _ := strings.Cut(hdr.storedModel, "|")
+		baseModel, docPrefix, _ := strings.Cut(view.meta.storedModel, "|")
 		return &sidecarHandle{
-			refs:        1,
-			mmap:        mm,
-			stamp:       postStamp,
-			storedModel: hdr.storedModel,
-			baseModel:   strings.TrimSpace(baseModel),
-			docPrefix:   docPrefix,
-			dim:         hdr.dim,
-			corpusSigma: mm.CorpusSigma(),
-			count:       mm.Count(),
-			uniqueCount: mm.UniqueCount(),
+			refs:              1,
+			mmap:              mm,
+			stamp:             postStamp,
+			storedModel:       view.meta.storedModel,
+			baseModel:         strings.TrimSpace(baseModel),
+			docPrefix:         docPrefix,
+			dim:               view.meta.dim,
+			isDJV3:            view.meta.isDJV3,
+			corpusSigma:       mm.CorpusSigma(),
+			count:             mm.Count(),
+			uniqueCount:       mm.UniqueCount(),
+			passageSample:     view.passageSample,
+			sessionUniqueVecs: view.sessionUniqueVecs,
+			sessionMeans:      view.sessionMeans,
 		}
 	}
 	return nil
@@ -270,6 +652,7 @@ func (h *sidecarHandle) release() error {
 	shouldClose := h.refs == 0 && !h.closed && h.mmap != nil
 	if shouldClose {
 		h.closed = true
+		h.clearCachedViewsLocked()
 	}
 	h.mu.Unlock()
 	if shouldClose {
@@ -292,12 +675,22 @@ func (h *sidecarHandle) retire() error {
 	shouldClose := h.refs == 0 && !h.closed && h.mmap != nil
 	if shouldClose {
 		h.closed = true
+		h.clearCachedViewsLocked()
 	}
 	h.mu.Unlock()
 	if shouldClose {
 		return h.mmap.Close()
 	}
 	return nil
+}
+
+func (h *sidecarHandle) clearCachedViewsLocked() {
+	h.passageSample = nil
+	h.sessionUniqueVecs = nil
+	h.sessionMeans = nil
+	h.meanVecMu.Lock()
+	h.meanVecCache = nil
+	h.meanVecMu.Unlock()
 }
 
 func (h *sidecarHandle) isClosed() bool {
@@ -711,6 +1104,76 @@ func isValidVector(v []float32) bool {
 	return normSq > 0 && !math.IsInf(normSq, 0)
 }
 
+func (h *sidecarHandle) passageCosineSample(q []float32) []float64 {
+	if h == nil || len(h.passageSample) == 0 || len(q) == 0 {
+		return nil
+	}
+	var qSum, qNormSq float64
+	for _, x := range q {
+		fx := float64(x)
+		qSum += fx
+		qNormSq += fx * fx
+	}
+	if qNormSq <= 0 || math.IsNaN(qNormSq) || math.IsInf(qNormSq, 0) {
+		return nil
+	}
+	out := make([]float64, 0, len(h.passageSample))
+	for _, row := range h.passageSample {
+		c := cosineAsymUINT8Row(q, qSum, qNormSq, row.codes, row.minVal, row.maxVal)
+		if !math.IsNaN(c) && !math.IsInf(c, 0) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func cosineAsymUINT8Row(q []float32, qSum, qNormSq float64, codes []uint8, minVal, maxVal float32) float64 {
+	dim := len(q)
+	if dim == 0 || len(codes) != dim || qNormSq == 0 {
+		return 0
+	}
+	if maxVal == minVal {
+		if minVal == 0 {
+			return 0
+		}
+		vVal := float64(minVal)
+		dot := vVal * qSum
+		vv := float64(dim) * vVal * vVal
+		return dot / math.Sqrt(qNormSq*vv)
+	}
+	var qDotC float32
+	var cSq uint32
+	var cSum uint32
+	i := 0
+	for ; i+3 < dim; i += 4 {
+		c0, c1, c2, c3 := codes[i], codes[i+1], codes[i+2], codes[i+3]
+		fc0, fc1, fc2, fc3 := float32(c0), float32(c1), float32(c2), float32(c3)
+		qDotC += q[i]*fc0 + q[i+1]*fc1 + q[i+2]*fc2 + q[i+3]*fc3
+		u0, u1, u2, u3 := uint32(c0), uint32(c1), uint32(c2), uint32(c3)
+		cSum += u0 + u1 + u2 + u3
+		cSq += u0*u0 + u1*u1 + u2*u2 + u3*u3
+	}
+	for ; i < dim; i++ {
+		c := codes[i]
+		u := uint32(c)
+		qDotC += q[i] * float32(c)
+		cSum += u
+		cSq += u * u
+	}
+	mn := float64(minVal)
+	sc := (float64(maxVal) - mn) / 255.0
+	dot := mn*qSum + sc*float64(qDotC)
+	vv := float64(dim)*mn*mn + 2.0*mn*sc*float64(cSum) + sc*sc*float64(cSq)
+	if vv <= 0 {
+		return 0
+	}
+	prod := qNormSq * vv
+	if math.Abs(prod-1.0) <= 1e-5 {
+		return dot
+	}
+	return dot / math.Sqrt(prod)
+}
+
 func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
 	if snap == nil || snap.vec == nil || snap.vec.count == 0 || !isMultiCharSemanticQuery(pq) {
 		return nil
@@ -737,16 +1200,21 @@ func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligi
 		return nil
 	}
 	var rawCosines map[string]float64
+	var passageSample []float64
+	// MERGE-HOOK(pod1): switch to mm.CorpusSigma() directly (already 1.4826-scaled in Pod 1) + mm.QueryBackground / mm.SessionUniqueCounts / mm.SessionMeanVectors
 	corpusSigma := snap.vec.corpusSigma
+	isDJV3 := snap.vec.isDJV3
+	sessionUniqueVecs := snap.vec.sessionUniqueVecs
 	func() {
 		defer func() { _ = snap.vec.release() }()
 		rawCosines = snap.vec.mmap.MaxSessionCosines(qVec, nil)
+		passageSample = snap.vec.passageCosineSample(qVec)
 	}()
 
 	if len(rawCosines) == 0 {
 		return nil
 	}
-	entry, valid := buildSemCosineCacheEntry(cosineCacheKey, rawCosines, corpusSigma, snap.byKey)
+	entry, valid := buildSemCosineCacheEntry(cosineCacheKey, rawCosines, passageSample, corpusSigma, sessionUniqueVecs, isDJV3, snap.byKey)
 	if !valid {
 		return nil
 	}
@@ -754,7 +1222,7 @@ func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligi
 	return materializeSemanticHits(entry, eligibleByKey)
 }
 
-func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, corpusSigma float64, catalogByKey map[string]*catalogEntry) (semCosineCacheEntry, bool) {
+func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, passageSample []float64, corpusSigma float64, sessionUniqueVecs map[string]int, isDJV3 bool, catalogByKey map[string]*catalogEntry) (semCosineCacheEntry, bool) {
 	n := len(rawCosines)
 	if n == 0 {
 		return semCosineCacheEntry{}, false
@@ -770,8 +1238,10 @@ func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, co
 	}
 	slices.Sort(keys)
 
-	var sample []float64
-	if len(keys) >= semanticMinSample {
+	// Measure background null over unique passages when available, falling back
+	// to rawCosines only if passageSample is empty (e.g. pre-merge DJV3 or toy tests).
+	sample := passageSample
+	if len(sample) < semanticMinSample && len(keys) >= semanticMinSample {
 		stride := max(1, len(keys)/semanticSampleCap)
 		sample = make([]float64, 0, min(len(keys), semanticSampleCap))
 		for i := 0; i < len(keys) && len(sample) < semanticSampleCap; i += stride {
@@ -779,22 +1249,48 @@ func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, co
 		}
 	}
 
-	med, mad := 0.0, 0.0
-	if len(sample) >= semanticMinSample {
+	med, sigmaQ := 0.0, 0.0
+	nSample := len(sample)
+	if nSample >= semanticMinSample {
 		med = medianFloat64(sample)
-		devs := make([]float64, len(sample))
+		devs := make([]float64, nSample)
 		for i, c := range sample {
 			devs[i] = math.Abs(c - med)
 		}
-		mad = semanticMADToSigma * medianFloat64(devs)
+		sigmaQ = semanticMADToSigma * medianFloat64(devs)
 	}
-	sigmaC := corpusSigma
-	if !(sigmaC > 0) || math.IsNaN(sigmaC) || math.IsInf(sigmaC, 0) {
-		sigmaC = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
+	if math.IsNaN(med) || math.IsInf(med, 0) {
+		med = 0
 	}
-	sigma := math.Sqrt(mad*mad + sigmaC*sigmaC)
+	if math.IsNaN(sigmaQ) || math.IsInf(sigmaQ, 0) {
+		sigmaQ = 0
+	}
+
+	// Consistent SD units: DJV2 records raw MAD (~0.052025 -> ~0.07713 SD),
+	// whereas DJV3 (and Pod 1 post-merge CorpusSigma) writes SD directly.
+	sigmaPrior := corpusSigma
+	if !isDJV3 && sigmaPrior > 0 {
+		// MERGE-HOOK(pod1): Pre-merge DJV2 raw MAD -> SD; drop * semanticMADToSigma once Pod 1 merges!
+		sigmaPrior *= semanticMADToSigma
+	}
+	if !(sigmaPrior > 0) || math.IsNaN(sigmaPrior) || math.IsInf(sigmaPrior, 0) {
+		sigmaPrior = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
+	}
+
+	// Empirical-Bayes convex variance shrinkage (never quadrature sum!).
+	w := 0.0
+	if nSample >= semanticMinSample {
+		w = float64(nSample) / float64(nSample+64)
+	}
+	sigmaEB := math.Sqrt(w*sigmaQ*sigmaQ + (1.0-w)*sigmaPrior*sigmaPrior)
+	if !(sigmaEB > 0) || math.IsNaN(sigmaEB) || math.IsInf(sigmaEB, 0) {
+		sigmaEB = max(semanticFallbackSlope*(1.0-med), semanticFallbackFloor)
+	}
+
+	// Session-level EVT threshold (zero multiplicity double-counting since Šidák
+	// already normalizes each session's M_uniq,s draws to a 1-draw equivalent).
 	tau := math.Sqrt(2.0 * math.Log(float64(max(len(keys), 2))))
-	if sigma <= 0 || tau <= 0 {
+	if sigmaEB <= 0 || tau <= 0 {
 		return semCosineCacheEntry{}, false
 	}
 
@@ -808,18 +1304,29 @@ func buildSemCosineCacheEntry(cacheKey string, rawCosines map[string]float64, co
 		if cos < semanticMinCosine {
 			continue
 		}
-		z := (cos - med) / sigma
-		excess := z - semanticTailOnset*tau
+		zRaw := (cos - med) / sigmaEB
+		if zRaw <= 0 || math.IsNaN(zRaw) || math.IsInf(zRaw, 0) {
+			continue
+		}
+		mUniq := max(1, sessionUniqueVecs[k])
+		zAdj := zRaw
+		if mUniq > 1 {
+			zAdj = math.Sqrt(max(0.0, zRaw*zRaw-2.0*math.Log(float64(mUniq))))
+		}
+		excess := zAdj - semanticTailOnset*tau
 		if excess <= 0 {
 			continue
 		}
 		if excess > maxExcess {
 			maxExcess = excess
 		}
-		cands = append(cands, semRawCand{key: k, cos: cos, z: z, excess: excess})
+		cands = append(cands, semRawCand{key: k, cos: cos, z: zAdj, excess: excess})
 	}
 
 	slices.SortFunc(cands, func(a, b semRawCand) int {
+		if c := cmp.Compare(b.excess, a.excess); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(b.cos, a.cos); c != 0 {
 			return c
 		}
@@ -879,9 +1386,72 @@ func medianFloat64(xs []float64) float64 {
 	return 0.5 * (cp[m-1] + cp[m])
 }
 
+// sessionMeanVectors computes L2-normalized mean episode vectors for wantedKeys
+// using the pre-parsed in-memory view in sidecarHandle with ZERO os.Open or ReadAt
+// syscalls, caching decoded vectors on h for subsequent calls.
+func (h *sidecarHandle) sessionMeanVectors(dir string, wantedKeys map[string]bool) map[string][]float32 {
+	if len(wantedKeys) == 0 {
+		return nil
+	}
+	if h == nil {
+		return loadDJV2SessionMeanVectors(dir, wantedKeys)
+	}
+	h.mu.Lock()
+	closed := h.closed
+	isDJV3 := h.isDJV3
+	dim := h.dim
+	means := h.sessionMeans
+	h.mu.Unlock()
+	if closed || dim <= 0 {
+		return nil
+	}
+	if len(means) == 0 {
+		if isDJV3 {
+			// MERGE-HOOK(pod1): switch to mm.SessionMeanVectors(wantedKeys) once Pod 1 merges!
+			return nil
+		}
+		return nil
+	}
+
+	out := make(map[string][]float32, min(len(wantedKeys), len(means)))
+	h.meanVecMu.Lock()
+	defer h.meanVecMu.Unlock()
+	if h.meanVecCache == nil {
+		h.meanVecCache = make(map[string][]float32, min(len(wantedKeys), 256))
+	}
+	for k, want := range wantedKeys {
+		if !want {
+			continue
+		}
+		if vec, ok := h.meanVecCache[k]; ok {
+			out[k] = vec
+			continue
+		}
+		row, ok := means[k]
+		if !ok {
+			continue
+		}
+		var vec []float32
+		if len(row.exact) == dim {
+			vec = row.exact
+		} else if len(row.codes) == dim {
+			vec = make([]float32, dim)
+			dequantizeDJV2Row(row.codes, row.minVal, row.maxVal, vec)
+		}
+		if len(vec) == dim {
+			h.meanVecCache[k] = vec
+			out[k] = vec
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // loadDJV2SessionMeanVectors computes L2-normalized mean episode vectors from
-// Path(dir) (+ WALPath(dir)) strictly for session keys in wantedKeys, closing
-// all file handles before returning and making zero network calls.
+// Path(dir) (+ WALPath(dir)) strictly for session keys in wantedKeys using a
+// single sequential buffered pass (zero per-vid ReadAt syscalls).
 func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[string][]float32 {
 	dir = strings.TrimSpace(dir)
 	if dir == "" || len(wantedKeys) == 0 {
@@ -893,8 +1463,9 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 	}
 	defer func() { _ = f.Close() }()
 
+	br := bufio.NewReaderSize(f, 256<<10)
 	var hdr [14]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil || [4]byte(hdr[:4]) != djv2FileMagic {
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || [4]byte(hdr[:4]) != djv2FileMagic {
 		return nil
 	}
 	ver := binary.LittleEndian.Uint16(hdr[4:6])
@@ -905,37 +1476,16 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 	}
 	pos := int64(14)
 
-	readLenStr := func() (string, bool) {
-		var lb [4]byte
-		if _, err := f.ReadAt(lb[:], pos); err != nil {
-			return "", false
-		}
-		pos += 4
-		n := int(binary.LittleEndian.Uint32(lb[:]))
-		if n < 0 || n > 1<<20 {
-			return "", false
-		}
-		if n == 0 {
-			return "", true
-		}
-		sb := make([]byte, n)
-		if _, err := f.ReadAt(sb, pos); err != nil {
-			return "", false
-		}
-		pos += int64(n)
-		return string(sb), true
-	}
-
-	storedModel, ok := readLenStr()
+	storedModel, ok := readStreamString(br, &pos)
 	if !ok {
 		return nil
 	}
-	if _, ok := readLenStr(); !ok {
+	if _, ok := readStreamString(br, &pos); !ok {
 		return nil
 	}
 
 	var countsB [32]byte
-	if _, err := f.ReadAt(countsB[:], pos); err != nil {
+	if _, err := io.ReadFull(br, countsB[:]); err != nil {
 		return nil
 	}
 	pos += 32
@@ -973,13 +1523,13 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 
 	if count > 0 && unique > 0 && keyCount > 0 {
 		keyLensB := make([]byte, keyCount*2)
-		if _, err := f.ReadAt(keyLensB, pos); err != nil {
+		if _, err := io.ReadFull(br, keyLensB); err != nil {
 			return nil
 		}
 		pos += int64(len(keyLensB))
 
 		keyArenaB := make([]byte, keyArenaLen)
-		if _, err := f.ReadAt(keyArenaB, pos); err != nil {
+		if _, err := io.ReadFull(br, keyArenaB); err != nil {
 			return nil
 		}
 		pos += int64(len(keyArenaB))
@@ -997,63 +1547,84 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 				wantedKidToKey[uint32(i)] = k //nolint:gosec // bounded by keyCount
 			}
 		}
-		// Skip offsets (8B), idents (8B), hashes (16B) = 32B per record.
-		pos += int64(count) * 32
-
-		keyIDsPos := pos
-		pos += int64(count) * 4
-		vecIDsPos := pos
-		pos += int64(count) * 4
-		if rem := pos % djv2AlignBytes; rem != 0 {
-			pos += djv2AlignBytes - rem
+		if kOff != len(keyArenaB) {
+			return nil
 		}
-		minMaxPos := pos
-		codesPos := minMaxPos + int64(unique)*8
+		// Skip offsets (8B), idents (8B), hashes (16B) = 32B per record.
+		if !discardStreamN(br, int64(count)*32, &pos) {
+			return nil
+		}
 
 		if len(wantedKidToKey) > 0 {
 			keyIDsB := make([]byte, count*4)
-			vecIDsB := make([]byte, count*4)
-			if _, err := f.ReadAt(keyIDsB, keyIDsPos); err == nil {
-				if _, err := f.ReadAt(vecIDsB, vecIDsPos); err == nil {
-					vidsByKey := make(map[string][]uint32, len(wantedKidToKey))
-					neededVids := make(map[uint32]bool, len(wantedKidToKey)*2)
-					for i := range count {
-						kid := binary.LittleEndian.Uint32(keyIDsB[i*4 : i*4+4])
-						key, match := wantedKidToKey[kid]
-						if !match {
-							continue
-						}
-						vid := binary.LittleEndian.Uint32(vecIDsB[i*4 : i*4+4])
-						if int(vid) >= unique {
-							continue
-						}
-						if !slices.Contains(vidsByKey[key], vid) {
-							vidsByKey[key] = append(vidsByKey[key], vid)
-							neededVids[vid] = true
-						}
-					}
+			if _, err := io.ReadFull(br, keyIDsB); err != nil {
+				return nil
+			}
+			pos += int64(len(keyIDsB))
 
-					unpacked := make(map[uint32][]float32, len(neededVids))
-					var mmBuf [8]byte
+			vecIDsB := make([]byte, count*4)
+			if _, err := io.ReadFull(br, vecIDsB); err != nil {
+				return nil
+			}
+			pos += int64(len(vecIDsB))
+
+			if rem := pos % djv2AlignBytes; rem != 0 {
+				if !discardStreamN(br, djv2AlignBytes-rem, &pos) {
+					return nil
+				}
+			}
+
+			pairs := make([]uint64, 0, min(count, len(wantedKidToKey)*8))
+			for i := range count {
+				kid := binary.LittleEndian.Uint32(keyIDsB[i*4 : i*4+4])
+				if _, match := wantedKidToKey[kid]; !match {
+					continue
+				}
+				vid := binary.LittleEndian.Uint32(vecIDsB[i*4 : i*4+4])
+				if int(vid) >= unique {
+					continue
+				}
+				pairs = append(pairs, (uint64(vid)<<32)|uint64(kid))
+			}
+			slices.Sort(pairs)
+			uniqPairs := pairs[:0]
+			for _, p := range pairs {
+				if len(uniqPairs) > 0 && uniqPairs[len(uniqPairs)-1] == p {
+					continue
+				}
+				uniqPairs = append(uniqPairs, p)
+			}
+
+			if len(uniqPairs) > 0 {
+				minMaxB := make([]byte, unique*8)
+				if _, err := io.ReadFull(br, minMaxB); err == nil {
+					pos += int64(len(minMaxB))
 					codeBuf := make([]byte, dim)
-					for vid := range neededVids {
-						if _, err := f.ReadAt(mmBuf[:], minMaxPos+int64(vid)*8); err != nil {
-							continue
+					vals := make([]float32, dim)
+					curVid := 0
+					pIdx := 0
+					for pIdx < len(uniqPairs) {
+						targetVid := int(uniqPairs[pIdx] >> 32)
+						if targetVid > curVid {
+							if !discardStreamN(br, int64(targetVid-curVid)*int64(dim), &pos) {
+								break
+							}
+							curVid = targetVid
 						}
-						if _, err := f.ReadAt(codeBuf, codesPos+int64(vid)*int64(dim)); err != nil {
-							continue
+						if _, err := io.ReadFull(br, codeBuf); err != nil {
+							break
 						}
-						mn := math.Float32frombits(binary.LittleEndian.Uint32(mmBuf[0:4]))
-						mx := math.Float32frombits(binary.LittleEndian.Uint32(mmBuf[4:8]))
-						vals := make([]float32, dim)
+						pos += int64(dim)
+						curVid++
+						mn := math.Float32frombits(binary.LittleEndian.Uint32(minMaxB[targetVid*8 : targetVid*8+4]))
+						mx := math.Float32frombits(binary.LittleEndian.Uint32(minMaxB[targetVid*8+4 : targetVid*8+8]))
 						dequantizeDJV2Row(codeBuf, mn, mx, vals)
-						unpacked[vid] = vals
-					}
-					for key, vids := range vidsByKey {
-						for _, vid := range vids {
-							if vals, ok := unpacked[vid]; ok {
+						for pIdx < len(uniqPairs) && int(uniqPairs[pIdx]>>32) == targetVid {
+							kid := uint32(uniqPairs[pIdx])
+							if key, ok := wantedKidToKey[kid]; ok {
 								addNormalized(key, vals)
 							}
+							pIdx++
 						}
 					}
 				}
@@ -1085,6 +1656,37 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 	return out
 }
 
+func quantizeDJV2Row(vals []float32, dst []byte) (minVal, maxVal float32) {
+	if len(vals) == 0 {
+		return 0, 0
+	}
+	minVal, maxVal = vals[0], vals[0]
+	for _, v := range vals[1:] {
+		if v < minVal {
+			minVal = v
+		}
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	if maxVal <= minVal {
+		clear(dst)
+		return minVal, minVal
+	}
+	invSpan := 255.0 / (float64(maxVal) - float64(minVal))
+	for i, v := range vals {
+		q := int(math.Round((float64(v) - float64(minVal)) * invSpan))
+		if q <= 0 {
+			dst[i] = 0
+		} else if q >= 255 {
+			dst[i] = 255
+		} else {
+			dst[i] = uint8(q) //nolint:gosec // clamped to [1, 254]
+		}
+	}
+	return minVal, maxVal
+}
+
 func dequantizeDJV2Row(codes []byte, minVal, maxVal float32, dst []float32) {
 	if maxVal <= minVal {
 		for i := range dst {
@@ -1105,7 +1707,7 @@ func dequantizeDJV2Row(codes []byte, minVal, maxVal float32, dst []float32) {
 	}
 }
 
-func accumulateDJW2WAL(walPath, wantModel string, wantDim int, wantedKeys map[string]bool, addFn func(string, []float32)) {
+func readDJW2WAL(walPath, wantModel string, wantDim int, fn func(key string, textHash [16]byte, vals []float32)) {
 	data, err := os.ReadFile(walPath)
 	if err != nil || len(data) < 12 || [4]byte(data[:4]) != djw2FileMagic {
 		return
@@ -1165,8 +1767,10 @@ func accumulateDJW2WAL(walPath, wantModel string, wantDim int, wantedKeys map[st
 			if br.Len() < 8+8+16+4 {
 				return
 			}
-			var skip32 [32]byte
-			_, _ = io.ReadFull(br, skip32[:])
+			var offIdent [16]byte
+			_, _ = io.ReadFull(br, offIdent[:])
+			var th [16]byte
+			_, _ = io.ReadFull(br, th[:])
 			key, ok := readStr(br)
 			if !ok || br.Len() < 8+dim {
 				return
@@ -1174,13 +1778,18 @@ func accumulateDJW2WAL(walPath, wantModel string, wantDim int, wantedKeys map[st
 			var mm [8]byte
 			_, _ = io.ReadFull(br, mm[:])
 			_, _ = io.ReadFull(br, codeBuf)
-			if !wantedKeys[key] {
-				continue
-			}
 			mn := math.Float32frombits(binary.LittleEndian.Uint32(mm[0:4]))
 			mx := math.Float32frombits(binary.LittleEndian.Uint32(mm[4:8]))
 			dequantizeDJV2Row(codeBuf, mn, mx, vals)
-			addFn(key, vals)
+			fn(key, th, vals)
 		}
 	}
+}
+
+func accumulateDJW2WAL(walPath, wantModel string, wantDim int, wantedKeys map[string]bool, addFn func(string, []float32)) {
+	readDJW2WAL(walPath, wantModel, wantDim, func(key string, _ [16]byte, vals []float32) {
+		if wantedKeys[key] {
+			addFn(key, vals)
+		}
+	})
 }

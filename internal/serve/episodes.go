@@ -30,8 +30,16 @@ func isSpawnedSession(meta index.SessionMeta) bool {
 	if meta.Kind == model.KindFork {
 		return false
 	}
+	if meta.Kind == "swarm" || meta.Kind == "artifact" {
+		return true
+	}
 	if meta.Agent != "" {
 		return true
+	}
+	if strings.EqualFold(meta.Harness, "antigravity") && !meta.IsPromotedNote() && meta.Lifecycle == "" {
+		if antigravityUUIDPrefix.MatchString(meta.ID) || antigravitySwarmUUIDExact.MatchString(meta.ID) {
+			return true
+		}
 	}
 	raw := strings.TrimSpace(meta.Title)
 	low := strings.ToLower(raw)
@@ -50,6 +58,12 @@ func isSpawnedSession(meta index.SessionMeta) bool {
 		return true
 	case strings.HasPrefix(low, "subagent:"), strings.HasPrefix(low, "subagent "), strings.HasPrefix(low, "[subagent"):
 		return true
+	case strings.Contains(low, "you are pupa"):
+		return true
+	case strings.Contains(low, "you are the **"):
+		return true
+	case strings.Contains(low, "[peer agent message"):
+		return true
 	}
 	// Empty zero-content shard with no edits, commands, or note lifecycle.
 	if raw == "" && meta.Words == 0 && len(meta.Touched) == 0 && !meta.RanCommand &&
@@ -67,7 +81,9 @@ func isSwarmWorkerOpener(meta index.SessionMeta) bool {
 		strings.HasPrefix(low, `agent: '@`) ||
 		strings.HasPrefix(low, "you have just started") ||
 		strings.Contains(low, "[swarm]") ||
-		strings.Contains(low, "your assignment (recorded on the board")
+		strings.Contains(low, "your assignment (recorded on the board") ||
+		strings.Contains(low, "you are the **") ||
+		strings.Contains(low, "[peer agent message")
 }
 
 // isWeakTitle reports whether a raw session title is empty, borrowed plumbing,
@@ -258,19 +274,30 @@ func buildLineage(entries []*catalogEntry) {
 	byHarnessID := make(map[string]*catalogEntry, len(entries))
 	byID := make(map[string][]*catalogEntry, len(entries))
 	for _, e := range entries {
-		byHarnessID[e.meta.Harness+":"+e.meta.ID] = e
+		byHarnessID[e.meta.Key()] = e
 		byID[e.meta.ID] = append(byID[e.meta.ID], e)
 	}
 
 	resolveParent := func(e *catalogEntry) *catalogEntry {
-		if e.meta.Parent == "" {
+		if e.meta.Parent != "" {
+			if p, ok := byHarnessID[e.meta.ParentKey()]; ok && p.key != e.key {
+				return p
+			}
+			if cands := byID[e.meta.Parent]; len(cands) == 1 && cands[0].key != e.key {
+				return cands[0]
+			}
 			return nil
 		}
-		if p, ok := byHarnessID[e.meta.Harness+":"+e.meta.Parent]; ok && p.key != e.key {
-			return p
-		}
-		if cands := byID[e.meta.Parent]; len(cands) == 1 && cands[0].key != e.key {
-			return cands[0]
+		if strings.EqualFold(e.meta.Harness, "antigravity") {
+			normID := NormalizeAntigravityID(e.meta.ID)
+			if normID != "" && normID != e.meta.ID {
+				if p, ok := byHarnessID[model.SessionKey(e.meta.Harness, normID)]; ok && p.key != e.key {
+					return p
+				}
+				if cands := byID[normID]; len(cands) == 1 && cands[0].key != e.key {
+					return cands[0]
+				}
+			}
 		}
 		return nil
 	}

@@ -24,6 +24,7 @@ type parsedTopic struct {
 	rawAliases   []string
 	c4Repos      []string
 	c4Hosts      []string
+	c4Sessions   []string
 }
 
 var (
@@ -31,7 +32,14 @@ var (
 	mdListPrefixRE   = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+`)
 	fileSchemeLinkRE = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
 	c4RepoPathRE     = regexp.MustCompile(`(?i)/(?:projects|repos|workspaces)/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
+	c4BeanpSrcRE     = regexp.MustCompile(`(?i)/beanp/src/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
+	c4TmpAIPathRE    = regexp.MustCompile(`(?i)/tmp/ai/([a-z0-9][a-z0-9._-]{1,40})(?:/([a-z0-9][a-z0-9._-]{1,40}))?(?:/|$)`)
 	c4SSHHostRE      = regexp.MustCompile(`(?i)\bssh\s+(?:-[a-z0-9]+\s+\S+\s+)*(?:[a-z0-9._-]+@)?([a-z0-9][a-z0-9._-]{1,40})\b`)
+	c4SessionLinkRE  = regexp.MustCompile(`(?i)\b(?:conversation|session)://([a-z0-9][a-z0-9._-]{3,80})`)
+	vaultTopicPathRE = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/wiki/topics/[^\s"'` + "`" + `()\[\]<>]*`)
+	vaultGorgeVaultRE = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*(?:/documents/notes/gorge/|/gorge/(?:gemini|ai-mode)/)[^\s"'` + "`" + `()\[\]<>]*`)
+	vaultAnyGorgeRE  = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/gorge/[^\s"'` + "`" + `()\[\]<>]*`)
+	vaultCrvPathRE   = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*\.crv\b`)
 )
 
 // builtInTopicAliases augments curated 5C cards with domain-specific bilingual
@@ -165,10 +173,13 @@ func parseTopicMarkdown(fileSlug, body string, mtime time.Time) parsedTopic {
 	if len(c1Lines) > 0 {
 		t.c1Summary = clipRunes(safeText(cleanTopicFileLinks(strings.Join(c1Lines, "\n"))), 650)
 	}
+	if !mtime.IsZero() && (t.updatedTime.IsZero() || mtime.After(t.updatedTime)) {
+		t.updatedTime = mtime
+	}
 	if t.updatedStr == "" && !t.updatedTime.IsZero() {
 		t.updatedStr = t.updatedTime.UTC().Format(time.RFC3339)
 	}
-	t.c4Repos, t.c4Hosts = harvestC4Tokens(rawC4Lines, t.slug)
+	t.c4Repos, t.c4Hosts, t.c4Sessions = harvestC4Tokens(rawC4Lines, t.slug)
 	t.aliases = buildTopicAliases(t.slug, fileSlug, t.rawAliases)
 	return t
 }
@@ -204,29 +215,48 @@ func parseTopicMetaLine(t *parsedTopic, line string) {
 	}
 }
 
-func harvestC4Tokens(lines []string, topicSlug string) (repos, hosts []string) {
+func harvestC4Tokens(lines []string, topicSlug string) (repos, hosts, sessions []string) {
 	if len(lines) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	seenRepo := make(map[string]bool)
 	seenHost := make(map[string]bool)
+	seenSess := make(map[string]bool)
+	addRepo := func(raw string, requireFamily bool) {
+		slug := canonicalRepoAlias(cleanSlug(raw))
+		if slug == "" || slug == "beanp" || isBlockedEmergentRepo(slug) || genericSubDirStems[slug] || langFromPath(raw) != "" || seenRepo[slug] {
+			return
+		}
+		if requireFamily && slug != topicSlug && !strings.Contains(slug, topicSlug) && !strings.Contains(topicSlug, slug) {
+			return
+		}
+		seenRepo[slug] = true
+		repos = append(repos, slug)
+	}
 	for _, line := range lines {
 		// Skip sibling-topic cross-references so one topic does not absorb another.
 		if strings.Contains(strings.ToLower(line), "sibling topic") {
 			continue
 		}
 		for _, m := range c4RepoPathRE.FindAllStringSubmatch(line, -1) {
+			if len(m) >= 2 {
+				addRepo(m[1], true)
+			}
+		}
+		for _, m := range c4BeanpSrcRE.FindAllStringSubmatch(line, -1) {
+			if len(m) >= 2 {
+				addRepo(m[1], false)
+			}
+		}
+		for _, m := range c4TmpAIPathRE.FindAllStringSubmatch(line, -1) {
 			if len(m) < 2 {
 				continue
 			}
-			slug := cleanSlug(m[1])
-			if slug == "" || slug == "beanp" || isBlockedEmergentRepo(slug) || seenRepo[slug] {
-				continue
-			}
-			// Keep repo pointers that belong to this card's own slug/family.
-			if slug == topicSlug || strings.Contains(slug, topicSlug) || strings.Contains(topicSlug, slug) {
-				seenRepo[slug] = true
-				repos = append(repos, slug)
+			seg1 := cleanSlug(m[1])
+			if seg1 != "" && !genericSubDirStems[seg1] && !isBlockedEmergentRepo(seg1) && langFromPath(m[1]) == "" {
+				addRepo(m[1], false)
+			} else if len(m) >= 3 && m[2] != "" {
+				addRepo(m[2], false)
 			}
 		}
 		for _, m := range c4SSHHostRE.FindAllStringSubmatch(line, -1) {
@@ -239,10 +269,21 @@ func harvestC4Tokens(lines []string, topicSlug string) (repos, hosts []string) {
 				hosts = append(hosts, h)
 			}
 		}
+		for _, m := range c4SessionLinkRE.FindAllStringSubmatch(line, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			sid := strings.ToLower(strings.TrimSpace(m[1]))
+			if sid != "" && !seenSess[sid] {
+				seenSess[sid] = true
+				sessions = append(sessions, sid)
+			}
+		}
 	}
 	slices.Sort(repos)
 	slices.Sort(hosts)
-	return repos, hosts
+	slices.Sort(sessions)
+	return repos, hosts, sessions
 }
 
 func parseTopicTime(s string) (time.Time, bool) {
@@ -480,8 +521,29 @@ func isVaultOrTopicCardPath(lowPath, topicSlug string) bool {
 		strings.Contains(lowPath, "/documents/notes/gorge/")
 }
 
+func stripVaultPathsForTopicMatch(low, topicSlug string) string {
+	if low == "" || (!strings.Contains(low, "/wiki/topics/") && !strings.Contains(low, ".crv") && !strings.Contains(low, "/gorge/")) {
+		return low
+	}
+	s := low
+	if strings.Contains(s, "/wiki/topics/") {
+		s = vaultTopicPathRE.ReplaceAllString(s, " ")
+	}
+	if strings.Contains(s, "/gorge/") {
+		if topicSlug == "gorge" {
+			s = vaultGorgeVaultRE.ReplaceAllString(s, " ")
+		} else {
+			s = vaultAnyGorgeRE.ReplaceAllString(s, " ")
+		}
+	}
+	if topicSlug != "carve" && strings.Contains(s, ".crv") {
+		s = vaultCrvPathRE.ReplaceAllString(s, " ")
+	}
+	return s
+}
+
 func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
-	isWebChat := e.meta.Harness == "gemini-web" || e.meta.Harness == "ai-mode"
+	isWebChat := IsWebHarness(e.meta.Harness)
 	// Prevent the 2,418-episode harness-repo false positive: imported Carve web
 	// chats carry repo:gemini-web / repo:ai-mode solely from their harness name.
 	if isWebChat && t.slug == e.meta.Harness {
@@ -493,12 +555,31 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 		return false
 	}
 
+	if len(t.c4Sessions) > 0 && e.meta.ID != "" {
+		idLow := strings.ToLower(e.meta.ID)
+		normLow := strings.ToLower(NormalizeAntigravityID(e.meta.ID))
+		for _, sid := range t.c4Sessions {
+			if idLow == sid || normLow == sid || (len(sid) >= 8 && (strings.HasPrefix(idLow, sid) || strings.HasPrefix(normLow, sid))) {
+				return true
+			}
+		}
+	}
+
 	if e.facetSet["repo:"+t.slug] || e.facetSet["host:"+t.slug] {
 		return true
 	}
 	for _, r := range t.c4Repos {
 		if e.facetSet["repo:"+r] {
 			return true
+		}
+		needle := "/" + r + "/"
+		for _, p := range e.touchedLow {
+			if isVaultOrTopicCardPath(p, t.slug) {
+				continue
+			}
+			if strings.Contains(p, needle) {
+				return true
+			}
 		}
 	}
 	for _, h := range t.c4Hosts {
@@ -517,11 +598,14 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 		e.primaryRepo != t.slug &&
 		!slices.Contains(t.c4Repos, e.primaryRepo)
 
+	titleClean := stripVaultPathsForTopicMatch(e.titleLow, t.slug)
+	settledClean := stripVaultPathsForTopicMatch(e.settledLow, t.slug)
+
 	for _, alias := range aliases {
 		if !isWebChat && matchTopicAlias(e.projectLow, alias) {
 			return true
 		}
-		if matchTopicAlias(e.titleLow, alias) || matchTopicAlias(e.settledLow, alias) {
+		if matchTopicAlias(titleClean, alias) || matchTopicAlias(settledClean, alias) {
 			return true
 		}
 		for _, p := range e.touchedLow {

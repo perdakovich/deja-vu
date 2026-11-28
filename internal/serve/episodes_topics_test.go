@@ -191,7 +191,12 @@ func TestTopicsParseMatchRedactionAndDrift(t *testing.T) {
 		"- Never leak " + fakeGH + " in journals.\n\n" +
 		"## 4. Connections & Canonical Pointers (C4)\n" +
 		"- Production VPS: ssh apinet\n"
-	if err := os.WriteFile(filepath.Join(dir, "apinet.md"), []byte(cardBody), 0o644); err != nil {
+	cardPath := filepath.Join(dir, "apinet.md")
+	if err := os.WriteFile(cardPath, []byte(cardBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	headerTime := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(cardPath, headerTime, headerTime); err != nil {
 		t.Fatal(err)
 	}
 

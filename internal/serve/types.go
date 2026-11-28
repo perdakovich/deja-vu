@@ -92,6 +92,7 @@ type SearchRequest struct {
 	Limit          int    // default 30, max 200
 	Offset         int
 	IncludeSpawned bool
+	AsOf           string // optional temporal cutoff (YYYY-MM-DD, RFC3339, or relative)
 }
 
 // GraphRequest holds parameters for Engine.Graph.
@@ -193,6 +194,7 @@ type SearchResponse struct {
 	Terms            []string                 `json:"terms"`
 	ActiveFacets     []ActiveFacet            `json:"active_facets"`
 	Since            string                   `json:"since"`
+	AsOf             string                   `json:"as_of,omitempty"`
 	Sort             string                   `json:"sort"`
 	IncludeSpawned   bool                     `json:"include_spawned"`
 	ElapsedMs        float64                  `json:"elapsed_ms"`
@@ -434,16 +436,41 @@ type RecallItem struct {
 }
 
 var (
-	safeIDPattern         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	antigravityUUIDPrefix = regexp.MustCompile(`^artifact-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})-`)
+	safeIDPattern             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	antigravityUUIDPrefix     = regexp.MustCompile(`^artifact-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:-|$)`)
+	antigravitySwarmUUIDExact = regexp.MustCompile(`^swarm-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:-|$)`)
+
+	ruLoginPassPairRE = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])логин\p{L}*\s*(?:\+|и|/|&|,)\s*парол\p{L}*\s*[:=—-]\s*)([^\n,;]+)`)
+	ruLoginPassBareRE = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])логин\p{L}*\s*(?:\+|и|/|&|,)\s*парол\p{L}*\s+)([A-Za-z0-9._@+-]{2,40}\s*/\s*[^\s,;]+)`)
+	ruPassAssignRE    = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])парол(?:ь|я|ю|ем|ём|е)\s*[:=—-]\s*)([^\s,;]+(?:\s*/\s*[^\s,;]+)?)`)
+	enCredAssignRE    = regexp.MustCompile(`(?i)(\b(?:password|passwd|passcode|api[_-]?key|client[_-]?secret|access[_-]?secret|secret[_-]?key|secret)\s*[:=]\s*)([^\s,;]+)`)
+	enLoginPassPairRE = regexp.MustCompile(`(?i)(\b(?:login|user(?:name)?)\s*[:=]\s*\S+\s+pass(?:word|wd|code)?\s*[:=]\s*)([^\s,;]+)`)
+	loginSlashPairRE  = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])(?:вход|login|logins|cred(?:ential)?s?|auth(?:entication)?|учетк\p{L}*|учётк\p{L}*)[^\n:=\[]{0,36}[:=—-]\s*)([A-Za-z0-9._@+-]{2,40}\s*/\s*[^\s,;]+)`)
+	spacedSecretTokRE = regexp.MustCompile(`(?i)((?:^|[^\p{L}\p{N}_])(?:токен\p{L}*|парол(?:ь|я|ю|ем|ём|е)|секрет\p{L}*|token|password|passwd|secret)\s+)([A-Za-z0-9/+=._-]{10,})`)
+	urlUserPassRE     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:)([^/\s@]{1,128})(@)`)
 )
 
+var benignCredPlaceholders = map[string]bool{
+	"true": true, "false": true, "null": true, "nil": true, "none": true,
+	"empty": true, "required": true, "optional": true, "string": true,
+	"bool": true, "boolean": true, "int": true, "integer": true,
+	"env": true, "stdin": true, "unset": true, "disabled": true, "enabled": true,
+	"masked": true, "redacted": true, "hidden": true,
+}
+
 // NormalizeAntigravityID extracts the parent 36-char conversation UUID when id
-// is an indexed Antigravity artifact key ("artifact-<uuid>-<slug>").
+// is an indexed Antigravity artifact ("artifact-<uuid>-<slug>") or swarm worker
+// ("swarm-<uuid>") key.
 func NormalizeAntigravityID(id string) string {
 	id = strings.TrimSpace(id)
 	if m := antigravityUUIDPrefix.FindStringSubmatch(id); len(m) == 2 {
 		return m[1]
+	}
+	if m := antigravitySwarmUUIDExact.FindStringSubmatch(id); len(m) == 2 {
+		return m[1]
+	}
+	if rest, ok := strings.CutPrefix(id, "swarm-"); ok && rest != "" {
+		return rest
 	}
 	return id
 }
@@ -476,11 +503,96 @@ func DefaultResumeResolver(harness, id, _ string) (cliCmd, webURL string) {
 	}
 }
 
+func isAlreadyRedactedValue(val string) bool {
+	low := strings.ToLower(strings.TrimSpace(val))
+	return strings.HasPrefix(low, "[redacted") || strings.HasPrefix(low, "<redacted")
+}
+
+func scrubRegexSecretValue(re *regexp.Regexp, s string, allowBenign bool) string {
+	return re.ReplaceAllStringFunc(s, func(match string) string {
+		sub := re.FindStringSubmatchIndex(match)
+		if len(sub) < 6 {
+			return match
+		}
+		prefix := match[sub[2]:sub[3]]
+		val := match[sub[4]:sub[5]]
+		if isAlreadyRedactedValue(val) {
+			return match
+		}
+		if allowBenign {
+			clean := strings.ToLower(strings.Trim(strings.TrimSpace(val), `"'`+"`"+`,.;:()[]{}`))
+			if clean == "" || benignCredPlaceholders[clean] {
+				return match
+			}
+		}
+		return prefix + "[REDACTED]"
+	})
+}
+
+func isOpaqueSecretToken(val string) bool {
+	s := strings.TrimRight(strings.TrimSpace(val), ".,;:!?)")
+	if len(s) < 10 {
+		return false
+	}
+	letters, digits, hexChars := 0, 0, 0
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			hexChars++
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			letters++
+			hexChars++
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			letters++
+		}
+	}
+	if hexChars == len(s) && digits > 0 && letters > 0 {
+		return true
+	}
+	return digits >= 2 && letters >= 3
+}
+
 func redactMask(s string) string {
 	if s == "" {
 		return ""
 	}
 	out, _ := redact.Text(s)
+	out = urlUserPassRE.ReplaceAllStringFunc(out, func(match string) string {
+		sub := urlUserPassRE.FindStringSubmatchIndex(match)
+		if len(sub) < 8 {
+			return match
+		}
+		val := match[sub[4]:sub[5]]
+		if isAlreadyRedactedValue(val) {
+			return match
+		}
+		return match[sub[2]:sub[3]] + "[REDACTED]" + match[sub[6]:sub[7]]
+	})
+	out = scrubRegexSecretValue(ruLoginPassPairRE, out, false)
+	out = scrubRegexSecretValue(ruLoginPassBareRE, out, false)
+	out = scrubRegexSecretValue(enLoginPassPairRE, out, true)
+	out = scrubRegexSecretValue(loginSlashPairRE, out, false)
+	out = scrubRegexSecretValue(ruPassAssignRE, out, true)
+	out = scrubRegexSecretValue(enCredAssignRE, out, true)
+	out = spacedSecretTokRE.ReplaceAllStringFunc(out, func(match string) string {
+		sub := spacedSecretTokRE.FindStringSubmatchIndex(match)
+		if len(sub) < 6 {
+			return match
+		}
+		prefix := match[sub[2]:sub[3]]
+		val := match[sub[4]:sub[5]]
+		if isAlreadyRedactedValue(val) || !isOpaqueSecretToken(val) {
+			return match
+		}
+		trail := ""
+		trimmed := strings.TrimRight(val, ".,;:!?)")
+		if len(trimmed) < len(val) {
+			trail = val[len(trimmed):]
+		}
+		return prefix + "[REDACTED]" + trail
+	})
 	return out
 }
 

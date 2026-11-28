@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
@@ -22,33 +23,112 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 	snap := e.snapshot()
 	pol := policy.Load()
 
-	// 1. Local promoted notes + synced lifecycle decisions.
+	// 1. Local promoted notes, standalone `deja remember` notes, and synced lifecycle decisions.
 	loaded := sources.LoadPromotedNotes()
 	keptNotes := make([]sources.PromotedNote, 0, len(loaded))
+	seenNote := make(map[string]bool, len(loaded)+16)
 	for _, n := range loaded {
 		if n.Project != "" && !pol.Allows(policy.ActivationSearch, n.Project) {
 			continue
 		}
 		keptNotes = append(keptNotes, n)
+		seenNote[noteDedupeKey(n.Project, n.Text)] = true
 	}
 	notesWithheld := len(loaded) - len(keptNotes)
 
-	for _, ent := range snap.entries {
-		m := ent.meta
-		if m.Lifecycle == "" || !sources.NoteStates[m.Lifecycle] {
+	// 1b. Standalone `deja remember` notes from notes.jsonl / .deja/notes.jsonl.
+	for _, s := range sources.LoadNotes() {
+		if s.IsPromotedNote() || len(s.Messages) == 0 {
 			continue
 		}
-		text := strings.TrimSpace(m.LifecycleNote)
-		if text == "" {
-			text = m.Title
+		if s.Project != "" && !pol.Allows(policy.ActivationSearch, s.Project) {
+			notesWithheld += len(s.Messages)
+			continue
 		}
-		keptNotes = append(keptNotes, sources.PromotedNote{
-			Project: m.Project,
-			State:   m.Lifecycle,
-			Title:   m.Title,
-			Text:    text,
-			At:      m.LifecycleTime(),
-		})
+		for _, msg := range s.Messages {
+			txt := strings.TrimSpace(msg.Text)
+			if txt == "" {
+				continue
+			}
+			dk := noteDedupeKey(s.Project, txt)
+			if seenNote[dk] {
+				continue
+			}
+			seenNote[dk] = true
+			at := msg.Time
+			if at.IsZero() {
+				at = s.Updated
+			}
+			keptNotes = append(keptNotes, sources.PromotedNote{
+				Project: s.Project,
+				State:   "remembered",
+				Title:   firstLineOfNote(txt),
+				Text:    txt,
+				At:      at,
+			})
+		}
+	}
+
+	// 1c. Synced lifecycle decisions & indexed standalone `deja` remember sessions.
+	for _, ent := range snap.entries {
+		m := ent.meta
+		if m.Lifecycle != "" && sources.NoteStates[m.Lifecycle] {
+			text := strings.TrimSpace(m.LifecycleNote)
+			if text == "" {
+				text = m.Title
+			}
+			keptNotes = append(keptNotes, sources.PromotedNote{
+				Project: m.Project,
+				State:   m.Lifecycle,
+				Title:   m.Title,
+				Text:    text,
+				At:      m.LifecycleTime(),
+			})
+			seenNote[noteDedupeKey(m.Project, text)] = true
+			continue
+		}
+		if m.Harness != model.NotesHarness || m.Lifecycle != "" || m.IsPromotedNote() {
+			continue
+		}
+		full, ok, err := e.loadSessionCached(snap.stamp, m.Harness, m.ID, m.Path)
+		if err == nil && ok && len(full.Messages) > 0 {
+			for _, msg := range full.Messages {
+				txt := strings.TrimSpace(msg.Text)
+				if txt == "" {
+					continue
+				}
+				dk := noteDedupeKey(m.Project, txt)
+				if seenNote[dk] {
+					continue
+				}
+				seenNote[dk] = true
+				at := msg.Time
+				if at.IsZero() {
+					at = m.Updated
+				}
+				keptNotes = append(keptNotes, sources.PromotedNote{
+					Project: m.Project,
+					State:   "remembered",
+					Title:   firstLineOfNote(txt),
+					Text:    txt,
+					At:      at,
+				})
+			}
+			continue
+		}
+		if txt := strings.TrimSpace(m.Title); txt != "" {
+			dk := noteDedupeKey(m.Project, txt)
+			if !seenNote[dk] {
+				seenNote[dk] = true
+				keptNotes = append(keptNotes, sources.PromotedNote{
+					Project: m.Project,
+					State:   "remembered",
+					Title:   firstLineOfNote(txt),
+					Text:    txt,
+					At:      m.Updated,
+				})
+			}
+		}
 	}
 	sort.SliceStable(keptNotes, func(i, j int) bool {
 		return keptNotes[i].At.After(keptNotes[j].At)
@@ -117,6 +197,19 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 		RecallsWithheld: recallsWithheld,
 		PolicyRule:      snap.policyRule,
 	}
+}
+
+func noteDedupeKey(project, text string) string {
+	return strings.TrimSpace(project) + "\x00" + strings.TrimSpace(text)
+}
+
+func firstLineOfNote(text string) string {
+	for line := range strings.SplitSeq(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return clipRunes(trimmed, 120)
+		}
+	}
+	return ""
 }
 
 func clipNoteBody(s string) string {
