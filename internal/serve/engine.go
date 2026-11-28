@@ -18,6 +18,8 @@ import (
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
+	"github.com/vshulcz/deja-vu/internal/userconfig"
+	"net/http"
 )
 
 const (
@@ -59,6 +61,8 @@ type catalogSnapshot struct {
 	stamp          string
 	topicsStamp    string
 	policyStamp    string
+	vecStamp       string
+	vec            *sidecarHandle
 	policyRule     string
 	policyWithheld int
 	hiddenProjects map[string]bool
@@ -117,6 +121,36 @@ type Engine struct {
 	searchCache  []searchCacheEntry
 	sessionCache []sessionCacheEntry
 	snippetCache []snippetCacheEntry
+
+	semMu         sync.Mutex
+	queryVecCache []queryVecCacheEntry
+	breakerURL    string
+	breakerUntil  time.Time
+	cfgFileStamp  string
+	cachedUserCfg userconfig.Config
+	embedHTTP     *http.Client
+}
+
+// Close releases any open mmap-backed DJV2 vector sidecar and idle HTTP
+// connections held by Engine. It is safe to call multiple times.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	var prevVec *sidecarHandle
+	if e.snap != nil {
+		prevVec = e.snap.vec
+	}
+	e.mu.Unlock()
+
+	e.clearCaches()
+
+	e.semMu.Lock()
+	e.queryVecCache = nil
+	httpClient := e.embedHTTP
+	e.semMu.Unlock()
+	if httpClient != nil {
+		httpClient.CloseIdleConnections()
+	}
+	return prevVec.retire()
 }
 
 // NewEngine loads the warm session catalog from cfg.IndexDir without mutating
@@ -150,33 +184,42 @@ func (e *Engine) now() time.Time {
 	return e.cfg.Now()
 }
 
-// ReloadIfStale checks the index manifest, topics directory, and policy file
-// mtimes and atomically swaps the in-memory catalog only when something changed.
+// ReloadIfStale checks the index manifest, topics directory, policy file, and
+// DJV2 vector sidecar mtimes and atomically swaps the in-memory catalog only
+// when something changed, retiring any superseded mmap handle cleanly.
 func (e *Engine) ReloadIfStale() error {
 	idxStamp := index.Stamp(e.cfg.IndexDir)
 	topStamp := topicsDirStamp(e.cfg.TopicsDir)
 	polStamp := policyFileStamp()
+	vecStamp := vectorsSidecarStamp(e.cfg.IndexDir)
 
 	e.mu.RLock()
 	cur := e.snap
 	e.mu.RUnlock()
-	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp {
+	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
 		return nil
 	}
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp {
+	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp && e.snap.vecStamp == vecStamp {
+		e.mu.Unlock()
 		return nil
 	}
 	next, err := e.loadSnapshot()
 	if err != nil {
+		e.mu.Unlock()
 		return err
 	}
-	indexOrPolicyChanged := e.snap == nil || e.snap.stamp != next.stamp || e.snap.policyStamp != next.policyStamp
+	prev := e.snap
+	indexOrPolicyChanged := prev == nil || prev.stamp != next.stamp || prev.policyStamp != next.policyStamp || prev.vecStamp != next.vecStamp
 	e.snap = next
 	if indexOrPolicyChanged {
 		e.clearCaches()
+	}
+	e.mu.Unlock()
+
+	if prev != nil && prev.vec != nil {
+		_ = prev.vec.retire()
 	}
 	return nil
 }
@@ -313,7 +356,12 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 		}
 	}
 
-	autoTopics := buildAutoTopics(entries, topics, rules, e.now())
+	vec := openSidecarHandle(dir)
+	vecDir := ""
+	if vec != nil {
+		vecDir = dir
+	}
+	autoTopics := buildAutoTopicsWithVectors(entries, topics, rules, e.now(), true, vecDir)
 
 	dateStart, dateEnd := "", ""
 	if len(entries) > 0 {
@@ -324,10 +372,18 @@ func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
 	for _, t := range topics {
 		topicSlugs = append(topicSlugs, t.slug)
 	}
+	vecStamp := ""
+	if vec != nil {
+		vecStamp = vec.stamp
+	} else {
+		vecStamp = vectorsSidecarStamp(dir)
+	}
 	return &catalogSnapshot{
 		stamp:          index.Stamp(dir),
 		topicsStamp:    topicsDirStamp(e.cfg.TopicsDir),
 		policyStamp:    policyFileStamp(),
+		vecStamp:       vecStamp,
+		vec:            vec,
 		policyRule:     policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
 		policyWithheld: withheld,
 		hiddenProjects: hiddenProjects,
@@ -408,7 +464,7 @@ func isPreservedFile(meta index.SessionMeta) bool {
 		return false
 	}
 	low := strings.ToLower(p)
-	if !strings.HasSuffix(low, ".jsonl") && !strings.HasSuffix(low, ".jsonl.zst") && !strings.HasSuffix(low, ".json") {
+	if !strings.HasSuffix(low, ".jsonl") && !strings.HasSuffix(low, ".jsonl.zst") && !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".crv") {
 		return false
 	}
 	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
@@ -523,7 +579,7 @@ func (e *Engine) putSnippetCache(key string, val snippetCacheValue) {
 	e.snippetCache = append(e.snippetCache, snippetCacheEntry{key: key, val: val})
 }
 
-func (e *Engine) loadSessionCached(stamp, harness, id string) (model.Session, bool, error) {
+func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model.Session, bool, error) {
 	cacheKey := stamp + "\x00" + harness + ":" + id
 	e.cacheMu.Lock()
 	for i := range e.sessionCache {
@@ -547,6 +603,11 @@ func (e *Engine) loadSessionCached(stamp, harness, id string) (model.Session, bo
 	} else {
 		s, ok, err = index.FindByID(e.cfg.IndexDir, id)
 	}
+	if (err != nil || !ok || len(s.Messages) == 0) && strings.HasSuffix(strings.ToLower(strings.TrimSpace(sourcePath)), ".crv") {
+		if crvSess, crvOK := parseCarveTranscriptFallback(harness, sourcePath); crvOK {
+			s, ok, err = crvSess, true, nil
+		}
+	}
 	if err != nil {
 		return model.Session{}, false, err
 	}
@@ -558,6 +619,25 @@ func (e *Engine) loadSessionCached(stamp, harness, id string) (model.Session, bo
 	e.sessionCache = append(e.sessionCache, sessionCacheEntry{key: cacheKey, session: s, ok: ok})
 	e.cacheMu.Unlock()
 	return s, ok, nil
+}
+
+func parseCarveTranscriptFallback(harness, p string) (model.Session, bool) {
+	var (
+		sessions []model.Session
+		err      error
+	)
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "gemini-web":
+		sessions, err = sources.ParseGeminiWebFile(p)
+	case "ai-mode":
+		sessions, err = sources.ParseAiModeFile(p)
+	default:
+		sessions, err = sources.ParseCarveFile(p)
+	}
+	if err != nil || len(sessions) == 0 || len(sessions[0].Messages) == 0 {
+		return model.Session{}, false
+	}
+	return sessions[0], true
 }
 
 // snapshotWithheld matches cmd/deja/view.go's recall snapshot filtering so

@@ -63,11 +63,13 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 
 	// Step 1: When free text is present, pull cached full-text hits (and their
 	// precomputed message score buckets) from the on-disk index (read-only) and
-	// blend them with an instant full-catalog scan.
+	// blend them with an instant full-catalog scan and optional DJV2 mmap vectors.
 	var textHits map[string]model.Session
 	var msgHits map[string]messageScoreHits
+	var semHits map[string]semanticHit
 	if pq.FreeText != "" {
 		textHits, msgHits = e.lookupTextHits(snap.stamp, pq)
+		semHits = e.lookupSemanticHits(snap, pq)
 	}
 
 	allMatched := make([]scoredEpisode, 0, 64)
@@ -99,6 +101,9 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			preHits = &mhCopy
 		}
 		score, reasons := scoreEntryWithPrecomputed(ent, preHits, pq, now)
+		if sh, hasSem := semHits[ent.key]; hasSem {
+			score, reasons = fuseLexicalAndSemantic(ent, score, reasons, sh, now)
+		}
 		if score <= 0 {
 			continue
 		}
@@ -112,7 +117,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		if includeSpawned || !ent.isSpawned {
 			visibleIdxByKey[ent.key] = len(visibleMatched)
 			visibleMatched = append(visibleMatched, se)
-		} else if ent.collapsedUnder != "" && score >= 4.0 && hasSubstantiveReason(reasons) {
+		} else if ent.collapsedUnder != "" && score >= 4.0 && hasSubstantiveReason(reasons) && (len(reasons) > 1 || reasons[0] != "semantic" || score >= 6.5) {
 			boost := min(6.0, math.Round(score*0.35*10.0)/10.0)
 			if boost > parentBoost[ent.collapsedUnder] {
 				parentBoost[ent.collapsedUnder] = boost
@@ -446,6 +451,64 @@ func scoreEntryWithPrecomputed(ent *catalogEntry, pre *messageScoreHits, pq Pars
 	return finalScore, orderedReasons
 }
 
+// fuseLexicalAndSemantic blends calibrated DJV2 cosine tail evidence and
+// Reciprocal Rank Fusion with Action-Authority lexical scores so exact
+// file/command/identifier hits remain #1 while conceptual and cross-lingual
+// RU<->EN queries rescue high-cosine episodes with zero verbatim token overlap.
+func fuseLexicalAndSemantic(ent *catalogEntry, lexScore float64, lexReasons []string, sh semanticHit, now time.Time) (float64, []string) {
+	if lexScore > 0 {
+		boost := 3.5*sh.ev + 2.5*sh.rrf
+		if !hasSubstantiveReason(lexReasons) {
+			boost *= 0.20
+		}
+		outReasons := lexReasons
+		if !slices.Contains(outReasons, "semantic") {
+			outReasons = append(slices.Clone(lexReasons), "semantic")
+		}
+		return math.Round((lexScore+boost)*10.0) / 10.0, outReasons
+	}
+	if !sh.canRescue {
+		return 0, nil
+	}
+	ageDays := 0.0
+	if !ent.meta.Updated.IsZero() && now.After(ent.meta.Updated) {
+		ageDays = now.Sub(ent.meta.Updated).Hours() / 24.0
+	}
+	recency := 1.0 + 0.25/(1.0+ageDays/14.0)
+	rawRescue := 2.5 + 5.0*sh.ev + 2.0*sh.rrf
+	return math.Round(rawRescue*recency*10.0) / 10.0, []string{"semantic"}
+}
+
+func stripCarveEnvelopeForConclusion(harness string, msgs []model.Message) []model.Message {
+	if len(msgs) == 0 || (harness != "gemini-web" && harness != "ai-mode" && harness != "carve") {
+		return msgs
+	}
+	out := make([]model.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role != model.RoleAssistant {
+			out = append(out, m)
+			continue
+		}
+		txt := m.Text
+		if strings.HasPrefix(txt, "[Thinking]\n") {
+			if _, after, ok := strings.Cut(txt, "\n\n"); ok {
+				txt = after
+			} else {
+				txt = ""
+			}
+		}
+		if before, _, ok := strings.Cut(txt, "\n\nSources:\n"); ok {
+			txt = before
+		} else if strings.HasPrefix(txt, "Sources:\n") {
+			txt = ""
+		}
+		mCopy := m
+		mCopy.Text = strings.TrimSpace(txt)
+		out = append(out, mCopy)
+	}
+	return out
+}
+
 type messageScoreHits struct {
 	userHits           int
 	assistantHits      int
@@ -555,7 +618,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			toolMatchCount = cached.toolMatchCount
 		} else {
 			var msgs []model.Message
-			if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID); err == nil && ok {
+			if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
 				msgs = full.Messages
 				totalTurns = len(msgs)
 			} else if se.loaded != nil {
@@ -574,7 +637,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 				}
 			}
 			if pq.FreeText == "" || len(snippets) == 0 {
-				conclusion = extractConclusion(ent.meta.Settled, msgs, title)
+				conclusion = extractConclusion(ent.meta.Settled, stripCarveEnvelopeForConclusion(ent.meta.Harness, msgs), title)
 			}
 			e.putSnippetCache(snipKey, snippetCacheValue{
 				title:          title,
@@ -1229,7 +1292,7 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 		return SessionResponse{}, false, nil
 	}
 
-	full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID)
+	full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path)
 	if err != nil {
 		return SessionResponse{}, false, err
 	}

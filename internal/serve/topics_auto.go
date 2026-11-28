@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/vshulcz/deja-vu/internal/embed"
 )
 
 const (
@@ -58,6 +60,7 @@ type topicCandidate struct {
 	docSet       map[int]bool
 	uniqueCount  int
 	extraTerms   []string
+	mergedTitles []string
 	primaryScore float64
 }
 
@@ -212,7 +215,11 @@ func (e *Engine) Topics(req TopicsRequest) TopicsResponse {
 
 	cat := snap.autoTopics
 	if cat == nil || cat.dayKey != formatDay(now) {
-		cat = buildAutoTopicsWithStamp(snap.entries, snap.topics, snap.rules, now, false)
+		vecDir := ""
+		if snap.vec != nil {
+			vecDir = e.cfg.IndexDir
+		}
+		cat = buildAutoTopicsWithVectors(snap.entries, snap.topics, snap.rules, now, false, vecDir)
 	}
 
 	kind := normalizeTopicsKind(req.Kind)
@@ -399,10 +406,14 @@ func (c *autoTopicCatalog) railItems() []TopicRailItem {
 // the in-memory catalogEntry slice in <15ms without reading records.bin or vectors,
 // stamping "topic:<slug>" into each matching entry's facetSet for exact extent parity.
 func buildAutoTopics(entries []*catalogEntry, curated []parsedTopic, rules FacetRules, now time.Time) *autoTopicCatalog {
-	return buildAutoTopicsWithStamp(entries, curated, rules, now, true)
+	return buildAutoTopicsWithVectors(entries, curated, rules, now, true, "")
 }
 
-func buildAutoTopicsWithStamp(entries []*catalogEntry, curated []parsedTopic, _ FacetRules, now time.Time, stampFacets bool) *autoTopicCatalog {
+func buildAutoTopicsWithStamp(entries []*catalogEntry, curated []parsedTopic, rules FacetRules, now time.Time, stampFacets bool) *autoTopicCatalog {
+	return buildAutoTopicsWithVectors(entries, curated, rules, now, stampFacets, "")
+}
+
+func buildAutoTopicsWithVectors(entries []*catalogEntry, curated []parsedTopic, _ FacetRules, now time.Time, stampFacets bool, indexDir string) *autoTopicCatalog {
 	docs, globalBins, totalUniqueThreads := prepareTopicDocs(entries, now)
 
 	// 1. Curated 5C topics.
@@ -418,7 +429,7 @@ func buildAutoTopicsWithStamp(entries []*catalogEntry, curated []parsedTopic, _ 
 			claimedForB[i] = true
 		}
 	}
-	trackBCands := discoverLexicalTopics(docs, curatedCands, trackACands, claimedForB, totalUniqueThreads)
+	trackBCands := discoverLexicalTopics(docs, curatedCands, trackACands, claimedForB, totalUniqueThreads, indexDir)
 
 	// Combine all candidates with guaranteed unique ASCII-clean slugs.
 	allCands := make([]*topicCandidate, 0, len(curatedCands)+len(trackACands)+len(trackBCands))
@@ -797,7 +808,7 @@ type lexicalTermStats struct {
 	surfaceFreq map[string]int
 }
 
-func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, claimed []bool, totalUniqueThreads int) []*topicCandidate {
+func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, claimed []bool, totalUniqueThreads int, indexDir string) []*topicCandidate {
 	pool, repPool := collectLexicalPool(docs, claimed)
 	nPoolThreads := len(repPool)
 	if nPoolThreads < 4 {
@@ -810,7 +821,7 @@ func discoverLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, c
 	}
 
 	avgClassMass := max(12.0, globalTokenMass/float64(max(1, nPoolThreads))*6.0)
-	return selectAndAttachLexicalTopics(docs, curated, trackA, hotUni, hotBi, avgClassMass)
+	return selectAndAttachLexicalTopics(docs, curated, trackA, hotUni, hotBi, avgClassMass, indexDir)
 }
 
 func collectLexicalPool(docs []topicDoc, claimed []bool) (pool, repPool []int) {
@@ -950,7 +961,7 @@ func mineHotLexicalTerms(docs []topicDoc, pool, repPool []int, totalUniqueThread
 	return hotUni, hotBi, globalTokenMass
 }
 
-func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, hotUni, hotBi map[string]*lexicalTermStats, avgClassMass float64) []*topicCandidate {
+func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandidate, hotUni, hotBi map[string]*lexicalTermStats, avgClassMass float64, indexDir string) []*topicCandidate {
 	type scoredTerm struct {
 		key        string
 		surface    string
@@ -995,7 +1006,12 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		return strings.Compare(a.key, b.key)
 	})
 
-	accepted := make([]*topicCandidate, 0, topicMaxEmergentResearch)
+	preMergeCap := topicMaxEmergentResearch
+	if strings.TrimSpace(indexDir) != "" {
+		preMergeCap = topicMaxEmergentResearch * 2
+	}
+
+	accepted := make([]*topicCandidate, 0, preMergeCap)
 	for _, rt := range ranked {
 		slug := transliterateSlug(rt.surface)
 		if slug == "" || isBlockedEmergentRepo(slug) {
@@ -1021,7 +1037,7 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 				break
 			}
 		}
-		if merged || len(accepted) >= topicMaxEmergentResearch {
+		if merged || len(accepted) >= preMergeCap {
 			continue
 		}
 		accepted = append(accepted, &topicCandidate{
@@ -1035,22 +1051,137 @@ func selectAndAttachLexicalTopics(docs []topicDoc, curated, trackA []*topicCandi
 		})
 	}
 
+	if strings.TrimSpace(indexDir) != "" && len(accepted) >= 2 {
+		accepted = mergeCrossLingualTopicCandidates(docs, accepted, indexDir)
+	}
+	if len(accepted) > topicMaxEmergentResearch {
+		accepted = accepted[:topicMaxEmergentResearch]
+	}
+
 	// Soft cross-attachment: attach non-boilerplate CLI episodes whose cleaned
 	// title or settled conclusion explicitly contains an accepted research phrase.
 	for _, cand := range accepted {
-		phrase := strings.ToLower(cand.title)
+		phrases := make([]string, 0, 1+len(cand.mergedTitles))
+		phrases = append(phrases, strings.ToLower(cand.title))
+		for _, mt := range cand.mergedTitles {
+			if low := strings.ToLower(mt); low != "" && !slices.Contains(phrases, low) {
+				phrases = append(phrases, low)
+			}
+		}
 		for i, doc := range docs {
 			if doc.isWebChat || doc.isBoilerplate || cand.docSet[i] {
 				continue
 			}
-			if matchTopicAlias(doc.entry.titleLow, phrase) || matchTopicAlias(doc.entry.settledLow, phrase) {
-				cand.docSet[i] = true
+			for _, phrase := range phrases {
+				if matchTopicAlias(doc.entry.titleLow, phrase) || matchTopicAlias(doc.entry.settledLow, phrase) {
+					cand.docSet[i] = true
+					break
+				}
 			}
 		}
 		cand.docIndices = sortedDocIndices(cand.docSet)
 		cand.uniqueCount = countUniqueThreads(docs, cand.docSet)
 	}
 	return accepted
+}
+
+func mergeCrossLingualTopicCandidates(docs []topicDoc, cands []*topicCandidate, indexDir string) []*topicCandidate {
+	wantedKeys := make(map[string]bool, len(cands)*6)
+	for _, c := range cands {
+		for idx := range c.docSet {
+			wantedKeys[docs[idx].entry.key] = true
+		}
+	}
+	sessionVecs := loadDJV2SessionMeanVectors(indexDir, wantedKeys)
+	if len(sessionVecs) < 2 {
+		return cands
+	}
+
+	centroids := make([][]float32, len(cands))
+	for i, c := range cands {
+		centroids[i] = computeCandidateCentroid(docs, c, sessionVecs)
+	}
+
+	out := slices.Clone(cands)
+	for i := 0; i < len(out); i++ {
+		if centroids[i] == nil {
+			continue
+		}
+		for j := i + 1; j < len(out); {
+			if centroids[j] == nil || embed.Cosine(centroids[i], centroids[j]) < crossLingualTopicCosine {
+				j++
+				continue
+			}
+			other := out[j]
+			for idx := range other.docSet {
+				out[i].docSet[idx] = true
+			}
+			if other.title != "" && other.title != out[i].title {
+				if !slices.Contains(out[i].mergedTitles, other.title) {
+					out[i].mergedTitles = append(out[i].mergedTitles, other.title)
+				}
+				if !slices.Contains(out[i].extraTerms, other.title) {
+					out[i].extraTerms = append(out[i].extraTerms, other.title)
+				}
+			}
+			for _, et := range other.extraTerms {
+				if et != out[i].title && !slices.Contains(out[i].extraTerms, et) {
+					out[i].extraTerms = append(out[i].extraTerms, et)
+				}
+			}
+			out[i].uniqueCount = countUniqueThreads(docs, out[i].docSet)
+			centroids[i] = computeCandidateCentroid(docs, out[i], sessionVecs)
+			out = slices.Delete(out, j, j+1)
+			centroids = slices.Delete(centroids, j, j+1)
+		}
+	}
+	return out
+}
+
+func computeCandidateCentroid(docs []topicDoc, cand *topicCandidate, sessionVecs map[string][]float32) []float32 {
+	if len(cand.docSet) == 0 {
+		return nil
+	}
+	indices := sortedDocIndices(cand.docSet)
+	seenThreads := make(map[int]bool, len(indices))
+	var sum []float64
+	embeddedThreads := 0
+	for _, idx := range indices {
+		doc := docs[idx]
+		if seenThreads[doc.threadID] {
+			continue
+		}
+		vec, ok := sessionVecs[doc.entry.key]
+		if !ok || len(vec) == 0 {
+			continue
+		}
+		seenThreads[doc.threadID] = true
+		if sum == nil {
+			sum = make([]float64, len(vec))
+		} else if len(vec) != len(sum) {
+			continue
+		}
+		for d, v := range vec {
+			sum[d] += float64(v)
+		}
+		embeddedThreads++
+	}
+	if embeddedThreads < 2 || len(sum) == 0 {
+		return nil
+	}
+	var normSq float64
+	for _, v := range sum {
+		normSq += v * v
+	}
+	if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+		return nil
+	}
+	inv := 1.0 / math.Sqrt(normSq)
+	out := make([]float32, len(sum))
+	for d, v := range sum {
+		out[d] = float32(v * inv)
+	}
+	return out
 }
 
 func foldBigramKey(bg string) string {
