@@ -17,6 +17,9 @@
     cursor: '#5fd7d7',
     opencode: '#5fafff',
     gemini: '#d75fd7',
+    'gemini-web': '#d75fd7',
+    'ai-mode': '#5fafff',
+    carve: '#afafff',
     aider: '#d7af00',
     antigravity: '#87afff',
     copilot: '#afafff',
@@ -270,7 +273,13 @@
       case 'user':
         return 'you';
       case 'assistant':
+      case 'model':
         return harness || 'agent';
+      case 'thoughts':
+      case 'thinking':
+        return 'thinking';
+      case 'sources':
+        return 'sources';
       case 'command':
         return 'ran';
       case 'tool-output':
@@ -285,6 +294,18 @@
       default:
         return r || 'turn';
     }
+  }
+
+  function isDialogueRole(role) {
+    const r = String(role || '').toLowerCase();
+    return r === 'user' || r === 'assistant' || r === 'model';
+  }
+
+  function isFoldableTurnMsg(msg) {
+    if (!msg) return false;
+    if (msg.is_work) return true;
+    const r = String(msg.role || '').toLowerCase();
+    return r === 'thoughts' || r === 'thinking' || r === 'sources';
   }
 
   function cleanAgentLabel(ch) {
@@ -1745,8 +1766,7 @@
 
   function isDialogueHitObj(h) {
     if (typeof h.is_dialogue === 'boolean') return h.is_dialogue;
-    const role = String(h.role || '').toLowerCase();
-    return role === 'user' || role === 'assistant';
+    return isDialogueRole(h.role);
   }
 
   function hottestTurnForEpisode(ep) {
@@ -1755,8 +1775,7 @@
 
     // Prefer top dialogue snippet turn so clicking the row lands on the quoted excerpt.
     for (const sn of snippets) {
-      const r = String(sn.role || '').toLowerCase();
-      if ((r === 'user' || r === 'assistant') && sn.turn_index !== undefined) {
+      if (isDialogueRole(sn.role) && sn.turn_index !== undefined) {
         return sn.turn_index;
       }
     }
@@ -2502,7 +2521,7 @@
       const dialogueMatched = Array.isArray(sess.dialogue_matched_turns)
         ? sess.dialogue_matched_turns.slice()
         : messages
-            .filter((m) => m.is_match && !m.is_work && (m.role === 'user' || m.role === 'assistant'))
+            .filter((m) => m.is_match && !isFoldableTurnMsg(m) && isDialogueRole(m.role))
             .map((m) => m.turn_index);
 
       state.reader.allMatchedTurns = allMatched;
@@ -2535,7 +2554,7 @@
       }
       if (jumpTurn !== null && jumpTurn !== undefined) {
         const targetMsg = messages.find((m) => m.turn_index === jumpTurn);
-        if (targetMsg && targetMsg.is_work) {
+        if (targetMsg && isFoldableTurnMsg(targetMsg)) {
           markWorkGroupExpandedForTurn(messages, jumpTurn);
         }
       }
@@ -2566,13 +2585,13 @@
   function markWorkGroupExpandedForTurn(messages, targetTurn) {
     let i = 0;
     while (i < messages.length) {
-      if (!messages[i].is_work) {
+      if (!isFoldableTurnMsg(messages[i])) {
         i++;
         continue;
       }
       const startTurn = messages[i].turn_index;
       let contains = false;
-      while (i < messages.length && messages[i].is_work) {
+      while (i < messages.length && isFoldableTurnMsg(messages[i])) {
         if (messages[i].turn_index === targetTurn) contains = true;
         i++;
       }
@@ -2609,16 +2628,274 @@
     }
   }
 
+  function sliceSpans(spans, sliceStart, sliceEnd) {
+    if (!spans || !spans.length || sliceEnd <= sliceStart) return [];
+    const len = sliceEnd - sliceStart;
+    const out = [];
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i][0];
+      const e = spans[i][1];
+      if (e <= sliceStart) continue;
+      if (s >= sliceEnd) break;
+      const rs = Math.max(0, s - sliceStart);
+      const re = Math.min(len, e - sliceStart);
+      if (re > rs) out.push([rs, re]);
+    }
+    return out;
+  }
+
+  function extractSourceDomains(sourcesText, maxDomains) {
+    const domains = [];
+    const seen = new Set();
+    const pushHost = (rawHost) => {
+      const clean = String(rawHost || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^www\./, '')
+        .replace(/[.,;:)\]]+$/, '');
+      if (!clean || !clean.includes('.') || seen.has(clean)) return;
+      seen.add(clean);
+      domains.push(clean);
+    };
+
+    const tickRe = /`\(([^`\s()]+)\)`/g;
+    let m;
+    while ((m = tickRe.exec(sourcesText)) !== null && domains.length < maxDomains) {
+      pushHost(m[1]);
+    }
+    if (domains.length < maxDomains) {
+      const urlRe = /https?:\/\/([^\s/)\]`]+)/gi;
+      while ((m = urlRe.exec(sourcesText)) !== null && domains.length < maxDomains) {
+        pushHost(m[1]);
+      }
+    }
+    return domains;
+  }
+
+  function summarizeSourcesFold(sourcesText) {
+    const lines = String(sourcesText || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let itemCount = 0;
+    for (const line of lines) {
+      if (/^(?:[-*+]|\d+\.)\s+/.test(line)) itemCount++;
+    }
+    if (itemCount === 0) itemCount = lines.length;
+    const domains = extractSourceDomains(sourcesText, 3);
+    const base = itemCount > 0 ? `${fmtNum(itemCount)} source${itemCount === 1 ? '' : 's'}` : 'Sources';
+    return domains.length ? `${base} · ${domains.join(', ')}` : base;
+  }
+
+  function summarizeThoughtsFold(thoughtsText) {
+    const lines = String(thoughtsText || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!lines.length) return 'Thinking';
+    const first = lines[0]
+      .replace(/^\*\*|\*\*$/g, '')
+      .replace(/^#+\s*/, '')
+      .trim();
+    if (!first) return 'Thinking';
+    const clipped = first.length > 48 ? `${first.slice(0, 47).trimEnd()}…` : first;
+    return `Thinking · ${clipped}`;
+  }
+
+  function findDoubleNewline(str, fromIdx, endIdx) {
+    const idx = str.indexOf('\n\n', fromIdx);
+    return idx !== -1 && idx < endIdx ? idx : -1;
+  }
+
+  function skipNewlines(str, fromIdx, endIdx) {
+    let idx = fromIdx;
+    while (idx < endIdx && (str[idx] === '\n' || str[idx] === '\r')) {
+      idx++;
+    }
+    return idx;
+  }
+
+  function trimSliceRange(str, startIdx, endIdx) {
+    let s = startIdx;
+    let e = endIdx;
+    while (s < e && (str[s] === '\n' || str[s] === '\r')) s++;
+    while (e > s && (str[e - 1] === '\n' || str[e - 1] === '\r' || str[e - 1] === ' ' || str[e - 1] === '\t')) e--;
+    if (e <= s) return null;
+    return { start: s, end: e, text: str.slice(s, e) };
+  }
+
+  // Splits Carve (.crv) inline [Thinking]\n... and \n\nSources:\n... sections inside
+  // assistant/model messages while preserving exact UTF-16 code-unit offsets for <mark>.
+  function splitCarveAssistantSections(rawBody, harness) {
+    const len = rawBody.length;
+    if (!len) return null;
+
+    const h = String(harness || '').toLowerCase();
+    const isCarveHarness = h === 'gemini-web' || h === 'ai-mode' || h === 'carve';
+
+    let bodyBeforeSourcesEnd = len;
+    let sourcesRange = null;
+
+    if (rawBody.startsWith('Sources:\n')) {
+      const srcStart = 'Sources:\n'.length;
+      const tailTrim = rawBody.slice(srcStart).trimStart();
+      if (tailTrim && (isCarveHarness || /^(?:[-*+]|\d+\.|\[|https?:\/\/)/.test(tailTrim))) {
+        bodyBeforeSourcesEnd = 0;
+        sourcesRange = trimSliceRange(rawBody, srcStart, len);
+      }
+    } else {
+      const srcMarker = '\n\nSources:\n';
+      const srcIdx = rawBody.lastIndexOf(srcMarker);
+      if (srcIdx !== -1) {
+        const srcStart = srcIdx + srcMarker.length;
+        const tailTrim = rawBody.slice(srcStart).trimStart();
+        if (tailTrim && (isCarveHarness || /^(?:[-*+]|\d+\.|\[|https?:\/\/)/.test(tailTrim))) {
+          bodyBeforeSourcesEnd = srcIdx;
+          sourcesRange = trimSliceRange(rawBody, srcStart, len);
+        }
+      }
+    }
+
+    let proseStart = 0;
+    let thoughtsRange = null;
+    const thinkPrefix = '[Thinking]\n';
+
+    if (bodyBeforeSourcesEnd > thinkPrefix.length && rawBody.startsWith(thinkPrefix)) {
+      const contentStart = thinkPrefix.length;
+      const firstSep = findDoubleNewline(rawBody, contentStart, bodyBeforeSourcesEnd);
+      if (firstSep === -1) {
+        thoughtsRange = trimSliceRange(rawBody, contentStart, bodyBeforeSourcesEnd);
+        proseStart = bodyBeforeSourcesEnd;
+      } else {
+        let thoughtsEnd = firstSep;
+        const firstHeading = rawBody.slice(contentStart, firstSep).trim();
+        if (/^\*\*[^*\n]{2,100}\*\*$/.test(firstHeading)) {
+          let cursor = contentStart;
+          while (cursor < bodyBeforeSourcesEnd) {
+            const hEnd = findDoubleNewline(rawBody, cursor, bodyBeforeSourcesEnd);
+            if (hEnd === -1) break;
+            const hLine = rawBody.slice(cursor, hEnd).trim();
+            if (!/^\*\*[^*\n]{2,100}\*\*$/.test(hLine)) break;
+            const pStart = skipNewlines(rawBody, hEnd, bodyBeforeSourcesEnd);
+            if (pStart >= bodyBeforeSourcesEnd) {
+              thoughtsEnd = bodyBeforeSourcesEnd;
+              break;
+            }
+            const pEnd = findDoubleNewline(rawBody, pStart, bodyBeforeSourcesEnd);
+            const paraEnd = pEnd === -1 ? bodyBeforeSourcesEnd : pEnd;
+            const para = rawBody.slice(pStart, paraEnd).trim();
+            if (!para || /^(?:[-*+]\s|\d+\.\s|#|```|~~~|\||:::)/.test(para)) {
+              break;
+            }
+            if (
+              cursor > contentStart &&
+              !/^(?:I(?:'m|'ve|'ll|'d|\s+am|\s+have|\s+will|\s+need|\s+should|\s+can|\s+want|\s+see)\b|My\b|Now\b|Let(?:'s|\s+me)\b|The\s+user\b|This\b|First\b|Next\b|Finally\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|We\b)/.test(para)
+            ) {
+              break;
+            }
+            thoughtsEnd = paraEnd;
+            if (pEnd === -1) break;
+            cursor = skipNewlines(rawBody, paraEnd, bodyBeforeSourcesEnd);
+          }
+        }
+        thoughtsRange = trimSliceRange(rawBody, contentStart, thoughtsEnd);
+        proseStart = skipNewlines(rawBody, thoughtsEnd, bodyBeforeSourcesEnd);
+      }
+    }
+
+    if (!thoughtsRange && !sourcesRange) return null;
+    const proseRange = trimSliceRange(rawBody, proseStart, bodyBeforeSourcesEnd);
+    return {
+      thoughts: thoughtsRange,
+      prose: proseRange,
+      sources: sourcesRange,
+    };
+  }
+
+  function buildInlineFoldNode(kind, labelBase, sliceText, subSpans, initialOpen) {
+    let isOpen = Boolean(initialOpen);
+    let rendered = false;
+    const matchCount = Array.isArray(subSpans) ? subSpans.length : 0;
+
+    const bodyWrap = el('div', { className: 'work-group-body', hidden: !isOpen });
+    const summarySpan = el(
+      'span',
+      { className: 'work-group-summary' },
+      `${isOpen ? '▾' : '▸'} ${labelBase}`
+    );
+    const hitsSpan = matchCount > 0
+      ? el('span', { className: 'work-group-hits' }, `· ${fmtNum(matchCount)} match${matchCount === 1 ? '' : 'es'}`)
+      : null;
+
+    const populate = () => {
+      if (rendered) return;
+      rendered = true;
+      renderFormattedHighlighted(bodyWrap, sliceText, subSpans, []);
+    };
+
+    let wrapDiv = null;
+    const toggleBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'work-group-toggle',
+        'aria-expanded': isOpen ? 'true' : 'false',
+        onClick: () => {
+          isOpen = !isOpen;
+          if (isOpen) populate();
+          bodyWrap.hidden = !isOpen;
+          if (wrapDiv) wrapDiv.classList.toggle('is-open', isOpen);
+          toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+          summarySpan.textContent = `${isOpen ? '▾' : '▸'} ${labelBase}`;
+        },
+      },
+      summarySpan,
+      hitsSpan
+    );
+
+    if (isOpen) populate();
+    wrapDiv = el(
+      'div',
+      {
+        className: isOpen ? 'turn-inline-fold is-open' : 'turn-inline-fold',
+        dataset: { foldKind: kind },
+      },
+      toggleBtn,
+      bodyWrap
+    );
+
+    const ensureOpen = () => {
+      if (!isOpen) {
+        isOpen = true;
+        populate();
+        bodyWrap.hidden = false;
+        wrapDiv.classList.add('is-open');
+        toggleBtn.setAttribute('aria-expanded', 'true');
+        summarySpan.textContent = `▾ ${labelBase}`;
+      }
+    };
+
+    return { node: wrapDiv, ensureOpen };
+  }
+
   function summarizeWorkRun(run) {
     const scent = [];
     const seen = new Set();
     let matchCount = 0;
+    let thoughtsOnly = run.length > 0;
+    let sourcesOnly = run.length > 0;
+    let carveAuxOnly = run.length > 0;
 
     for (const m of run) {
       if (m.is_match) matchCount++;
-      if (scent.length >= 3) continue;
       const role = String(m.role || '').toLowerCase();
-      const firstLine = String(m.text || '').split('\n')[0].trim();
+      if (role !== 'thoughts' && role !== 'thinking') thoughtsOnly = false;
+      if (role !== 'sources') sourcesOnly = false;
+      if (role !== 'thoughts' && role !== 'thinking' && role !== 'sources') carveAuxOnly = false;
+
+      if (scent.length >= 3) continue;
+      const rawText = String(m.text || '');
+      const firstLine = rawText.split('\n')[0].trim();
       if (!firstLine) continue;
 
       if (role === 'files' || role === 'edit') {
@@ -2637,48 +2914,134 @@
             scent.push(shortCmd);
           }
         }
+      } else if (role === 'sources') {
+        for (const dom of extractSourceDomains(rawText, 3 - scent.length)) {
+          if (!seen.has(dom)) {
+            seen.add(dom);
+            scent.push(dom);
+          }
+        }
+      } else if (role === 'thoughts' || role === 'thinking') {
+        const head = firstLine.replace(/^\*\*|\*\*$/g, '').replace(/^#+\s*/, '').trim();
+        if (head) {
+          const clipped = head.length > 36 ? `${head.slice(0, 35).trimEnd()}…` : head;
+          if (!seen.has(clipped)) {
+            seen.add(clipped);
+            scent.push(clipped);
+          }
+        }
       }
     }
 
-    return { scent, matchCount };
+    let label = `${fmtNum(run.length)} tool step${run.length === 1 ? '' : 's'}`;
+    if (thoughtsOnly) {
+      label = run.length === 1 ? 'Thinking' : `${fmtNum(run.length)} thinking blocks`;
+    } else if (sourcesOnly) {
+      if (run.length === 1) {
+        return { label: summarizeSourcesFold(String(run[0].text || '')), scent: [], matchCount };
+      }
+      label = `${fmtNum(run.length)} source blocks`;
+    } else if (carveAuxOnly) {
+      label = `${fmtNum(run.length)} reference blocks`;
+    }
+
+    return { label, scent, matchCount };
   }
 
   function buildTurnItemNode(msg, sess, jumpTurnIndex) {
     const tIdx = Number(msg.turn_index ?? 0);
     const role = String(msg.role || 'assistant').toLowerCase();
     const isUser = role === 'user';
-    const isWork = Boolean(msg.is_work);
+    const isAsst = role === 'assistant' || role === 'model';
+    const isWork = isFoldableTurnMsg(msg);
     const isMatch = Boolean(msg.is_match);
 
-    const bodyDiv = el('div', { className: 'turn-body' });
     const rawBody = String(msg.text || '');
-    const lines = rawBody.split('\n');
-    const shouldClip = isWork && lines.length > TOOL_CLIP_LINES;
+    const contentChildren = [];
 
-    if (shouldClip) {
-      const clippedText = lines.slice(0, TOOL_CLIP_LINES).join('\n');
-      renderFormattedHighlighted(bodyDiv, clippedText, msg.highlights, isMatch ? state.terms : []);
-      const moreCount = lines.length - TOOL_CLIP_LINES;
-      const clipBtn = el(
-        'button',
-        {
-          type: 'button',
-          className: 'turn-clip-btn',
-          onClick: () => {
-            renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
-          },
-        },
-        `… ${fmtNum(moreCount)} more line${moreCount === 1 ? '' : 's'} · Show all`
-      );
-      bodyDiv.appendChild(clipBtn);
+    const carveParts = !isWork && isAsst ? splitCarveAssistantSections(rawBody, sess && sess.harness) : null;
+    if (carveParts) {
+      const fullSpans = normalizeSpans(rawBody.length, msg.highlights, isMatch ? state.terms : [], rawBody);
+      const proseSpans = carveParts.prose ? sliceSpans(fullSpans, carveParts.prose.start, carveParts.prose.end) : [];
+      const proseHasHit = proseSpans.length > 0;
+      const autoOpenCallbacks = [];
+
+      if (carveParts.thoughts) {
+        const thSpans = sliceSpans(fullSpans, carveParts.thoughts.start, carveParts.thoughts.end);
+        const openByDefault = !state.reader.foldWork || (isMatch && tIdx === jumpTurnIndex && !proseHasHit && thSpans.length > 0);
+        const thFold = buildInlineFoldNode(
+          'thoughts',
+          summarizeThoughtsFold(carveParts.thoughts.text),
+          carveParts.thoughts.text,
+          thSpans,
+          openByDefault
+        );
+        contentChildren.push(thFold.node);
+        if (!proseHasHit && thSpans.length > 0) {
+          autoOpenCallbacks.push(thFold.ensureOpen);
+        }
+      }
+
+      if (carveParts.prose) {
+        const bodyDiv = el('div', { className: 'turn-body' });
+        renderFormattedHighlighted(bodyDiv, carveParts.prose.text, proseSpans, []);
+        contentChildren.push(bodyDiv);
+      }
+
+      if (carveParts.sources) {
+        const srcSpans = sliceSpans(fullSpans, carveParts.sources.start, carveParts.sources.end);
+        const openByDefault = !state.reader.foldWork || (isMatch && tIdx === jumpTurnIndex && !proseHasHit && srcSpans.length > 0);
+        const srcFold = buildInlineFoldNode(
+          'sources',
+          summarizeSourcesFold(carveParts.sources.text),
+          carveParts.sources.text,
+          srcSpans,
+          openByDefault
+        );
+        contentChildren.push(srcFold.node);
+        if (!proseHasHit && srcSpans.length > 0) {
+          autoOpenCallbacks.push(srcFold.ensureOpen);
+        }
+      }
+
+      if (autoOpenCallbacks.length > 0) {
+        const prevCtrl = workGroupControllers.get(tIdx);
+        workGroupControllers.set(tIdx, () => {
+          if (prevCtrl) prevCtrl();
+          for (const fn of autoOpenCallbacks) fn();
+        });
+      }
     } else {
-      renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
+      const bodyDiv = el('div', { className: 'turn-body' });
+      const lines = rawBody.split('\n');
+      const shouldClip = isWork && lines.length > TOOL_CLIP_LINES;
+
+      if (shouldClip) {
+        const clippedText = lines.slice(0, TOOL_CLIP_LINES).join('\n');
+        renderFormattedHighlighted(bodyDiv, clippedText, msg.highlights, isMatch ? state.terms : []);
+        const moreCount = lines.length - TOOL_CLIP_LINES;
+        const clipBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'turn-clip-btn',
+            onClick: () => {
+              renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
+            },
+          },
+          `… ${fmtNum(moreCount)} more line${moreCount === 1 ? '' : 's'} · Show all`
+        );
+        bodyDiv.appendChild(clipBtn);
+      } else {
+        renderFormattedHighlighted(bodyDiv, rawBody, msg.highlights, isMatch ? state.terms : []);
+      }
+      contentChildren.push(bodyDiv);
     }
 
     const itemClasses = [
       'turn-item',
       isUser ? 'is-user' : '',
-      role === 'assistant' ? 'is-assistant' : '',
+      isAsst ? 'is-assistant' : '',
       isWork ? 'is-work' : '',
       isMatch ? 'is-match' : '',
       tIdx === jumpTurnIndex ? 'is-active-hit' : '',
@@ -2704,7 +3067,7 @@
         ),
         msg.time ? el('time', { className: 'turn-time', title: msg.time }, fmtTime(msg.time)) : null
       ),
-      bodyDiv
+      contentChildren
     );
   }
 
@@ -2878,21 +3241,21 @@
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
-      if (!state.reader.foldWork || !msg.is_work) {
+      if (!state.reader.foldWork || !isFoldableTurnMsg(msg)) {
         frag.appendChild(buildTurnItemNode(msg, sess, jumpTurnIndex));
         i++;
         continue;
       }
 
-      // Coalesce contiguous work/tool messages into one quiet 1-line accordion
+      // Coalesce contiguous work/tool/aux messages into one quiet 1-line accordion
       const run = [];
-      while (i < messages.length && messages[i].is_work) {
+      while (i < messages.length && isFoldableTurnMsg(messages[i])) {
         run.push(messages[i]);
         i++;
       }
 
       const startTurn = Number(run[0].turn_index ?? 0);
-      const { scent, matchCount } = summarizeWorkRun(run);
+      const { label: groupLabel, scent, matchCount } = summarizeWorkRun(run);
       const scentSuffix = scent.length ? ` · ${scent.join(', ')}` : '';
       let isOpen = state.reader.expandedWorkGroups.has(startTurn);
       let renderedBody = false;
@@ -2901,7 +3264,7 @@
       const summarySpan = el(
         'span',
         { className: 'work-group-summary' },
-        `${isOpen ? '▾' : '▸'} ${fmtNum(run.length)} tool step${run.length === 1 ? '' : 's'}${scentSuffix}`
+        `${isOpen ? '▾' : '▸'} ${groupLabel}${scentSuffix}`
       );
       const hitsSpan = matchCount > 0
         ? el('span', { className: 'work-group-hits' }, `· ${fmtNum(matchCount)} match${matchCount === 1 ? '' : 'es'}`)
@@ -2935,7 +3298,7 @@
             bodyWrap.hidden = !isOpen;
             if (groupDiv) groupDiv.classList.toggle('is-open', isOpen);
             toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-            summarySpan.textContent = `${isOpen ? '▾' : '▸'} ${fmtNum(run.length)} tool step${run.length === 1 ? '' : 's'}${scentSuffix}`;
+            summarySpan.textContent = `${isOpen ? '▾' : '▸'} ${groupLabel}${scentSuffix}`;
           },
         },
         summarySpan,
@@ -2961,7 +3324,7 @@
           bodyWrap.hidden = false;
           groupDiv.classList.add('is-open');
           toggleBtn.setAttribute('aria-expanded', 'true');
-          summarySpan.textContent = `▾ ${fmtNum(run.length)} tool step${run.length === 1 ? '' : 's'}${scentSuffix}`;
+          summarySpan.textContent = `▾ ${groupLabel}${scentSuffix}`;
         }
       };
 

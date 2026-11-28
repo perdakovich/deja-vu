@@ -1737,6 +1737,27 @@ html:not([data-kb-nav="1"]) .ep-row:hover .ep-row-actions {
   border-top: 1px solid var(--line);
 }
 
+.turn-inline-fold {
+  max-width: 76ch;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--bg-rail);
+}
+
+.turn-inline-fold .work-group-toggle {
+  padding: 3px var(--sp-2);
+}
+
+.turn-inline-fold .work-group-body {
+  padding: 6px 10px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ── Self-Organizing Topics Directory (#view-topics) ── */
 
 .topics-layout {

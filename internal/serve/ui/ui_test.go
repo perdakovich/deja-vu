@@ -254,6 +254,9 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"/api/open",
 		"/api/topics",
 		"topics_rail",
+		"splitCarveAssistantSections",
+		"[Thinking]",
+		"Sources:",
 	} {
 		if !strings.Contains(js, requiredJS) {
 			t.Errorf("app.js missing required interaction/API primitive %q", requiredJS)
@@ -268,6 +271,7 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"row-act-open",
 		"ep-subagents-drawer",
 		"turn-work-group",
+		"turn-inline-fold",
 		"svg-node-dot",
 		"svg-node-hollow",
 		"topic-row",
