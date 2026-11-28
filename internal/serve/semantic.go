@@ -610,17 +610,20 @@ func (e *Engine) maybeWarmQueryVectorAsync(dim int, settings embedSettings, norm
 		return
 	}
 	e.mu.RLock()
-	closed := e.closed
-	e.mu.RUnlock()
-	if closed {
+	if e.closed {
+		e.mu.RUnlock()
 		return
 	}
 	select {
 	case e.semBgSem <- struct{}{}:
 	default:
+		e.mu.RUnlock()
 		return
 	}
-	e.bgWG.Go(func() {
+	e.bgWG.Add(1)
+	e.mu.RUnlock()
+	go func() {
+		defer e.bgWG.Done()
 		defer func() { <-e.semBgSem }()
 		e.mu.RLock()
 		isClosed := e.closed
@@ -639,7 +642,7 @@ func (e *Engine) maybeWarmQueryVectorAsync(dim int, settings embedSettings, norm
 			e.clearBreaker(settings.url)
 			e.putQueryVecCache(cacheKey, vec)
 		}
-	})
+	}()
 }
 
 func (e *Engine) requestQueryEmbedding(settings embedSettings, input string, timeout time.Duration) ([]float32, int, error) {

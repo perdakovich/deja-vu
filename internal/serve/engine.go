@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
@@ -136,8 +137,9 @@ type Engine struct {
 	cachedUserCfg  userconfig.Config
 	embedHTTP      *http.Client
 
-	bgWG     sync.WaitGroup
-	semBgSem chan struct{}
+	bgWG      sync.WaitGroup
+	semBgSem  chan struct{}
+	reloading atomic.Bool
 }
 
 // Close releases any open mmap-backed DJV2 vector sidecar and idle HTTP
@@ -272,6 +274,45 @@ func (e *Engine) ReloadIfStale() error {
 	if prev != nil && prev.vec != nil {
 		_ = prev.vec.retire()
 	}
+	return nil
+}
+
+// TriggerReloadIfStaleAsync serves the warm catalog immediately when present
+// and launches at most one background ReloadIfStale pass when on-disk stamps
+// change, preventing synchronous manifest rebuild stalls on HTTP requests.
+func (e *Engine) TriggerReloadIfStaleAsync() error {
+	e.mu.RLock()
+	cur := e.snap
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed {
+		return nil
+	}
+	if cur == nil {
+		return e.ReloadIfStale()
+	}
+	if cur.stamp == index.Stamp(e.cfg.IndexDir) &&
+		cur.topicsStamp == topicsDirStamp(e.cfg.TopicsDir) &&
+		cur.policyStamp == policyFileStamp() &&
+		cur.vecStamp == vectorsSidecarStamp(e.cfg.IndexDir) {
+		return nil
+	}
+	if !e.reloading.CompareAndSwap(false, true) {
+		return nil
+	}
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		e.reloading.Store(false)
+		return nil
+	}
+	e.bgWG.Add(1)
+	e.mu.RUnlock()
+	go func() {
+		defer e.bgWG.Done()
+		defer e.reloading.Store(false)
+		_ = e.ReloadIfStale()
+	}()
 	return nil
 }
 

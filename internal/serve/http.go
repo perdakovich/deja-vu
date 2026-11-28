@@ -115,7 +115,7 @@ func allowedOpenRequest(w http.ResponseWriter, r *http.Request, token string) bo
 }
 
 func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
-	if err := e.ReloadIfStale(); err != nil {
+	if err := e.TriggerReloadIfStaleAsync(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", false)
 		return
 	}
@@ -181,7 +181,7 @@ func allowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
 
 func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 	isHead := r.Method == http.MethodHead
-	if err := e.ReloadIfStale(); err != nil {
+	if err := e.TriggerReloadIfStaleAsync(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", isHead)
 		return
 	}
