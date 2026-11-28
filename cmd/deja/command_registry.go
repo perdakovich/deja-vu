@@ -422,6 +422,15 @@ var commandSpecs = []CommandSpec{
 			{Name: "--dry-run"},
 		},
 	},
+	{
+		Name: "serve",
+		Flags: []FlagSpec{
+			{Name: "--addr", TakesValue: true},
+			{Name: "--no-open"},
+			{Name: "--read-only"},
+			{Name: "--topics-dir", TakesValue: true},
+		},
+	},
 	{Name: "share"},
 	{
 		Name: "shell",

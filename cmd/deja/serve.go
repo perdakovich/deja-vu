@@ -1,0 +1,330 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/query"
+	"github.com/vshulcz/deja-vu/internal/serve"
+)
+
+const (
+	defaultServeAddr = "127.0.0.1:8071"
+	envServeToken    = "DEJA_SERVE_TOKEN" //nolint:gosec // environment variable name, not a credential
+	envTopicsDir     = "DEJA_TOPICS_DIR"
+	envFacetsFile    = "DEJA_FACETS_FILE"
+)
+
+type serveOptions struct {
+	addr         string
+	noOpen       bool
+	readOnly     bool
+	topicsDir    string
+	topicsDirSet bool
+}
+
+type serveRuntime struct {
+	handler  http.Handler
+	sessions int
+}
+
+var (
+	serveInteractive   = func() bool { return briefWanted(os.Stdout) }
+	serveBrowserOpener = openInBrowser
+	serveBuilder       = buildDefaultServeRuntime
+)
+
+func parseServeFlags(args []string) (serveOptions, error) {
+	opts := serveOptions{addr: defaultServeAddr}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--no-open", a == "-no-open":
+			opts.noOpen = true
+		case a == "--read-only", a == "-read-only":
+			opts.readOnly = true
+		case a == "--addr", a == "-addr":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return serveOptions{}, errors.New("serve: --addr requires a listen address (for example 127.0.0.1:8071)")
+			}
+			i++
+			v := strings.TrimSpace(args[i])
+			if v == "" {
+				return serveOptions{}, errors.New("serve: --addr requires a listen address (for example 127.0.0.1:8071)")
+			}
+			opts.addr = v
+		case strings.HasPrefix(a, "--addr="), strings.HasPrefix(a, "-addr="):
+			_, raw, _ := strings.Cut(a, "=")
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				return serveOptions{}, errors.New("serve: --addr requires a listen address (for example 127.0.0.1:8071)")
+			}
+			opts.addr = v
+		case a == "--topics-dir", a == "-topics-dir":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return serveOptions{}, errors.New("serve: --topics-dir needs a path")
+			}
+			i++
+			opts.topicsDir = strings.TrimSpace(args[i])
+			opts.topicsDirSet = true
+		case strings.HasPrefix(a, "--topics-dir="), strings.HasPrefix(a, "-topics-dir="):
+			_, raw, _ := strings.Cut(a, "=")
+			opts.topicsDir = strings.TrimSpace(raw)
+			opts.topicsDirSet = true
+		case strings.HasPrefix(a, "-"):
+			return serveOptions{}, unknownFlag("serve", a, serveFlags)
+		default:
+			return serveOptions{}, fmt.Errorf("serve: unexpected argument %q", a)
+		}
+	}
+	return opts, nil
+}
+
+func validateServeBind(addr, token string) error {
+	if err := serve.ValidateBind(addr, token); err != nil {
+		return err
+	}
+	_, port, splitErr := net.SplitHostPort(strings.TrimSpace(addr))
+	portNum, perr := strconv.Atoi(port)
+	if splitErr != nil || perr != nil || portNum < 0 || portNum > 65535 {
+		return fmt.Errorf("serve: invalid --addr port in %q (want 0-65535)", addr)
+	}
+	return nil
+}
+
+func isDisabledDirSetting(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "off", "none", "0", "false":
+		return true
+	}
+	return false
+}
+
+func resolveTopicsDir(flagVal string, flagSet bool) string {
+	if flagSet {
+		if isDisabledDirSetting(flagVal) {
+			return ""
+		}
+		return strings.TrimSpace(flagVal)
+	}
+	if env, ok := os.LookupEnv(envTopicsDir); ok {
+		if isDisabledDirSetting(env) {
+			return ""
+		}
+		return strings.TrimSpace(env)
+	}
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("USERPROFILE"))
+	}
+	if home == "" {
+		return ""
+	}
+	return existingDir(filepath.Join(home, "Projects", "beanp", "wiki", "topics"))
+}
+
+func resolveFacetsConfig() string {
+	if v := strings.TrimSpace(os.Getenv(envFacetsFile)); v != "" {
+		return v
+	}
+	if cfg := xdgConfigHome(); cfg != "" {
+		p := filepath.Join(cfg, "deja", "facets.json")
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func harnessUsesWorkspaceCWD(harness string) bool {
+	switch harness {
+	case "claude", "opencode", "kilocode", "mimo", "gemini", "cursor",
+		"muse", "mcode", "omnigent", "orca", "ante", "zcode", "continue",
+		"commandcode", "kiro", "senpi", "kimchi", "gjc", "grok", "cline",
+		"devin", "codewhale", "junie", "reasonix", "codebuddy", "qwen",
+		"gigacode", "kimi", "clawcode", "crush", "pi", "prime":
+		return true
+	}
+	return false
+}
+
+func fallbackHarnessResume(harness, id, path string) (string, string) {
+	dir := existingDir(path)
+	switch harness {
+	case "gemini":
+		return dir, "gemini --resume " + id
+	case "cursor":
+		if dir != "" || strings.HasSuffix(path, ".jsonl") {
+			return dir, "cursor-agent --resume " + id
+		}
+	case "qwen":
+		return dir, "qwen -r " + id
+	case "gigacode":
+		return dir, "gigacode -r " + id
+	case "kimi":
+		return dir, "kimi --session " + id
+	case "codebuddy":
+		return dir, "codebuddy -c -r " + id
+	case "clawcode":
+		return dir, "claw --resume " + id
+	case "crush":
+		if crushSessionID.MatchString(id) {
+			return dir, "crush --session " + id
+		}
+	}
+	return "", ""
+}
+
+func serveResumeResolver(harness, id, path string) (string, string) {
+	harness = strings.TrimSpace(harness)
+	id = strings.TrimSpace(id)
+	path = strings.TrimSpace(path)
+	if id == "" || !resumeIDPattern.MatchString(id) {
+		return "", ""
+	}
+	if harness == "antigravity" {
+		return "agy -r " + id, "https://127.0.0.1:41997/?cascadeId=" + id
+	}
+	workdir, cmdline, err := resumeCommand(model.Session{Harness: harness, ID: id, Path: path})
+	if err != nil {
+		if fbDir, fbCmd := fallbackHarnessResume(harness, id, path); fbCmd != "" {
+			line, _ := resumeLine(runtime.GOOS, fbDir, fbCmd)
+			return line, ""
+		}
+		return "deja show " + digest.Short(id), ""
+	}
+	if workdir == "" && existingDir(path) != "" && harnessUsesWorkspaceCWD(harness) {
+		workdir = path
+	}
+	line, _ := resumeLine(runtime.GOOS, workdir, cmdline)
+	return line, ""
+}
+
+func serveListenURL(boundAddr, requestedAddr string) string {
+	boundHost, boundPort, err := net.SplitHostPort(boundAddr)
+	if err != nil {
+		return "http://" + boundAddr
+	}
+	reqHost, _, reqErr := net.SplitHostPort(strings.TrimSpace(requestedAddr))
+	displayHost := boundHost
+	if reqErr == nil && strings.EqualFold(reqHost, "localhost") {
+		displayHost = "localhost"
+	} else if displayHost == "" || displayHost == "0.0.0.0" || displayHost == "::" {
+		displayHost = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(displayHost, boundPort)
+}
+
+func formatServeBanner(sessions int, listenURL string) string {
+	return fmt.Sprintf("deja: serving %d session%s at %s (ctrl+c to stop)\n",
+		sessions, pluralS(sessions), listenURL)
+}
+
+func runServe(dir string, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveUntil(dir, args, os.Stdout, ctx.Done(), nil)
+}
+
+func serveUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{}, onListen func(string)) error {
+	opts, err := parseServeFlags(args)
+	if err != nil {
+		return err
+	}
+	token := strings.TrimSpace(os.Getenv(envServeToken))
+	if err := validateServeBind(opts.addr, token); err != nil {
+		return err
+	}
+	if dir == "" {
+		dir = index.DefaultDir()
+	}
+	if !opts.readOnly {
+		if err := index.EnsureForSearch(dir, query.Options{All: true}, false, os.Stderr); err != nil {
+			if !staleUnwritableIndex(dir, err) {
+				return ensureError(dir, err)
+			}
+		}
+		stopFresh := index.KeepFresh(dir, mcpFreshEvery, func() {
+			if !warmupRunning(dir) {
+				requestWarmup(dir)
+			}
+		}, mcpProgress())
+		defer stopFresh()
+	}
+
+	rt, err := serveBuilder(dir, opts, token)
+	if err != nil {
+		return err
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", opts.addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+
+	listenURL := serveListenURL(ln.Addr().String(), opts.addr)
+	fmt.Fprint(stdout, formatServeBanner(rt.sessions, listenURL))
+	if onListen != nil {
+		onListen(listenURL)
+	}
+	if !opts.noOpen && serveInteractive() {
+		serveBrowserOpener(listenURL)
+	}
+
+	httpSrv := &http.Server{
+		Handler:           rt.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpSrv.Serve(ln)
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			return nil
+		}
+		return serveErr
+	case <-stop:
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
+}
+
+func buildDefaultServeRuntime(dir string, opts serveOptions, token string) (serveRuntime, error) {
+	eng, err := serve.NewEngine(serve.Config{
+		IndexDir:     dir,
+		TopicsDir:    resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
+		FacetsConfig: resolveFacetsConfig(),
+		ReadOnly:     opts.readOnly,
+		Token:        token,
+		Resume:       serveResumeResolver,
+	})
+	if err != nil {
+		return serveRuntime{}, err
+	}
+	return serveRuntime{
+		handler:  serve.NewHandler(eng, token),
+		sessions: eng.SessionCount(),
+	}, nil
+}

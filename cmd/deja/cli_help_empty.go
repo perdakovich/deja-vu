@@ -205,6 +205,7 @@ var (
 	}
 	doctorFlags   = []string{"--json", "--offline", "--deep", "--all"}
 	viewFlags     = []string{"--out", "--no-open"}
+	serveFlags    = []string{"--addr", "--no-open", "--read-only", "--topics-dir"}
 	logFlags      = []string{"--json", "--jsonl", "--last"}
 	rememberFlags = []string{"--project", "--tag", "--repo"}
 	restoreFlags  = []string{"--force", "--span", "--out", "--all"}

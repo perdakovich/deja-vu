@@ -323,6 +323,15 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "--out --no-open" -- "$cur") )
             fi
             ;;
+        serve)
+            if [[ "$prev" == "--topics-dir" ]]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            elif [[ "$prev" == "--addr" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--addr --no-open --read-only --topics-dir" -- "$cur") )
+            fi
+            ;;
         recap)
             if [[ "$prev" == "--since" || "$prev" == "--limit" ]]; then
                 COMPREPLY=()
@@ -472,6 +481,7 @@ _deja() {
     'show:print a session'
     'sources:list discovered stores'
     'stats:print usage statistics'
+    'serve:serve live local web search, facets and lineage explorer'
     'view:browse your memory in one local HTML page'
     'wip:what the last session in this project was doing'
     'statusline:print status bar data'
@@ -626,6 +636,9 @@ _deja() {
       ;;
     view)
       _arguments '--out=[write the page to a file]:file:_files' '--no-open[do not open the browser]'
+      ;;
+    serve)
+      _arguments '--addr=[listen address (default 127.0.0.1:8071)]:address:' '--no-open[do not open the browser]' '--read-only[serve existing index without rebuilding or watching]' '--topics-dir=[directory of Markdown topic cards]:directory:_files -/'
       ;;
     recap)
       _arguments '--since=[how far back, a duration like 30d (default 7d)]:duration:' '--limit=[maximum sessions]:count:' '--json[print JSON]'
@@ -850,6 +863,10 @@ complete -c deja -n '__fish_seen_subcommand_from log' -l json
 complete -c deja -n '__fish_seen_subcommand_from log' -l jsonl -d 'Print newline-delimited JSON'
 complete -c deja -n '__fish_seen_subcommand_from view' -l out -r -F -d 'Write the page to a file'
 complete -c deja -n '__fish_seen_subcommand_from view' -l no-open -d 'Do not open the browser'
+complete -c deja -n '__fish_seen_subcommand_from serve' -l addr -x -d 'Listen address (default 127.0.0.1:8071)'
+complete -c deja -n '__fish_seen_subcommand_from serve' -l no-open -d 'Do not open the browser'
+complete -c deja -n '__fish_seen_subcommand_from serve' -l read-only -d 'Serve existing index without rebuilding or watching'
+complete -c deja -n '__fish_seen_subcommand_from serve' -l topics-dir -r -a '(__fish_complete_directories)' -d 'Directory of Markdown topic cards'
 complete -c deja -n '__fish_seen_subcommand_from fix tests' -l limit -x -d 'Max results'
 complete -c deja -n '__fish_seen_subcommand_from fix tests' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from friction' -l limit -x -d 'Max results'
@@ -1040,6 +1057,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             'view' {
                 if ($previous -eq '--out') { @() }
                 else { @('--out', '--no-open') }
+            }
+            'serve' {
+                if ($previous -in @('--addr', '--topics-dir')) { @() }
+                else { @('--addr', '--no-open', '--read-only', '--topics-dir') }
             }
             'recap' {
                 if ($previous -in @('--since', '--limit')) { @() }
