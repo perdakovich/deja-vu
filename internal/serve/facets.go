@@ -413,6 +413,7 @@ var queryStopWords = map[string]bool{
 	"on": true, "at": true, "by": true, "or": true, "is": true, "it": true,
 	"as": true, "be": true, "if": true, "so": true, "do": true, "no": true,
 	"up": true, "we": true, "he": true, "me": true, "my": true, "for": true,
+	"you": true, "your": true, "any": true, "all": true, "some": true,
 	"and": true, "with": true, "from": true, "into": true, "when": true,
 	"what": true, "where": true, "which": true, "that": true, "this": true,
 	"how": true, "why": true, "who": true, "are": true, "was": true,

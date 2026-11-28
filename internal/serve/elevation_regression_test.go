@@ -892,3 +892,287 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 		t.Fatal("isVaultOrTopicCardPath branches failed")
 	}
 }
+
+func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
+	_, dir, claudeRoot := hermeticServeEnv(t)
+	now := time.Date(2026, 11, 27, 22, 0, 0, 0, time.UTC)
+	topicsDir := t.TempDir()
+
+	// Build a 14-turn target session modeled on 2beb7cf5: early mention of "sessions"
+	// in Turn #0/#1, filler turns, and the exact 12-word advice deep in Turn #13
+	// alongside a prose mention of "deja recall" and a trailing "déjà vu:" credit.
+	targetLines := []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "show me all active sessions in beanp"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-179 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "assistant", "content": "Here are all the sessions behind the uncommitted files in beanp, split into active terminals and older sessions. " + strings.Repeat("status report line for active workspace check. ", 10)},
+		}),
+	}
+	for i := 2; i < 13; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		targetLines = append(targetLines, mustJSON(t, map[string]any{
+			"type": role, "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-time.Duration(175-i) * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": role, "content": "inspecting workspace branch state and git worktree metadata"},
+		}))
+	}
+	targetLines = append(targetLines, mustJSON(t, map[string]any{
+		"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+		"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
+		"message": map[string]any{
+			"role": "assistant",
+			"content": "Here are all the sessions behind the uncommitted files in `beanp`, split into active and historical groups. " +
+				strings.Repeat("Workspace status verification completed across active terminals and repository checkouts. ", 8) +
+				"\n\n> **Note:** If you prefer starting a fresh clean session to finish any of the older ones with a compact briefing instead of loading a 100-turn transcript, run `deja handoff 2beb7cf5 --to antigravity --exec` (and `deja recall` stays warm).\n\ndéjà vu: [antigravity] prior handoff pattern — reusing it.",
+		},
+	}))
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "2beb7cf5-2212-481a-91af-8807a103e442.jsonl"), targetLines)
+
+	// Noisy newer marathon session scattering words across touched files, user, and assistant turns.
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "3fe13cf8-0000-4000-8000-000000000001.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-20 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "starting investigation on clean cache"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-19 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "text", "text": "fresh build output looks ok"},
+					map[string]any{"type": "tool_use", "id": "tu-edit", "name": "Write", "input": map[string]any{"file_path": "/tmp/ai/.scratch/a70dbb4b-5bb1-499e-b98e-c4ae3b8afe7f/single-session-prefer-finish.go", "content": "package p"}},
+				},
+			},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"timestamp": now.Add(-17 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "prefer to finish this later in another session"},
+		}),
+	})
+
+	// Compiler error session whose exact match lives in tool_result (RoleToolOutput).
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-app", "019e3bd5-ea7c-7e11-8000-000000000002.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "why does cargo check fail"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"timestamp": now.Add(-179 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu-cargo", "name": "Bash", "input": map[string]any{"command": "cargo check"}},
+				},
+			},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"timestamp": now.Add(-178 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "tu-cargo", "content": "Compiling app v0.1.0\nerror[E0433]: cannot find module or crate `ort` in this scope\n --> src/main.rs:4:5"},
+				},
+			},
+		}),
+	})
+
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(Config{
+		IndexDir:  dir,
+		TopicsDir: topicsDir,
+		ReadOnly:  true,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. SessionWithFocus keeps final credited assistant answer as non-work dialogue.
+	sess, ok, err := eng.SessionWithFocus("claude", "2beb7cf5-2212-481a-91af-8807a103e442", "If you prefer starting a fresh clean session to finish any of", -1)
+	if err != nil || !ok || sess.MessagesTotal < 12 {
+		t.Fatalf("SessionWithFocus err=%v ok=%v total=%d", err, ok, sess.MessagesTotal)
+	}
+	wantTurn := sess.MessagesTotal - 1
+	if sess.BestMatchedTurn != wantTurn || !slices.Contains(sess.DialogueMatchedTurns, wantTurn) {
+		t.Fatalf("BestMatchedTurn=%d DialogueMatchedTurns=%v, want %d", sess.BestMatchedTurn, sess.DialogueMatchedTurns, wantTurn)
+	}
+	for _, m := range sess.Messages {
+		if m.TurnIndex == wantTurn && m.IsWork {
+			t.Fatal("final credited assistant answer was falsely marked IsWork=true")
+		}
+	}
+
+	// 2. Unquoted 12-word paste AND wrapped st "| " paste rank 2beb7cf5 #1 with exact final-turn KWIC + contiguous highlight.
+	for _, q := range []string{
+		"If you prefer starting a fresh clean session to finish any of",
+		"| Note: If you prefer starting a fresh clean\n| session to finish any of the older ones",
+	} {
+		sr := eng.Search(SearchRequest{Query: q, Limit: 10})
+		if len(sr.Episodes) == 0 || sr.Episodes[0].ID != "2beb7cf5-2212-481a-91af-8807a103e442" {
+			t.Fatalf("query %q top1 = %+v, want 2beb7cf5", q, sr.Episodes)
+		}
+		top := sr.Episodes[0]
+		if !slices.Contains(top.ScoreReasons, "exact") {
+			t.Fatalf("query %q reasons = %v, want exact", q, top.ScoreReasons)
+		}
+		if len(top.Snippets) == 0 || top.Snippets[0].TurnIndex != wantTurn {
+			t.Fatalf("query %q snippets = %+v, want TurnIndex %d first", q, top.Snippets, wantTurn)
+		}
+		if !strings.Contains(strings.ToLower(top.Snippets[0].Text), "prefer starting a fresh clean session") {
+			t.Fatalf("query %q snippet text missed pasted line: %q", q, top.Snippets[0].Text)
+		}
+		if len(top.Snippets[0].Highlights) == 0 {
+			t.Fatalf("query %q missing snippet highlights", q)
+		}
+	}
+
+	// 3. Exact compiler error in tool-output ranks #1 and surfaces tool-output snippet.
+	errSR := eng.Search(SearchRequest{Query: "error[E0433]: cannot find module or crate `ort` in this scope", Limit: 5})
+	if len(errSR.Episodes) == 0 || errSR.Episodes[0].ID != "019e3bd5-ea7c-7e11-8000-000000000002" {
+		t.Fatalf("compiler error top1 = %+v, want 019e3bd5", errSR.Episodes)
+	}
+	if len(errSR.Episodes[0].Snippets) == 0 || !strings.Contains(errSR.Episodes[0].Snippets[0].Text, "E0433") {
+		t.Fatalf("compiler error snippet = %+v", errSR.Episodes[0].Snippets)
+	}
+
+	// 4. Trigram-safe lexicalIndexQuery drops zero-trigram dashes/gutters ("18–22", "—", "│"),
+	// and preserves >= 3-byte quoted phrases while buildKWICSnippet / clipMessageBody handle long spans.
+	pqDash := ParseQuery(`│ миф — зрелости 18–22 "fresh clean"`, now, FacetRules{})
+	lexQ := lexicalIndexQuery(pqDash)
+	if strings.ContainsAny(lexQ, "│—–") || strings.Contains(lexQ, "18") || !strings.Contains(lexQ, `"fresh clean"`) {
+		t.Fatalf("lexicalIndexQuery unexpected output: %q", lexQ)
+	}
+	longProse := strings.Repeat("intro filler words before target cluster ", 8) +
+		"alpha beta gamma delta " +
+		strings.Repeat("trailing context words after target cluster ", 10)
+	kwicLong, _ := buildKWICSnippet(longProse, []string{"alpha", "beta", "gamma"}, nil)
+	if !strings.Contains(kwicLong, "alpha beta gamma") || !strings.HasPrefix(kwicLong, "… ") || !strings.HasSuffix(kwicLong, " …") {
+		t.Fatalf("buildKWICSnippet long window = %q", kwicLong)
+	}
+	phraseOnly := bestClusterSpan(foldRunes([]rune("hello quoted world")), nil, foldTermRunes([]string{"quoted world"}), nil)
+	if !phraseOnly.exact || phraseOnly.start != 6 {
+		t.Fatalf("bestClusterSpan phrase-only = %+v", phraseOnly)
+	}
+	if clipped := clipMessageBody(strings.Repeat("а", 9000), 100); !strings.HasSuffix(clipped, "… [truncated]") {
+		t.Fatalf("clipMessageBody UTF-8 boundary = %q", clipped)
+	}
+	// Catalog-field literal span match + 1-term density cluster + headline-duplicate guard.
+	titleHitSR := eng.Search(SearchRequest{Query: "show me all active sessions in beanp", Limit: 5})
+	if len(titleHitSR.Episodes) == 0 || !slices.Contains(titleHitSR.Episodes[0].ScoreReasons, "exact") {
+		t.Fatalf("catalog title exact match = %+v", titleHitSR.Episodes)
+	}
+	denseOneTerm := bestClusterSpan(foldRunes([]rune("alpha once "+strings.Repeat("filler words ", 25)+"alpha alpha alpha")), foldTermRunes([]string{"alpha"}), nil, nil)
+	if denseOneTerm.start < 100 {
+		t.Fatalf("1-term dense cluster did not move to dense cluster: %+v", denseOneTerm)
+	}
+	if bareSess, bareOK, bareErr := eng.Session("", "019e3bd5-ea7c-7e11-8000-000000000002", ""); bareErr != nil || !bareOK || bareSess.ID == "" {
+		t.Fatalf("bare Session lookup ok=%v err=%v", bareOK, bareErr)
+	}
+	coldEng := &Engine{cfg: Config{IndexDir: dir, TopicsDir: topicsDir, ReadOnly: true, Now: func() time.Time { return now }}}
+	if cErr := coldEng.TriggerReloadIfStaleAsync(); cErr != nil || coldEng.SessionCount() == 0 {
+		t.Fatalf("cold TriggerReloadIfStaleAsync err=%v count=%d", cErr, coldEng.SessionCount())
+	}
+	_ = coldEng.Close()
+	emptyEng, err := NewEngine(Config{IndexDir: t.TempDir(), ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mEmpty := emptyEng.Meta(); mEmpty.HarnessColors == nil || mEmpty.TopicsAvailable == nil {
+		t.Fatalf("empty Meta nil fields: %+v", mEmpty)
+	}
+	_ = emptyEng.Close()
+	if noOcc := bestClusterSpan(foldRunes([]rune("hello world")), foldTermRunes([]string{"missing"}), foldTermRunes([]string{"hello"}), nil); !noOcc.exact || noOcc.start != 0 {
+		t.Fatalf("bestClusterSpan occs==0 fallback = %+v", noOcc)
+	}
+	if turnRoleWeight(model.RoleCommand, false) <= turnRoleWeight(model.RoleEdit, false) || turnRoleWeight(model.RoleUser, true) != 0.15 {
+		t.Fatal("turnRoleWeight ordering broken")
+	}
+
+	// 5. Hyphenated 36-char UUIDs never leak into topics_rail, /api/topics, or repo: facets.
+	if !isBlockedEmergentRepo("a70dbb4b-5bb1-499e-b98e-c4ae3b8afe7f") || !isBlockedEmergentRepo("artifact-a70dbb4b-5bb1") {
+		t.Fatal("UUID or artifact- slug was not blocked")
+	}
+	meta := eng.Meta()
+	for _, item := range meta.TopicsRail {
+		if strings.Contains(item.Slug, "a70dbb4b") {
+			t.Fatalf("UUID leaked into topics_rail: %+v", item)
+		}
+	}
+
+	// 6. Non-blocking TriggerReloadIfStaleAsync over HTTP + Close() race safety.
+	ts := httptest.NewServer(NewHandler(eng, ""))
+	defer ts.Close()
+	if wErr := os.WriteFile(filepath.Join(topicsDir, "beanp.md"), []byte("# Beanp\n\nDomain: code\nUpdated: 2026-11-27\n\n## C1 Summary\nBeanp workstream.\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	// Fire two back-to-back calls to exercise single-flight CompareAndSwap guard cleanly.
+	_ = eng.TriggerReloadIfStaleAsync()
+	resp, err := ts.Client().Get(ts.URL + "/api/meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/meta status = %d", resp.StatusCode)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	reloaded := false
+	for time.Now().Before(deadline) {
+		if slices.Contains(eng.Meta().TopicsAvailable, "beanp") {
+			reloaded = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !reloaded {
+		t.Fatalf("async reload did not pick up new topic card: %v", eng.Meta().TopicsAvailable)
+	}
+	_ = eng.Close()
+	if err := eng.ReloadIfStale(); err != nil {
+		t.Fatalf("post-Close ReloadIfStale err = %v", err)
+	}
+	if err := eng.TriggerReloadIfStaleAsync(); err != nil {
+		t.Fatalf("post-Close TriggerReloadIfStaleAsync err = %v", err)
+	}
+	crvPath := filepath.Join(t.TempDir(), "fallback.crv")
+	if wErr := os.WriteFile(crvPath, []byte(";;; gemini-web | Sample Carve | https://gemini.google.com/app/abc\n\n>>>\nHello carve\n<<<\n\nAnswer from carve.\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if crvSess, crvOK, crvErr := emptyEng.loadSessionCached("s", "gemini-web", "missing-crv", crvPath); crvErr != nil || !crvOK || len(crvSess.Messages) == 0 {
+		t.Fatalf("loadSessionCached .crv fallback ok=%v err=%v", crvOK, crvErr)
+	}
+	if countTermMatches("Привет мир и солнце", []string{"солнце"}, []string{"привет мир"}) < 2 {
+		t.Fatal("non-ASCII phrase countTermMatches failed")
+	}
+	manyHits := make([]TurnHit, 120)
+	for i := range manyHits {
+		manyHits[i] = TurnHit{TurnIndex: i, Score: float64(i)}
+	}
+	if ds := downsampleTurnHits(manyHits, 10); len(ds) != 10 || ds[9].Score < ds[0].Score {
+		t.Fatalf("downsampleTurnHits = %+v", ds)
+	}
+	if kwEmpty, _ := buildKWICSnippet("   ", []string{"x"}, nil); kwEmpty != "" {
+		t.Fatalf("empty buildKWICSnippet = %q", kwEmpty)
+	}
+	if isHeadlineDuplicateTurn("", "hello", []string{"hello"}, nil, nil) || canonicalThreadDedupKey(&catalogEntry{titleLow: "short"}) != "" || topicsDirStamp("/nonexistent-topics-dir-xyz") != "" {
+		t.Fatal("empty guard branches failed")
+	}
+}

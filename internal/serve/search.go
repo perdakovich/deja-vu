@@ -171,6 +171,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		lexReasons    []string
 		matchedCount  int
 		phraseMatched bool
+		exactMatched  bool
 		loneTerm      string
 		loneAction    bool
 		loaded        *model.Session
@@ -178,6 +179,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	lexPre := make([]preScored, len(eligibleEntries))
 	substantiveLexCount := 0
 	topLexScore := 0.0
+	hasExactHit := false
 
 	for i, ent := range eligibleEntries {
 		var loadedPtr *model.Session
@@ -198,11 +200,15 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 			lexReasons:    det.reasons,
 			matchedCount:  det.matchedCount,
 			phraseMatched: det.phraseMatched,
+			exactMatched:  det.exactMatched,
 			loneTerm:      det.loneTerm,
 			loneAction:    det.loneAction,
 			loaded:        loadedPtr,
 		}
 		if det.score > 0 && (includeSpawned || !ent.isSpawned) && hasSubstantiveReason(det.reasons) {
+			if det.exactMatched {
+				hasExactHit = true
+			}
 			if len(pq.Terms) < 3 || det.phraseMatched || det.matchedCount >= 2 || (det.loneAction && termCatalogDF[det.loneTerm] <= 5) {
 				substantiveLexCount++
 				if det.score > topLexScore {
@@ -212,8 +218,8 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		}
 	}
 
-	strongLexical := substantiveLexCount >= 5 && topLexScore >= 22.0
-	cacheOnly := len(pq.Terms) == 1 && len(pq.Phrases) == 0 && isCodeSymbolQuery(pq.Terms[0], pq.Raw) && substantiveLexCount > 0
+	strongLexical := hasExactHit || (substantiveLexCount >= 5 && topLexScore >= 22.0)
+	cacheOnly := hasExactHit || (len(pq.Terms) == 1 && len(pq.Phrases) == 0 && isCodeSymbolQuery(pq.Terms[0], pq.Raw) && substantiveLexCount > 0)
 	semHits := e.lookupSemanticHits(snap, pq, visibleEligibleByKey, strongLexical, cacheOnly)
 
 	allMatched := make([]scoredEpisode, 0, 64)
@@ -380,7 +386,7 @@ func (e *Engine) batchHydratePageSessions(snap *catalogSnapshot, pageSlice []sco
 		se := &pageSlice[i]
 		ent := se.entry
 		needsHydrate := pq.FreeText != "" || isWeakTitle(ent.rawTitle) || strings.TrimSpace(ent.meta.Settled) == ""
-		if !needsHydrate || (se.loaded != nil && len(se.loaded.Messages) > 0) {
+		if !needsHydrate || (se.loaded != nil && len(se.loaded.Messages) > 0 && se.loaded.Held <= len(se.loaded.Messages)) {
 			continue
 		}
 		snipKey := snap.stamp + "\x00" + normFree + "\x00" + ent.key
@@ -432,22 +438,26 @@ func hasSubstantiveReason(reasons []string) bool {
 }
 
 // lexicalIndexQuery builds a trigram-safe query string for index.SearchDetailed
-// by keeping only tokens/phrases with >= 3 UTF-8 bytes and dropping high-DF
-// prepositions/function words so 1-char keystrokes and Russian/English
-// prepositions ("в", "с", "и", "in", "of") never trigger full records.bin scans.
+// by extracting >= 3-byte alphanumeric/identifier runs and dropping high-DF
+// stop words and standalone punctuation/dashes/gutters ("—", "│", "18–22") that
+// would otherwise contain zero trigrams and trigger full records.bin scans.
 func lexicalIndexQuery(pq ParsedQuery) string {
 	parts := make([]string, 0, len(pq.Phrases)+len(pq.Terms))
+	seen := make(map[string]bool, len(pq.Terms))
 	for _, p := range pq.Phrases {
-		p = strings.TrimSpace(p)
-		if len(p) >= 3 {
+		if p = strings.TrimSpace(p); len(p) >= 3 {
 			parts = append(parts, `"`+p+`"`)
 		}
 	}
-	for _, t := range pq.Terms {
-		if queryStopWords[t] || len(t) < 3 {
-			continue
+	for _, raw := range pq.Terms {
+		for _, tok := range strings.FieldsFunc(foldString(raw), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+		}) {
+			if tok = strings.Trim(tok, "_"); len(tok) >= 3 && !queryStopWords[tok] && !seen[tok] {
+				seen[tok] = true
+				parts = append(parts, tok)
+			}
 		}
-		parts = append(parts, t)
 	}
 	return strings.Join(parts, " ")
 }
@@ -556,28 +566,28 @@ func (e *Engine) lookupTextHits(stamp string, pq ParsedQuery) (map[string]model.
 	if lexQuery == "" {
 		return nil, nil
 	}
-	cacheKey := stamp + "\x00" + lexQuery + "\x00" + strings.Join(pq.Terms, "\x1f") + "\x00" + strings.Join(pq.Phrases, "\x1f")
+	cacheKey := stamp + "\x00" + lexQuery + "\x00" + foldString(pq.FreeText) + "\x00" + strings.Join(pq.Terms, "\x1f") + "\x00" + strings.Join(pq.Phrases, "\x1f")
 	if mh, ok := e.getSearchCache(cacheKey); ok {
 		return nil, mh
 	}
 	res, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
 		Query:      lexQuery,
-		All:        true,
 		Window:     searchPoolWindow,
 		Activation: policy.ActivationSearch,
 	})
 	hits := make(map[string]model.Session, min(len(res.Sessions), 64))
 	mhMap := make(map[string]messageScoreHits, len(res.Sessions))
 	if err == nil {
+		litRunes := literalQueryRunes(pq.FreeText)
 		for i, s := range res.Sessions {
 			k := s.Key()
-			if i < 64 {
-				hits[k] = s
-			}
 			mt := make(map[string]bool, len(pq.Terms))
-			mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, mt)
+			mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, litRunes, mt)
 			mh.matchedTerms = mt
 			mhMap[k] = mh
+			if i < 64 || mh.exactMatched {
+				hits[k] = s
+			}
 		}
 	}
 	e.putSearchCache(cacheKey, mhMap)
@@ -618,7 +628,7 @@ func scoreEntry(ent *catalogEntry, loaded *model.Session, pq ParsedQuery, now ti
 	var pre *messageScoreHits
 	if loaded != nil && len(loaded.Messages) > 0 {
 		mt := make(map[string]bool, len(pq.Terms))
-		mh := scoreLoadedMessages(loaded.Messages, pq.Terms, pq.Phrases, mt)
+		mh := scoreLoadedMessages(loaded.Messages, pq.Terms, pq.Phrases, literalQueryRunes(pq.FreeText), mt)
 		mh.matchedTerms = mt
 		pre = &mh
 	}
@@ -630,6 +640,7 @@ type entryScoreDetails struct {
 	reasons       []string
 	matchedCount  int
 	phraseMatched bool
+	exactMatched  bool
 	loneTerm      string
 	loneAction    bool
 }
@@ -713,28 +724,46 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 		}
 	}
 
-	// Check quoted phrases against warm catalog fields even when SearchDetailed was skipped.
+	// Check quoted phrases and multi-word literal spans against warm catalog fields.
+	exactMatched := false
+	markCatalogPhrase := func(minTitle float64) {
+		phraseMatched = true
+		if ent.isNote {
+			addReason("note")
+		} else {
+			addReason("title")
+		}
+		titleScore = max(titleScore, minTitle)
+	}
+	if litRunes := literalQueryRunes(pq.FreeText); len(litRunes) > 0 {
+		litStr := string(litRunes)
+		if containsTermFold(ent.titleLow, litStr) || containsTermFold(ent.settledLow, litStr) || containsTermFold(ent.noteLow, litStr) {
+			exactMatched = true
+			markCatalogPhrase(12.0)
+		}
+	}
 	for _, phrase := range pq.Phrases {
 		if containsTermFold(ent.titleLow, phrase) || containsTermFold(ent.settledLow, phrase) || containsTermFold(ent.noteLow, phrase) {
-			phraseMatched = true
-			if ent.isNote {
-				addReason("note")
-			} else {
-				addReason("title")
-			}
-			if titleScore == 0 {
-				titleScore = 8.0
-			}
+			markCatalogPhrase(8.0)
 		}
 	}
 
 	// 5. Loaded transcript turns (User 4x, Assistant 2.5x, Command 8x, Edit/Files 3x, Tool Output 0.15x).
+	clusterBonus := 0.0
+	exactInDialogue := exactMatched
 	if pre != nil {
 		for term := range pre.matchedTerms {
 			matchedTerms[term] = true
 		}
 		if pre.phraseMatched {
 			phraseMatched = true
+		}
+		if pre.exactMatched {
+			exactMatched = true
+			phraseMatched = true
+			if pre.exactDialogue {
+				exactInDialogue = true
+			}
 		}
 		if pre.cmdHits > 0 && cmdScore == 0 {
 			addReason("cmd")
@@ -760,6 +789,12 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 			addReason("tool")
 			toolScore = min(2.0, 0.15*(1.0+math.Log1p(float64(pre.toolHits))))
 		}
+		if len(terms) >= 2 && pre.bestDistinct >= 2 {
+			cov := min(float64(pre.bestDistinct)/float64(len(terms)), 1.0)
+			ord := float64(pre.bestOrdered) / float64(max(1, len(terms)-1))
+			tight := 120.0 / (120.0 + float64(max(0, pre.bestSpan-10*pre.bestDistinct)))
+			clusterBonus = cov * (16.0*tight + 22.0*ord)
+		}
 	}
 
 	if len(matchedTerms) == 0 && !phraseMatched {
@@ -775,12 +810,24 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	}
 
 	rawScore := fileScore + cmdScore + titleScore + projectScore + userScore + assistantScore + toolScore
-	if rawScore <= 0 {
+	if rawScore <= 0 && !exactMatched {
 		return entryScoreDetails{}
 	}
 
-	// Enforce phrase bonus when quoted phrases matched in high-signal text.
-	if len(pq.Phrases) > 0 && phraseMatched {
+	// Dampen marathon bag-of-words scatter when >= 4 query terms never meet in a single turn or catalog title.
+	if len(terms) >= 4 && !exactMatched && !phraseMatched && pre != nil && pre.bestDistinct < (len(terms)+1)/2 && titleScore < 12.0 {
+		rawScore *= 0.55
+	}
+
+	rawScore += clusterBonus
+	if exactMatched {
+		addReason("exact")
+		if exactInDialogue {
+			rawScore += 50.0
+		} else {
+			rawScore += 38.0
+		}
+	} else if len(pq.Phrases) > 0 && phraseMatched {
 		rawScore *= 1.25
 	}
 
@@ -801,7 +848,7 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 	finalScore := math.Round(rawScore*recency*10.0) / 10.0
 
 	orderedReasons := make([]string, 0, len(reasonSet))
-	for _, r := range []string{"file", "cmd", "note", "title", "project", "user", "assistant", "tool"} {
+	for _, r := range []string{"exact", "file", "cmd", "note", "title", "project", "user", "assistant", "tool"} {
 		if reasonSet[r] {
 			orderedReasons = append(orderedReasons, r)
 		}
@@ -819,6 +866,7 @@ func scoreEntryDetailed(ent *catalogEntry, pre *messageScoreHits, pq ParsedQuery
 		reasons:       orderedReasons,
 		matchedCount:  len(matchedTerms),
 		phraseMatched: phraseMatched,
+		exactMatched:  exactMatched,
 		loneTerm:      loneTerm,
 		loneAction:    loneAction,
 	}
@@ -893,12 +941,19 @@ type messageScoreHits struct {
 	cmdHits            int
 	fileHits           int
 	phraseMatched      bool
+	exactMatched       bool
+	exactDialogue      bool
+	bestDistinct       int
+	bestOrdered        int
+	bestSpan           int
 	matchedTerms       map[string]bool
 }
 
-func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, matchedTerms map[string]bool) messageScoreHits {
+func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes []rune, matchedTerms map[string]bool) messageScoreHits {
 	var out messageScoreHits
 	nMsgs := len(msgs)
+	termRunes := foldTermRunes(terms)
+	phraseRunes := foldTermRunes(phrases)
 	for idx, msg := range msgs {
 		if msg.Role == model.RoleWrote || strings.TrimSpace(msg.Text) == "" {
 			continue
@@ -920,10 +975,32 @@ func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, matchedT
 				turnMatched++
 			}
 		}
-		if turnMatched == 0 {
+		if turnMatched == 0 && len(litRunes) == 0 {
 			continue
 		}
 		isEcho := isSelfRecallOrEcho(msg.Role, msg.Text)
+		isDialogue := (msg.Role == model.RoleUser || msg.Role == model.RoleAssistant) && !isEcho
+		if turnMatched >= 2 || (len(litRunes) > 0 && turnMatched >= max(1, len(terms)/2)) {
+			sp, isExact, _ := evalTurnCluster(text, len(terms), termRunes, phraseRunes, litRunes)
+			if isExact {
+				out.exactMatched = true
+				if isDialogue || msg.Role == model.RoleCommand {
+					out.exactDialogue = true
+				}
+			}
+			if sp.distinct > out.bestDistinct ||
+				(sp.distinct == out.bestDistinct && sp.ordered > out.bestOrdered) ||
+				(sp.distinct == out.bestDistinct && sp.ordered == out.bestOrdered && sp.end-sp.start < out.bestSpan) {
+				out.bestDistinct = sp.distinct
+				out.bestOrdered = sp.ordered
+				out.bestSpan = sp.end - sp.start
+			}
+		} else if turnMatched > out.bestDistinct {
+			out.bestDistinct = turnMatched
+		}
+		if turnMatched == 0 && !out.exactMatched {
+			continue
+		}
 		switch msg.Role {
 		case model.RoleCommand:
 			out.cmdHits += turnMatched
@@ -955,19 +1032,17 @@ func isSelfRecallOrEcho(role, text string) bool {
 	if role == model.RoleToolOutput || role == model.RoleTool || role == model.RoleSummary {
 		return true
 	}
-	if digest.IsAgentArtifact(text) {
+	if indexFoldASCII(text, "<deja-recall>", 0) >= 0 || indexFoldASCII(text, "&lt;deja-recall&gt;", 0) >= 0 {
 		return true
 	}
-	if indexFoldASCII(text, "<deja-recall>", 0) >= 0 ||
-		indexFoldASCII(text, "&lt;deja-recall&gt;", 0) >= 0 ||
-		indexFoldASCII(text, "deja-vu recalled:", 0) >= 0 ||
+	if role == model.RoleAssistant {
+		return false
+	}
+	return digest.IsAgentArtifact(text) ||
 		indexFoldASCII(text, "<system-reminder>", 0) >= 0 ||
-		indexFoldASCII(text, "deja recall", 0) >= 0 ||
+		indexFoldASCII(text, "deja-vu recalled:", 0) >= 0 ||
 		strings.Contains(text, "déjà vu:") ||
-		strings.Contains(text, "Déjà vu:") {
-		return true
-	}
-	return false
+		strings.Contains(text, "Déjà vu:")
 }
 
 func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq ParsedQuery, now time.Time) EpisodeSummary {
@@ -994,12 +1069,10 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			toolMatchCount = cached.toolMatchCount
 		} else {
 			var msgs []model.Message
-			if se.loaded != nil && len(se.loaded.Messages) > 0 {
+			if se.loaded != nil && len(se.loaded.Messages) > 0 && se.loaded.Held <= len(se.loaded.Messages) {
 				msgs = se.loaded.Messages
 				totalTurns = max(totalTurns, se.loaded.Held, len(msgs))
-				if se.loaded.Held <= len(msgs) {
-					e.putSessionCache(snap.stamp+"\x00"+ent.meta.Harness+":"+ent.meta.ID, *se.loaded, true)
-				}
+				e.putSessionCache(snap.stamp+"\x00"+ent.meta.Harness+":"+ent.meta.ID, *se.loaded, true)
 			} else if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
 				msgs = full.Messages
 				totalTurns = len(msgs)
@@ -1007,7 +1080,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			if len(msgs) > 0 {
 				title = refineTitleFromMessages(title, ent.rawTitle, msgs)
 				if pq.FreeText != "" {
-					snippets, turnHits, toolMatchCount = extractSnippetsAndTurnHits(title, msgs, pq.Terms, pq.Phrases)
+					snippets, turnHits, toolMatchCount = extractSnippetsAndTurnHitsForQuery(title, msgs, pq.FreeText, pq.Terms, pq.Phrases)
 				}
 			}
 			if pq.FreeText == "" || len(snippets) == 0 {
@@ -1105,16 +1178,24 @@ func shortTouchedPath(p string) string {
 }
 
 func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phrases []string) ([]Snippet, []TurnHit, int) {
+	return extractSnippetsAndTurnHitsForQuery(title, msgs, "", terms, phrases)
+}
+
+func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, freeText string, terms, phrases []string) ([]Snippet, []TurnHit, int) {
 	totalTurns := len(msgs)
 	if totalTurns == 0 || (len(terms) == 0 && len(phrases) == 0) {
 		return []Snippet{}, []TurnHit{}, 0
 	}
+	litRunes := literalQueryRunes(freeText)
+	termRunes := foldTermRunes(terms)
+	phraseRunes := foldTermRunes(phrases)
 
 	type candTurn struct {
 		idx   int
 		role  string
 		text  string
 		score float64
+		exact bool
 	}
 	var (
 		bestUser      *candTurn
@@ -1137,10 +1218,23 @@ func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phras
 		if hits == 0 {
 			continue
 		}
+		distinct := 0
+		for _, t := range terms {
+			if containsFoldFast(scanText, t) {
+				distinct++
+			}
+		}
 		isEcho := isSelfRecallOrEcho(m.Role, m.Text)
 		isDialogue := (m.Role == model.RoleUser || m.Role == model.RoleAssistant) && !isEcho
 		roleWeight := turnRoleWeight(m.Role, isEcho)
-		tScore := math.Round(roleWeight*(1.0+math.Log1p(float64(hits)))*10.0) / 10.0
+		tScore := roleWeight * (1.0 + math.Log1p(float64(hits)))
+		isExact := false
+		if distinct >= 2 || len(litRunes) > 0 || len(phraseRunes) > 0 {
+			_, exactHit, bonus := evalTurnCluster(safeText(scanText), len(terms), termRunes, phraseRunes, litRunes)
+			isExact = exactHit
+			tScore += bonus
+		}
+		tScore = math.Round(tScore*10.0) / 10.0
 		turnHits = append(turnHits, TurnHit{
 			TurnIndex:  i,
 			TotalTurns: totalTurns,
@@ -1151,10 +1245,10 @@ func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phras
 		if m.Role == model.RoleToolOutput || m.Role == model.RoleTool || m.Role == model.RoleSummary {
 			toolMatches++
 		}
-		c := candTurn{idx: i, role: m.Role, text: m.Text, score: tScore}
+		c := candTurn{idx: i, role: m.Role, text: m.Text, score: tScore, exact: isExact}
 		switch {
 		case m.Role == model.RoleUser && !isEcho:
-			if isHeadlineDuplicateTurn(title, m.Text, terms, phrases) {
+			if isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
 				if bestUserDup == nil || c.score > bestUserDup.score {
 					cc := c
 					bestUserDup = &cc
@@ -1164,7 +1258,7 @@ func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phras
 				bestUser = &cc
 			}
 		case m.Role == model.RoleAssistant && !isEcho:
-			if !isHeadlineDuplicateTurn(title, m.Text, terms, phrases) {
+			if !isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
 				if bestAssistant == nil || c.score > bestAssistant.score || (c.score == bestAssistant.score && c.idx > bestAssistant.idx) {
 					cc := c
 					bestAssistant = &cc
@@ -1178,23 +1272,36 @@ func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phras
 		}
 	}
 
-	chosen := make([]candTurn, 0, maxSnippetsPerCard)
+	chosen := make([]candTurn, 0, 3)
+	topDialogue := 0.0
 	if bestUser != nil {
 		chosen = append(chosen, *bestUser)
+		topDialogue = max(topDialogue, bestUser.score)
 	}
 	if bestAssistant != nil {
 		chosen = append(chosen, *bestAssistant)
+		topDialogue = max(topDialogue, bestAssistant.score)
 	}
 	if len(chosen) == 0 && bestUserDup != nil {
 		chosen = append(chosen, *bestUserDup)
+		topDialogue = max(topDialogue, bestUserDup.score)
 	}
-	if len(chosen) == 0 && bestFallback != nil {
+	if bestFallback != nil && (len(chosen) == 0 || bestFallback.exact || bestFallback.score > topDialogue) {
 		chosen = append(chosen, *bestFallback)
+	}
+	slices.SortFunc(chosen, func(a, b candTurn) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	if len(chosen) > maxSnippetsPerCard {
+		chosen = chosen[:maxSnippetsPerCard]
 	}
 
 	snippets := make([]Snippet, 0, len(chosen))
 	for _, c := range chosen {
-		kwic, hl := buildKWICSnippet(c.text, terms, phrases)
+		kwic, hl := buildKWICSnippetWithLit(c.text, terms, phrases, litRunes)
 		if kwic == "" {
 			continue
 		}
@@ -1216,9 +1323,9 @@ func extractSnippetsAndTurnHits(title string, msgs []model.Message, terms, phras
 }
 
 // isHeadlineDuplicateTurn reports whether turn text starts by repeating the
-// episode headline AND its earliest query match sits within the opening 60
+// episode headline AND its strongest query cluster sits within the opening 60
 // runes (when the match lies past rune 60, KWIC windows onto unseen context).
-func isHeadlineDuplicateTurn(title, raw string, terms, phrases []string) bool {
+func isHeadlineDuplicateTurn(title, raw string, terms, phrases []string, litRunes []rune) bool {
 	if strings.TrimSpace(title) == "" {
 		return false
 	}
@@ -1226,8 +1333,8 @@ func isHeadlineDuplicateTurn(title, raw string, terms, phrases []string) bool {
 	if !repeatsHeadline(title, cleaned) {
 		return false
 	}
-	matchIdx := firstMatchRuneIndex([]rune(cleaned), terms, phrases)
-	return matchIdx <= 60
+	sp := bestClusterSpan(foldRunes([]rune(cleaned)), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
+	return sp.start <= 60
 }
 
 func turnRoleWeight(role string, isEcho bool) float64 {
@@ -1275,19 +1382,27 @@ func downsampleTurnHits(hits []TurnHit, maxN int) []TurnHit {
 // a word-snapped KWIC window, then computes exact UTF-16 code-unit highlight
 // offsets over the final string.
 func buildKWICSnippet(raw string, terms, phrases []string) (string, [][2]int) {
+	return buildKWICSnippetWithLit(raw, terms, phrases, nil)
+}
+
+func buildKWICSnippetWithLit(raw string, terms, phrases []string, litRunes []rune) (string, [][2]int) {
 	// Redact BEFORE any cleaning or truncation so split secrets cannot slip past patterns.
 	safe := safeText(raw)
 	collapsed := cleanSnippetMarkdown(safe, terms, phrases)
 	if collapsed == "" {
 		return "", [][2]int{}
 	}
+	hlPhrases := phrases
+	if len(litRunes) > 0 {
+		hlPhrases = append(slices.Clone(phrases), string(litRunes))
+	}
 	runes := []rune(collapsed)
 	if len(runes) <= kwicWindowRunes {
-		return collapsed, utf16Highlights(collapsed, terms, phrases)
+		return collapsed, utf16Highlights(collapsed, terms, hlPhrases)
 	}
-	// Find earliest match rune index to center the KWIC window.
-	matchIdx := max(firstMatchRuneIndex(runes, terms, phrases), 0)
-	start := max(0, matchIdx-kwicWindowRunes/3)
+	sp := bestClusterSpan(foldRunes(runes), foldTermRunes(terms), foldTermRunes(phrases), litRunes)
+	matchIdx := max(sp.start, 0)
+	start := max(0, matchIdx-kwicWindowRunes/5)
 	end := start + kwicWindowRunes
 	if end > len(runes) {
 		end = len(runes)
@@ -1303,7 +1418,8 @@ func buildKWICSnippet(raw string, terms, phrases []string) (string, [][2]int) {
 		}
 	}
 	if end < len(runes) {
-		for i := end; i > max(end-24, matchIdx+1); i-- {
+		floor := max(end-24, min(len(runes), max(matchIdx+1, sp.end)))
+		for i := end; i > floor; i-- {
 			if runes[i-1] == ' ' {
 				end = i - 1
 				break
@@ -1317,29 +1433,147 @@ func buildKWICSnippet(raw string, terms, phrases []string) (string, [][2]int) {
 	if end < len(runes) {
 		out += " …"
 	}
-	return out, utf16Highlights(out, terms, phrases)
+	return out, utf16Highlights(out, terms, hlPhrases)
 }
 
-func firstMatchRuneIndex(runes []rune, terms, phrases []string) int {
-	norm := foldRunes(runes)
-	best := -1
-	check := func(needle string) {
-		nr := foldRunes([]rune(needle))
-		if len(nr) == 0 {
-			return
-		}
-		if pos := indexRunes(norm, nr, 0); pos >= 0 && (best < 0 || pos < best) {
-			best = pos
+// literalQueryRunes normalizes unquoted multi-word free text (>= 3 words, >= 16
+// runes) into a folded, whitespace-collapsed phrase slice for contiguous matching.
+func literalQueryRunes(freeText string) []rune {
+	words := make([]string, 0, 8)
+	for w := range strings.FieldsSeq(cleanSnippetMarkdown(freeText, nil, nil)) {
+		if w = strings.Trim(w, `|│┃"«»`); w != "" {
+			words = append(words, w)
 		}
 	}
-	for _, p := range phrases {
-		check(p)
+	if len(words) < 3 {
+		return nil
 	}
-	if best >= 0 {
-		return best
+	if rs := foldRunes([]rune(strings.Join(words, " "))); len(rs) >= 16 {
+		return rs
 	}
-	for _, t := range terms {
-		check(t)
+	return nil
+}
+
+func foldTermRunes(items []string) [][]rune {
+	var out [][]rune
+	for _, s := range items {
+		if nr := foldRunes([]rune(strings.TrimSpace(s))); len(nr) > 0 {
+			out = append(out, nr)
+		}
+	}
+	return out
+}
+
+type clusterSpan struct {
+	start, end, distinct, ordered int
+	exact                         bool
+}
+
+type termOcc struct{ pos, end, ti int }
+
+func evalTurnCluster(text string, numTerms int, termRunes, phraseRunes [][]rune, litRunes []rune) (clusterSpan, bool, float64) {
+	sp := bestClusterSpan(foldRunes([]rune(cleanSnippetMarkdown(text, nil, nil))), termRunes, phraseRunes, litRunes)
+	isExact := sp.exact || (numTerms >= 4 && sp.distinct == numTerms && sp.ordered == numTerms-1 && sp.end-sp.start <= 20*numTerms)
+	bonus := 0.0
+	if isExact {
+		bonus += 80.0
+	}
+	if sp.distinct >= 2 {
+		bonus += float64(sp.distinct*sp.distinct)*3.0 + float64(sp.ordered)*10.0
+	}
+	return sp, isExact, bonus
+}
+
+// bestClusterSpan finds the tightest, highest-coverage rune cluster of query
+// terms/phrases inside norm using a single two-pointer sliding window, checking
+// literal multi-word spans and explicit phrases first.
+func bestClusterSpan(norm []rune, termRunes, phraseRunes [][]rune, litRunes []rune) clusterSpan {
+	if len(litRunes) > 0 {
+		if pos := indexRunes(norm, litRunes, 0); pos >= 0 {
+			n := max(len(termRunes), 1)
+			return clusterSpan{start: pos, end: pos + len(litRunes), distinct: n, ordered: max(0, n-1), exact: true}
+		}
+	}
+	phraseStart, phraseEnd := -1, -1
+	for _, pr := range phraseRunes {
+		if pos := indexRunes(norm, pr, 0); pos >= 0 && (phraseStart < 0 || pos < phraseStart) {
+			phraseStart, phraseEnd = pos, pos+len(pr)
+		}
+	}
+	if len(termRunes) == 0 {
+		return clusterSpan{start: phraseStart, end: phraseEnd, exact: phraseStart >= 0}
+	}
+
+	occs := make([]termOcc, 0, len(termRunes)*4)
+	for ti, tr := range termRunes {
+		for from, count := 0, 0; count < 256 && from <= len(norm)-len(tr); count++ {
+			pos := indexRunes(norm, tr, from)
+			if pos < 0 {
+				break
+			}
+			occs = append(occs, termOcc{pos: pos, end: pos + len(tr), ti: ti})
+			from = pos + 1
+		}
+	}
+	if len(occs) == 0 {
+		return clusterSpan{start: phraseStart, end: phraseEnd, exact: phraseStart >= 0}
+	}
+	slices.SortFunc(occs, func(a, b termOcc) int { return cmp.Compare(a.pos, b.pos) })
+
+	counts := make([]int, len(termRunes))
+	lastEnd := make([]int, len(termRunes))
+	seenPair := make([]bool, max(1, len(termRunes)-1))
+	distinct, left, bestHits := 0, 0, 0
+	best := clusterSpan{start: occs[0].pos, end: occs[0].end, distinct: 1}
+
+	for right := range occs {
+		if counts[occs[right].ti] == 0 {
+			distinct++
+		}
+		counts[occs[right].ti]++
+		for occs[right].pos-occs[left].pos > kwicWindowRunes-40 {
+			counts[occs[left].ti]--
+			if counts[occs[left].ti] == 0 {
+				distinct--
+			}
+			left++
+		}
+		if distinct >= best.distinct {
+			if len(termRunes) > 1 {
+				for left < right && counts[occs[left].ti] > 1 {
+					if occs[left].ti+1 < len(termRunes) && occs[left+1].ti == occs[left].ti+1 {
+						break
+					}
+					counts[occs[left].ti]--
+					left++
+				}
+			}
+			ord := 0
+			if len(termRunes) >= 2 && right > left {
+				for i := range lastEnd {
+					lastEnd[i] = -1
+				}
+				clear(seenPair)
+				for _, o := range occs[left : right+1] {
+					if o.ti > 0 && lastEnd[o.ti-1] >= 0 && o.pos >= lastEnd[o.ti-1] && o.pos-lastEnd[o.ti-1] <= 36 && !seenPair[o.ti-1] {
+						seenPair[o.ti-1] = true
+						ord++
+					}
+					lastEnd[o.ti] = o.end
+				}
+			}
+			spanLen, hits := occs[right].end-occs[left].pos, right-left+1
+			if distinct > best.distinct ||
+				(distinct == best.distinct && ord > best.ordered) ||
+				(distinct == best.distinct && ord == best.ordered && len(termRunes) == 1 && hits > bestHits) ||
+				(distinct == best.distinct && ord == best.ordered && len(termRunes) > 1 && spanLen < best.end-best.start) {
+				best = clusterSpan{start: occs[left].pos, end: occs[right].end, distinct: distinct, ordered: ord}
+				bestHits = hits
+			}
+		}
+	}
+	if phraseStart >= 0 && best.distinct <= 1 {
+		return clusterSpan{start: phraseStart, end: phraseEnd, distinct: max(best.distinct, 1), exact: true}
 	}
 	return best
 }
@@ -1686,6 +1920,13 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 	}
 
 	pq := ParseQuery(q, e.now(), snap.rules)
+	litRunes := literalQueryRunes(pq.FreeText)
+	termRunes := foldTermRunes(pq.Terms)
+	phraseRunes := foldTermRunes(pq.Phrases)
+	hlPhrases := pq.Phrases
+	if len(litRunes) > 0 {
+		hlPhrases = append(slices.Clone(pq.Phrases), string(litRunes))
+	}
 	title := refineTitleFromMessages(ent.title, ent.rawTitle, rawMsgs)
 	rawTitle := ent.rawTitle
 	if rawTitle == title {
@@ -1700,6 +1941,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 	dialogueMatched := make([]int, 0, 8)
 	workMatched := make([]int, 0, 8)
 	matchedSet := make(map[int]bool)
+	bestMatchedTurn := 0
+	bestTurnScore := -1.0
 	for i, m := range rawMsgs {
 		if m.Role == model.RoleWrote {
 			isWorkFlags[i] = true
@@ -1709,17 +1952,33 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		isWorkFlags[i] = isWork
 		safeBody := clipMessageBodyForHarness(ent.meta.Harness, safeText(m.Text), 16000)
 		redactedBodies[i] = safeBody
-		if pq.FreeText != "" && countTermMatches(safeBody, pq.Terms, pq.Phrases) > 0 {
-			matchedSet[i] = true
-			if isWork {
-				workMatched = append(workMatched, i)
-			} else {
-				dialogueMatched = append(dialogueMatched, i)
+		if pq.FreeText != "" {
+			hits := countTermMatches(safeBody, pq.Terms, pq.Phrases)
+			if hits > 0 {
+				matchedSet[i] = true
+				if isWork {
+					workMatched = append(workMatched, i)
+				} else {
+					dialogueMatched = append(dialogueMatched, i)
+				}
+				tScore := turnRoleWeight(m.Role, isWork) * (1.0 + math.Log1p(float64(hits)))
+				if len(pq.Terms) >= 2 || len(litRunes) > 0 || len(phraseRunes) > 0 {
+					_, _, bonus := evalTurnCluster(safeBody, len(pq.Terms), termRunes, phraseRunes, litRunes)
+					tScore += bonus
+				}
+				if tScore > bestTurnScore {
+					bestTurnScore = tScore
+					bestMatchedTurn = i
+				}
 			}
 		}
 	}
 
-	selectedIdx, capped := selectSessionMessageIndicesWithFocus(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages, focusTurn)
+	effFocus := focusTurn
+	if effFocus < 0 && bestTurnScore > 0 {
+		effFocus = bestMatchedTurn
+	}
+	selectedIdx, capped := selectSessionMessageIndicesWithFocus(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages, effFocus)
 	msgs := make([]SessionMessage, 0, len(selectedIdx))
 	matchedTurns := make([]int, 0, min(len(dialogueMatched)+len(workMatched), len(selectedIdx)))
 	dialogueMatchedOut := make([]int, 0, min(len(dialogueMatched), len(selectedIdx)))
@@ -1733,7 +1992,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		isMatch := matchedSet[idx]
 		isWork := isWorkFlags[idx]
 		if pq.FreeText != "" && isMatch {
-			hl = utf16Highlights(safeBody, pq.Terms, pq.Phrases)
+			hl = utf16Highlights(safeBody, pq.Terms, hlPhrases)
 			matchedTurns = append(matchedTurns, idx)
 			if !isWork {
 				dialogueMatchedOut = append(dialogueMatchedOut, idx)
@@ -1805,6 +2064,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		Children:             makeChildSummaries(ent.childEntries, 0),
 		MessagesTotal:        len(rawMsgs),
 		MessagesCapped:       capped,
+		BestMatchedTurn:      bestMatchedTurn,
 		MatchedTurns:         matchedTurns,
 		DialogueMatchedTurns: dialogueMatchedOut,
 		Messages:             msgs,

@@ -343,6 +343,7 @@ type SessionResponse struct {
 	Children             []ChildSummary   `json:"children"`
 	MessagesTotal        int              `json:"messages_total"`
 	MessagesCapped       bool             `json:"messages_capped"`
+	BestMatchedTurn      int              `json:"best_matched_turn,omitempty"`
 	MatchedTurns         []int            `json:"matched_turns"`
 	DialogueMatchedTurns []int            `json:"dialogue_matched_turns"`
 	Messages             []SessionMessage `json:"messages"`
