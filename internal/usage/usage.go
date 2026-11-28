@@ -412,12 +412,64 @@ type StatusNumbers struct {
 // recorded between two of them lands in the second and not the first, so a
 // line could print a "today" figure and a "this week" figure that were never
 // true at the same moment.
+const statusCountersCacheMinBytes = 32 * 1024
+
+type statusCountersCache struct {
+	Size    int64         `json:"size"`
+	MtimeNS int64         `json:"mtime_ns"`
+	Day     string        `json:"day"`
+	WeekCut int64         `json:"week_cut"`
+	Numbers StatusNumbers `json:"numbers"`
+}
+
+func statusCountersCachePath(indexDir string) string {
+	return strings.TrimSuffix(indexDir, string(filepath.Separator)) + ".usage.counters.json"
+}
+
+func readStatusCountersCache(indexDir string, size, mtimeNS int64, day string, weekCut int64) (StatusNumbers, bool) {
+	b, err := os.ReadFile(statusCountersCachePath(indexDir))
+	if err != nil {
+		return StatusNumbers{}, false
+	}
+	var c statusCountersCache
+	if json.Unmarshal(b, &c) != nil {
+		return StatusNumbers{}, false
+	}
+	if c.Size != size || c.MtimeNS != mtimeNS || c.Day != day || c.WeekCut != weekCut {
+		return StatusNumbers{}, false
+	}
+	return c.Numbers, true
+}
+
+func writeStatusCountersCache(indexDir string, size, mtimeNS int64, day string, weekCut int64, n StatusNumbers) {
+	b, err := json.Marshal(statusCountersCache{
+		Size:    size,
+		MtimeNS: mtimeNS,
+		Day:     day,
+		WeekCut: weekCut,
+		Numbers: n,
+	})
+	if err != nil {
+		return
+	}
+	_ = atomicfile.Write(statusCountersCachePath(indexDir), b, 0o600)
+}
+
 func StatusCounters(indexDir string) StatusNumbers {
 	var out StatusNumbers
 	now := time.Now()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	dayKey := midnight.Format("2006-01-02")
 	cut := WeekCut(now)
-	for _, e := range read(Path(indexDir)) {
+	p := Path(indexDir)
+	fi, statErr := os.Stat(p)
+	cacheable := statErr == nil && fi.Size() >= statusCountersCacheMinBytes
+	if cacheable {
+		if cached, ok := readStatusCountersCache(indexDir, fi.Size(), fi.ModTime().UnixNano(), dayKey, cut.Unix()); ok {
+			return cached
+		}
+	}
+	for _, e := range read(p) {
 		if ahead(e.Time, now) {
 			continue
 		}
@@ -456,6 +508,9 @@ func StatusCounters(indexDir string) StatusNumbers {
 				out.WeekInjectedBytes += e.Bytes
 			}
 		}
+	}
+	if cacheable {
+		writeStatusCountersCache(indexDir, fi.Size(), fi.ModTime().UnixNano(), dayKey, cut.Unix(), out)
 	}
 	return out
 }
