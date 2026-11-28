@@ -956,7 +956,7 @@ type gbTab struct {
 }
 
 type gbTabsEnvelope struct {
-	OK   bool    `json:"ok"`
+	OK   *bool   `json:"ok"`
 	Tabs []gbTab `json:"tabs"`
 	Data struct {
 		Tabs []gbTab `json:"tabs"`
@@ -964,11 +964,19 @@ type gbTabsEnvelope struct {
 }
 
 type gbNavigateEnvelope struct {
-	OK    bool `json:"ok"`
-	TabID int  `json:"tab_id"`
+	OK    *bool `json:"ok"`
+	TabID int   `json:"tab_id"`
 	Data  struct {
 		TabID int `json:"tab_id"`
 	} `json:"data"`
+}
+
+type gbSwitchEnvelope struct {
+	OK *bool `json:"ok"`
+}
+
+func gbEnvelopeOK(okPtr *bool) bool {
+	return okPtr == nil || *okPtr
 }
 
 func (l *DesktopLauncher) launchViaGB(ctx context.Context, sockPath string, spec LaunchSpec) (OpenResponse, bool) {
@@ -990,38 +998,44 @@ func (l *DesktopLauncher) launchViaGB(ctx context.Context, sockPath string, spec
 		},
 	}
 
-	// 1. Check open tabs across all Firefox windows.
+	// 1. Check open tabs across all Firefox windows. Omit "domain" on loopback
+	// targets so 127.0.0.1 and localhost tabs both arrive for port+ID matching.
 	tabsPayload := map[string]any{
-		"domain":     parsedTarget.Hostname(),
 		"allWindows": true,
+	}
+	if host := strings.TrimSpace(parsedTarget.Hostname()); host != "" && !isLoopbackHostname(strings.ToLower(host)) {
+		tabsPayload["domain"] = host
 	}
 	if rawTabs, err := gbPostJSON(ctx, client, "http://localhost/tabs", tabsPayload); err == nil {
 		var env gbTabsEnvelope
-		if json.Unmarshal(rawTabs, &env) == nil {
+		if json.Unmarshal(rawTabs, &env) == nil && gbEnvelopeOK(env.OK) {
 			tabs := env.Tabs
 			if len(tabs) == 0 {
 				tabs = env.Data.Tabs
 			}
 			if matched, found := matchOpenBrowserTab(tabs, spec, parsedTarget); found {
-				if _, swErr := gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
+				if rawSw, swErr := gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
 					"tab_id": matched.ID,
 					"focus":  true,
 				}); swErr == nil {
-					cid := matched.CookieStoreID
-					if cid == "" {
-						cid = spec.Container
+					var swEnv gbSwitchEnvelope
+					if json.Unmarshal(rawSw, &swEnv) == nil && gbEnvelopeOK(swEnv.OK) {
+						cid := matched.CookieStoreID
+						if cid == "" {
+							cid = spec.Container
+						}
+						return OpenResponse{
+							OK:        true,
+							Action:    "focused",
+							Target:    spec.Target,
+							Label:     "focused Firefox tab",
+							Harness:   spec.Harness,
+							ID:        spec.ID,
+							ShortID:   spec.ShortID,
+							WebURL:    spec.WebURL,
+							Container: cid,
+						}, true
 					}
-					return OpenResponse{
-						OK:        true,
-						Action:    "focused",
-						Target:    spec.Target,
-						Label:     "focused Firefox tab",
-						Harness:   spec.Harness,
-						ID:        spec.ID,
-						ShortID:   spec.ShortID,
-						WebURL:    spec.WebURL,
-						Container: cid,
-					}, true
 				}
 			}
 		}
@@ -1040,17 +1054,18 @@ func (l *DesktopLauncher) launchViaGB(ctx context.Context, sockPath string, spec
 		return OpenResponse{}, false
 	}
 	var navEnv gbNavigateEnvelope
-	if json.Unmarshal(rawNav, &navEnv) == nil {
-		newID := navEnv.Data.TabID
-		if newID == 0 {
-			newID = navEnv.TabID
-		}
-		if newID > 0 {
-			_, _ = gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
-				"tab_id": newID,
-				"focus":  true,
-			})
-		}
+	if json.Unmarshal(rawNav, &navEnv) != nil || !gbEnvelopeOK(navEnv.OK) {
+		return OpenResponse{}, false
+	}
+	newID := navEnv.Data.TabID
+	if newID == 0 {
+		newID = navEnv.TabID
+	}
+	if newID > 0 {
+		_, _ = gbPostJSON(ctx, client, "http://localhost/switch", map[string]any{
+			"tab_id": newID,
+			"focus":  true,
+		})
 	}
 	return OpenResponse{
 		OK:        true,
