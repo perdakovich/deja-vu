@@ -283,13 +283,13 @@ func regexPrefilterSearch(dir string, m Manifest, o query.Options) (*SearchResul
 const regexMaxPrefilterBranches = 8
 
 // regexPrefilterBranches returns up to regexMaxPrefilterBranches conjunctive
-// literal token clauses whose union covers 100% of matches of q. If any
-// alternation branch lacks a >=3-rune safe literal, nil is returned so the
-// caller falls back to a full record scan with zero false negatives.
+// literal token clauses whose union covers 100% of matches of q. DNF expansion
+// runs first so Go's prefix-factored alternations (e.g. `web_socket_url|webSocketUrl`
+// parsed as `web(?:_socket_url|SocketUrl)`) preserve full per-branch tokens
+// (`web_socket_url`, `websocketurl`) instead of collapsing to 3-letter `web`.
+// When DNF exceeds maxBranches, it falls back to shared mandatory literals, and
+// if any branch lacks a >=3-rune safe literal, nil falls back to full scan.
 func regexPrefilterBranches(q string) [][]string {
-	if single := regexMandatoryWordLiterals(q); len(single) > 0 {
-		return [][]string{single}
-	}
 	if q == "" {
 		return nil
 	}
@@ -298,79 +298,113 @@ func regexPrefilterBranches(q string) [][]string {
 		return nil
 	}
 	re = re.Simplify()
-	dnf, ok := extractRegexDNF(re, regexMaxPrefilterBranches)
-	if !ok || len(dnf) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(dnf))
-	out := make([][]string, 0, len(dnf))
-	for _, rawMust := range dnf {
-		runs := selectRegexWordRuns(rawMust)
-		if len(runs) == 0 {
-			return nil
+	if dnf, ok := extractRegexDNF(re, regexMaxPrefilterBranches); ok && len(dnf) > 0 {
+		seen := make(map[string]bool, len(dnf))
+		out := make([][]string, 0, len(dnf))
+		allValid := true
+		for _, branch := range dnf {
+			runs := selectRegexWordRuns(branch.must)
+			if len(runs) == 0 {
+				allValid = false
+				break
+			}
+			key := strings.Join(runs, "\x00")
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, runs)
 		}
-		key := strings.Join(runs, "\x00")
-		if seen[key] {
-			continue
+		if allValid && len(out) > 0 {
+			return out
 		}
-		seen[key] = true
-		out = append(out, runs)
 	}
-	return out
+	if single := selectRegexWordRuns(extractRegexLiterals(re).must); len(single) > 0 {
+		return [][]string{single}
+	}
+	return nil
 }
 
-func extractRegexDNF(re *syntax.Regexp, maxBranches int) ([][]string, bool) {
+func combineRegexLits(cur, part regexLits) regexLits {
+	switch {
+	case cur.isExact && part.isExact:
+		joined := cur.exact + part.exact
+		return regexLits{
+			exact:   joined,
+			isExact: true,
+			prefix:  joined,
+			suffix:  joined,
+			must:    nonEmptyStrings(joined),
+		}
+	case cur.isExact:
+		joined := cur.exact + part.prefix
+		return regexLits{
+			prefix: joined,
+			suffix: part.suffix,
+			must:   appendNonEmpty(part.must, cur.exact, joined),
+		}
+	case part.isExact:
+		joined := cur.suffix + part.exact
+		return regexLits{
+			prefix: cur.prefix,
+			suffix: joined,
+			must:   appendNonEmpty(cur.must, part.exact, joined),
+		}
+	default:
+		bridge := cur.suffix + part.prefix
+		combined := make([]string, 0, len(cur.must)+len(part.must)+1)
+		combined = append(combined, cur.must...)
+		combined = append(combined, part.must...)
+		return regexLits{
+			prefix: cur.prefix,
+			suffix: part.suffix,
+			must:   appendNonEmpty(combined, bridge),
+		}
+	}
+}
+
+func extractRegexDNF(re *syntax.Regexp, maxBranches int) ([]regexLits, bool) {
 	switch re.Op { //nolint:exhaustive // all other ops yield a single empty-literal clause
 	case syntax.OpEmptyMatch:
-		return [][]string{nil}, true
+		return []regexLits{{isExact: true}}, true
 	case syntax.OpLiteral, syntax.OpCharClass, syntax.OpPlus, syntax.OpRepeat:
-		lits := extractRegexLiterals(re)
-		return [][]string{lits.must}, true
+		return []regexLits{extractRegexLiterals(re)}, true
 	case syntax.OpCapture:
 		if len(re.Sub) == 1 {
 			return extractRegexDNF(re.Sub[0], maxBranches)
 		}
-		return [][]string{nil}, true
+		return []regexLits{{}}, true
 	case syntax.OpAlternate:
 		if len(re.Sub) == 0 {
 			return nil, false
 		}
-		var union [][]string
+		var union []regexLits
 		for _, sub := range re.Sub {
 			subDNF, ok := extractRegexDNF(sub, maxBranches)
-			if !ok {
-				return nil, false
-			}
-			if len(union)+len(subDNF) > maxBranches {
+			if !ok || len(union)+len(subDNF) > maxBranches {
 				return nil, false
 			}
 			union = append(union, subDNF...)
 		}
 		return union, true
 	case syntax.OpConcat:
-		// First check if standard concat already yields a strong shared literal;
-		// only expand DNF cross-products when needed for alternations inside concat.
-		cur := [][]string{nil}
+		cur := []regexLits{{isExact: true}}
 		for _, sub := range re.Sub {
 			part, ok := extractRegexDNF(sub, maxBranches)
 			if !ok || len(cur)*len(part) > maxBranches {
-				lits := extractRegexLiterals(re)
-				return [][]string{lits.must}, true
+				return []regexLits{extractRegexLiterals(re)}, true
 			}
-			next := make([][]string, 0, len(cur)*len(part))
+			next := make([]regexLits, 0, len(cur)*len(part))
 			for _, a := range cur {
 				for _, b := range part {
-					merged := make([]string, 0, len(a)+len(b))
-					merged = append(merged, a...)
-					merged = append(merged, b...)
-					next = append(next, merged)
+					next = append(next, combineRegexLits(a, b))
 				}
 			}
 			cur = next
 		}
 		return cur, true
 	default:
-		return [][]string{nil}, true
+		return []regexLits{{}}, true
 	}
 }
 

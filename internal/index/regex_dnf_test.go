@@ -3,6 +3,7 @@ package index
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -12,6 +13,13 @@ import (
 )
 
 func TestRegexDNFAlternationPrefilterAndMixedQueryOps(t *testing.T) {
+	// Ensure Go's prefix-factored `web(?:_socket_url|SocketUrl)` expands to full
+	// branch tokens rather than collapsing to 3-rune `web`.
+	gotBranches := regexPrefilterBranches(`web_socket_url|webSocketUrl`)
+	wantBranches := [][]string{{"web_socket_url"}, {"websocketurl"}}
+	if !reflect.DeepEqual(gotBranches, wantBranches) {
+		t.Fatalf("regexPrefilterBranches(web_socket_url|webSocketUrl) = %v, want %v", gotBranches, wantBranches)
+	}
 	dir := filepath.Join(t.TempDir(), "index.db")
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
