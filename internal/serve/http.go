@@ -63,6 +63,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", ui.CSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Deja-Serve", "1")
 }
 
 func allowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
