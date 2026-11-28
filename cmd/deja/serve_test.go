@@ -560,8 +560,45 @@ func TestServeAutoOpenAndErrorPaths(t *testing.T) {
 		t.Error("expected listen error on occupied tcp port")
 	}
 
-	// Interactive auto-open path.
+	// Interactive auto-open path + verify serveRuntime.close (eng.Close) runs on both normal shutdown and early listen failure.
 	dir := os.Getenv("DEJA_INDEX_DIR")
+	defaultRT, err := buildDefaultServeRuntime(dir, serveOptions{readOnly: true}, "")
+	if err != nil {
+		t.Fatalf("buildDefaultServeRuntime valid: %v", err)
+	}
+	if defaultRT.close == nil {
+		t.Fatal("buildDefaultServeRuntime did not populate close hook")
+	}
+	if closeErr := defaultRT.close(); closeErr != nil {
+		t.Fatalf("defaultRT.close(): %v", closeErr)
+	}
+
+	var closeCalls int
+	origBuilder := serveBuilder
+	serveBuilder = func(d string, opts serveOptions, tok string) (serveRuntime, error) {
+		rt, berr := origBuilder(d, opts, tok)
+		if berr != nil {
+			return rt, berr
+		}
+		origClose := rt.close
+		rt.close = func() error {
+			closeCalls++
+			if origClose != nil {
+				return origClose()
+			}
+			return nil
+		}
+		return rt, nil
+	}
+	t.Cleanup(func() { serveBuilder = origBuilder })
+
+	if err := serveUntil(dir, []string{"--addr", occupied.Addr().String(), "--no-open", "--read-only"}, io.Discard, make(chan struct{}), nil); err == nil {
+		t.Error("expected listen error on occupied tcp port")
+	}
+	if closeCalls != 1 {
+		t.Errorf("closeCalls after listen error = %d, want 1", closeCalls)
+	}
+
 	var opened string
 	origInteractive := serveInteractive
 	origOpener := serveBrowserOpener
@@ -581,6 +618,9 @@ func TestServeAutoOpenAndErrorPaths(t *testing.T) {
 	}()
 	if serveErr := <-errCh; serveErr != nil {
 		t.Fatalf("serveUntil auto-open: %v", serveErr)
+	}
+	if closeCalls != 2 {
+		t.Errorf("closeCalls after graceful shutdown = %d, want 2", closeCalls)
 	}
 	if !strings.HasPrefix(opened, "http://127.0.0.1:") {
 		t.Errorf("expected browser opener called with http://127.0.0.1:*, got %q", opened)

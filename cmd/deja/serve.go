@@ -44,6 +44,7 @@ type serveOptions struct {
 type serveRuntime struct {
 	handler  http.Handler
 	sessions int
+	close    func() error
 }
 
 var (
@@ -432,6 +433,9 @@ func serveUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{
 	if err != nil {
 		return err
 	}
+	if rt.close != nil {
+		defer func() { _ = rt.close() }()
+	}
 
 	ln, hopped, err := listenServeWithFallback(opts.addr, !opts.addrSet)
 	if err != nil {
@@ -491,5 +495,6 @@ func buildDefaultServeRuntime(dir string, opts serveOptions, token string) (serv
 	return serveRuntime{
 		handler:  serve.NewHandler(eng, token),
 		sessions: eng.SessionCount(),
+		close:    eng.Close,
 	}, nil
 }
