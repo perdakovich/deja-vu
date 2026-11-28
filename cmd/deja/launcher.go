@@ -180,6 +180,56 @@ func dejaLauncherScript(exe string) string {
 			fmt.Fprintf(&b, "[ -n \"$%s\" ] || export %s=%s\n", kv[0], kv[0], shellQuote(kv[1]))
 		}
 	}
+	// Fast-path statusline cache: avoids cold-spawning a 40+ MB Go binary on
+	// every agent state redraw (which can hit host timeouts under swap/IO load).
+	// Stale cache lines are served immediately while a single flock-guarded
+	// background refresh updates the file for the next redraw.
+	b.WriteString(`if [ "$1" = "statusline" ] && [ "$#" -eq 1 ] && [ -z "$DEJA_STATUSLINE_SYNC" ] && [ -z "$DEJA_STATUSLINE_NOCACHE" ] && [ -z "$DEJA_POLICY_FILE" ] && [ -z "$DEJA_AUTORECALL_LOCAL_ONLY" ] && [ -z "$COLUMNS" ] && [ ! -t 0 ] && command -v timeout >/dev/null 2>&1; then
+  _dir="${DEJA_INDEX_DIR:-$HOME/.cache/deja/index.db}"
+  _dir="${_dir%/}"
+  if [ ! -e "$_dir.warmup" ] || [ -z "$(find "$_dir.warmup" -mmin -1 2>/dev/null)" ]; then
+    _sl_in=$(timeout 0.15 cat 2>/dev/null)
+    _sid=""
+    case "$_sl_in" in
+      *'"session_id"'*) _t=${_sl_in#*'"session_id"'}; _t=${_t#*'"'}; _sid=${_t%%'"'*} ;;
+      *'"sessionId"'*) _t=${_sl_in#*'"sessionId"'}; _t=${_t#*'"'}; _sid=${_t%%'"'*} ;;
+      *'"transcript_path"'*) _t=${_sl_in#*'"transcript_path"'}; _t=${_t#*'"'}; _t=${_t%%'"'*}; _t=${_t##*/}; _sid=${_t%.jsonl} ;;
+    esac
+    case "$_sid" in ''|.*|*[!A-Za-z0-9._-]*) _sid=default ;; esac
+    _w=0
+    case "$_sl_in" in
+      *'"width"'*) _t=${_sl_in#*'"width"'}; _t=${_t#*:}; _t=${_t%%,*}; _t=${_t%%\}*}; _t=${_t##* }; _w=${_t%% *} ;;
+    esac
+    case "$_w" in ''|*[!0-9]*) _w=0 ;; esac
+    _cf="$_dir.slcache/${_sid}_${_w}.txt"
+    if [ -r "$_cf" ]; then
+      _chdr=""
+      _cline=""
+      { IFS= read -r _chdr && IFS= read -r _cline; } < "$_cf" 2>/dev/null || true
+      if [ -n "$_cline" ]; then
+        printf '%s' "$_cline"
+        _cday=${_chdr%%|*}
+        _msig=${_chdr#*|}
+        _msig=${_msig%%|*}
+        _today=$(date +%Y-%m-%d 2>/dev/null || true)
+        _pol="${XDG_CONFIG_HOME:-$HOME/.config}/deja/policy.json"
+        if [ "$_cday" != "$_today" ] || { [ ! -e "$_dir/manifest.gob" ] && [ "$_msig" != "-" ]; } || [ "$_dir/manifest.gob" -nt "$_cf" ] || [ "$_dir.usage.jsonl" -nt "$_cf" ] || [ "$_dir.injections.jsonl" -nt "$_cf" ] || [ "$_pol" -nt "$_cf" ]; then
+          (
+            if command -v flock >/dev/null 2>&1; then
+              exec 9>"$_dir.slcache/.lock" || exit 0
+              flock -n 9 || exit 0
+            fi
+            printf '%s' "$_sl_in" | DEJA_STATUSLINE_SYNC=1 "$0" statusline
+          ) </dev/null >/dev/null 2>&1 &
+        fi
+        exit 0
+      fi
+    fi
+    printf '%s' "$_sl_in" | DEJA_STATUSLINE_SYNC=1 "$0" statusline
+    exit $?
+  fi
+fi
+`)
 	b.WriteString("deja_try() {\n  _c=\"$1\"\n  shift\n  [ -n \"$_c\" ] && [ -x \"$_c\" ] || return 126\n  \"$_c\" \"$@\"\n  _rc=$?\n  [ \"$_rc\" -lt 126 ] && exit \"$_rc\"\n  return \"$_rc\"\n}\n")
 	b.WriteString("deja_try \"$DEJA_BIN\" \"$@\"\n")
 	b.WriteString("for c in \\\n")

@@ -106,7 +106,7 @@ func statuslineMemory(dir string, in transcriptSource) (fileMemory, bool) {
 	if len(ids) == 0 {
 		return fileMemory{}, false
 	}
-	metas, err := index.AllMeta(dir)
+	metas, err := index.AllMetaShared(dir)
 	if err != nil {
 		return fileMemory{}, false
 	}
