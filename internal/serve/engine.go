@@ -1,0 +1,569 @@
+package serve
+
+import (
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/harnesscolor"
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/usage"
+)
+
+const (
+	searchCacheCap  = 64
+	sessionCacheCap = 128
+	snippetCacheCap = 256
+)
+
+type catalogEntry struct {
+	key            string
+	shortID        string
+	meta           index.SessionMeta
+	title          string
+	rawTitle       string
+	projectSafe    string
+	harnessColor   string
+	isSpawned      bool
+	isPreserved    bool
+	isNote         bool
+	primaryRepo    string
+	commands       []string
+	touchedSafe    []string
+	touchedLow     []string
+	touchedBaseLow []string
+	cmdsLow        []string
+	titleLow       string
+	rawTitleLow    string
+	settledLow     string
+	projectLow     string
+	noteLow        string
+	facets         []string
+	facetSet       map[string]bool
+	parentKey      string
+	collapsedUnder string
+	childEntries   []*catalogEntry
+}
+
+type catalogSnapshot struct {
+	stamp          string
+	topicsStamp    string
+	policyStamp    string
+	policyRule     string
+	policyWithheld int
+	hiddenProjects map[string]bool
+	entries        []*catalogEntry
+	byKey          map[string]*catalogEntry
+	byID           map[string][]*catalogEntry
+	visibleCount   int
+	collapsedCount int
+	preservedCount int
+	harnesses      int
+	harnessColors  map[string]string
+	dateStart      string
+	dateEnd        string
+	topics         []parsedTopic
+	topicSlugs     []string
+	rules          FacetRules
+}
+
+type searchCacheEntry struct {
+	key      string
+	sessions map[string]model.Session
+	msgHits  map[string]messageScoreHits
+}
+
+type sessionCacheEntry struct {
+	key     string
+	session model.Session
+	ok      bool
+}
+
+type snippetCacheValue struct {
+	title          string
+	conclusion     string
+	totalTurns     int
+	snippets       []Snippet
+	turnHits       []TurnHit
+	toolMatchCount int
+}
+
+type snippetCacheEntry struct {
+	key string
+	val snippetCacheValue
+}
+
+// Engine holds a warm, read-only-safe catalog over a deja index directory and
+// serves fast Booru-faceted searches, session reads, topic drift checks, and
+// swimlane graphs.
+type Engine struct {
+	cfg Config
+
+	mu   sync.RWMutex
+	snap *catalogSnapshot
+
+	cacheMu      sync.Mutex
+	searchCache  []searchCacheEntry
+	sessionCache []sessionCacheEntry
+	snippetCache []snippetCacheEntry
+}
+
+// NewEngine loads the warm session catalog from cfg.IndexDir without mutating
+// the on-disk index.
+func NewEngine(cfg Config) (*Engine, error) {
+	if strings.TrimSpace(cfg.IndexDir) == "" {
+		cfg.IndexDir = index.DefaultDir()
+	}
+	if cfg.Resume == nil {
+		cfg.Resume = DefaultResumeResolver
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	e := &Engine{cfg: cfg}
+	snap, err := e.loadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	e.snap = snap
+	return e, nil
+}
+
+func (e *Engine) now() time.Time {
+	return e.cfg.Now()
+}
+
+// ReloadIfStale checks the index manifest, topics directory, and policy file
+// mtimes and atomically swaps the in-memory catalog only when something changed.
+func (e *Engine) ReloadIfStale() error {
+	idxStamp := index.Stamp(e.cfg.IndexDir)
+	topStamp := topicsDirStamp(e.cfg.TopicsDir)
+	polStamp := policyFileStamp()
+
+	e.mu.RLock()
+	cur := e.snap
+	e.mu.RUnlock()
+	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp {
+		return nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.snap != nil && e.snap.stamp == idxStamp && e.snap.topicsStamp == topStamp && e.snap.policyStamp == polStamp {
+		return nil
+	}
+	next, err := e.loadSnapshot()
+	if err != nil {
+		return err
+	}
+	indexOrPolicyChanged := e.snap == nil || e.snap.stamp != next.stamp || e.snap.policyStamp != next.policyStamp
+	e.snap = next
+	if indexOrPolicyChanged {
+		e.clearCaches()
+	}
+	return nil
+}
+
+func (e *Engine) snapshot() *catalogSnapshot {
+	e.mu.RLock()
+	s := e.snap
+	e.mu.RUnlock()
+	return s
+}
+
+func (e *Engine) clearCaches() {
+	e.cacheMu.Lock()
+	e.searchCache = nil
+	e.sessionCache = nil
+	e.snippetCache = nil
+	e.cacheMu.Unlock()
+}
+
+// SessionCount returns the number of policy-visible sessions in the warm catalog.
+func (e *Engine) SessionCount() int {
+	return len(e.snapshot().entries)
+}
+
+// Meta returns summary statistics and palette metadata for GET /api/meta.
+func (e *Engine) Meta() MetaResponse {
+	s := e.snapshot()
+	nr := e.NotesAndRecalls()
+	colors := maps.Clone(s.harnessColors)
+	if colors == nil {
+		colors = map[string]string{}
+	}
+	topics := slices.Clone(s.topicSlugs)
+	if topics == nil {
+		topics = []string{}
+	}
+	return MetaResponse{
+		TotalSessions:     len(s.entries),
+		VisibleEpisodes:   s.visibleCount,
+		CollapsedSpawned:  s.collapsedCount,
+		Harnesses:         s.harnesses,
+		HarnessColors:     colors,
+		DateStart:         s.dateStart,
+		DateEnd:           s.dateEnd,
+		PreservedSessions: s.preservedCount,
+		TotalNotes:        nr.TotalNotes,
+		TotalRecalls:      nr.TotalRecalls,
+		PolicyWithheld:    s.policyWithheld,
+		PolicyRule:        s.policyRule,
+		ReadOnly:          e.cfg.ReadOnly,
+		TopicsAvailable:   topics,
+		IndexStamp:        s.stamp,
+	}
+}
+
+func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
+	dir := e.cfg.IndexDir
+	metas, err := index.AllMeta(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		metas = nil
+	}
+	facts := index.ReadSessionFacts(dir)
+	rules := loadFacetRules(e.cfg.FacetsConfig)
+	topics := loadTopics(e.cfg.TopicsDir)
+	pol := policy.Load()
+
+	hiddenProjects := make(map[string]bool)
+	keptMetas := make([]index.SessionMeta, 0, len(metas))
+	withheld := 0
+	for _, meta := range metas {
+		if sources.HarnessExcluded(meta.Harness) || pol.Ignored(meta.Path, meta.Project) {
+			continue
+		}
+		if !pol.Allows(policy.ActivationSearch, meta.Project) {
+			withheld++
+			if meta.Project != "" {
+				hiddenProjects[meta.Project] = true
+			}
+			continue
+		}
+		keptMetas = append(keptMetas, meta)
+	}
+	slices.SortFunc(keptMetas, func(a, b index.SessionMeta) int {
+		if index.NewestFirstMeta(a, b) {
+			return -1
+		}
+		if index.NewestFirstMeta(b, a) {
+			return 1
+		}
+		return 0
+	})
+
+	entries := make([]*catalogEntry, 0, len(keptMetas))
+	byKey := make(map[string]*catalogEntry, len(keptMetas))
+	byID := make(map[string][]*catalogEntry, len(keptMetas))
+	harnessNames := make([]string, 0, 12)
+	harnessSeen := make(map[string]bool, 12)
+
+	for _, meta := range keptMetas {
+		entry := buildCatalogEntry(meta, facts[meta.Key()])
+		entries = append(entries, entry)
+		byKey[entry.key] = entry
+		byID[meta.ID] = append(byID[meta.ID], entry)
+		if meta.Harness != "" && !harnessSeen[meta.Harness] {
+			harnessSeen[meta.Harness] = true
+			harnessNames = append(harnessNames, meta.Harness)
+		}
+	}
+
+	buildLineage(entries)
+
+	visibleCount := 0
+	collapsedCount := 0
+	preservedCount := 0
+	for _, ent := range entries {
+		facets, primaryRepo := extractSessionFacets(ent.meta, ent.commands, ent.isSpawned, ent.isPreserved, len(ent.childEntries), rules)
+		ent.facets = facets
+		ent.primaryRepo = primaryRepo
+		ent.facetSet = make(map[string]bool, len(facets))
+		for _, f := range facets {
+			ent.facetSet[f] = true
+		}
+		if ent.isSpawned {
+			collapsedCount++
+		} else {
+			visibleCount++
+		}
+		if ent.isPreserved {
+			preservedCount++
+		}
+	}
+
+	dateStart, dateEnd := "", ""
+	if len(entries) > 0 {
+		dateEnd = formatDay(entries[0].meta.Updated)
+		dateStart = formatDay(entries[len(entries)-1].meta.Updated)
+	}
+	topicSlugs := make([]string, 0, len(topics))
+	for _, t := range topics {
+		topicSlugs = append(topicSlugs, t.slug)
+	}
+	return &catalogSnapshot{
+		stamp:          index.Stamp(dir),
+		topicsStamp:    topicsDirStamp(e.cfg.TopicsDir),
+		policyStamp:    policyFileStamp(),
+		policyRule:     policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
+		policyWithheld: withheld,
+		hiddenProjects: hiddenProjects,
+		entries:        entries,
+		byKey:          byKey,
+		byID:           byID,
+		visibleCount:   visibleCount,
+		collapsedCount: collapsedCount,
+		preservedCount: preservedCount,
+		harnesses:      len(harnessNames),
+		harnessColors:  harnesscolor.Map(harnessNames),
+		dateStart:      dateStart,
+		dateEnd:        dateEnd,
+		topics:         topics,
+		topicSlugs:     topicSlugs,
+		rules:          rules,
+	}, nil
+}
+
+func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogEntry {
+	cmds := make([]string, 0, len(fact.Commands))
+	cmdsLow := make([]string, 0, len(fact.Commands))
+	for _, c := range fact.Commands {
+		txt := safeLine(index.BareCommand(c.Text))
+		if txt == "" {
+			continue
+		}
+		cmds = append(cmds, txt)
+		cmdsLow = append(cmdsLow, strings.ToLower(txt))
+	}
+	touchedSafe := make([]string, 0, len(meta.Touched))
+	touchedLow := make([]string, 0, len(meta.Touched))
+	touchedBaseLow := make([]string, 0, len(meta.Touched))
+	for _, p := range meta.Touched {
+		sp := safePath(p)
+		if sp == "" {
+			continue
+		}
+		touchedSafe = append(touchedSafe, sp)
+		low := strings.ToLower(strings.ReplaceAll(sp, `\`, "/"))
+		touchedLow = append(touchedLow, low)
+		if idx := strings.LastIndexByte(low, '/'); idx >= 0 {
+			touchedBaseLow = append(touchedBaseLow, low[idx+1:])
+		} else {
+			touchedBaseLow = append(touchedBaseLow, low)
+		}
+	}
+	title, rawTitle := synthesizeTitle(meta, cmds)
+	projSafe := safePath(meta.Project)
+	return &catalogEntry{
+		key:            meta.Key(),
+		shortID:        digest.Short(safePath(meta.ID)),
+		meta:           meta,
+		title:          title,
+		rawTitle:       rawTitle,
+		projectSafe:    projSafe,
+		harnessColor:   harnesscolor.Hex(meta.Harness),
+		isSpawned:      isSpawnedSession(meta),
+		isPreserved:    !meta.IsImported() && isPreservedFile(meta),
+		isNote:         meta.IsPromotedNote() || meta.Lifecycle != "",
+		commands:       cmds,
+		touchedSafe:    touchedSafe,
+		touchedLow:     touchedLow,
+		touchedBaseLow: touchedBaseLow,
+		cmdsLow:        cmdsLow,
+		titleLow:       strings.ToLower(title),
+		rawTitleLow:    strings.ToLower(rawTitle),
+		settledLow:     strings.ToLower(safeLine(meta.Settled)),
+		projectLow:     strings.ToLower(projSafe),
+		noteLow:        strings.ToLower(safeLine(meta.LifecycleNote)),
+	}
+}
+
+func isPreservedFile(meta index.SessionMeta) bool {
+	p := strings.TrimSpace(meta.Path)
+	if p == "" {
+		return false
+	}
+	low := strings.ToLower(p)
+	if !strings.HasSuffix(low, ".jsonl") && !strings.HasSuffix(low, ".jsonl.zst") && !strings.HasSuffix(low, ".json") {
+		return false
+	}
+	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if meta.Harness == "codex" && strings.HasSuffix(low, ".jsonl") {
+		if _, err := os.Stat(p + ".zst"); err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func topicsDirStamp(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || isIgnoredTopicFile(name) {
+			continue
+		}
+		if fi, err := de.Info(); err == nil {
+			b.WriteString(name)
+			b.WriteByte(':')
+			b.WriteString(fi.ModTime().UTC().Format(time.RFC3339Nano))
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(fi.Size(), 10))
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
+}
+
+func policyFileStamp() string {
+	p := policy.Path()
+	envFlag := os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY")
+	if p == "" {
+		return "env:" + envFlag
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		return p + ":missing:" + envFlag
+	}
+	return p + ":" + fi.ModTime().UTC().Format(time.RFC3339Nano) + ":" + strconv.FormatInt(fi.Size(), 10) + ":" + envFlag
+}
+
+func (e *Engine) getSearchCache(key string) (map[string]model.Session, map[string]messageScoreHits, bool) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.searchCache {
+		if e.searchCache[i].key == key {
+			hit := e.searchCache[i]
+			copy(e.searchCache[i:], e.searchCache[i+1:])
+			e.searchCache[len(e.searchCache)-1] = hit
+			return hit.sessions, hit.msgHits, true
+		}
+	}
+	return nil, nil, false
+}
+
+func (e *Engine) putSearchCache(key string, sessions map[string]model.Session, msgHits map[string]messageScoreHits) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.searchCache {
+		if e.searchCache[i].key == key {
+			e.searchCache[i].sessions = sessions
+			e.searchCache[i].msgHits = msgHits
+			return
+		}
+	}
+	if len(e.searchCache) >= searchCacheCap {
+		copy(e.searchCache, e.searchCache[1:])
+		e.searchCache = e.searchCache[:len(e.searchCache)-1]
+	}
+	e.searchCache = append(e.searchCache, searchCacheEntry{key: key, sessions: sessions, msgHits: msgHits})
+}
+
+func (e *Engine) getSnippetCache(key string) (snippetCacheValue, bool) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.snippetCache {
+		if e.snippetCache[i].key == key {
+			hit := e.snippetCache[i]
+			copy(e.snippetCache[i:], e.snippetCache[i+1:])
+			e.snippetCache[len(e.snippetCache)-1] = hit
+			return hit.val, true
+		}
+	}
+	return snippetCacheValue{}, false
+}
+
+func (e *Engine) putSnippetCache(key string, val snippetCacheValue) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.snippetCache {
+		if e.snippetCache[i].key == key {
+			e.snippetCache[i].val = val
+			return
+		}
+	}
+	if len(e.snippetCache) >= snippetCacheCap {
+		copy(e.snippetCache, e.snippetCache[1:])
+		e.snippetCache = e.snippetCache[:len(e.snippetCache)-1]
+	}
+	e.snippetCache = append(e.snippetCache, snippetCacheEntry{key: key, val: val})
+}
+
+func (e *Engine) loadSessionCached(stamp, harness, id string) (model.Session, bool, error) {
+	cacheKey := stamp + "\x00" + harness + ":" + id
+	e.cacheMu.Lock()
+	for i := range e.sessionCache {
+		if e.sessionCache[i].key == cacheKey {
+			hit := e.sessionCache[i]
+			copy(e.sessionCache[i:], e.sessionCache[i+1:])
+			e.sessionCache[len(e.sessionCache)-1] = hit
+			e.cacheMu.Unlock()
+			return hit.session, hit.ok, nil
+		}
+	}
+	e.cacheMu.Unlock()
+
+	var (
+		s   model.Session
+		ok  bool
+		err error
+	)
+	if harness != "" {
+		s, ok, err = index.FindByIdentity(e.cfg.IndexDir, harness, id)
+	} else {
+		s, ok, err = index.FindByID(e.cfg.IndexDir, id)
+	}
+	if err != nil {
+		return model.Session{}, false, err
+	}
+	e.cacheMu.Lock()
+	if len(e.sessionCache) >= sessionCacheCap {
+		copy(e.sessionCache, e.sessionCache[1:])
+		e.sessionCache = e.sessionCache[:len(e.sessionCache)-1]
+	}
+	e.sessionCache = append(e.sessionCache, sessionCacheEntry{key: cacheKey, session: s, ok: ok})
+	e.cacheMu.Unlock()
+	return s, ok, nil
+}
+
+// snapshotWithheld matches cmd/deja/view.go's recall snapshot filtering so
+// restricted projects never surface in /api/notes or /api/meta counts.
+func snapshotWithheld(pol policy.Policy, sn usage.Snapshot, hidden map[string]bool) bool {
+	if len(sn.Projects) > 0 {
+		for _, project := range sn.Projects {
+			if !pol.Allows(policy.ActivationSearch, project) {
+				return true
+			}
+		}
+		return false
+	}
+	for project := range hidden {
+		if strings.Contains(sn.Digest, project) {
+			return true
+		}
+	}
+	return false
+}

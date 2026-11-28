@@ -1,0 +1,370 @@
+// Package serve implements the local HTTP search, Booru facet catalog, lineage
+// collapse, topic drift detector, and swimlane graph engine for `deja serve`.
+package serve
+
+import (
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/redact"
+	"github.com/vshulcz/deja-vu/internal/search"
+)
+
+// ResumeResolver maps a session's harness, id, and path to a copyable CLI
+// resume command and an optional local web URL (for example Antigravity Web).
+type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string)
+
+// Config configures a serve Engine.
+type Config struct {
+	IndexDir     string           // defaults to index.DefaultDir()
+	TopicsDir    string           // optional directory of Markdown 5C topic cards
+	FacetsConfig string           // optional JSON file with aliases/implies rules
+	ReadOnly     bool             // never rebuild or mutate the on-disk index
+	Token        string           // optional DEJA_SERVE_TOKEN for non-loopback bind
+	Resume       ResumeResolver   // optional; falls back to DefaultResumeResolver
+	Now          func() time.Time // optional clock for deterministic tests
+}
+
+// SearchRequest holds parameters for Engine.Search.
+type SearchRequest struct {
+	Query          string
+	Sort           string // "relevance" (default) or "date"
+	Limit          int    // default 30, max 200
+	Offset         int
+	IncludeSpawned bool
+}
+
+// GraphRequest holds parameters for Engine.Graph.
+type GraphRequest struct {
+	Query          string
+	Days           int // default 90
+	MaxLanes       int // default 10
+	MaxNodes       int // default 180
+	IncludeSpawned bool
+}
+
+// MetaResponse is the wire payload for GET /api/meta.
+type MetaResponse struct {
+	TotalSessions     int               `json:"total_sessions"`
+	VisibleEpisodes   int               `json:"visible_episodes"`
+	CollapsedSpawned  int               `json:"collapsed_spawned"`
+	Harnesses         int               `json:"harnesses"`
+	HarnessColors     map[string]string `json:"harness_colors"`
+	DateStart         string            `json:"date_start"`
+	DateEnd           string            `json:"date_end"`
+	PreservedSessions int               `json:"preserved_sessions"`
+	TotalNotes        int               `json:"total_notes"`
+	TotalRecalls      int               `json:"total_recalls"`
+	PolicyWithheld    int               `json:"policy_withheld"`
+	PolicyRule        string            `json:"policy_rule"`
+	ReadOnly          bool              `json:"read_only"`
+	TopicsAvailable   []string          `json:"topics_available"`
+	IndexStamp        string            `json:"index_stamp"`
+}
+
+// SearchResponse is the wire payload for GET /api/search.
+type SearchResponse struct {
+	Query            string                   `json:"query"`
+	FreeText         string                   `json:"free_text"`
+	Terms            []string                 `json:"terms"`
+	ActiveFacets     []ActiveFacet            `json:"active_facets"`
+	Since            string                   `json:"since"`
+	Sort             string                   `json:"sort"`
+	IncludeSpawned   bool                     `json:"include_spawned"`
+	ElapsedMs        float64                  `json:"elapsed_ms"`
+	Total            int                      `json:"total"`
+	TotalUncollapsed int                      `json:"total_uncollapsed"`
+	PolicyWithheld   int                      `json:"policy_withheld"`
+	PolicyRule       string                   `json:"policy_rule"`
+	Topic            *TopicCard               `json:"topic,omitempty"`
+	Facets           map[string][]FacetBucket `json:"facets"`
+	Episodes         []EpisodeSummary         `json:"episodes"`
+}
+
+// ActiveFacet describes one parsed Booru facet filter token from a query.
+type ActiveFacet struct {
+	Namespace string `json:"namespace"`
+	Value     string `json:"value"`
+	Negated   bool   `json:"negated"`
+	Token     string `json:"token"`
+}
+
+// FacetBucket is one live count row in the Booru facet rail.
+type FacetBucket struct {
+	Value   string `json:"value"`
+	Count   int    `json:"count"`
+	Active  bool   `json:"active"`
+	Negated bool   `json:"negated"`
+}
+
+// TopicCard is a pinned 5C topic summary with drift tracking.
+type TopicCard struct {
+	Slug          string         `json:"slug"`
+	Title         string         `json:"title"`
+	Domain        string         `json:"domain"`
+	Updated       string         `json:"updated"`
+	C1Summary     string         `json:"c1_summary"`
+	C3Invariants  []string       `json:"c3_invariants"`
+	C4Pointers    []string       `json:"c4_pointers"`
+	DriftCount    int            `json:"drift_count"`
+	DriftEpisodes []DriftEpisode `json:"drift_episodes"`
+}
+
+// DriftEpisode is a compact reference to an episode newer than a topic card.
+type DriftEpisode struct {
+	ID      string `json:"id"`
+	ShortID string `json:"short_id"`
+	Harness string `json:"harness"`
+	Title   string `json:"title"`
+	Updated string `json:"updated"`
+}
+
+// EpisodeSummary is one search result card returned by GET /api/search.
+type EpisodeSummary struct {
+	ID             string         `json:"id"`
+	ShortID        string         `json:"short_id"`
+	Harness        string         `json:"harness"`
+	HarnessColor   string         `json:"harness_color"`
+	Project        string         `json:"project"`
+	Title          string         `json:"title"`
+	RawTitle       string         `json:"raw_title,omitempty"`
+	Conclusion     string         `json:"conclusion,omitempty"`
+	Started        string         `json:"started"`
+	Updated        string         `json:"updated"`
+	RelativeTime   string         `json:"relative_time"`
+	Score          float64        `json:"score"`
+	ScoreReasons   []string       `json:"score_reasons"`
+	IsSpawned      bool           `json:"is_spawned"`
+	IsPreserved    bool           `json:"is_preserved"`
+	IsNote         bool           `json:"is_note"`
+	Lifecycle      string         `json:"lifecycle"`
+	Words          int            `json:"words"`
+	TotalTurns     int            `json:"total_turns"`
+	TouchedFiles   []string       `json:"touched_files"`
+	TouchedMore    int            `json:"touched_more"`
+	Commands       []string       `json:"commands"`
+	Facets         []string       `json:"facets"`
+	ChildCount     int            `json:"child_count"`
+	Children       []ChildSummary `json:"children"`
+	Snippets       []Snippet      `json:"snippets"`
+	ToolMatchCount int            `json:"tool_match_count"`
+	TurnHits       []TurnHit      `json:"turn_hits"`
+	ResumeCmd      string         `json:"resume_cmd"`
+	WebURL         string         `json:"web_url"`
+}
+
+// ChildSummary is a compact collapsed subagent or worker summary.
+type ChildSummary struct {
+	ID      string `json:"id"`
+	ShortID string `json:"short_id"`
+	Harness string `json:"harness"`
+	Agent   string `json:"agent"`
+	Title   string `json:"title"`
+	Updated string `json:"updated"`
+	Kind    string `json:"kind"`
+}
+
+// ParentSummary is a compact reference to a session's parent episode.
+type ParentSummary struct {
+	ID      string `json:"id"`
+	ShortID string `json:"short_id"`
+	Harness string `json:"harness"`
+	Title   string `json:"title"`
+}
+
+// Snippet is a redacted KWIC dialogue excerpt with UTF-16 highlight ranges.
+type Snippet struct {
+	TurnIndex  int      `json:"turn_index"`
+	Role       string   `json:"role"`
+	Text       string   `json:"text"`
+	Highlights [][2]int `json:"highlights"`
+}
+
+// TurnHit marks a matching turn position for the Turn-Heat Sparkline.
+type TurnHit struct {
+	TurnIndex  int     `json:"turn_index"`
+	TotalTurns int     `json:"total_turns"`
+	Role       string  `json:"role"`
+	Score      float64 `json:"score"`
+	IsDialogue bool    `json:"is_dialogue"`
+}
+
+// SessionResponse is the wire payload for GET /api/session.
+type SessionResponse struct {
+	ID                   string           `json:"id"`
+	ShortID              string           `json:"short_id"`
+	Harness              string           `json:"harness"`
+	HarnessColor         string           `json:"harness_color"`
+	Project              string           `json:"project"`
+	Title                string           `json:"title"`
+	RawTitle             string           `json:"raw_title,omitempty"`
+	Started              string           `json:"started"`
+	Updated              string           `json:"updated"`
+	Words                int              `json:"words"`
+	TouchedFiles         []string         `json:"touched_files"`
+	Commands             []string         `json:"commands"`
+	Facets               []string         `json:"facets"`
+	ResumeCmd            string           `json:"resume_cmd"`
+	WebURL               string           `json:"web_url"`
+	Parent               *ParentSummary   `json:"parent,omitempty"`
+	Children             []ChildSummary   `json:"children"`
+	MessagesTotal        int              `json:"messages_total"`
+	MessagesCapped       bool             `json:"messages_capped"`
+	MatchedTurns         []int            `json:"matched_turns"`
+	DialogueMatchedTurns []int            `json:"dialogue_matched_turns"`
+	Messages             []SessionMessage `json:"messages"`
+}
+
+// SessionMessage is one redacted turn returned in SessionResponse.
+type SessionMessage struct {
+	TurnIndex  int      `json:"turn_index"`
+	Role       string   `json:"role"`
+	Text       string   `json:"text"`
+	Time       string   `json:"time"`
+	IsWork     bool     `json:"is_work"`
+	IsMatch    bool     `json:"is_match"`
+	Highlights [][2]int `json:"highlights"`
+}
+
+// GraphResponse is the wire payload for GET /api/graph.
+type GraphResponse struct {
+	DateStart string      `json:"date_start"`
+	DateEnd   string      `json:"date_end"`
+	Lanes     []GraphLane `json:"lanes"`
+	Nodes     []GraphNode `json:"nodes"`
+	Edges     []GraphEdge `json:"edges"`
+}
+
+// GraphLane is one horizontal swimlane row in the interactive SVG timeline.
+type GraphLane struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Count     int    `json:"count"`
+	TopicSlug string `json:"topic_slug"`
+	Bins      []int  `json:"bins"`
+}
+
+// GraphNode is one episode plotted onto a swimlane.
+type GraphNode struct {
+	ID           string `json:"id"`
+	ShortID      string `json:"short_id"`
+	Harness      string `json:"harness"`
+	HarnessColor string `json:"harness_color"`
+	Lane         string `json:"lane"`
+	Title        string `json:"title"`
+	Updated      string `json:"updated"`
+	Day          string `json:"day"`
+	Weight       int    `json:"weight"`
+	ChildCount   int    `json:"child_count"`
+	TouchedCount int    `json:"touched_count"`
+	HasEdits     bool   `json:"has_edits"`
+}
+
+// GraphEdge connects related episodes by lineage or file continuation.
+type GraphEdge struct {
+	FromID string `json:"from_id"`
+	ToID   string `json:"to_id"`
+	Kind   string `json:"kind"` // "lineage" or "continuation"
+}
+
+// NotesRecallsResponse is the wire payload for GET /api/notes.
+type NotesRecallsResponse struct {
+	Notes           []NoteItem   `json:"notes"`
+	TotalNotes      int          `json:"total_notes"`
+	NotesWithheld   int          `json:"notes_withheld"`
+	Recalls         []RecallItem `json:"recalls"`
+	TotalRecalls    int          `json:"total_recalls"`
+	RecallsWithheld int          `json:"recalls_withheld"`
+	PolicyRule      string       `json:"policy_rule"`
+}
+
+// NoteItem is one redacted promoted or synced decision note.
+type NoteItem struct {
+	Project string   `json:"project"`
+	State   string   `json:"state"`
+	Title   string   `json:"title"`
+	Text    string   `json:"text"`
+	Tags    []string `json:"tags"`
+	At      string   `json:"at"`
+}
+
+// RecallItem is one redacted recall injection snapshot.
+type RecallItem struct {
+	Time     string   `json:"time"`
+	Kind     string   `json:"kind"`
+	Sessions int      `json:"sessions"`
+	Bytes    int      `json:"bytes"`
+	Policy   string   `json:"policy"`
+	Terms    []string `json:"terms"`
+	Digest   string   `json:"digest"`
+}
+
+var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// DefaultResumeResolver provides a safe fallback CLI resume command and local
+// web URL when Config.Resume is nil. Unsafe or empty IDs return empty strings
+// so untrusted characters can never enter a copyable shell command or URL.
+func DefaultResumeResolver(harness, id, _ string) (cliCmd, webURL string) {
+	id = strings.TrimSpace(id)
+	if id == "" || !safeIDPattern.MatchString(id) {
+		return "", ""
+	}
+	shortID := digest.Short(id)
+	switch strings.ToLower(strings.TrimSpace(harness)) {
+	case "antigravity":
+		return "agy -r " + id, "https://127.0.0.1:41997/?cascadeId=" + id
+	case "claude":
+		return "claude --resume " + id, ""
+	case "codex":
+		return "codex resume " + id, ""
+	case "opencode":
+		return "opencode -s " + id, ""
+	case "gemini":
+		return "gemini --resume " + id, ""
+	case "cursor":
+		return "cursor-agent --resume " + id, ""
+	default:
+		return "deja resume " + shortID, ""
+	}
+}
+
+func redactMask(s string) string {
+	if s == "" {
+		return ""
+	}
+	out, _ := redact.Text(s)
+	return out
+}
+
+func safeLine(s string) string { return search.SafeLine(redactMask(s)) }
+
+func safePath(s string) string { return search.SafePath(redactMask(s)) }
+
+func safeText(s string) string { return search.SafeText(redactMask(s)) }
+
+func safeNoteTitle(s string) string { return search.SafeNoteTitle(redactMask(s)) }
+
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:maxRunes])) + "…"
+}
+
+func formatRFC3339(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func formatDay(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Local().Format("2006-01-02")
+}
