@@ -703,6 +703,9 @@ func cleanSlug(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = slugCleanRE.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-._")
+	if hexSlugRE.MatchString(s) {
+		return ""
+	}
 	return s
 }
 

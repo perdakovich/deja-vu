@@ -69,7 +69,7 @@ var (
 	bracketDateRE   = regexp.MustCompile(`\[\d{1,2}/\d{1,2}/\d{2,4}\]`)
 	urlStripRE      = regexp.MustCompile(`https?://\S+`)
 	siteOpRE        = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
-	hexSlugRE       = regexp.MustCompile(`^[0-9a-f]{24,}$`)
+	hexSlugRE       = regexp.MustCompile(`^(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
 	homeFlattenedRE = regexp.MustCompile(`^home-[a-z0-9]+-`)
 )
 
@@ -95,7 +95,7 @@ var genericSubDirStems = map[string]bool{
 	"private": true, "include": true, "build": true, "dist": true, "out": true,
 	"node-modules": true, "node_modules": true, "vendor": true, "venv": true,
 	"extension": true, "extensions": true, "app": true, "apps": true, "misc": true,
-	"todo": true, "artifacts": true, "brain": true,
+	"todo": true, "artifacts": true, "brain": true, "conversations": true, "antigravity-cli": true,
 }
 
 var shortTechWhitelist = map[string]bool{
@@ -2285,7 +2285,7 @@ func isBlockedEmergentRepo(slug string) bool {
 	if s == "" || len(s) > 36 || blockedEmergentRepos[s] {
 		return true
 	}
-	return hexSlugRE.MatchString(s) || homeFlattenedRE.MatchString(s) || strings.HasPrefix(s, "run-user-")
+	return hexSlugRE.MatchString(s) || homeFlattenedRE.MatchString(s) || strings.HasPrefix(s, "run-user-") || strings.HasPrefix(s, "artifact-")
 }
 
 // extractWorkstreamDirStems decomposes mega-buckets (/tmp/ai, Projects/beanp,
