@@ -766,7 +766,11 @@ func callMCPRecallFor(dir string, raw json.RawMessage, served *int, clientName, 
 	if served != nil {
 		*served = sessions
 	}
-	usage.RecordServedFromInto(dir, usage.KindRecall, framed, connID, sessions, rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+	servedIDs := ids
+	if a.Offset > 0 {
+		servedIDs = nil
+	}
+	usage.RecordServedFromInto(dir, usage.KindRecall, framed, connID, sessions, rawBytes, servedIDs, projects, policy.Load().Describe(policy.ActivationMCP))
 	return framed, nil
 }
 

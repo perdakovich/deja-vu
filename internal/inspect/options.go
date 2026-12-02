@@ -66,7 +66,7 @@ type SessionView struct {
 	ID             string        `json:"id"`
 	Title          string        `json:"title,omitempty"`
 	CreatedAt      time.Time     `json:"createdAt"`
-	UpdatedAt      time.Time     `json:"updatedAt,omitempty"`
+	UpdatedAt      *time.Time    `json:"updatedAt,omitempty"`
 	CWD            string        `json:"cwd,omitempty"`
 	Project        string        `json:"project,omitempty"`
 	ParentSession  string        `json:"parentSession,omitempty"`

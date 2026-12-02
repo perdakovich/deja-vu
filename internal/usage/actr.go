@@ -180,7 +180,7 @@ func extractEpisodesAndSkips(events []timedEvent, now time.Time) ([]openEpisode,
 			if !callerMatches {
 				continue
 			}
-			if next.Kind == KindRecall || next.Kind == KindSearch {
+			if (next.Kind == KindRecall || next.Kind == KindSearch) && len(next.SessionIDs) > 0 {
 				sawLaterQuery = true
 			}
 			if explicitOpen(next) {

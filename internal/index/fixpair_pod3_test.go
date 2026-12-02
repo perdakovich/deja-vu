@@ -11,11 +11,11 @@ import (
 func TestIsDejaCommandCoversEnvWrappersAndIgnoresArgs(t *testing.T) {
 	wantTrue := []string{
 		"deja show s1",
-		"NO_PROXY=127.0.0.1,localhost GO_TEST=1 /home/huuh/.local/bin/deja search foo",
+		"NO_PROXY=127.0.0.1,localhost GO_TEST=1 /home/dev/.local/bin/deja search foo",
 		"cd /work/repo && timeout 10s rtk deja ctx --project deja-vu",
 		"sudo env FOO=1 deja fix --help",
 		"agy-mcp call deja search_sessions",
-		"python3 /home/huuh/bin/agy-mcp.py call deja ctx",
+		"python3 /home/dev/bin/agy-mcp.py call deja ctx",
 		"go run ./cmd/deja recall foo",
 	}
 	for _, cmd := range wantTrue {
@@ -26,7 +26,7 @@ func TestIsDejaCommandCoversEnvWrappersAndIgnoresArgs(t *testing.T) {
 
 	wantFalse := []string{
 		`grep -rn "deja" --include=*.go .`,
-		"cd /home/huuh/Projects/deja-vu && go test ./...",
+		"cd /home/dev/Projects/deja-vu && go test ./...",
 		`echo "deja vu"`,
 		"agy-mcp call other_server list",
 		"go test ./internal/index",

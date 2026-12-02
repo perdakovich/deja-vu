@@ -134,21 +134,21 @@ func TestActionAuthorityRankingOutranksPassiveToolEchoes(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	// Session A (older, 20 days ago): genuinely edited Projects/apinet/main.go and ran ssh apinet.
-	sessAPath := filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "sess-action.jsonl")
+	sessAPath := filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "sess-action.jsonl")
 	writeJSONLLines(t, sessAPath, []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "sess-action", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "sess-action", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -20).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Fix the streaming quota bug in apinet main.go"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "sess-action", "cwd": "/home/huuh/Projects/apinet",
+			"type": "assistant", "sessionId": "sess-action", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -20).Add(time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
 				"content": []any{
 					map[string]any{"type": "tool_use", "id": "tu1", "name": "Edit", "input": map[string]any{
-						"file_path": "/home/huuh/Projects/apinet/main.go", "old_string": "a > b", "new_string": "a >= b",
+						"file_path": "/home/dev/Projects/apinet/main.go", "old_string": "a > b", "new_string": "a >= b",
 					}},
 					map[string]any{"type": "tool_use", "id": "tu2", "name": "Bash", "input": map[string]any{
 						"command": "ssh apinet systemctl restart new-api",
@@ -157,7 +157,7 @@ func TestActionAuthorityRankingOutranksPassiveToolEchoes(t *testing.T) {
 			},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "sess-action", "cwd": "/home/huuh/Projects/apinet",
+			"type": "assistant", "sessionId": "sess-action", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -20).Add(2 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "assistant", "content": "Patched main.go and restarted apinet cleanly."},
 		}),
@@ -200,11 +200,11 @@ func TestActionAuthorityRankingOutranksPassiveToolEchoes(t *testing.T) {
 	})
 
 	// Session C: spawned subagent under sess-action (real Claude Code subagents/ layout).
-	sessCPath := filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "sess-action", "subagents", "agent-logs1.jsonl")
+	sessCPath := filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "sess-action", "subagents", "agent-logs1.jsonl")
 	writeJSONLLines(t, sessCPath, []string{
 		mustJSON(t, map[string]any{
 			"type": "user", "sessionId": "sess-action", "agentId": "logs1", "isSidechain": true,
-			"cwd":       "/home/huuh/Projects/apinet",
+			"cwd":       "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -20).Add(30 * time.Second).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Subagent: check apinet nginx journalctl diagnostics"},
 		}),
@@ -341,9 +341,9 @@ func TestPolicyFilteringRedactionAndHotReload(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	fakeKey := "sk-proj-" + strings.Repeat("b", 32)
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-secretapp", "sec1.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-secretapp", "sec1.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "sec1", "cwd": "/home/huuh/Projects/secretapp",
+			"type": "user", "sessionId": "sec1", "cwd": "/home/dev/Projects/secretapp",
 			"timestamp": now.Add(-time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Rotate key " + fakeKey + " in production"},
 		}),
@@ -414,9 +414,9 @@ func TestPolicyFilteringRedactionAndHotReload(t *testing.T) {
 		t.Fatalf("ReloadIfStale restore policy: %v", err)
 	}
 	_ = eng.Search(SearchRequest{Query: "Rotate"})
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-secretapp", "sec2.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-secretapp", "sec2.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "sec2", "cwd": "/home/huuh/Projects/secretapp",
+			"type": "user", "sessionId": "sec2", "cwd": "/home/dev/Projects/secretapp",
 			"timestamp": now.Add(-10 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Fresh session added after initial engine load"},
 		}),

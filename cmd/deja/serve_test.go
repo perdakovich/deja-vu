@@ -320,6 +320,8 @@ func TestServeCommandEphemeralE2EAndReadOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(topicsDir, "apinet.md"), []byte(topicCard), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	cardAt := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(filepath.Join(topicsDir, "apinet.md"), cardAt, cardAt)
 
 	manifestPath := filepath.Join(dir, "manifest.gob")
 	beforeInfo, err := os.Stat(manifestPath)

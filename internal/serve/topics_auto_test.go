@@ -58,7 +58,7 @@ Reverse-engineered Gemini Web archiver using batchexecute RPC.
 
 ## 4. Connections & Canonical Pointers (C4)
 - Sibling Topics: carve, gorge
-- Archiver repo: /home/huuh/Projects/gemini-web/cmd/main.go
+- Archiver repo: /home/dev/Projects/gemini-web/cmd/main.go
 `, now)
 
 	raypeatCard := parseTopicMarkdown("raypeat", `# TOPIC: raypeat
@@ -109,7 +109,7 @@ Firefox browser automation via gb and gorge.sock.
 	gbSession := makeTopicTestEntry("cli-gb", "claude", "tmp/ai",
 		"Fix gb daemon tab focus race",
 		"Updated gb switch --focus handling.",
-		now.Add(-6*time.Hour), []string{"/home/huuh/Projects/beanp/gb/daemon.py"}, []string{"gb tabs"}, FacetRules{})
+		now.Add(-6*time.Hour), []string{"/home/dev/Projects/beanp/gb/daemon.py"}, []string{"gb tabs"}, FacetRules{})
 
 	if entryMatchesTopic(ordinaryWeb, geminiCard) {
 		t.Fatal("ordinary gemini-web chat falsely matched curated gemini-web archiver card")
@@ -138,8 +138,8 @@ Updated: 2026-11-10T00:00:00Z
 
 ## 4. Connections & Canonical Pointers (C4)
 - Sibling Topics: phasma, omniroute
-- Codebase: /home/huuh/Projects/apinet/relay/main.go
-- Ignored umbrella: /home/huuh/Projects/beanp/wiki/topics/apinet.md
+- Codebase: /home/dev/Projects/apinet/relay/main.go
+- Ignored umbrella: /home/dev/Projects/beanp/wiki/topics/apinet.md
 - Production VPS: ssh root@apinet
 - Staging LXC: ssh jenkem
 `, now)
@@ -191,7 +191,7 @@ Firefox automation via gb.
 			fmt.Sprintf("Fix apinet quota relay #%d", i),
 			fmt.Sprintf("Resolved quota ledger check #%d in relay.", i),
 			now.Add(-time.Duration(i+1)*24*time.Hour),
-			[]string{"/home/huuh/Projects/apinet/relay/quota.go"},
+			[]string{"/home/dev/Projects/apinet/relay/quota.go"},
 			cmds, FacetRules{},
 		))
 	}
@@ -203,7 +203,7 @@ Firefox automation via gb.
 			fmt.Sprintf("Optimize deja search index #%d", i),
 			fmt.Sprintf("Reduced search allocation count #%d.", i),
 			now.Add(-time.Duration(i+1)*12*time.Hour),
-			[]string{"/home/huuh/Projects/deja-vu/internal/serve/search.go"},
+			[]string{"/home/dev/Projects/deja-vu/internal/serve/search.go"},
 			[]string{"go test ./internal/serve/..."}, FacetRules{},
 		))
 	}
@@ -215,7 +215,7 @@ Firefox automation via gb.
 			fmt.Sprintf("Tune agyctl failover pool #%d", i),
 			fmt.Sprintf("Improved 429 failover rotation #%d.", i),
 			now.Add(-time.Duration(i+1)*18*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/agyctl/pool.py"},
+			[]string{"/home/dev/Projects/beanp/agyctl/pool.py"},
 			[]string{"pytest agyctl"}, FacetRules{},
 		))
 	}
@@ -225,7 +225,7 @@ Firefox automation via gb.
 			fmt.Sprintf("Fix gb tab picker #%d", i),
 			fmt.Sprintf("Updated gb wireframes #%d.", i),
 			now.Add(-time.Duration(i+2)*24*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/gb/daemon.py"},
+			[]string{"/home/dev/Projects/beanp/gb/daemon.py"},
 			[]string{"gb tabs"}, FacetRules{},
 		))
 	}
@@ -236,7 +236,7 @@ Firefox automation via gb.
 			fmt.Sprintf("Update beanp scripts #%d", i),
 			"",
 			now.Add(-time.Duration(i+5)*24*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/sovereign-team/run.py"},
+			[]string{"/home/dev/Projects/beanp/sovereign-team/run.py"},
 			nil, FacetRules{},
 		))
 	}
@@ -529,7 +529,7 @@ func TestKleinbergBurstHawkesRankingAndTransitiveReduction(t *testing.T) {
 			fmt.Sprintf("Legacy refactor task #%d", i),
 			fmt.Sprintf("Done legacy task #%d.", i),
 			now.AddDate(0, 0, -70-i),
-			[]string{"/home/huuh/Projects/legacy-monolith/app.go"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/legacy-monolith/app.go"}, nil, FacetRules{},
 		))
 	}
 	for i := range 5 {
@@ -538,7 +538,7 @@ func TestKleinbergBurstHawkesRankingAndTransitiveReduction(t *testing.T) {
 			fmt.Sprintf("Fresh sprint feature #%d", i),
 			fmt.Sprintf("Shipped fresh sprint feature #%d.", i),
 			now.Add(-time.Duration(i+1)*6*time.Hour),
-			[]string{"/home/huuh/Projects/fresh-sprint/engine.go"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/fresh-sprint/engine.go"}, nil, FacetRules{},
 		))
 	}
 	cat := buildAutoTopics(entries, nil, FacetRules{}, now)
@@ -598,20 +598,20 @@ func TestEngineTopicsAPIGaloisParityRedactionAndConcurrency(t *testing.T) {
 		writeJSONLLines(t, p, lines)
 	}
 
-	writeClaudeSess("-home-huuh-Projects-apinet", "api-1", "/home/huuh/Projects/apinet",
+	writeClaudeSess("-home-dev-Projects-apinet", "api-1", "/home/dev/Projects/apinet",
 		"Fix apinet relay timeout",
 		"Fixed relay timeout and masked "+fakeSecret+" cleanly.",
-		"/home/huuh/Projects/apinet/relay.go", now.Add(-1*time.Hour))
-	writeClaudeSess("-home-huuh-Projects-apinet", "api-2", "/home/huuh/Projects/apinet",
+		"/home/dev/Projects/apinet/relay.go", now.Add(-1*time.Hour))
+	writeClaudeSess("-home-dev-Projects-apinet", "api-2", "/home/dev/Projects/apinet",
 		"Audit apinet channels",
 		"Channel priority weights verified.",
-		"/home/huuh/Projects/apinet/channels.go", now.Add(-47*time.Hour))
+		"/home/dev/Projects/apinet/channels.go", now.Add(-47*time.Hour))
 
 	for i := range 4 {
-		writeClaudeSess("-home-huuh-Projects-deja-vu", fmt.Sprintf("deja-%d", i), "/home/huuh/Projects/deja-vu",
+		writeClaudeSess("-home-dev-Projects-deja-vu", fmt.Sprintf("deja-%d", i), "/home/dev/Projects/deja-vu",
 			fmt.Sprintf("Implement auto topics part #%d", i),
 			fmt.Sprintf("Shipped auto topics milestone #%d without token %s.", i, fakeSecret),
-			"/home/huuh/Projects/deja-vu/internal/serve/topics_auto.go",
+			"/home/dev/Projects/deja-vu/internal/serve/topics_auto.go",
 			now.Add(-time.Duration(i+2)*time.Hour))
 	}
 
@@ -790,7 +790,7 @@ func TestTopicHelpersEdgeCases(t *testing.T) {
 	if got := cleanCuratedTitle("TOPIC: ", "slug-a"); got != "slug-a" {
 		t.Fatalf("cleanCuratedTitle fallback = %q", got)
 	}
-	if got := cleanTopicFileLinks("See [main.go](file:///home/huuh/main.go) and [](#)"); !strings.Contains(got, "`main.go`") {
+	if got := cleanTopicFileLinks("See [main.go](file:///home/dev/main.go) and [](#)"); !strings.Contains(got, "`main.go`") {
 		t.Fatalf("cleanTopicFileLinks = %q", got)
 	}
 
@@ -834,9 +834,9 @@ func TestTopicHelpersEdgeCases(t *testing.T) {
 	}
 
 	stems := extractWorkstreamDirStems([]string{
-		"/home/huuh/.dsh/plugins/foo.js",
+		"/home/dev/.dsh/plugins/foo.js",
 		"/tmp/ai/tools/agyctl/pool.py",
-		"/home/huuh/Projects/beanp/src/xhsearch/main.go",
+		"/home/dev/Projects/beanp/src/xhsearch/main.go",
 		"README.md",
 	})
 	for _, want := range []string{"dsh", "agyctl", "xhsearch"} {
@@ -871,7 +871,7 @@ func BenchmarkBuildAutoTopics7600(b *testing.B) {
 			"Implement feature "+strconv.Itoa(i)+" in "+repo,
 			"Completed change in "+repo,
 			now.Add(-time.Duration(i%1000)*time.Hour),
-			[]string{"/home/huuh/Projects/" + repo + "/main.go"},
+			[]string{"/home/dev/Projects/" + repo + "/main.go"},
 			[]string{"go test ./..."}, FacetRules{},
 		))
 	}

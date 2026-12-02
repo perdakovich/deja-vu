@@ -14,13 +14,13 @@ import (
 
 func TestRankDisplayCommandsFiltersNoiseAndRanksSignal(t *testing.T) {
 	raw := []string{
-		"cd /home/huuh/Projects/apinet",
+		"cd /home/dev/Projects/apinet",
 		"ls -1 /tmp",
 		"pwd",
 		"echo done",
 		"cat config.yaml",
 		"mkdir -p build && rm -rf tmp",
-		"cd /home/huuh/Projects/apinet && pytest -q scripts/tests/",
+		"cd /home/dev/Projects/apinet && pytest -q scripts/tests/",
 		"ssh apinet systemctl status new-api",
 		"ssh apinet uptime",
 		"cd /tmp/ai && curl --noproxy '*' -4 http://127.0.0.1:8071/api/meta",
@@ -55,7 +55,7 @@ func TestCleanSnippetMarkdownAndExactUTF16Highlights(t *testing.T) {
 		"```go\n" +
 		"fmt.Println(\"hello\")\n" +
 		"```\n" +
-		"See [gateway relay](file:///home/huuh/Projects/apinet/relay.go) and [docs](https://example.com/apinet-guide.md) 🚀"
+		"See [gateway relay](file:///home/dev/Projects/apinet/relay.go) and [docs](https://example.com/apinet-guide.md) 🚀"
 
 	kwic, spans := buildKWICSnippet(raw, []string{"apinet"}, nil)
 	for _, forbidden := range []string{"###", "**", "~~", "```", "file:///", "](", "__critical"} {
@@ -81,7 +81,7 @@ func TestCleanSnippetMarkdownAndExactUTF16Highlights(t *testing.T) {
 }
 
 func TestCleanTopicFileLinks(t *testing.T) {
-	in := "Relay [`huuh_ro_relay.sh`](file:///home/huuh/Projects/apinet/scripts/huuh_ro_relay.sh) and [SEED](file:///home/huuh/Projects/apinet/SEED.md) plus **bold** and [web](https://apinet.cloud)"
+	in := "Relay [`huuh_ro_relay.sh`](file:///home/dev/Projects/apinet/scripts/huuh_ro_relay.sh) and [SEED](file:///home/dev/Projects/apinet/SEED.md) plus **bold** and [web](https://apinet.cloud)"
 	got := cleanTopicFileLinks(in)
 	if strings.Contains(got, "file:///") || strings.Contains(got, "``") {
 		t.Fatalf("cleanTopicFileLinks bad output: %q", got)
@@ -138,26 +138,26 @@ func TestDialogueFirstSessionAndPureGraphLanesNoGhosts(t *testing.T) {
 
 	// Session with dialogue turn + self-recall echo turn + tool output turn,
 	// plus an unscoped session (no project, no touched files) to verify repo:unscoped ordering & zero ghost lanes.
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "d1.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "d1.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "d1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "d1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.Add(-4 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Investigate apinet gateway latency"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "d1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "d1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "<deja-recall>apinet previous note</deja-recall>"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "d1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "assistant", "sessionId": "d1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "assistant", "content": "Resolved apinet latency by disabling proxy buffering."},
 		}),
 	})
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "d2.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-beanp", "d2.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "d2", "cwd": "/home/huuh/Projects/beanp",
+			"type": "user", "sessionId": "d2", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Update wiki documentation"},
 		}),

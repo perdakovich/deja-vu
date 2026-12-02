@@ -178,7 +178,7 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 			if !s.CreatedAt.IsZero() {
 				fmt.Fprintf(w, "Created:      %s\n", s.CreatedAt.Format("2006-01-02 15:04:05"))
 			}
-			if !s.UpdatedAt.IsZero() && !s.UpdatedAt.Equal(s.CreatedAt) {
+			if s.UpdatedAt != nil && !s.UpdatedAt.IsZero() && !s.UpdatedAt.Equal(s.CreatedAt) {
 				fmt.Fprintf(w, "Updated:      %s\n", s.UpdatedAt.Format("2006-01-02 15:04:05"))
 			}
 			if s.Project != "" {

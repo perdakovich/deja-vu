@@ -17,7 +17,7 @@ func TestSpawnedDetectionAndLineageCollapse(t *testing.T) {
 	rootMeta := index.SessionMeta{
 		ID: "root-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title: "Fix streaming relay 503", Started: now.Add(-2 * time.Hour), Updated: now.Add(-10 * time.Minute),
-		Words: 1200, Touched: []string{"/home/huuh/Projects/apinet/main.go"},
+		Words: 1200, Touched: []string{"/home/dev/Projects/apinet/main.go"},
 	}
 	childMeta := index.SessionMeta{
 		ID: "child-1", Harness: "antigravity", Project: "Projects/apinet",
@@ -229,7 +229,7 @@ func TestTopicsParseMatchRedactionAndDrift(t *testing.T) {
 	newer2 := buildCatalogEntry(index.SessionMeta{
 		ID: "new-2", Harness: "codex", Project: "tmp/ai",
 		Title: "Deploy check", Updated: time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC),
-		Touched: []string{"/home/huuh/Projects/apinet/main.go"},
+		Touched: []string{"/home/dev/Projects/apinet/main.go"},
 	}, index.SessionFact{})
 	newer2.facetSet = map[string]bool{"repo:apinet": true}
 

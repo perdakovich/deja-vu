@@ -44,6 +44,9 @@ func TestMain(m *testing.M) {
 		"XDG_CONFIG_HOME":         "",
 		"XDG_CACHE_HOME":          "",
 		"XDG_DATA_HOME":           "",
+		"XDG_RUNTIME_DIR":         "",
+		"TERM":                    "xterm-256color",
+		"NO_COLOR":                "",
 		"APPDATA":                 filepath.Join(root, "AppData", "Roaming"),
 		"LOCALAPPDATA":            filepath.Join(root, "AppData", "Local"),
 		// A developer with DEJA_INDEX_DIR exported reads their own index

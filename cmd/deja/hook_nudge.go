@@ -611,7 +611,7 @@ func liveRecallBriefScoped(dir, cwd, project string, offset int, query string) s
 	var parts []string
 	var causal string
 	if cp := resolveRecallCausalPath(cwd, query); cp != "" {
-		if line := fileHookLineOutsideWithMode(dir, cwd, cp, "", true, nil); line != "" {
+		if line := fileHookLineOutsideWithMode(dir, cwd, cp, "", false, nil); line != "" {
 			causal = capRecallCausalLine(line, 320)
 		}
 	}

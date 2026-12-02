@@ -620,18 +620,18 @@ func TestPod4AsOfTemporalCutoffAndViewAsOfSupersession(t *testing.T) {
 	// ViewAsOf supersession demotion & archival bypass.
 	supEnt := &catalogEntry{
 		key:        "claude:old-sup",
-		projectLow: "/home/huuh/Projects/auth",
+		projectLow: "/home/dev/Projects/auth",
 		meta:       index.SessionMeta{Updated: tOld, Lifecycle: model.LifecycleSuperseded},
 	}
 	accEnt := &catalogEntry{
 		key:        "claude:new-acc",
-		projectLow: "/home/huuh/Projects/auth",
+		projectLow: "/home/dev/Projects/auth",
 		noteLow:    "use ed25519 token verification",
 		meta:       index.SessionMeta{Updated: tNew, Lifecycle: model.LifecycleAccepted},
 	}
 	staleEnt := &catalogEntry{
 		key:        "claude:old-stale",
-		projectLow: "/home/huuh/Projects/auth",
+		projectLow: "/home/dev/Projects/auth",
 		meta:       index.SessionMeta{Updated: tOld, Lifecycle: model.LifecycleStale},
 	}
 

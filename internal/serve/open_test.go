@@ -475,7 +475,7 @@ func TestHTTPOpenEndpointSecurityAndDispatch(t *testing.T) {
 	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "s-open-1.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "s-open-1.jsonl"), []string{
 		mustJSON(t, map[string]any{
 			"type": "user", "sessionId": "s-open-1", "cwd": tmp,
 			"timestamp": now.Format(time.RFC3339),

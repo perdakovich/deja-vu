@@ -28,14 +28,14 @@ func TestPod4RCUConcurrentReloadSidecarReuseAndWarmSessionCache(t *testing.T) {
 	}
 
 	writeSess := func(id, text string, ts time.Time) {
-		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-deja-vu", id+".jsonl"), []string{
+		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-deja-vu", id+".jsonl"), []string{
 			mustJSON(t, map[string]any{
-				"type": "user", "sessionId": id, "cwd": "/home/huuh/Projects/deja-vu",
+				"type": "user", "sessionId": id, "cwd": "/home/dev/Projects/deja-vu",
 				"timestamp": ts.Format(time.RFC3339),
 				"message":   map[string]any{"role": "user", "content": text},
 			}),
 			mustJSON(t, map[string]any{
-				"type": "assistant", "sessionId": id, "cwd": "/home/huuh/Projects/deja-vu",
+				"type": "assistant", "sessionId": id, "cwd": "/home/dev/Projects/deja-vu",
 				"timestamp": ts.Add(time.Minute).Format(time.RFC3339),
 				"message":   map[string]any{"role": "assistant", "content": "Completed " + text},
 			}),
@@ -221,7 +221,7 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 	sw := buildCatalogEntry(index.SessionMeta{
 		ID: "swarm-" + uuid, Harness: "antigravity", Project: "/tmp/ai/.scratch/" + uuid + "/wt/pod4-serve-rcu",
 		Title: "Pod 4 worker", Started: now.Add(-80 * time.Minute), Updated: now.Add(-15 * time.Minute), Words: 500,
-		Touched: []string{"/home/huuh/Projects/.deja-wt/serve/internal/serve/engine.go"},
+		Touched: []string{"/home/dev/Projects/.deja-wt/serve/internal/serve/engine.go"},
 	}, index.SessionFact{Commands: []index.SessionCommand{{Text: "ssh jenkem systemctl status deja"}}})
 
 	entries := []*catalogEntry{coord, art, sw}
@@ -254,14 +254,14 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 	// 5. Graph() duplicate lane unification (repo:apinet + topic:apinet -> single repo:apinet lane) + as_of: cutoff + artifact/swarm lineage edges.
 	eRepo := makeTopicTestEntry("api-repo", "claude", "Projects/apinet",
 		"Fix apinet relay", "Fixed relay", now.AddDate(0, 0, -5),
-		[]string{"/home/huuh/Projects/apinet/main.go"}, nil, FacetRules{})
+		[]string{"/home/dev/Projects/apinet/main.go"}, nil, FacetRules{})
 	eTopicOnly := makeTopicTestEntry("api-topic", "ai-mode", "",
 		"How does apinet gateway route streaming?", "Apinet routing overview", now.AddDate(0, 0, -4),
 		nil, nil, FacetRules{})
 	eTopicOnly.facetSet["topic:apinet"] = true
 	eFuture := makeTopicTestEntry("api-future", "claude", "Projects/apinet",
 		"Later apinet change", "Done", now.AddDate(0, 0, -1),
-		[]string{"/home/huuh/Projects/apinet/relay.go"}, nil, FacetRules{})
+		[]string{"/home/dev/Projects/apinet/relay.go"}, nil, FacetRules{})
 
 	// Assign facets on coord/art/sw for graph lineage test.
 	coord.facets, coord.primaryRepo = coordFacets, coordRepo
@@ -329,7 +329,7 @@ func TestPod4WorktreeNormalizationWorkspaceFilterTopicFacetStampAndAsOf(t *testi
 
 	// 1. Worktree & scratch-clone normalization.
 	wtPaths := []string{
-		"/home/huuh/Projects/.deja-wt/serve/internal/serve/topics_auto.go",
+		"/home/dev/Projects/.deja-wt/serve/internal/serve/topics_auto.go",
 		"/tmp/ai/.scratch/a70dbb4b-5bb1-499e-b98e-c4ae3b8afe7f/wt/pod4-serve-rcu/internal/serve/engine.go",
 		"/tmp/ai/.scratch/xyz/wt/custom-branch/internal/embed/rerank.go",
 		"/mnt/nfs/huuh/tmp/ai/deja-vu-inspect/cmd/deja/main.go",
@@ -341,11 +341,11 @@ func TestPod4WorktreeNormalizationWorkspaceFilterTopicFacetStampAndAsOf(t *testi
 			t.Errorf("extractReposFromPaths(%q) = %v, want [deja-vu]", p, repos)
 		}
 	}
-	if got := extractReposFromPaths([]string{"/home/huuh/Projects/.apinet-wt/quota/main.go"}); !slices.Equal(got, []string{"apinet"}) {
+	if got := extractReposFromPaths([]string{"/home/dev/Projects/.apinet-wt/quota/main.go"}); !slices.Equal(got, []string{"apinet"}) {
 		t.Fatalf("generic .<repo>-wt path = %v, want [apinet]", got)
 	}
 	for _, proj := range []string{
-		"/home/huuh/Projects/.deja-wt/serve",
+		"/home/dev/Projects/.deja-wt/serve",
 		"Projects/.deja-wt/serve",
 		"/tmp/ai/.scratch/abc/wt/pod1-djv3-mmap",
 		"/tmp/ai/deja-vu-inspect",
@@ -357,7 +357,7 @@ func TestPod4WorktreeNormalizationWorkspaceFilterTopicFacetStampAndAsOf(t *testi
 	}
 
 	// 2. Umbrella workspace roots emit kind:workspace and NEVER emit blocked pseudo-repos.
-	for _, proj := range []string{"tmp/ai", "/home/huuh", "tmp"} {
+	for _, proj := range []string{"tmp/ai", "/home/dev", "tmp"} {
 		facets, primary := extractSessionFacets(index.SessionMeta{ID: "ws", Harness: "claude", Project: proj}, nil, false, false, 0, FacetRules{})
 		if primary != "" {
 			t.Errorf("workspace project %q set primaryRepo = %q, want empty", proj, primary)
@@ -407,11 +407,11 @@ func TestPod4WorktreeNormalizationWorkspaceFilterTopicFacetStampAndAsOf(t *testi
 	var entries []*catalogEntry
 	for i := range 4 {
 		entries = append(entries, makeTopicTestEntry(
-			fmt.Sprintf("dv-%d", i), "antigravity", "/home/huuh/Projects/.deja-wt/serve",
+			fmt.Sprintf("dv-%d", i), "antigravity", "/home/dev/Projects/.deja-wt/serve",
 			fmt.Sprintf("Optimize deja-vu RCU #%d", i),
 			fmt.Sprintf("Shipped RCU fix #%d.", i),
 			now.Add(-time.Duration(i+1)*time.Hour),
-			[]string{"/home/huuh/Projects/.deja-wt/serve/internal/serve/engine.go"},
+			[]string{"/home/dev/Projects/.deja-wt/serve/internal/serve/engine.go"},
 			[]string{"go test ./internal/serve/..."}, FacetRules{},
 		))
 	}
@@ -437,7 +437,7 @@ func TestPod4CredentialScrubbingRussianStemmerAndTopicsGuards(t *testing.T) {
 			fmt.Sprintf("Настройка knowledge_vault #%d — **Вход по логину + паролю**: `%s` / `%s`", i, secretUser, secretPass),
 			fmt.Sprintf("Что это даёт клиенту: - **Вход по логину + паролю**: `%s` / `%s` - **Вход по почте + паролю**: `admin@vault.local` / `EmailPass77!`, пароль: MyP@ss1234, password: S3cretVal99! Токен a70dbb4b9988aabb.", secretUser, secretPass),
 			now.Add(-time.Duration(i+1)*time.Hour),
-			[]string{"/home/huuh/Projects/knowledge_vault/app.py"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/knowledge_vault/app.py"}, nil, FacetRules{},
 		))
 	}
 	vaultCat := buildAutoTopics(vaultEntries, nil, FacetRules{}, now)
@@ -558,7 +558,7 @@ Retro Windows 7 gaming rig.
 
 ## 4. Connections & Canonical Pointers (C4)
 - Launcher: /mnt/nfs/huuh/tmp/ai/windows7/launcher.py
-- Proxy helper: /home/huuh/Projects/beanp/src/agyctl/proxy.py
+- Proxy helper: /home/dev/Projects/beanp/src/agyctl/proxy.py
 - Canonical session: conversation://260d68ab-9106-48ef-8f4c-e9c35360d67c
 - Debug session: session://ee65fd96-1111-2222-3333-444455556666
 `, newerMtime)
@@ -576,9 +576,9 @@ Retro Windows 7 gaming rig.
 
 	// Self-match guard: editing wiki/topics/windows7.md MUST NOT match topic:windows7 via titleLow or settledLow!
 	selfRef := makeTopicTestEntry("edit-card", "antigravity", "Projects/beanp",
-		"topic /home/huuh/Projects/beanp/wiki/topics/windows7.md check",
-		"Updated /home/huuh/Projects/beanp/wiki/topics/windows7.md frontmatter.",
-		now, []string{"/home/huuh/Projects/beanp/wiki/topics/windows7.md"}, nil, FacetRules{})
+		"topic /home/dev/Projects/beanp/wiki/topics/windows7.md check",
+		"Updated /home/dev/Projects/beanp/wiki/topics/windows7.md frontmatter.",
+		now, []string{"/home/dev/Projects/beanp/wiki/topics/windows7.md"}, nil, FacetRules{})
 	if entryMatchesTopic(selfRef, win7Card) {
 		t.Fatal("session referencing /wiki/topics/windows7.md self-matched topic:windows7")
 	}
@@ -591,7 +591,7 @@ Retro Windows 7 gaming rig.
 	}
 	agySubprojHit := makeTopicTestEntry("agy-sub-1", "claude", "Projects/beanp",
 		"Refactor failover pool", "Updated pool.", now,
-		[]string{"/home/huuh/Projects/beanp/src/agyctl/pool.py"}, nil, FacetRules{})
+		[]string{"/home/dev/Projects/beanp/src/agyctl/pool.py"}, nil, FacetRules{})
 	if !entryMatchesTopic(agySubprojHit, win7Card) {
 		t.Fatal("C4 /beanp/src/agyctl/ pointer did not match entry touching agyctl")
 	}

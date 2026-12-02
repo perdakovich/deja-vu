@@ -194,10 +194,14 @@ func newBackground(sample []float64, n int, sigmaCorpus float64) background {
 		w = float64(len(sample)) / float64(len(sample)+ebPriorWeight)
 	}
 	sigmaEB := math.Sqrt(w*mad*mad + (1.0-w)*sigmaCorpus*sigmaCorpus)
+	tau := math.Sqrt(2 * math.Log(float64(max(n, 2))))
+	if hi := (1.0 - med) / ((tailOnset + tailRamp) * tau); hi > fallbackSigmaFloor && sigmaEB > hi {
+		sigmaEB = hi
+	}
 	return background{
 		med:   med,
 		sigma: sigmaEB,
-		tau:   math.Sqrt(2 * math.Log(float64(max(n, 2)))),
+		tau:   tau,
 	}
 }
 

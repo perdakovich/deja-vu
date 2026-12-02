@@ -149,10 +149,10 @@ func TestExtractSessionFacetsAndTransducers(t *testing.T) {
 		Project: "tmp/ai",
 		From:    "archbox",
 		Touched: []string{
-			"/home/huuh/Projects/apinet/relay/helper/pseudo_error.go",
-			"/home/huuh/Projects/apinet/scripts/eval_replay.py",
+			"/home/dev/Projects/apinet/relay/helper/pseudo_error.go",
+			"/home/dev/Projects/apinet/scripts/eval_replay.py",
 			"/root/gateway/Dockerfile",
-			"/home/huuh/Projects/apinet/Makefile",
+			"/home/dev/Projects/apinet/Makefile",
 		},
 		Lifecycle: "accepted",
 	}
@@ -222,8 +222,8 @@ func TestExtractSessionFacetsAndTransducers(t *testing.T) {
 		"src/index.ts",
 		"src/core.js",
 		"/app/src/utils/index.js",
-		"/home/huuh/Projects/apinet/src/index.ts",
-		"/home/huuh/src/mytool/main.go",
+		"/home/dev/Projects/apinet/src/index.ts",
+		"/home/dev/src/mytool/main.go",
 		"~/src/othertool/lib.rs",
 		"/root/index.ts/weird",
 	})

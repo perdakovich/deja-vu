@@ -26,14 +26,14 @@ func TestSingleCharAndPrepositionNoScanCliff(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 
 	// Session 1: touches gb daemon and runs gb tabs.
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "gb-fast.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-beanp", "gb-fast.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "gb-fast", "cwd": "/home/huuh/Projects/beanp",
+			"type": "user", "sessionId": "gb-fast", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Fix gb tab wireframe focus"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "gb-fast", "cwd": "/home/huuh/Projects/beanp",
+			"type": "assistant", "sessionId": "gb-fast", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-118 * time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
@@ -108,19 +108,19 @@ func TestBoundedSessionCacheAndBatchedPageHydration(t *testing.T) {
 
 	for i := range 5 {
 		id := fmt.Sprintf("batch-%d", i)
-		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", id+".jsonl"), []string{
+		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", id+".jsonl"), []string{
 			mustJSON(t, map[string]any{
-				"type": "user", "sessionId": id, "cwd": "/home/huuh/Projects/apinet",
+				"type": "user", "sessionId": id, "cwd": "/home/dev/Projects/apinet",
 				"timestamp": now.Add(-time.Duration(i+1) * time.Minute).Format(time.RFC3339),
 				"message":   map[string]any{"role": "user", "content": fmt.Sprintf("ye")},
 			}),
 			mustJSON(t, map[string]any{
-				"type": "user", "sessionId": id, "cwd": "/home/huuh/Projects/apinet",
+				"type": "user", "sessionId": id, "cwd": "/home/dev/Projects/apinet",
 				"timestamp": now.Add(-time.Duration(i+1)*time.Minute + 10*time.Second).Format(time.RFC3339),
 				"message":   map[string]any{"role": "user", "content": fmt.Sprintf("Hydrate batched episode title number %d cleanly", i)},
 			}),
 			mustJSON(t, map[string]any{
-				"type": "assistant", "sessionId": id, "cwd": "/home/huuh/Projects/apinet",
+				"type": "assistant", "sessionId": id, "cwd": "/home/dev/Projects/apinet",
 				"timestamp": now.Add(-time.Duration(i+1)*time.Minute + 20*time.Second).Format(time.RFC3339),
 				"message":   map[string]any{"role": "assistant", "content": fmt.Sprintf("Completed batched hydration verification step %d.", i)},
 			}),
@@ -191,10 +191,10 @@ func TestTopicExemplarDedupOverlapAndSoftAttachGuards(t *testing.T) {
 		marathonSettled,
 		now.Add(-5*time.Minute),
 		[]string{
-			"/home/huuh/Projects/beanp/agyctl/pool.py",
-			"/home/huuh/Projects/beanp/bridges/relay.py",
-			"/home/huuh/Projects/beanp/sovereign-team/coord.py",
-			"/home/huuh/Projects/deja-vu/internal/serve/search.go",
+			"/home/dev/Projects/beanp/agyctl/pool.py",
+			"/home/dev/Projects/beanp/bridges/relay.py",
+			"/home/dev/Projects/beanp/sovereign-team/coord.py",
+			"/home/dev/Projects/deja-vu/internal/serve/search.go",
 		},
 		nil, FacetRules{},
 	))
@@ -205,28 +205,28 @@ func TestTopicExemplarDedupOverlapAndSoftAttachGuards(t *testing.T) {
 			fmt.Sprintf("Fix agyctl quota rotation #%d", i),
 			fmt.Sprintf("Rotated agyctl Cloud Code accounts on 429 in pool #%d.", i),
 			now.Add(-time.Duration(i+1)*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/agyctl/pool.py"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/beanp/agyctl/pool.py"}, nil, FacetRules{},
 		))
 		entries = append(entries, makeTopicTestEntry(
 			fmt.Sprintf("br-%d", i), "antigravity", "Projects/beanp",
 			fmt.Sprintf("Harden bridges telegram webhook #%d", i),
 			fmt.Sprintf("Pinned bridges webhook retry backoff #%d.", i),
 			now.Add(-time.Duration(i+2)*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/bridges/webhook.py"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/beanp/bridges/webhook.py"}, nil, FacetRules{},
 		))
 		entries = append(entries, makeTopicTestEntry(
 			fmt.Sprintf("st-%d", i), "antigravity", "Projects/beanp",
 			fmt.Sprintf("Update sovereign-team roster #%d", i),
 			fmt.Sprintf("Tuned sovereign-team worker timeout #%d.", i),
 			now.Add(-time.Duration(i+3)*time.Hour),
-			[]string{"/home/huuh/Projects/beanp/sovereign-team/coord.py"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/beanp/sovereign-team/coord.py"}, nil, FacetRules{},
 		))
 		entries = append(entries, makeTopicTestEntry(
 			fmt.Sprintf("dv-%d", i), "claude", "Projects/deja-vu",
 			fmt.Sprintf("Optimize deja-vu trigram postings #%d", i),
 			fmt.Sprintf("Reduced deja-vu posting decode allocations #%d.", i),
 			now.Add(-time.Duration(i+1)*time.Hour),
-			[]string{"/home/huuh/Projects/deja-vu/internal/index/retrieval.go"}, nil, FacetRules{},
+			[]string{"/home/dev/Projects/deja-vu/internal/index/retrieval.go"}, nil, FacetRules{},
 		))
 	}
 
@@ -275,7 +275,7 @@ func TestTopicExemplarDedupOverlapAndSoftAttachGuards(t *testing.T) {
 		"Evaluate plugin usefulness",
 		"For how you work, this plugin is effectively useless in daily sessions.",
 		now.Add(-15*time.Minute),
-		[]string{"/home/huuh/Projects/dsh/plugin.ts"}, nil, FacetRules{},
+		[]string{"/home/dev/Projects/dsh/plugin.ts"}, nil, FacetRules{},
 	))
 
 	cat := buildAutoTopics(entries, nil, FacetRules{}, now)
@@ -403,18 +403,18 @@ func TestSemanticFacetScopingSortDateDilutionAndDiversity(t *testing.T) {
 	})
 
 	// Exact code symbol session ("EGRESS_MODE") + 1-of-4 dilution noise session ("architecture" only).
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "egress-1.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "egress-1.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "egress-1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "egress-1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Set EGRESS_MODE=warp in apinet"},
 		}),
 	})
 	for i := range 7 {
 		id := fmt.Sprintf("arch-noise-%d", i)
-		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-deja-vu", id+".jsonl"), []string{
+		writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-deja-vu", id+".jsonl"), []string{
 			mustJSON(t, map[string]any{
-				"type": "user", "sessionId": id, "cwd": "/home/huuh/Projects/deja-vu",
+				"type": "user", "sessionId": id, "cwd": "/home/dev/Projects/deja-vu",
 				"timestamp": now.Add(-time.Duration(i+1) * time.Minute).Format(time.RFC3339),
 				"message":   map[string]any{"role": "user", "content": "Clean hexagonal architecture refactor in Go"},
 			}),
@@ -682,7 +682,7 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 	}
 	cmds := rankDisplayCommands([]string{
 		"deja search apinet",
-		"git -C /home/huuh/Projects/deja-vu status -sb",
+		"git -C /home/dev/Projects/deja-vu status -sb",
 	}, nil, nil, 3)
 	if !slices.Equal(cmds, []string{"git status -sb"}) {
 		t.Fatalf("rankDisplayCommands = %v, want ['git status -sb'] without deja search noise", cmds)
@@ -691,7 +691,7 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 	browserCard := parseTopicMarkdown("browser", "# TOPIC: browser\nTopic: browser\nDomain: tooling\nUpdated: 2026-11-20T00:00:00Z\n", now)
 	foreignQASess := makeTopicTestEntry("qa-deja", "antigravity", "Projects/deja-vu",
 		"Verify unified serve UI", "All checks passed.", now,
-		[]string{"/home/huuh/Projects/beanp/wiki/topics/browser.md", "/home/huuh/Documents/Notes/gorge/gemini/chat.crv"},
+		[]string{"/home/dev/Projects/beanp/wiki/topics/browser.md", "/home/dev/Documents/Notes/gorge/gemini/chat.crv"},
 		[]string{"gb snap"}, FacetRules{})
 	if entryMatchesTopic(foreignQASess, browserCard) {
 		t.Fatal("foreign concrete repo running `gb snap` or reading wiki/topics/browser.md falsely matched #browser")
@@ -887,8 +887,8 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 	if !isCuratedDriftEpisode(webDrift, gemArchCard) || isCuratedDriftEpisode(otherWeb, gemArchCard) || isCuratedDriftEpisode(readOnlyCLI, gemArchCard) {
 		t.Fatal("isCuratedDriftEpisode web/read-only branches failed")
 	}
-	if !isVaultOrTopicCardPath("/home/huuh/documents/notes/gorge/x.md", "gorge") ||
-		isVaultOrTopicCardPath("/home/huuh/projects/carve/spec.crv", "carve") {
+	if !isVaultOrTopicCardPath("/home/dev/documents/notes/gorge/x.md", "gorge") ||
+		isVaultOrTopicCardPath("/home/dev/projects/carve/spec.crv", "carve") {
 		t.Fatal("isVaultOrTopicCardPath branches failed")
 	}
 }
@@ -903,12 +903,12 @@ func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
 	// alongside a prose mention of "deja recall" and a trailing "déjà vu:" credit.
 	targetLines := []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"type": "user", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "show me all active sessions in beanp"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-179 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "assistant", "content": "Here are all the sessions behind the uncommitted files in beanp, split into active terminals and older sessions. " + strings.Repeat("status report line for active workspace check. ", 10)},
 		}),
@@ -919,13 +919,13 @@ func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
 			role = "assistant"
 		}
 		targetLines = append(targetLines, mustJSON(t, map[string]any{
-			"type": role, "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+			"type": role, "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-time.Duration(175-i) * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": role, "content": "inspecting workspace branch state and git worktree metadata"},
 		}))
 	}
 	targetLines = append(targetLines, mustJSON(t, map[string]any{
-		"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/huuh/Projects/beanp",
+		"type": "assistant", "sessionId": "2beb7cf5-2212-481a-91af-8807a103e442", "cwd": "/home/dev/Projects/beanp",
 		"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
 		"message": map[string]any{
 			"role": "assistant",
@@ -934,17 +934,17 @@ func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
 				"\n\n> **Note:** If you prefer starting a fresh clean session to finish any of the older ones with a compact briefing instead of loading a 100-turn transcript, run `deja handoff 2beb7cf5 --to antigravity --exec` (and `deja recall` stays warm).\n\ndéjà vu: [antigravity] prior handoff pattern — reusing it.",
 		},
 	}))
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "2beb7cf5-2212-481a-91af-8807a103e442.jsonl"), targetLines)
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-beanp", "2beb7cf5-2212-481a-91af-8807a103e442.jsonl"), targetLines)
 
 	// Noisy newer marathon session scattering words across touched files, user, and assistant turns.
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-beanp", "3fe13cf8-0000-4000-8000-000000000001.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-beanp", "3fe13cf8-0000-4000-8000-000000000001.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-20 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "starting investigation on clean cache"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"type": "assistant", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-19 * time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
@@ -955,21 +955,21 @@ func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
 			},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/huuh/Projects/beanp",
+			"type": "user", "sessionId": "3fe13cf8-0000-4000-8000-000000000001", "cwd": "/home/dev/Projects/beanp",
 			"timestamp": now.Add(-17 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "prefer to finish this later in another session"},
 		}),
 	})
 
 	// Compiler error session whose exact match lives in tool_result (RoleToolOutput).
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-app", "019e3bd5-ea7c-7e11-8000-000000000002.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-app", "019e3bd5-ea7c-7e11-8000-000000000002.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/dev/Projects/app",
 			"timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "why does cargo check fail"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"type": "assistant", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/dev/Projects/app",
 			"timestamp": now.Add(-179 * time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
@@ -979,7 +979,7 @@ func TestWave5VerbatimPasteAndAsyncReload(t *testing.T) {
 			},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/huuh/Projects/app",
+			"type": "user", "sessionId": "019e3bd5-ea7c-7e11-8000-000000000002", "cwd": "/home/dev/Projects/app",
 			"timestamp": now.Add(-178 * time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "user",

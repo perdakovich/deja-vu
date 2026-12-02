@@ -280,20 +280,20 @@ func TestDJV2HybridSemanticSearchCacheBreakerAndMmapReload(t *testing.T) {
 	}
 
 	// 1. Exact code/action session (touches semantic.go, runs go test).
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-deja-vu", "sess-exact.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-deja-vu", "sess-exact.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "sess-exact", "cwd": "/home/huuh/Projects/deja-vu",
+			"type": "user", "sessionId": "sess-exact", "cwd": "/home/dev/Projects/deja-vu",
 			"timestamp": curNow.Add(-4 * time.Hour).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Wire OpenMmap sidecar lifecycle in semantic.go"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "sess-exact", "cwd": "/home/huuh/Projects/deja-vu",
+			"type": "assistant", "sessionId": "sess-exact", "cwd": "/home/dev/Projects/deja-vu",
 			"timestamp": curNow.Add(-3*time.Hour - 58*time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
 				"content": []any{
 					map[string]any{"type": "tool_use", "id": "tu1", "name": "Edit", "input": map[string]any{
-						"file_path": "/home/huuh/Projects/deja-vu/internal/serve/semantic.go",
+						"file_path": "/home/dev/Projects/deja-vu/internal/serve/semantic.go",
 					}},
 					map[string]any{"type": "tool_use", "id": "tu2", "name": "Bash", "input": map[string]any{
 						"command": "go test ./internal/serve/...",
@@ -302,7 +302,7 @@ func TestDJV2HybridSemanticSearchCacheBreakerAndMmapReload(t *testing.T) {
 			},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "sess-exact", "cwd": "/home/huuh/Projects/deja-vu",
+			"type": "assistant", "sessionId": "sess-exact", "cwd": "/home/dev/Projects/deja-vu",
 			"timestamp": curNow.Add(-3*time.Hour - 55*time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "assistant", "content": "Reference-counted sidecarHandle closes old DJV2 mmaps on ReloadIfStale."},
 		}),

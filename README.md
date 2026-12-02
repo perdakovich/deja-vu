@@ -187,7 +187,7 @@ Reference: [CLI commands](https://vshulcz.github.io/deja-vu/guide/commands.html)
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `deja` | `mode`, `q`, `qs?`, `harness?`, `project?`, `limit?`, `offset?`, `filter?` | Mode-specific bounded payload below. |
+| `deja` | `mode`, `q`, `qs?`, `harness?`, `project?`, `limit?`, `offset?`, `filter?`, `view?` | Mode-specific bounded payload below. |
 
 | Mode | `q` | Optional args | Returns |
 | --- | --- | --- | --- |

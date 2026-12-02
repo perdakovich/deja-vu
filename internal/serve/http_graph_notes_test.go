@@ -43,39 +43,39 @@ func TestGraphNotesAndHTTPHandlerSecurity(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	// Two sessions in Projects/apinet touching the same file within 2 days -> continuation edge!
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "g1.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "g1.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "g1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "g1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -3).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Refactor apinet router.go"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "g1", "cwd": "/home/huuh/Projects/apinet",
+			"type": "assistant", "sessionId": "g1", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -3).Add(time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
 				"content": []any{
 					map[string]any{"type": "tool_use", "id": "tu1", "name": "Edit", "input": map[string]any{
-						"file_path": "/home/huuh/Projects/apinet/router.go", "old_string": "x", "new_string": "y",
+						"file_path": "/home/dev/Projects/apinet/router.go", "old_string": "x", "new_string": "y",
 					}},
 				},
 			},
 		}),
 	})
-	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-huuh-Projects-apinet", "g2.jsonl"), []string{
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "g2.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "g2", "cwd": "/home/huuh/Projects/apinet",
+			"type": "user", "sessionId": "g2", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -1).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Add tests for apinet router.go"},
 		}),
 		mustJSON(t, map[string]any{
-			"type": "assistant", "sessionId": "g2", "cwd": "/home/huuh/Projects/apinet",
+			"type": "assistant", "sessionId": "g2", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.AddDate(0, 0, -1).Add(time.Minute).Format(time.RFC3339),
 			"message": map[string]any{
 				"role": "assistant",
 				"content": []any{
 					map[string]any{"type": "tool_use", "id": "tu2", "name": "Edit", "input": map[string]any{
-						"file_path": "/home/huuh/Projects/apinet/router.go", "old_string": "y", "new_string": "z",
+						"file_path": "/home/dev/Projects/apinet/router.go", "old_string": "y", "new_string": "z",
 					}},
 				},
 			},

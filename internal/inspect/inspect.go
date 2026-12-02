@@ -200,11 +200,16 @@ func projectSession(indexDir string, s model.Session, target TargetInfo, view st
 			views = append(views, "compactions")
 		}
 		parentSession := effectiveParent(s.ID, s.Harness, s.Parent, s.OrigID, s.Kind, s.From, s.Project)
+		var updatedAt *time.Time
+		if !s.Updated.IsZero() {
+			u := s.Updated
+			updatedAt = &u
+		}
 		resp.Session = &SessionView{
 			ID:             s.ID,
 			Title:          sanitize(s.Title, 200),
 			CreatedAt:      s.Started,
-			UpdatedAt:      s.Updated,
+			UpdatedAt:      updatedAt,
 			CWD:            s.Path,
 			Project:        s.Project,
 			ParentSession:  parentSession,

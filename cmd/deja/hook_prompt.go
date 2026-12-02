@@ -768,6 +768,22 @@ func cleanPromptSessionsBoilerplate(ss []model.Session) []model.Session {
 	return out
 }
 
+func sessionMentionsTerm(s model.Session, term string) bool {
+	if term == "" {
+		return false
+	}
+	low := strings.ToLower(term)
+	if strings.Contains(strings.ToLower(s.Title), low) {
+		return true
+	}
+	for _, m := range s.Messages {
+		if strings.Contains(strings.ToLower(m.Text), low) {
+			return true
+		}
+	}
+	return false
+}
+
 func selectPromptRankedCandidates(
 	dir, cwd, asked string,
 	names, terms []string,
@@ -863,6 +879,34 @@ func selectPromptRankedCandidates(
 			}
 			pk.IDFOf = smallIDF
 			pk.Pick(ranked, matched, strong, naming)
+			pk.IDFOf = idfOf
+		}
+	}
+	if len(pk.Picked()) == 0 && topIDF < search.IdentifierIDFFloor {
+		var knownIDTerms []string
+		for _, t := range terms {
+			if _, ok := idfOf[t]; ok && search.HasIdentifierTerm([]string{t}) {
+				knownIDTerms = append(knownIDTerms, t)
+			}
+		}
+		if len(knownIDTerms) > 0 {
+			smallIDF := maps.Clone(idfOf)
+			if smallIDF == nil {
+				smallIDF = make(map[string]float64, len(knownIDTerms))
+			}
+			for _, t := range knownIDTerms {
+				smallIDF[t] = search.IdentifierIDFFloor
+			}
+			smallNaming := make([]int, len(ranked))
+			for i, s := range ranked {
+				for _, t := range knownIDTerms {
+					if sessionMentionsTerm(s, t) {
+						smallNaming[i]++
+					}
+				}
+			}
+			pk.IDFOf = smallIDF
+			pk.Pick(ranked, matched, strong, smallNaming)
 			pk.IDFOf = idfOf
 		}
 	}

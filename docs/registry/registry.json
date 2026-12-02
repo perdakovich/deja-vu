@@ -4918,7 +4918,7 @@
         "auto": false,
         "skill": false,
         "command": false,
-        "resume": false,
+        "resume": true,
         "handoff": "paste",
         "prereq": "none"
       },
@@ -4938,10 +4938,6 @@
         "command": {
           "state": "impossible",
           "why": "Gemini Web runs in the browser and has no local slash-command directory for custom agent commands."
-        },
-        "resume": {
-          "state": "impossible",
-          "why": "Gemini Web is a browser-only chat archived to .crv files; there is no local CLI command to resume a web session."
         }
       },
       "surfaces": {
