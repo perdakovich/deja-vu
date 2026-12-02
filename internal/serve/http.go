@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/vshulcz/deja-vu/internal/serve/ui"
 )
@@ -188,7 +191,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 	q := r.URL.Query()
 	switch p {
 	case "/api/meta":
-		writeJSON(w, http.StatusOK, e.Meta(), isHead)
+		writeJSONRequest(w, r, http.StatusOK, e.Meta(), isHead)
 	case "/api/search":
 		req := SearchRequest{
 			Query:          q.Get("q"),
@@ -198,7 +201,11 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
 			AsOf:           q.Get("as_of"),
 		}
-		writeJSON(w, http.StatusOK, e.Search(req), isHead)
+		resp := e.SearchContext(r.Context(), req)
+		if r.Context().Err() != nil {
+			return
+		}
+		writeJSONRequest(w, r, http.StatusOK, resp, isHead)
 	case "/api/session":
 		id := strings.TrimSpace(q.Get("id"))
 		if id == "" {
@@ -215,7 +222,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			writeJSONError(w, http.StatusNotFound, "session not found", isHead)
 			return
 		}
-		writeJSON(w, http.StatusOK, sess, isHead)
+		writeJSONRequest(w, r, http.StatusOK, sess, isHead)
 	case "/api/graph":
 		req := GraphRequest{
 			Query:          q.Get("q"),
@@ -224,9 +231,9 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			MaxNodes:       parseQueryInt(q.Get("max_nodes")),
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
 		}
-		writeJSON(w, http.StatusOK, e.Graph(req), isHead)
+		writeJSONRequest(w, r, http.StatusOK, e.Graph(req), isHead)
 	case "/api/notes":
-		writeJSON(w, http.StatusOK, e.NotesAndRecalls(), isHead)
+		writeJSONRequest(w, r, http.StatusOK, e.NotesAndRecalls(), isHead)
 	case "/api/topics":
 		req := TopicsRequest{
 			Query:          q.Get("q"),
@@ -234,7 +241,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			Sort:           q.Get("sort"),
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
 		}
-		writeJSON(w, http.StatusOK, e.Topics(req), isHead)
+		writeJSONRequest(w, r, http.StatusOK, e.Topics(req), isHead)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found", isHead)
 	}
@@ -248,13 +255,88 @@ func writeJSONError(w http.ResponseWriter, status int, msg string, isHead bool) 
 	writeJSON(w, status, apiError{Error: msg}, isHead)
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+func acceptsGzip(hdr string) bool {
+	if hdr == "" {
+		return false
+	}
+	gzipAllowed := false
+	gzipRejected := false
+	starAllowed := false
+	for part := range strings.SplitSeq(hdr, ",") {
+		enc, params, hasParams := strings.Cut(part, ";")
+		enc = strings.TrimSpace(enc)
+		if !strings.EqualFold(enc, "gzip") && enc != "*" {
+			continue
+		}
+		q := 1.0
+		valid := true
+		if hasParams {
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					valid = false
+					break
+				}
+				q = parsed
+			}
+		}
+		if !valid {
+			continue
+		}
+		if strings.EqualFold(enc, "gzip") {
+			if q == 0 {
+				gzipRejected = true
+				gzipAllowed = false
+			} else if !gzipRejected {
+				gzipAllowed = true
+			}
+		} else if enc == "*" {
+			starAllowed = q > 0
+		}
+	}
+	return gzipAllowed || (starAllowed && !gzipRejected)
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any, isHead bool) {
+	writeJSONRequest(w, nil, status, payload, isHead)
+}
+
+func writeJSONRequest(w http.ResponseWriter, r *http.Request, status int, payload any, isHead bool) {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		http.Error(w, "encode error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !isHead && r != nil && len(b) >= 2048 {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			var gzBuf bytes.Buffer
+			gz := gzipWriterPool.Get().(*gzip.Writer)
+			gz.Reset(&gzBuf)
+			_, werr := gz.Write(b)
+			cerr := gz.Close()
+			gzipWriterPool.Put(gz)
+			if werr == nil && cerr == nil && gzBuf.Len() < len(b) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(gzBuf.Len()))
+				w.WriteHeader(status)
+				_, _ = w.Write(gzBuf.Bytes())
+				return
+			}
+		}
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(status)
 	if !isHead {

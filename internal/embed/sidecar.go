@@ -296,6 +296,441 @@ func vecNormSq(v []float32) float64 {
 	return sq
 }
 
+func collectEmbedMetas(snap *index.RecordSnapshot, keep func(index.Record) bool, needV2Ident bool) ([]embedRecMeta, error) {
+	var metas []embedRecMeta
+	if walkErr := snap.WalkRecords(func(r index.OffsetRecord) error {
+		if keep != nil && !keep(r.Record) {
+			return nil
+		}
+		id := RecordIdent(r.Record)
+		idOld := id
+		if needV2Ident {
+			idOld = recordIdentV2(r.Record)
+		}
+		prepared, nonEmpty := prepareEmbedText(r.Record.Text)
+		var th [16]byte
+		if nonEmpty {
+			th = textHash128(prepared)
+		}
+		metas = append(metas, embedRecMeta{
+			Offset:   r.Offset,
+			Ident:    id,
+			IdentOld: idOld,
+			Key:      strings.Clone(r.Record.Key),
+			TextHash: th,
+			NonEmpty: nonEmpty,
+		})
+		return nil
+	}); walkErr != nil {
+		return nil, walkErr
+	}
+	internKey := make(map[string]string, 1024)
+	for i := range metas {
+		if k, ok := internKey[metas[i].Key]; ok {
+			metas[i].Key = k
+		} else {
+			internKey[metas[i].Key] = metas[i].Key
+		}
+	}
+	return metas, nil
+}
+
+func probeSnapshotRecordCanary(snap *index.RecordSnapshot, client *Client, offset int64, ident uint64, ref []float32, dim int) (tested, match bool, fresh []float32, err error) {
+	if len(ref) != dim || vecNormSq(ref) == 0 {
+		return false, false, nil, nil
+	}
+	loaded, cerr := snap.ReadRecordsAt([]int64{offset})
+	if cerr != nil {
+		return false, false, nil, fmt.Errorf("read canary record: %w", cerr)
+	}
+	if len(loaded) != 1 || RecordIdent(loaded[0].Record) != ident {
+		return false, false, nil, nil
+	}
+	cTxt, ok := prepareEmbedText(loaded[0].Record.Text)
+	if !ok {
+		return false, false, nil, nil
+	}
+	cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
+	if eerr != nil {
+		return false, false, nil, eerr
+	}
+	if len(cVecs) != 1 || len(cVecs[0]) != dim {
+		return true, false, nil, nil
+	}
+	return true, Cosine(cVecs[0], ref) >= canaryMinCosine, cVecs[0], nil
+}
+
+func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, storedModel string, client *Client, keep func(index.Record) bool, metasCache *[]embedRecMeta, wantSidecar bool) (Sidecar, bool, error) {
+	const maxWALBytes = 16 << 20
+	if client.VerifyCanary {
+		return Sidecar{}, false, nil
+	}
+	if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes {
+		return Sidecar{}, false, nil
+	}
+	mc, err := OpenMmap(dir)
+	if err != nil {
+		return Sidecar{}, false, nil
+	}
+	defer func() { _ = mc.Close() }()
+	r := mc.region
+	if r == nil || r.format != "DJV3" || r.version != sidecarVersion || r.model != storedModel || r.dim <= 0 || r.count <= 0 || !sameLayout(r.gen, gen) {
+		return Sidecar{}, false, nil
+	}
+	if len(r.walVecs)*walCompactRatio >= r.count {
+		return Sidecar{}, false, nil
+	}
+
+	metas, merr := collectEmbedMetas(snap, keep, false)
+	if merr != nil {
+		return Sidecar{}, false, fmt.Errorf("read index records: %w", merr)
+	}
+	*metasCache = metas
+
+	byOffset := make(map[int64]int, len(metas))
+	for i, m := range metas {
+		byOffset[m.Offset] = i
+	}
+	covered := make(map[uint64]bool, r.count+len(r.walVecs))
+	vidByHash := make(map[[16]byte]uint32, r.uniqueVecs)
+	var zeroHash [16]byte
+	for i := range r.count {
+		if r.shadowed != nil && r.shadowed[i] {
+			return Sidecar{}, false, nil
+		}
+		off := r.baseOffsetAt(i)
+		ident := r.baseIdentAt(i)
+		key := r.keys[r.baseKidAt(i)]
+		idx, ok := byOffset[off]
+		if !ok || ident == 0 || metas[idx].Key != key || metas[idx].Ident != ident {
+			return Sidecar{}, false, nil
+		}
+		if covered[ident] {
+			continue
+		}
+		covered[ident] = true
+		th := r.baseHashAt(i)
+		if th == zeroHash {
+			th = metas[idx].TextHash
+		}
+		if th != zeroHash {
+			if _, exists := vidByHash[th]; !exists {
+				vidByHash[th] = r.baseVidAt(i)
+			}
+		}
+	}
+	walVecByHash := make(map[[16]byte][]float32, len(r.walVecs))
+	for _, wv := range r.walVecs {
+		idx, ok := byOffset[wv.Offset]
+		if !ok || wv.Ident == 0 || metas[idx].Key != wv.Key || metas[idx].Ident != wv.Ident {
+			return Sidecar{}, false, nil
+		}
+		if covered[wv.Ident] {
+			continue
+		}
+		covered[wv.Ident] = true
+		th := wv.textHash
+		if th == zeroHash {
+			th = metas[idx].TextHash
+		}
+		if th != zeroHash && len(wv.Values) == r.dim {
+			if _, exists := walVecByHash[th]; !exists {
+				walVecByHash[th] = wv.Values
+			}
+		}
+	}
+	byOffset = nil
+
+	deqByHash := make(map[[16]byte][]float32)
+	var dedupReused []Vector
+	var uniqueGroups []pendingTextGroup
+	groupIdx := make(map[[16]byte]int)
+	newDeltaCount := 0
+	for _, m := range metas {
+		if !m.NonEmpty || covered[m.Ident] {
+			continue
+		}
+		covered[m.Ident] = true
+		if wv, ok := walVecByHash[m.TextHash]; ok {
+			dedupReused = append(dedupReused, Vector{Offset: m.Offset, Ident: m.Ident, Key: m.Key, Values: wv, textHash: m.TextHash})
+			newDeltaCount++
+			continue
+		}
+		if vals, ok := deqByHash[m.TextHash]; ok {
+			dedupReused = append(dedupReused, Vector{Offset: m.Offset, Ident: m.Ident, Key: m.Key, Values: vals, textHash: m.TextHash})
+			newDeltaCount++
+			continue
+		}
+		if vid, ok := vidByHash[m.TextHash]; ok && int(vid) < r.uniqueVecs {
+			vals := make([]float32, r.dim)
+			r.dequantizeUnique(int(vid), vals)
+			deqByHash[m.TextHash] = vals
+			dedupReused = append(dedupReused, Vector{Offset: m.Offset, Ident: m.Ident, Key: m.Key, Values: vals, textHash: m.TextHash})
+			newDeltaCount++
+			continue
+		}
+		ref := embedRecRef{Offset: m.Offset, Ident: m.Ident, Key: m.Key}
+		newDeltaCount++
+		if gidx, queued := groupIdx[m.TextHash]; queued {
+			uniqueGroups[gidx].records = append(uniqueGroups[gidx].records, ref)
+			continue
+		}
+		groupIdx[m.TextHash] = len(uniqueGroups)
+		uniqueGroups = append(uniqueGroups, pendingTextGroup{
+			hash:         m.TextHash,
+			sampleOffset: m.Offset,
+			sampleIdent:  m.Ident,
+			records:      []embedRecRef{ref},
+		})
+	}
+	groupIdx = nil
+	vidByHash = nil
+	covered = nil
+
+	totalExisting := r.count + len(r.walVecs)
+	if (len(r.walVecs)+newDeltaCount)*walCompactRatio >= r.count {
+		return Sidecar{}, false, nil
+	}
+
+	buildVectors := func(extra []Vector) []Vector {
+		if !wantSidecar {
+			return nil
+		}
+		var floatArena []float32
+		if r.dim > 0 && r.uniqueVecs > 0 {
+			floatArena = make([]float32, r.uniqueVecs*r.dim)
+			for vid := range r.uniqueVecs {
+				base := vid * r.dim
+				r.dequantizeUnique(vid, floatArena[base:base+r.dim])
+			}
+		}
+		out := make([]Vector, 0, totalExisting+len(extra))
+		for i := range r.count {
+			var vals []float32
+			if r.dim > 0 && r.uniqueVecs > 0 {
+				vid := int(r.baseVidAt(i))
+				if vid >= 0 && vid < r.uniqueVecs {
+					base := vid * r.dim
+					vals = floatArena[base : base+r.dim : base+r.dim]
+				}
+			}
+			out = append(out, Vector{
+				Offset:   r.baseOffsetAt(i),
+				Ident:    r.baseIdentAt(i),
+				Key:      r.keys[r.baseKidAt(i)],
+				Values:   vals,
+				textHash: r.baseHashAt(i),
+			})
+		}
+		for _, wv := range r.walVecs {
+			out = append(out, Vector{
+				Offset:   wv.Offset,
+				Ident:    wv.Ident,
+				Key:      wv.Key,
+				Values:   wv.Values,
+				textHash: wv.textHash,
+			})
+		}
+		for _, v := range extra {
+			out = append(out, Vector{
+				Offset:   v.Offset,
+				Ident:    v.Ident,
+				Key:      v.Key,
+				Values:   v.Values,
+				textHash: v.textHash,
+			})
+		}
+		return out
+	}
+
+	totalKeptRecords := len(metas)
+	if len(uniqueGroups) == 0 && len(dedupReused) == 0 {
+		if r.gen != gen || r.covered != totalKeptRecords {
+			if err := appendWALBatch(dir, storedModel, gen, r.dim, totalKeptRecords, nil); err != nil {
+				return Sidecar{}, false, err
+			}
+			invalidateReadMemo()
+		}
+		return Sidecar{
+			Model:       storedModel,
+			Generation:  gen,
+			Dim:         r.dim,
+			Covered:     totalKeptRecords,
+			Version:     sidecarVersion,
+			djv2:        true,
+			djv3:        true,
+			corpusSigma: r.djv3.corpusSigma,
+			canaryIdent: r.djv3.canaryIdent,
+			canaryHash:  r.djv3.canaryHash,
+			canaryVec:   r.djv3.canaryVec,
+			Vectors:     buildVectors(nil),
+		}, true, nil
+	}
+
+	if r.dim >= 128 && len(uniqueGroups) > 0 {
+		var canaryOff int64
+		var canaryIdent uint64
+		var storedCanary []float32
+		if r.djv3.hasCanary && r.djv3.canaryIdent != 0 && len(r.djv3.canaryVec) == r.dim && vecNormSq(r.djv3.canaryVec) > 0 {
+			for i := r.count - 1; i >= 0; i-- {
+				if r.baseIdentAt(i) == r.djv3.canaryIdent {
+					canaryOff = r.baseOffsetAt(i)
+					canaryIdent = r.djv3.canaryIdent
+					storedCanary = r.djv3.canaryVec
+					break
+				}
+			}
+		}
+		if storedCanary == nil && r.uniqueVecs > 0 {
+			for i := r.count - 1; i >= 0; i-- {
+				id := r.baseIdentAt(i)
+				vid := int(r.baseVidAt(i))
+				if id != 0 && vid >= 0 && vid < r.uniqueVecs {
+					vec := make([]float32, r.dim)
+					r.dequantizeUnique(vid, vec)
+					if vecNormSq(vec) > 0 {
+						canaryOff = r.baseOffsetAt(i)
+						canaryIdent = id
+						storedCanary = vec
+						break
+					}
+				}
+			}
+		}
+		if storedCanary != nil {
+			tested, match, _, perr := probeSnapshotRecordCanary(snap, client, canaryOff, canaryIdent, storedCanary, r.dim)
+			if perr != nil {
+				return Sidecar{}, true, perr
+			}
+			if tested && !match {
+				// Probe a second distant record before declaring a subspace schism.
+				altIdx := (r.count * 3) / 4
+				if altIdx < 0 || altIdx >= r.count {
+					altIdx = 0
+				}
+				altID := r.baseIdentAt(altIdx)
+				if altID != 0 && altID != canaryIdent && int(r.baseVidAt(altIdx)) < r.uniqueVecs {
+					altVec := make([]float32, r.dim)
+					r.dequantizeUnique(int(r.baseVidAt(altIdx)), altVec)
+					aTested, aMatch, _, aerr := probeSnapshotRecordCanary(snap, client, r.baseOffsetAt(altIdx), altID, altVec, r.dim)
+					if aerr != nil {
+						return Sidecar{}, true, aerr
+					}
+					if aTested && !aMatch {
+						return Sidecar{}, false, nil
+					}
+				} else {
+					return Sidecar{}, false, nil
+				}
+			}
+		}
+	}
+
+	addedVecs := make([]Vector, 0, newDeltaCount)
+	deltaForWAL := make([]Vector, 0, len(dedupReused))
+	deltaForWAL = append(deltaForWAL, dedupReused...)
+	addedVecs = append(addedVecs, dedupReused...)
+
+	flushWAL := func(cov int) error {
+		if len(deltaForWAL) == 0 {
+			return nil
+		}
+		if err := appendWALBatch(dir, storedModel, gen, r.dim, cov, deltaForWAL); err != nil {
+			return err
+		}
+		invalidateReadMemo()
+		deltaForWAL = deltaForWAL[:0]
+		return nil
+	}
+
+	batches := 0
+	for len(uniqueGroups) > 0 {
+		n := min(len(uniqueGroups), batchSize())
+		batchGroups := uniqueGroups[:n]
+		sampleOffsets := make([]int64, n)
+		for i, g := range batchGroups {
+			sampleOffsets[i] = g.sampleOffset
+		}
+		loaded, rerr := snap.ReadRecordsAt(sampleOffsets)
+		if rerr != nil {
+			if len(deltaForWAL) > 0 {
+				_ = flushWAL(totalExisting + len(addedVecs))
+			}
+			return Sidecar{}, true, fmt.Errorf("read batch records: %w", rerr)
+		}
+		recByOff := make(map[int64]index.Record, len(loaded))
+		for _, rec := range loaded {
+			recByOff[rec.Offset] = rec.Record
+		}
+		texts := make([]string, n)
+		for i, g := range batchGroups {
+			rec, ok := recByOff[g.sampleOffset]
+			if !ok {
+				return Sidecar{}, true, fmt.Errorf("missing record at offset %d during embed", g.sampleOffset)
+			}
+			if RecordIdent(rec) != g.sampleIdent {
+				return Sidecar{}, true, fmt.Errorf("record identity mismatch at offset %d during embed", g.sampleOffset)
+			}
+			txt, tok := prepareEmbedText(rec.Text)
+			if !tok {
+				return Sidecar{}, true, fmt.Errorf("record at offset %d empty after hygiene filter", g.sampleOffset)
+			}
+			texts[i] = client.PassagePrefix + txt
+		}
+		vectors, eerr := client.Embed(context.Background(), texts)
+		if eerr != nil {
+			if len(deltaForWAL) > 0 {
+				_ = flushWAL(totalExisting + len(addedVecs))
+			}
+			return Sidecar{}, true, eerr
+		}
+		for i, values := range vectors {
+			if len(values) != r.dim {
+				return Sidecar{}, true, fmt.Errorf("embedding dimension changed from %d to %d", r.dim, len(values))
+			}
+			grp := batchGroups[i]
+			for _, rec := range grp.records {
+				v := Vector{
+					Offset:   rec.Offset,
+					Ident:    rec.Ident,
+					Key:      rec.Key,
+					Values:   values,
+					textHash: grp.hash,
+				}
+				addedVecs = append(addedVecs, v)
+				deltaForWAL = append(deltaForWAL, v)
+			}
+		}
+		uniqueGroups = uniqueGroups[n:]
+		batches++
+		if batches%checkpointEvery == 0 {
+			if err := flushWAL(totalExisting + len(addedVecs)); err != nil {
+				return Sidecar{}, true, err
+			}
+		}
+	}
+	if len(deltaForWAL) > 0 || r.gen != gen || r.covered != totalKeptRecords {
+		if err := appendWALBatch(dir, storedModel, gen, r.dim, totalKeptRecords, deltaForWAL); err != nil {
+			return Sidecar{}, true, err
+		}
+		invalidateReadMemo()
+	}
+	return Sidecar{
+		Model:       storedModel,
+		Generation:  gen,
+		Dim:         r.dim,
+		Covered:     totalKeptRecords,
+		Version:     sidecarVersion,
+		djv2:        true,
+		djv3:        true,
+		corpusSigma: r.djv3.corpusSigma,
+		canaryIdent: r.djv3.canaryIdent,
+		canaryHash:  r.djv3.canaryHash,
+		canaryVec:   r.djv3.canaryVec,
+		Vectors:     buildVectors(addedVecs),
+	}, true, nil
+}
+
 // EmbedIndex embeds the index's records through client and writes the sidecar.
 // keep decides which records are sent: it is how the caller keeps content the
 // trust policy withholds off the wire to an external endpoint. A nil keep
@@ -304,6 +739,17 @@ func vecNormSq(v []float32) float64 {
 // Records are streamed via index.RecordSnapshot (os.OpenRoot + pinned records.bin
 // descriptor) so concurrent index swaps cannot shift batch offsets mid-run.
 func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) { //nolint:revive // the name is used from cmd/deja
+	return embedIndex(dir, client, keep, true)
+}
+
+// EmbedIndexOnly embeds the index's records and updates the sidecar on disk
+// without materializing unpacked float32 vectors in memory on incremental runs.
+func EmbedIndexOnly(dir string, client *Client, keep func(index.Record) bool) error { //nolint:revive // paired with EmbedIndex
+	_, err := embedIndex(dir, client, keep, false)
+	return err
+}
+
+func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSidecar bool) (Sidecar, error) {
 	if releaseLock, locked, _ := atomicfile.TakeAdvisoryLock(Path(dir)+".lock", true); locked {
 		defer releaseLock()
 	}
@@ -315,52 +761,44 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 
 	gen := snap.Generation()
 	storedModel := client.storedModel()
-	baseCar, baseErr := readFile(Path(dir))
-	old, _ := readFileWithWAL(dir)
+	var metas []embedRecMeta
+	if out, handled, ierr := tryEmbedIncrementalDJV3(dir, snap, gen, storedModel, client, keep, &metas, wantSidecar); handled {
+		return out, ierr
+	}
+
+	old, baseErr := readFile(Path(dir))
+	baseCount := len(old.Vectors)
+	baseGen := old.Generation
+	baseCovered := old.Covered
+	baseDJV3 := old.djv3
+	baseVer := old.Version
+	baseModel := old.Model
+	baseDim := old.Dim
+	if baseErr == nil {
+		if walGen, walCov, walVecs, walCount := readWAL(WALPath(dir), old.Model, old.Dim); walCount > 0 || walGen != "" {
+			if walGen != "" {
+				old.Generation = walGen
+			}
+			if walCov > 0 {
+				old.Covered = walCov
+			}
+			if len(walVecs) > 0 {
+				old.Vectors = mergeBaseAndWALVectors(old.Vectors, walVecs)
+			}
+		}
+	}
 	if old.Model != storedModel || old.Dim == 0 {
 		old = Sidecar{}
-		baseCar, baseErr = Sidecar{}, os.ErrNotExist
+		baseErr = os.ErrNotExist
+		baseCount, baseGen, baseCovered, baseDJV3, baseVer, baseModel, baseDim = 0, "", 0, false, 0, "", 0
 	}
-	oldIdentFn := identOf(old.Version)
 	needV2Ident := old.Version == 2
 
-	var metas []embedRecMeta
-	if walkErr := snap.WalkRecords(func(r index.OffsetRecord) error {
-		if keep != nil && !keep(r.Record) {
-			return nil
-		}
-		id := RecordIdent(r.Record)
-		idOld := id
-		if needV2Ident {
-			idOld = oldIdentFn(r.Record)
-		}
-		prepared, nonEmpty := prepareEmbedText(r.Record.Text)
-		var th [16]byte
-		if nonEmpty {
-			th = textHash128(prepared)
-		}
-		// Copy Key only if it somehow aliases a transient buffer; recordTables
-		// already interns session keys, keeping len(metas) ~64 B/record.
-		metas = append(metas, embedRecMeta{
-			Offset:   r.Offset,
-			Ident:    id,
-			IdentOld: idOld,
-			Key:      strings.Clone(r.Record.Key),
-			TextHash: th,
-			NonEmpty: nonEmpty,
-		})
-		return nil
-	}); walkErr != nil {
-		return Sidecar{}, fmt.Errorf("read index records: %w", walkErr)
-	}
-
-	// Intern session keys across metas so 500k records hold only ~7k strings.
-	internKey := make(map[string]string, 1024)
-	for i := range metas {
-		if k, ok := internKey[metas[i].Key]; ok {
-			metas[i].Key = k
-		} else {
-			internKey[metas[i].Key] = metas[i].Key
+	if len(metas) == 0 || needV2Ident {
+		var merr error
+		metas, merr = collectEmbedMetas(snap, keep, needV2Ident)
+		if merr != nil {
+			return Sidecar{}, fmt.Errorf("read index records: %w", merr)
 		}
 	}
 
@@ -398,7 +836,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		return metas[idx], true
 	}
 
-	upgradingLegacy := baseErr == nil && !baseCar.djv3 && old.Dim >= 128
+	upgradingLegacy := baseErr == nil && !baseDJV3 && old.Dim >= 128
 	verifyLegacy := os.Getenv("DEJA_EMBED_VERIFY_LEGACY") == "1" || client.VerifyCanary
 	covered := make(map[uint64]bool, len(old.Vectors))
 	vecByTextHash := make(map[[16]byte][]float32, len(old.Vectors))
@@ -438,10 +876,10 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	byIdent = nil
 
 	canAppendWAL := baseErr == nil &&
-		baseCar.djv3 &&
-		baseCar.Version == sidecarVersion &&
-		baseCar.Model == storedModel &&
-		baseCar.Dim > 0 &&
+		baseDJV3 &&
+		baseVer == sidecarVersion &&
+		baseModel == storedModel &&
+		baseDim > 0 &&
 		layoutSame &&
 		offsetsUnchanged &&
 		len(kept) == len(old.Vectors) &&
@@ -460,37 +898,17 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	// (dim < 128 unless client.VerifyCanary is true). Legacy DJV2 files carry no
 	// authoritative header canary, so upgrading DJV2 -> DJV3 converts existing
 	// vectors in-memory immediately unless DEJA_EMBED_VERIFY_LEGACY=1 or VerifyCanary.
-	if len(kept) > 0 && (client.VerifyCanary || (old.Dim >= 128 && ((baseCar.djv3 && len(uniqueGroups) > 0) || (upgradingLegacy && verifyLegacy)))) {
+	if len(kept) > 0 && (client.VerifyCanary || (old.Dim >= 128 && ((baseDJV3 && len(uniqueGroups) > 0) || (upgradingLegacy && verifyLegacy)))) {
 		probeKeptAt := func(kv Vector, ref []float32) (tested bool, match bool, fresh []float32, perr error) {
-			if len(ref) != old.Dim || vecNormSq(ref) == 0 {
-				return false, false, nil, nil
-			}
-			loaded, cerr := snap.ReadRecordsAt([]int64{kv.Offset})
-			if cerr != nil {
-				return false, false, nil, fmt.Errorf("read canary record: %w", cerr)
-			}
-			if len(loaded) != 1 || RecordIdent(loaded[0].Record) != kv.Ident {
-				return false, false, nil, nil
-			}
-			cTxt, ok := prepareEmbedText(loaded[0].Record.Text)
-			if !ok {
-				return false, false, nil, nil
-			}
-			cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
-			if eerr != nil {
-				return false, false, nil, eerr
-			}
-			if len(cVecs) != 1 || len(cVecs[0]) != old.Dim {
-				return true, false, nil, nil
-			}
-			return true, Cosine(cVecs[0], ref) >= canaryMinCosine, cVecs[0], nil
+			return probeSnapshotRecordCanary(snap, client, kv.Offset, kv.Ident, ref, old.Dim)
 		}
 
 		var canaryRec Vector
 		var storedCanary []float32
 		foundCanary := false
 		if old.canaryIdent != 0 {
-			for _, kv := range kept {
+			for i := len(kept) - 1; i >= 0; i-- {
+				kv := kept[i]
 				if kv.Ident == old.canaryIdent && len(kv.Values) == old.Dim {
 					canaryRec = kv
 					if len(old.canaryVec) == old.Dim && vecNormSq(old.canaryVec) > 0 {
@@ -504,12 +922,24 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 			}
 		}
 		if !foundCanary {
-			for _, kv := range kept {
-				if len(kv.Values) == old.Dim && vecNormSq(kv.Values) > 0 {
-					canaryRec = kv
-					storedCanary = kv.Values
-					foundCanary = true
-					break
+			if upgradingLegacy {
+				for _, kv := range kept {
+					if len(kv.Values) == old.Dim && vecNormSq(kv.Values) > 0 {
+						canaryRec = kv
+						storedCanary = kv.Values
+						foundCanary = true
+						break
+					}
+				}
+			} else {
+				for i := len(kept) - 1; i >= 0; i-- {
+					kv := kept[i]
+					if len(kv.Values) == old.Dim && vecNormSq(kv.Values) > 0 {
+						canaryRec = kv
+						storedCanary = kv.Values
+						foundCanary = true
+						break
+					}
 				}
 			}
 		}
@@ -519,15 +949,52 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 				return Sidecar{}, perr
 			}
 			if tested && !match {
-				// Before discarding the entire store, check whether only an early
-				// monotonic prefix came from an older subspace while the current
-				// suffix matches live embeddings (e.g. legacy DJV2 vid <= 15,050).
+				// Before discarding the entire store, check whether only a prefix came
+				// from an older subspace while a valid suffix matches live embeddings.
 				recoveredSuffix := false
 				freshCache := make(map[[16]byte][]float32)
 				if len(freshHead) == old.Dim {
 					freshCache[canaryRec.textHash] = freshHead
 				}
-				if upgradingLegacy && len(kept) >= 64 {
+				if !upgradingLegacy && len(kept) >= 8 {
+					altIdx := (len(kept) * 3) / 4
+					if altIdx >= 0 && altIdx < len(kept) && kept[altIdx].Ident != canaryRec.Ident {
+						aTested, aMatch, aFresh, aerr := probeKeptAt(kept[altIdx], kept[altIdx].Values)
+						if aerr != nil {
+							return Sidecar{}, aerr
+						}
+						if len(aFresh) == old.Dim {
+							freshCache[kept[altIdx].textHash] = aFresh
+						}
+						if aTested && aMatch {
+							filtered := make([]Vector, 0, len(kept)-1)
+							for _, kv := range kept {
+								if kv.Ident != canaryRec.Ident {
+									filtered = append(filtered, kv)
+								}
+							}
+							kept = filtered
+							canAppendWAL = false
+							covered = make(map[uint64]bool, len(metas))
+							vecByTextHash = make(map[[16]byte][]float32, len(kept)+len(freshCache))
+							for k, fv := range freshCache {
+								vecByTextHash[k] = fv
+							}
+							for _, kv := range kept {
+								covered[kv.Ident] = true
+								if kv.textHash != zeroHash && len(kv.Values) == old.Dim {
+									if _, exists := vecByTextHash[kv.textHash]; !exists {
+										vecByTextHash[kv.textHash] = kv.Values
+									}
+								}
+							}
+							old.Vectors = kept
+							dedupReused, uniqueGroups = planPendingMetaByTextHash(metas, covered, vecByTextHash)
+							recoveredSuffix = true
+						}
+					}
+				}
+				if !recoveredSuffix && len(kept) >= 64 {
 					tailIdx := -1
 					for idx := len(kept) - 1; idx >= 0; idx-- {
 						if len(kept[idx].Values) == old.Dim && vecNormSq(kept[idx].Values) > 0 {
@@ -642,7 +1109,7 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 		if canAppendWAL || wroteBaseStub {
 			return nil
 		}
-		if baseErr == nil && baseCar.djv3 && len(baseCar.Vectors) == 0 && baseCar.Model == storedModel && baseCar.Dim == old.Dim && len(kept) == 0 {
+		if baseErr == nil && baseDJV3 && baseCount == 0 && baseModel == storedModel && baseDim == old.Dim && len(kept) == 0 {
 			wroteBaseStub = true
 			return nil
 		}
@@ -775,14 +1242,13 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 	old.Model, old.Generation, old.Covered = storedModel, gen, totalKeptRecords
 
 	if canAppendWAL {
-		existingWALCount := len(old.Vectors) - len(baseCar.Vectors)
-		baseCount := len(baseCar.Vectors)
-		if existingWALCount == 0 && old.Generation == baseCar.Generation && old.Covered == baseCar.Covered {
+		existingWALCount := len(old.Vectors) - baseCount
+		if existingWALCount == 0 && old.Generation == baseGen && old.Covered == baseCovered {
 			return old, nil
 		}
 		if baseCount > 0 && existingWALCount*walCompactRatio < baseCount {
 			// Append O(delta) batch to .vectors.wal without rewriting .vectors.bin!
-			if len(deltaForWAL) > 0 || old.Generation != baseCar.Generation || old.Covered != baseCar.Covered {
+			if len(deltaForWAL) > 0 || old.Generation != baseGen || old.Covered != baseCovered {
 				if err := appendWALBatch(dir, storedModel, gen, old.Dim, totalKeptRecords, deltaForWAL); err != nil {
 					return Sidecar{}, err
 				}

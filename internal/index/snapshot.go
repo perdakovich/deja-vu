@@ -151,6 +151,8 @@ func invalidateSnapshot(dir string) {
 	if norm == "" {
 		return
 	}
+	dropRecordOffsetsCache(norm)
+	dropTermDFCache(norm)
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
 	snap.clearAll()
@@ -164,6 +166,8 @@ func invalidateDerivedSnapshot(dir string) {
 	if norm == "" {
 		return
 	}
+	dropRecordOffsetsCache(norm)
+	dropTermDFCache(norm)
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
 	snap.clearDerived()
@@ -175,6 +179,10 @@ func invalidateDerivedSnapshot(dir string) {
 func moveSnapshot(tmp, dir string) {
 	src := normSnapshotDir(tmp)
 	dst := normSnapshotDir(dir)
+	dropRecordOffsetsCache(src)
+	dropRecordOffsetsCache(dst)
+	dropTermDFCache(src)
+	dropTermDFCache(dst)
 	snapshots.mu.Lock()
 	defer snapshots.mu.Unlock()
 	var srcSnap *indexSnapshot
@@ -224,6 +232,8 @@ func invalidateAllFixes() {
 }
 
 func resetAllSnapshots() {
+	resetRecordOffsetsCache()
+	resetTermDFCache()
 	snapshots.mu.Lock()
 	snapshots.order = nil
 	snapshots.byDir = map[string]*indexSnapshot{}

@@ -273,6 +273,28 @@ func decodeWALFrameBody(body []byte, dim int, sharedByHash map[[16]byte][]float3
 	return gen, covered, vecs, true
 }
 
+func mergeBaseAndWALVectors(base, walVecs []Vector) []Vector {
+	seenIdent := make(map[uint64]int, len(base)+len(walVecs))
+	merged := make([]Vector, 0, len(base)+len(walVecs))
+	for _, v := range base {
+		if v.Ident != 0 {
+			seenIdent[v.Ident] = len(merged)
+		}
+		merged = append(merged, v)
+	}
+	for _, v := range walVecs {
+		if v.Ident != 0 {
+			if idx, dup := seenIdent[v.Ident]; dup {
+				merged[idx] = v
+				continue
+			}
+			seenIdent[v.Ident] = len(merged)
+		}
+		merged = append(merged, v)
+	}
+	return merged
+}
+
 func readFileWithWAL(dir string) (Sidecar, error) {
 	car, err := readFile(Path(dir))
 	if err != nil {
@@ -295,25 +317,7 @@ func readFileWithWAL(dir string) (Sidecar, error) {
 	if len(car.Vectors) == 0 {
 		car.Vectors = walVecs
 	} else {
-		seenIdent := make(map[uint64]int, len(car.Vectors)+len(walVecs))
-		merged := make([]Vector, 0, len(car.Vectors)+len(walVecs))
-		for _, v := range car.Vectors {
-			if v.Ident != 0 {
-				seenIdent[v.Ident] = len(merged)
-			}
-			merged = append(merged, v)
-		}
-		for _, v := range walVecs {
-			if v.Ident != 0 {
-				if idx, dup := seenIdent[v.Ident]; dup {
-					merged[idx] = v
-					continue
-				}
-				seenIdent[v.Ident] = len(merged)
-			}
-			merged = append(merged, v)
-		}
-		car.Vectors = merged
+		car.Vectors = mergeBaseAndWALVectors(car.Vectors, walVecs)
 	}
 	if car.djv2 && car.corpusSigma <= 0 && len(car.Vectors) >= 2 && car.Dim >= 2 {
 		uniq := make([][]float32, 0, min(len(car.Vectors), 128))

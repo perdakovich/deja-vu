@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -93,8 +94,17 @@ type recordOffsets struct {
 // scanRecordOffsets walks records.bin from start to end, reading only each
 // record's key, and adds every record's offset under its key.
 func scanRecordOffsets(f *os.File, t *recordTables, start, end int64, into map[string][]int64) (int64, error) {
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
+	n, scanned, err := scanRecordOffsetsInner(f, t, start, end, into)
+	if err != nil {
 		return 0, err
+	}
+	atomic.AddInt64(&recordOffsetsScanned, scanned)
+	return n, nil
+}
+
+func scanRecordOffsetsInner(f *os.File, t *recordTables, start, end int64, into map[string][]int64) (int64, int64, error) {
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return 0, 0, err
 	}
 	r := bufio.NewReaderSize(io.LimitReader(f, end-start), 1024*1024)
 	off := start
@@ -103,19 +113,19 @@ func scanRecordOffsets(f *os.File, t *recordTables, start, end int64, into map[s
 	var hdr [4]byte
 	for off < end {
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		size := int64(binary.LittleEndian.Uint32(hdr[:]))
 		if size > maxRecordSize {
-			return 0, fmt.Errorf("%w: record length %d exceeds cap", errCorruptIndex, size)
+			return 0, 0, fmt.Errorf("%w: record length %d exceeds cap", errCorruptIndex, size)
 		}
 		head, err := r.Peek(int(min(size, binary.MaxVarintLen64)))
 		if err != nil && len(head) == 0 {
-			return 0, err
+			return 0, 0, err
 		}
 		kid, un := binary.Uvarint(head)
 		if un <= 0 {
-			return 0, errShortRecord
+			return 0, 0, errShortRecord
 		}
 		if !dead.at(off) {
 			key := t.lookup(kid)
@@ -123,13 +133,12 @@ func scanRecordOffsets(f *os.File, t *recordTables, start, end int64, into map[s
 			n++
 		}
 		if _, err := r.Discard(int(size)); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		off += 4 + size
 		scanned++
 	}
-	atomic.AddInt64(&recordOffsetsScanned, scanned)
-	return n, nil
+	return n, scanned, nil
 }
 
 // recordOffsetsScanned counts the records walked to build offset tables; a
@@ -155,7 +164,11 @@ func writeRecordOffsets(dir string, t *recordTables, size int64) error {
 	byKey := map[string][]int64{}
 	start, records := int64(0), int64(0)
 	if covered, ok := recordOffsetsCover(dir, f); ok && covered <= size {
-		if size-covered < max(recordOffsetsRefreshFloor, covered/recordOffsetsRefreshShare) || size == covered {
+		refreshGap := max(recordOffsetsRefreshFloor, covered/recordOffsetsRefreshShare)
+		if recordOffsetsRefreshFloor == 4<<20 && recordOffsetsRefreshShare == 16 && refreshGap > 16<<20 {
+			refreshGap = 16 << 20
+		}
+		if size-covered < refreshGap || size == covered {
 			return nil
 		}
 		if old, offsetsErr := readRecordOffsetsFor(dir, f, nil); offsetsErr == nil {
@@ -249,10 +262,156 @@ func recordOffsetsCover(dir string, f *os.File) (int64, bool) {
 	return covered, true
 }
 
+type cachedRecordOffsets struct {
+	mu             sync.Mutex
+	dir            string
+	offModNano     int64
+	offSize        int64
+	covered        int64
+	records        int64
+	nkeys          int
+	fp             [sha256.Size]byte
+	raw            []byte
+	lastLogSize    int64
+	lastLogModNano int64
+	tailCovered    int64
+	tailTableLen   int
+	tailByKey      map[string][]int64
+}
+
+var (
+	recOffsetsCacheMu    sync.Mutex
+	recOffsetsCacheByDir = map[string]*cachedRecordOffsets{}
+	recOffsetsCacheOrder []string
+)
+
+func dropRecordOffsetsCache(dir string) {
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return
+	}
+	recOffsetsCacheMu.Lock()
+	delete(recOffsetsCacheByDir, norm)
+	if i := slices.Index(recOffsetsCacheOrder, norm); i >= 0 {
+		recOffsetsCacheOrder = slices.Delete(recOffsetsCacheOrder, i, i+1)
+	}
+	recOffsetsCacheMu.Unlock()
+}
+
+func resetRecordOffsetsCache() {
+	recOffsetsCacheMu.Lock()
+	recOffsetsCacheByDir = map[string]*cachedRecordOffsets{}
+	recOffsetsCacheOrder = nil
+	recOffsetsCacheMu.Unlock()
+}
+
+func loadCachedRecordOffsets(dir string, f *os.File) (*cachedRecordOffsets, int64, error) {
+	offPath := filepath.Join(dir, recordOffsetsFile)
+	st, err := os.Stat(offPath)
+	if err != nil {
+		return nil, 0, errNoRecordOffsets
+	}
+	lfi, err := f.Stat()
+	if err != nil {
+		return nil, 0, errNoRecordOffsets
+	}
+	norm := normSnapshotDir(dir)
+	logSize := lfi.Size()
+	logMod := lfi.ModTime().UnixNano()
+	offMod := st.ModTime().UnixNano()
+	offSize := st.Size()
+
+	recOffsetsCacheMu.Lock()
+	ent := recOffsetsCacheByDir[norm]
+	if ent != nil {
+		if i := slices.Index(recOffsetsCacheOrder, norm); i >= 0 && i != len(recOffsetsCacheOrder)-1 {
+			copy(recOffsetsCacheOrder[i:], recOffsetsCacheOrder[i+1:])
+			recOffsetsCacheOrder[len(recOffsetsCacheOrder)-1] = norm
+		}
+	}
+	recOffsetsCacheMu.Unlock()
+
+	if ent != nil {
+		ent.mu.Lock()
+		if ent.offModNano == offMod && ent.offSize == offSize && logSize >= ent.covered {
+			if logSize == ent.lastLogSize && logMod == ent.lastLogModNano {
+				ent.mu.Unlock()
+				return ent, logSize, nil
+			}
+			got, fpErr := recordLogFingerprint(f, ent.covered)
+			if fpErr == nil && got == ent.fp {
+				if logSize < ent.tailCovered {
+					ent.tailCovered = ent.covered
+					ent.tailByKey = nil
+				}
+				ent.lastLogSize = logSize
+				ent.lastLogModNano = logMod
+				ent.mu.Unlock()
+				return ent, logSize, nil
+			}
+		}
+		ent.mu.Unlock()
+	}
+
+	b, err := os.ReadFile(offPath)
+	if err != nil || len(b) < recordOffsetsHeaderSize || !bytes.Equal(b[:8], recordOffsetsMagic[:]) {
+		return nil, 0, errNoRecordOffsets
+	}
+	covered := int64(binary.LittleEndian.Uint64(b[8:]))  //nolint:gosec // written from a non-negative size
+	records := int64(binary.LittleEndian.Uint64(b[16:])) //nolint:gosec // written from a non-negative count
+	var fp [sha256.Size]byte
+	copy(fp[:], b[24:24+sha256.Size])
+	nkeys := int(binary.LittleEndian.Uint32(b[24+sha256.Size:]))
+	dirStart := recordOffsetsHeaderSize
+	dataStart := dirStart + 16*nkeys
+	if nkeys < 0 || dataStart > len(b) || logSize < covered {
+		return nil, 0, errNoRecordOffsets
+	}
+	if got, err := recordLogFingerprint(f, covered); err != nil || got != fp {
+		return nil, 0, errNoRecordOffsets
+	}
+
+	fresh := &cachedRecordOffsets{
+		dir:            norm,
+		offModNano:     offMod,
+		offSize:        offSize,
+		covered:        covered,
+		records:        records,
+		nkeys:          nkeys,
+		fp:             fp,
+		raw:            b,
+		lastLogSize:    logSize,
+		lastLogModNano: logMod,
+		tailCovered:    covered,
+	}
+	recOffsetsCacheMu.Lock()
+	recOffsetsCacheByDir[norm] = fresh
+	if i := slices.Index(recOffsetsCacheOrder, norm); i >= 0 {
+		copy(recOffsetsCacheOrder[i:], recOffsetsCacheOrder[i+1:])
+		recOffsetsCacheOrder[len(recOffsetsCacheOrder)-1] = norm
+	} else {
+		recOffsetsCacheOrder = append(recOffsetsCacheOrder, norm)
+		for len(recOffsetsCacheOrder) > maxCachedSnapshots {
+			oldest := recOffsetsCacheOrder[0]
+			recOffsetsCacheOrder = recOffsetsCacheOrder[1:]
+			delete(recOffsetsCacheByDir, oldest)
+		}
+	}
+	recOffsetsCacheMu.Unlock()
+	return fresh, logSize, nil
+}
+
 // readRecordOffsetsFor reads the table in dir and checks it against the open
 // log f. With keys it decodes only those keys' entries; with nil keys, all of
 // them.
 func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordOffsets, error) {
+	if keys != nil {
+		ent, logSize, err := loadCachedRecordOffsets(dir, f)
+		if err == nil {
+			return decodeRecordOffsetsSubset(ent.raw, ent.covered, logSize, ent.records, ent.nkeys, keys)
+		}
+		return recordOffsets{}, err
+	}
 	b, err := os.ReadFile(filepath.Join(dir, recordOffsetsFile))
 	if err != nil {
 		return recordOffsets{}, errNoRecordOffsets
@@ -277,7 +436,13 @@ func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordO
 	if got, err := recordLogFingerprint(f, covered); err != nil || got != fp {
 		return recordOffsets{}, errNoRecordOffsets
 	}
-	out := recordOffsets{covered: covered, logSize: fi.Size(), records: records, byKey: map[string][]int64{}}
+	return decodeRecordOffsetsSubset(b, covered, fi.Size(), records, nkeys, nil)
+}
+
+func decodeRecordOffsetsSubset(b []byte, covered, logSize, records int64, nkeys int, keys map[string]bool) (recordOffsets, error) {
+	dirStart := recordOffsetsHeaderSize
+	dataStart := dirStart + 16*nkeys
+	out := recordOffsets{covered: covered, logSize: logSize, records: records, byKey: map[string][]int64{}}
 	entryAt := func(i int) (uint64, int) {
 		p := dirStart + 16*i
 		return binary.LittleEndian.Uint64(b[p:]), int(binary.LittleEndian.Uint64(b[p+8:])) //nolint:gosec // written from a non-negative offset
@@ -341,6 +506,44 @@ func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordO
 	return out, nil
 }
 
+func extendOffsetsTail(dir string, f *os.File, t *recordTables, ro *recordOffsets, want map[string]bool) {
+	if t == nil || len(t.dead) > 0 || ro.logSize <= ro.covered || ro.logSize-ro.covered > 64<<20 {
+		return
+	}
+	ent, logSize, err := loadCachedRecordOffsets(dir, f)
+	if err != nil {
+		return
+	}
+	ent.mu.Lock()
+	defer ent.mu.Unlock()
+	if ent.covered != ro.covered || logSize < ent.covered {
+		return
+	}
+	if ent.tailCovered < ent.covered || ent.tailTableLen != len(t.strs) {
+		ent.tailCovered = ent.covered
+		ent.tailByKey = nil
+		ent.tailTableLen = len(t.strs)
+	}
+	if ent.tailCovered < logSize {
+		if ent.tailByKey == nil {
+			ent.tailByKey = make(map[string][]int64, 64)
+		}
+		// Copy only keys not already resolved or keep appending sequentially from tailCovered.
+		if _, _, serr := scanRecordOffsetsInner(f, t, ent.tailCovered, logSize, ent.tailByKey); serr != nil {
+			ent.tailCovered = ent.covered
+			ent.tailByKey = nil
+			return
+		}
+		ent.tailCovered = logSize
+	}
+	for k := range want {
+		if tailOffs := ent.tailByKey[k]; len(tailOffs) > 0 {
+			ro.byKey[k] = append(ro.byKey[k], tailOffs...)
+		}
+	}
+	ro.covered = ent.tailCovered
+}
+
 // offsetsWalkShare: past one record in this many, the wanted records are read
 // by walking the log rather than one by one.
 var offsetsWalkShare int64 = 4
@@ -374,6 +577,7 @@ func eachRecordForKeysByOffsetsWindowedTail(f *os.File, dir string, t *recordTab
 	if err != nil {
 		return false, nil //nolint:nilerr // no table: the caller walks the log
 	}
+	extendOffsetsTail(dir, f, t, &ro, want)
 	var offs []int64
 	for k := range want {
 		keyOffs := ro.byKey[k]
@@ -428,6 +632,7 @@ func eachRecordForKeysByOffsetsWindowedTail(f *os.File, dir string, t *recordTab
 			}
 			if err != nil {
 				if errors.Is(err, errOffsetsMismatch) {
+					dropRecordOffsetsCache(dir)
 					return false, nil
 				}
 				return false, err

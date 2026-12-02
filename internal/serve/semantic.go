@@ -985,16 +985,26 @@ func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, 
 }
 
 func (e *Engine) fetchQueryVectorResolved(h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly bool) ([]float32, bool) {
+	return e.fetchQueryVectorResolvedContext(context.Background(), h, settings, normQuery, cacheKey, strongLexical, cacheOnly)
+}
+
+func (e *Engine) fetchQueryVectorResolvedContext(ctx context.Context, h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly bool) ([]float32, bool) {
 	if cached, hit := e.getQueryVecCache(cacheKey); hit && len(cached) == h.dim {
 		return cached, true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
 	}
 	if cacheOnly || e.isBreakerOpen(settings.url) {
 		return nil, false
 	}
 
 	timeout, tripOnTimeout := semanticEmbedTimeoutFor(strongLexical)
-	vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery, timeout)
+	vec, status, err := e.requestQueryEmbeddingContext(ctx, settings, settings.queryPrefix+normQuery, timeout)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			if tripOnTimeout {
 				e.tripBreaker(settings.url, semanticTimeoutCooldown)
@@ -1055,6 +1065,10 @@ func (e *Engine) maybeWarmQueryVectorAsync(dim int, settings embedSettings, norm
 }
 
 func (e *Engine) requestQueryEmbedding(settings embedSettings, input string, timeout time.Duration) ([]float32, int, error) {
+	return e.requestQueryEmbeddingContext(context.Background(), settings, input, timeout)
+}
+
+func (e *Engine) requestQueryEmbeddingContext(parentCtx context.Context, settings embedSettings, input string, timeout time.Duration) ([]float32, int, error) {
 	payload := map[string]any{
 		"model": settings.model,
 		"input": []string{input},
@@ -1067,7 +1081,10 @@ func (e *Engine) requestQueryEmbedding(settings embedSettings, input string, tim
 		return nil, 0, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, settings.url, bytes.NewReader(body))
@@ -1191,7 +1208,14 @@ func cosineAsymUINT8Row(q []float32, qSum, qNormSq float64, codes []uint8, minVa
 }
 
 func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
+	return e.lookupSemanticHitsContext(context.Background(), snap, pq, eligibleByKey, strongLexical, cacheOnly)
+}
+
+func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
 	if snap == nil || snap.vec == nil || snap.vec.count == 0 || !isMultiCharSemanticQuery(pq) {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
 	settings, ok := e.resolveEmbedSettings(snap.vec)
@@ -1202,13 +1226,16 @@ func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligi
 	if normQuery == "" {
 		return nil
 	}
+	if utf8.RuneCountInString(normQuery) < 3 {
+		cacheOnly = true
+	}
 	vecCacheKey := settings.url + "\x00" + settings.model + "\x00" + settings.queryPrefix + "\x00" + normQuery
 	cosineCacheKey := snap.vec.stamp + "\x00" + vecCacheKey
 	if cachedEntry, hit := e.getSemCosineCache(cosineCacheKey); hit {
 		return materializeSemanticHits(cachedEntry, eligibleByKey)
 	}
 
-	qVec, ok := e.fetchQueryVectorResolved(snap.vec, settings, normQuery, vecCacheKey, strongLexical, cacheOnly)
+	qVec, ok := e.fetchQueryVectorResolvedContext(ctx, snap.vec, settings, normQuery, vecCacheKey, strongLexical, cacheOnly)
 	if !ok {
 		return nil
 	}

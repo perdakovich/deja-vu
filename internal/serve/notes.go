@@ -1,8 +1,12 @@
 package serve
 
 import (
+	"os"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -17,10 +21,50 @@ const (
 	maxNoteBodyBytes   = 6 << 10
 )
 
+func statStampForFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return path + ":missing"
+	}
+	return path + ":" + fi.ModTime().UTC().Format(time.RFC3339Nano) + ":" + strconv.FormatInt(fi.Size(), 10)
+}
+
+func (e *Engine) notesAndRecallsStamp(snap *catalogSnapshot) string {
+	notesPath := sources.NotesFile()
+	repoNotesPath := sources.RepoNotesFile("")
+	injPath := usage.SnapshotPath(e.cfg.IndexDir)
+	return snap.stamp + "|" +
+		snap.policyStamp + "|" +
+		statStampForFile(notesPath) + "|" +
+		statStampForFile(repoNotesPath) + "|" +
+		statStampForFile(injPath) + "|" +
+		snap.noteMetaSig
+}
+
 // NotesAndRecalls returns policy-filtered, redacted promoted/synced notes and
 // recent recall injection snapshots matching cmd/deja/view.go semantics.
 func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 	snap := e.snapshot()
+	stamp := e.notesAndRecallsStamp(snap)
+	e.cacheMu.Lock()
+	if e.notesCacheOK && e.notesCacheStamp == stamp {
+		cached := e.notesCacheResp
+		e.cacheMu.Unlock()
+		return NotesRecallsResponse{
+			Notes:           slices.Clone(cached.Notes),
+			TotalNotes:      cached.TotalNotes,
+			NotesWithheld:   cached.NotesWithheld,
+			Recalls:         slices.Clone(cached.Recalls),
+			TotalRecalls:    cached.TotalRecalls,
+			RecallsWithheld: cached.RecallsWithheld,
+			PolicyRule:      cached.PolicyRule,
+		}
+	}
+	e.cacheMu.Unlock()
+
 	pol := policy.Load()
 
 	// 1. Local promoted notes, standalone `deja remember` notes, and synced lifecycle decisions.
@@ -188,7 +232,7 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 		})
 	}
 
-	return NotesRecallsResponse{
+	resp := NotesRecallsResponse{
 		Notes:           notes,
 		TotalNotes:      totalNotes,
 		NotesWithheld:   notesWithheld,
@@ -196,6 +240,20 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 		TotalRecalls:    totalRecalls,
 		RecallsWithheld: recallsWithheld,
 		PolicyRule:      snap.policyRule,
+	}
+	e.cacheMu.Lock()
+	e.notesCacheStamp = stamp
+	e.notesCacheResp = resp
+	e.notesCacheOK = true
+	e.cacheMu.Unlock()
+	return NotesRecallsResponse{
+		Notes:           slices.Clone(resp.Notes),
+		TotalNotes:      resp.TotalNotes,
+		NotesWithheld:   resp.NotesWithheld,
+		Recalls:         slices.Clone(resp.Recalls),
+		TotalRecalls:    resp.TotalRecalls,
+		RecallsWithheld: resp.RecallsWithheld,
+		PolicyRule:      resp.PolicyRule,
 	}
 }
 

@@ -267,15 +267,33 @@ func writeDJV3Stream(w io.Writer, s Sidecar) error {
 	var canaryVec []float32
 	if len(uniqueVecs) > 0 && dim > 0 {
 		flags |= djv3FlagHasCanary
-		lastVID := uint32(len(uniqueVecs) - 1) //nolint:gosec // len(uniqueVecs) >= 1
-		canaryVec = uniqueVecs[lastVID]
-		for i := len(s.Vectors) - 1; i >= 0; i-- {
+		startIdx := len(s.Vectors) - min(len(s.Vectors)/8+1, 256)
+		if startIdx < 0 || startIdx >= len(s.Vectors) {
+			startIdx = len(s.Vectors) - 1
+		}
+		picked := -1
+		for i := startIdx; i >= 0; i-- {
 			v := s.Vectors[i]
-			if len(v.Values) == dim && prep.vecIDs[i] == lastVID {
-				canaryIdent = v.Ident
-				canaryHash = prep.hashes[i]
-				break
+			if len(v.Values) == dim && v.Ident != 0 {
+				picked = i
+				if prep.vecIDs[i] > 0 {
+					break
+				}
 			}
+		}
+		if picked < 0 {
+			for i := len(s.Vectors) - 1; i >= 0; i-- {
+				if len(s.Vectors[i].Values) == dim {
+					picked = i
+					break
+				}
+			}
+		}
+		if picked >= 0 {
+			v := s.Vectors[picked]
+			canaryIdent = v.Ident
+			canaryHash = prep.hashes[picked]
+			canaryVec = uniqueVecs[prep.vecIDs[picked]]
 		}
 	}
 
@@ -312,7 +330,7 @@ func writeDJV3Stream(w io.Writer, s Sidecar) error {
 	cw.u64(uint64(len(s.Vectors)))
 	cw.u64(uint64(s.Covered)) //nolint:gosec // non-negative count
 	cw.u64(uint64(len(uniqueVecs)))
-	cw.u32(uint32(len(keys)))       //nolint:gosec // bounded
+	cw.u32(uint32(len(keys)))        //nolint:gosec // bounded
 	cw.u32(uint32(prep.keyArenaLen)) //nolint:gosec // bounded
 
 	if dim > 0 {
@@ -1105,7 +1123,7 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 	if walGen != "" {
 		reg.gen = walGen
 	}
-	if walCov > reg.covered {
+	if walCov > 0 {
 		reg.covered = walCov
 	}
 	if len(rawWAL) > 0 {
@@ -2628,8 +2646,10 @@ func VerifySidecarCanary(ctx context.Context, dir string, client *Client) (float
 			}
 		}
 	}
-	if storedVec == nil {
-		for i := range r.count {
+	if storedVec == nil || targetKey == "" {
+		storedVec = nil
+		targetKey = ""
+		for i := r.count - 1; i >= 0; i-- {
 			if r.shadowed != nil && r.shadowed[i] {
 				continue
 			}

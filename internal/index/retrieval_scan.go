@@ -637,8 +637,13 @@ func capPostingsPerSession(posts []posting, n int) []posting {
 		}
 		i := counter[p.Sid]
 		counter[p.Sid] = i + 1
-		// Keep index i when it lands on one of budget evenly spaced slots.
-		if i*budget/total != (i+1)*budget/total {
+		// Keep index i when it lands on one of budget evenly spaced slots,
+		// pinning both Turn 0 (opening prompt) and total-1 (final conclusion).
+		keep := i == 0
+		if budget >= 2 && i > 0 {
+			keep = (i-1)*(budget-1)/(total-1) < i*(budget-1)/(total-1)
+		}
+		if keep {
 			out = append(out, p)
 		}
 	}

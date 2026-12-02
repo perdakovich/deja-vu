@@ -2,6 +2,7 @@ package serve
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"path"
 	"regexp"
@@ -26,28 +27,47 @@ var trailingShardSuffixRE = regexp.MustCompile(`(?:\s*(?:\(\d+\)|#\d+|\[part\s*\
 const (
 	defaultSearchLimit = 30
 	maxSearchLimit     = 200
-	searchPoolWindow   = 120
+	searchPoolWindow   = 40
 	maxTouchedBadges   = 4
 	maxDisplayCommands = 2
 	maxChildrenShown   = 12
 	maxSnippetsPerCard = 2
-	maxTurnHitsPerCard = 96
+	maxTurnHitsPerCard = 48
 	maxSessionMessages = 500
 	kwicWindowRunes    = 240
 )
 
 type scoredEpisode struct {
-	entry         *catalogEntry
-	score         float64
-	reasons       []string
-	loaded        *model.Session
-	matchedCount  int
-	fallbackChild *scoredEpisode
+	entry          *catalogEntry
+	score          float64
+	reasons        []string
+	loaded         *model.Session
+	loadedHydrated bool
+	matchedCount   int
+	fallbackChild  *scoredEpisode
+}
+
+var cardDialogueStubRoles = map[string]bool{
+	model.RoleUser:       true,
+	model.RoleAssistant:  true,
+	model.RoleSummary:    true,
+	model.RoleCommand:    true,
+	model.RoleEdit:       true,
+	model.RoleFiles:      true,
+	index.RoleStubOthers: true,
 }
 
 // Search executes a Booru-faceted, Action-Authority ranked search over the
 // warm catalog and indexed transcripts.
 func (e *Engine) Search(req SearchRequest) SearchResponse {
+	return e.SearchContext(context.Background(), req)
+}
+
+// SearchContext executes Search honoring ctx cancellation between retrieval stages.
+func (e *Engine) SearchContext(ctx context.Context, req SearchRequest) SearchResponse {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
 	snap := e.snapshot()
 	now := e.now()
@@ -146,7 +166,7 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 		topicCard := snap.matchTopic(pq)
 		pageStart := min(offset, len(visibleMatched))
 		pageEnd := min(pageStart+limit, len(visibleMatched))
-		episodes := e.buildEpisodePage(snap, visibleMatched[pageStart:pageEnd], pq, now)
+		episodes := e.buildEpisodePage(snap, visibleMatched[pageStart:pageEnd], pq, now, nil)
 		elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
 		return SearchResponse{
 			Query:            pq.Raw,
@@ -170,11 +190,34 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 
 	effPQ := pq
 	effPQ.Terms = filterSubstantiveTerms(pq.Terms)
+	canceledResponse := func() SearchResponse {
+		elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
+		return SearchResponse{
+			Query:          pq.Raw,
+			FreeText:       pq.FreeText,
+			Terms:          pq.Terms,
+			ActiveFacets:   pq.ActiveFacets,
+			Since:          pq.SinceRaw,
+			AsOf:           pq.AsOfRaw,
+			Sort:           sortMode,
+			IncludeSpawned: includeSpawned,
+			ElapsedMs:      elapsedMs,
+			PolicyWithheld: snap.policyWithheld,
+			PolicyRule:     snap.policyRule,
+			Episodes:       []EpisodeSummary{},
+		}
+	}
+	if ctx.Err() != nil {
+		return canceledResponse()
+	}
 
 	// Step 1: Run trigram-safe full-text lookup + warm catalog scoring FIRST so
 	// crisp code/identifier queries never block on cold :8090 GPU batches while
 	// conceptual/cross-lingual queries with weak lexical hits get a full rescue budget.
 	textHits, msgHits, sessionIDF := e.lookupTextHitsWithIDF(snap.stamp, effPQ)
+	if ctx.Err() != nil {
+		return canceledResponse()
+	}
 
 	var termCatalogDF map[string]int
 	if len(effPQ.Terms) >= 2 {
@@ -269,7 +312,10 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 
 	strongLexical := hasExactHit || (substantiveLexCount >= 5 && topLexScore >= 22.0)
 	cacheOnly := hasExactHit || (len(effPQ.Terms) == 1 && len(effPQ.Phrases) == 0 && isCodeSymbolQuery(effPQ.Terms[0], effPQ.FreeText) && substantiveLexCount > 0)
-	semHits := e.lookupSemanticHits(snap, effPQ, visibleEligibleByKey, strongLexical, cacheOnly)
+	semHits := e.lookupSemanticHitsContext(ctx, snap, effPQ, visibleEligibleByKey, strongLexical, cacheOnly)
+	if ctx.Err() != nil {
+		return canceledResponse()
+	}
 	hasSubstantiveLex := substantiveLexCount > 0
 
 	allMatched := make([]scoredEpisode, 0, 64)
@@ -408,8 +454,11 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	pageStart := min(offset, len(visibleMatched))
 	pageEnd := min(pageStart+limit, len(visibleMatched))
 	pageSlice := visibleMatched[pageStart:pageEnd]
+	if ctx.Err() != nil {
+		return canceledResponse()
+	}
 
-	episodes := e.buildEpisodePage(snap, pageSlice, effPQ, now)
+	episodes := e.buildEpisodePage(snap, pageSlice, effPQ, now, msgHits)
 
 	elapsedMs := math.Round(float64(time.Since(start).Microseconds())/100.0) / 10.0
 	return SearchResponse{
@@ -432,11 +481,19 @@ func (e *Engine) Search(req SearchRequest) SearchResponse {
 	}
 }
 
-func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery, now time.Time) []EpisodeSummary {
+func snippetCacheKey(ent *catalogEntry, freeText string, fallbackChild *scoredEpisode) string {
+	snipKey := entryVersionKey(ent) + "\x00" + strings.ToLower(strings.TrimSpace(freeText))
+	if fallbackChild != nil && fallbackChild.entry != nil {
+		snipKey += "\x00fc:" + entryVersionKey(fallbackChild.entry)
+	}
+	return snipKey
+}
+
+func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery, now time.Time, msgHits map[string]messageScoreHits) []EpisodeSummary {
 	if len(pageSlice) == 0 {
 		return []EpisodeSummary{}
 	}
-	e.batchHydratePageSessions(snap, pageSlice, pq)
+	e.batchHydratePageSessions(snap, pageSlice, pq, msgHits)
 	episodes := make([]EpisodeSummary, len(pageSlice))
 	if len(pageSlice) == 1 {
 		episodes[0] = e.buildEpisodeSummary(snap, pageSlice[0], pq, now)
@@ -460,53 +517,81 @@ func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpiso
 	return episodes
 }
 
-func (e *Engine) batchHydratePageSessions(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery) {
+func (e *Engine) batchHydratePageSessions(snap *catalogSnapshot, pageSlice []scoredEpisode, pq ParsedQuery, msgHits map[string]messageScoreHits) {
 	normFree := strings.ToLower(strings.TrimSpace(pq.FreeText))
-	wantIDs := make([]index.Identity, 0, len(pageSlice))
-	wantIdxByKey := make(map[string][]int, len(pageSlice))
+	dialogueIDs := make([]index.Identity, 0, len(pageSlice))
+	dialogueIdxByKey := make(map[string][]int, len(pageSlice))
+	fullIDs := make([]index.Identity, 0, len(pageSlice))
+	fullIdxByKey := make(map[string][]int, len(pageSlice))
 
 	for i := range pageSlice {
 		se := &pageSlice[i]
 		ent := se.entry
 		needsHydrate := pq.FreeText != "" || isWeakTitle(ent.rawTitle) || strings.TrimSpace(ent.meta.Settled) == ""
-		if !needsHydrate || (se.loaded != nil && len(se.loaded.Messages) > 0 && se.loaded.Held <= len(se.loaded.Messages)) {
+		if !needsHydrate || (se.loaded != nil && len(se.loaded.Messages) > 0 && (se.loadedHydrated || se.loaded.Held <= len(se.loaded.Messages))) {
 			continue
 		}
-		snipKey := snap.stamp + "\x00" + normFree + "\x00" + ent.key
+		snipKey := snippetCacheKey(ent, normFree, se.fallbackChild)
 		if _, ok := e.getSnippetCache(snipKey); ok {
 			continue
 		}
-		sessKey := snap.stamp + "\x00" + ent.meta.Harness + ":" + ent.meta.ID
-		if cachedSess, ok, hit := e.getSessionCache(sessKey); hit && ok && len(cachedSess.Messages) > 0 {
+		fullSessKey := "full\x00" + entryVersionKey(ent)
+		if cachedSess, ok, hit := e.getSessionCache(fullSessKey); hit && ok && len(cachedSess.Messages) > 0 {
 			sCopy := cachedSess
 			se.loaded = &sCopy
+			se.loadedHydrated = true
 			continue
 		}
 		if ent.meta.Harness == "" || ent.meta.ID == "" {
 			continue
 		}
-		if _, seen := wantIdxByKey[ent.key]; !seen {
-			wantIDs = append(wantIDs, index.Identity{Harness: ent.meta.Harness, ID: ent.meta.ID})
+		wantFull := false
+		if normFree != "" {
+			mh, hasMH := msgHits[ent.key]
+			wantFull = !hasMH || mh.toolHits > 0
 		}
-		wantIdxByKey[ent.key] = append(wantIdxByKey[ent.key], i)
-	}
-	if len(wantIDs) == 0 {
-		return
-	}
-	loadedList, err := index.FindManyByIdentity(e.cfg.IndexDir, wantIDs)
-	if err != nil {
-		return
-	}
-	for _, s := range loadedList {
-		if len(s.Messages) == 0 {
-			continue
+		if wantFull {
+			if _, seen := fullIdxByKey[ent.key]; !seen {
+				fullIDs = append(fullIDs, index.Identity{Harness: ent.meta.Harness, ID: ent.meta.ID})
+			}
+			fullIdxByKey[ent.key] = append(fullIdxByKey[ent.key], i)
+		} else {
+			if _, seen := dialogueIdxByKey[ent.key]; !seen {
+				dialogueIDs = append(dialogueIDs, index.Identity{Harness: ent.meta.Harness, ID: ent.meta.ID})
+			}
+			dialogueIdxByKey[ent.key] = append(dialogueIdxByKey[ent.key], i)
 		}
-		k := s.Key()
-		sessCacheKey := snap.stamp + "\x00" + s.Harness + ":" + s.ID
-		e.putSessionCache(sessCacheKey, s, true)
-		for _, pageIdx := range wantIdxByKey[k] {
-			sCopy := s
-			pageSlice[pageIdx].loaded = &sCopy
+	}
+	if len(dialogueIDs) > 0 {
+		if stubList, err := index.FindManyByIdentityInRoles(e.cfg.IndexDir, dialogueIDs, cardDialogueStubRoles); err == nil {
+			for _, s := range stubList {
+				if len(s.Messages) == 0 {
+					continue
+				}
+				for _, pageIdx := range dialogueIdxByKey[s.Key()] {
+					sCopy := s
+					pageSlice[pageIdx].loaded = &sCopy
+					pageSlice[pageIdx].loadedHydrated = true
+				}
+			}
+		}
+	}
+	if len(fullIDs) > 0 {
+		if fullList, err := index.FindManyByIdentity(e.cfg.IndexDir, fullIDs); err == nil {
+			for _, s := range fullList {
+				if len(s.Messages) == 0 {
+					continue
+				}
+				k := s.Key()
+				if ent, ok := snap.byKey[k]; ok {
+					e.putSessionCache("full\x00"+entryVersionKey(ent), s, true)
+				}
+				for _, pageIdx := range fullIdxByKey[k] {
+					sCopy := s
+					pageSlice[pageIdx].loaded = &sCopy
+					pageSlice[pageIdx].loadedHydrated = true
+				}
+			}
 		}
 	}
 }
@@ -520,10 +605,6 @@ func hasSubstantiveReason(reasons []string) bool {
 	return false
 }
 
-// lexicalIndexQuery builds a trigram-safe query string for index.SearchDetailed
-// by extracting >= 3-byte alphanumeric/identifier runs and dropping high-DF
-// stop words and standalone punctuation/dashes/gutters ("—", "│", "18–22") that
-// would otherwise contain zero trigrams and trigger full records.bin scans.
 var hyphenatedStopWords = map[string]bool{
 	"из-за": true, "из-под": true,
 	"по-моему": true, "по-твоему": true, "по-своему": true,
@@ -593,12 +674,16 @@ func countAlphabeticRunes(tok string) int {
 	return n
 }
 
+// lexicalIndexQuery builds a trigram-safe query string for index.SearchDetailed
+// by extracting >= 3-byte alphanumeric/identifier runs and dropping high-DF
+// stop words and standalone punctuation/dashes/gutters ("—", "│", "18–22") that
+// would otherwise contain zero trigrams and trigger full records.bin scans.
 func lexicalIndexQuery(pq ParsedQuery) string {
 	type lexCandidate struct {
-		text      string
-		isNumRes  bool
-		score     int
-		order     int
+		text     string
+		isNumRes bool
+		score    int
+		order    int
 	}
 
 	phrases := make([]string, 0, len(pq.Phrases))
@@ -1075,32 +1160,67 @@ func (e *Engine) lookupTextHitsWithIDF(stamp string, pq ParsedQuery) (map[string
 	if lexQuery == "" {
 		return nil, nil, nil
 	}
+	var harnessOpt string
+	var posHarnessCount, negHarnessCount int
+	for _, af := range pq.ActiveFacets {
+		if af.Namespace != "harness" {
+			continue
+		}
+		if af.Negated {
+			negHarnessCount++
+		} else {
+			posHarnessCount++
+			harnessOpt = af.Value
+		}
+	}
+	if posHarnessCount != 1 || negHarnessCount > 0 {
+		harnessOpt = ""
+	}
+	var sinceOpt time.Duration
+	var nowOpt time.Time
+	if !pq.SinceTime.IsZero() {
+		nowOpt = e.now()
+		if !nowOpt.Before(pq.SinceTime) {
+			sinceOpt = max(time.Minute, nowOpt.Sub(pq.SinceTime)+time.Hour)
+		} else {
+			nowOpt = time.Time{}
+		}
+	}
 	cacheKey := stamp + "\x00" + lexQuery + "\x00" + foldString(pq.FreeText) + "\x00" + strings.Join(pq.Terms, "\x1f") + "\x00" + strings.Join(pq.Phrases, "\x1f")
-	if mh, ok := e.getSearchCache(cacheKey); ok {
-		return nil, mh, nil
+	if harnessOpt != "" || sinceOpt > 0 {
+		cacheKey += "\x00h=" + harnessOpt + "\x00s=" + pq.SinceRaw
+	}
+	if cached, ok := e.getSearchCacheFull(cacheKey); ok {
+		return cached.hits, cached.msgHits, cached.sessionIDF
 	}
 	res, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
 		Query:      lexQuery,
 		Window:     searchPoolWindow,
+		Harness:    harnessOpt,
+		Since:      sinceOpt,
+		Now:        nowOpt,
 		Activation: policy.ActivationSearch,
 	})
 	if err != nil {
 		return nil, nil, nil
 	}
-	hits := make(map[string]model.Session, min(len(res.Sessions), 64))
+	hits := make(map[string]model.Session, len(res.Sessions))
 	mhMap := make(map[string]messageScoreHits, len(res.Sessions))
 	litRunes := literalQueryRunes(pq.FreeText)
-	for i, s := range res.Sessions {
+	for _, s := range res.Sessions {
 		k := s.Key()
 		mt := make(map[string]bool, len(pq.Terms))
 		mh := scoreLoadedMessages(s.Messages, pq.Terms, pq.Phrases, litRunes, mt)
 		mh.matchedTerms = mt
 		mhMap[k] = mh
-		if i < 64 || mh.exactMatched {
-			hits[k] = s
-		}
+		hits[k] = s
 	}
-	e.putSearchCache(cacheKey, mhMap)
+	e.putSearchCacheFull(searchCacheEntry{
+		key:        cacheKey,
+		hits:       hits,
+		msgHits:    mhMap,
+		sessionIDF: res.SessionIDF,
+	})
 	return hits, mhMap, res.SessionIDF
 }
 
@@ -1612,6 +1732,53 @@ type messageScoreHits struct {
 	byTerm             map[string]termRoleHits
 }
 
+func prepareASCIIPrecheck(terms, phrases []string) ([]string, bool) {
+	if len(terms) == 0 && len(phrases) == 0 {
+		return nil, false
+	}
+	needles := make([]string, 0, len(terms)+len(phrases))
+	for _, t := range terms {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			continue
+		}
+		if !isASCII(trimmed) {
+			return nil, false
+		}
+		needles = append(needles, strings.ToLower(trimmed))
+	}
+	for _, p := range phrases {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if !isASCII(trimmed) {
+			return nil, false
+		}
+		if strings.ContainsAny(trimmed, " \t\n\r") {
+			for w := range strings.FieldsSeq(trimmed) {
+				needles = append(needles, strings.ToLower(w))
+				break
+			}
+		} else {
+			needles = append(needles, strings.ToLower(trimmed))
+		}
+	}
+	if len(needles) == 0 {
+		return nil, false
+	}
+	return needles, true
+}
+
+func hasAnyASCIIFoldMatch(text string, lowerNeedles []string) bool {
+	for _, n := range lowerNeedles {
+		if len(n) <= len(text) && indexFoldASCII(text, n, 0) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes []rune, matchedTerms map[string]bool) messageScoreHits {
 	var out messageScoreHits
 	if matchedTerms == nil {
@@ -1622,6 +1789,7 @@ func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes
 	termRunes := foldTermRunes(terms)
 	phraseRunes := foldTermRunes(phrases)
 	prepTerms := prepareQueryTerms(terms)
+	asciiNeedles, asciiPrecheck := prepareASCIIPrecheck(terms, phrases)
 	if len(terms) > 0 {
 		out.byTerm = make(map[string]termRoleHits, len(terms))
 	}
@@ -1632,6 +1800,9 @@ func scoreLoadedMessages(msgs []model.Message, terms, phrases []string, litRunes
 		text := msg.Text
 		if (msg.Role == model.RoleToolOutput || msg.Role == model.RoleTool) && len(text) > 32768 {
 			text = text[:32768]
+		}
+		if asciiPrecheck && len(litRunes) == 0 && !hasAnyASCIIFoldMatch(text, asciiNeedles) {
+			continue
 		}
 		orig := []rune(text)
 		norm := foldRunes(orig)
@@ -1803,10 +1974,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 	// derived payload so repeat queries and facet toggles complete in < 2ms.
 	needsHydrate := pq.FreeText != "" || isWeakTitle(ent.rawTitle) || strings.TrimSpace(ent.meta.Settled) == ""
 	if needsHydrate {
-		snipKey := snap.stamp + "\x00" + strings.ToLower(strings.TrimSpace(pq.FreeText)) + "\x00" + ent.key
-		if se.fallbackChild != nil && se.fallbackChild.entry != nil {
-			snipKey += "\x00fc:" + se.fallbackChild.entry.key
-		}
+		snipKey := snippetCacheKey(ent, pq.FreeText, se.fallbackChild)
 		if cached, ok := e.getSnippetCache(snipKey); ok {
 			title = cached.title
 			conclusion = cached.conclusion
@@ -1816,10 +1984,12 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			toolMatchCount = cached.toolMatchCount
 		} else {
 			var msgs []model.Message
-			if se.loaded != nil && len(se.loaded.Messages) > 0 && se.loaded.Held <= len(se.loaded.Messages) {
+			if se.loaded != nil && len(se.loaded.Messages) > 0 && (se.loadedHydrated || se.loaded.Held <= len(se.loaded.Messages)) {
 				msgs = se.loaded.Messages
 				totalTurns = max(totalTurns, se.loaded.Held, len(msgs))
-				e.putSessionCache(snap.stamp+"\x00"+ent.meta.Harness+":"+ent.meta.ID, *se.loaded, true)
+				if !se.loadedHydrated && se.loaded.Held <= len(se.loaded.Messages) {
+					e.putSessionCache("full\x00"+entryVersionKey(ent), *se.loaded, true)
+				}
 			} else if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
 				msgs = full.Messages
 				totalTurns = len(msgs)
@@ -1965,6 +2135,7 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		toolMatches   = 0
 	)
 
+	asciiNeedles, asciiPrecheck := prepareASCIIPrecheck(terms, phrases)
 	for i, m := range msgs {
 		if m.Role == model.RoleWrote || strings.TrimSpace(m.Text) == "" {
 			continue
@@ -1972,6 +2143,9 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		scanText := m.Text
 		if (m.Role == model.RoleToolOutput || m.Role == model.RoleTool) && len(scanText) > 32768 {
 			scanText = scanText[:32768]
+		}
+		if asciiPrecheck && len(litRunes) == 0 && !hasAnyASCIIFoldMatch(scanText, asciiNeedles) {
+			continue
 		}
 		orig := []rune(scanText)
 		norm := foldRunes(orig)
@@ -1996,7 +2170,7 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		tScore := roleWeight * (1.0 + math.Log1p(float64(hits)))
 		isExact := false
 		if distinct >= 2 || len(litRunes) > 0 || len(phraseRunes) > 0 {
-			_, exactHit, bonus := evalTurnCluster(safeText(scanText), len(terms), termRunes, phraseRunes, litRunes)
+			_, exactHit, bonus := evalTurnCluster(scanText, len(terms), termRunes, phraseRunes, litRunes)
 			isExact = exactHit
 			tScore += bonus
 		}
@@ -2014,18 +2188,22 @@ func extractSnippetsAndTurnHitsForQuery(title string, msgs []model.Message, free
 		c := candTurn{idx: i, role: m.Role, text: m.Text, score: tScore, exact: isExact}
 		switch {
 		case m.Role == model.RoleUser && !isEcho:
-			if isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
-				if bestUserDup == nil || c.score > bestUserDup.score {
+			needBest := bestUser == nil || c.score > bestUser.score
+			needDup := bestUserDup == nil || c.score > bestUserDup.score
+			if needBest || needDup {
+				if isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
+					if needDup {
+						cc := c
+						bestUserDup = &cc
+					}
+				} else if needBest {
 					cc := c
-					bestUserDup = &cc
+					bestUser = &cc
 				}
-			} else if bestUser == nil || c.score > bestUser.score {
-				cc := c
-				bestUser = &cc
 			}
 		case m.Role == model.RoleAssistant && !isEcho:
-			if !isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
-				if bestAssistant == nil || c.score > bestAssistant.score || (c.score == bestAssistant.score && c.idx > bestAssistant.idx) {
+			if bestAssistant == nil || c.score > bestAssistant.score || (c.score == bestAssistant.score && c.idx > bestAssistant.idx) {
+				if !isHeadlineDuplicateTurn(title, m.Text, terms, phrases, litRunes) {
 					cc := c
 					bestAssistant = &cc
 				}
@@ -2104,7 +2282,7 @@ func isHeadlineDuplicateTurn(title, raw string, terms, phrases []string, litRune
 	if strings.TrimSpace(title) == "" {
 		return false
 	}
-	cleaned := cleanSnippetMarkdown(safeText(raw), terms, phrases)
+	cleaned := cleanSnippetMarkdown(clipUTF8Prefix(raw, 1024), terms, phrases)
 	if !repeatsHeadline(title, cleaned) {
 		return false
 	}

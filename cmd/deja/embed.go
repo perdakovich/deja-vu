@@ -37,7 +37,7 @@ func runEmbed(dir string, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = embed.EmbedIndex(dir, client, keep)
+	err = embed.EmbedIndexOnly(dir, client, keep)
 	// Said out loud, because the alternative is a sidecar that quietly covers
 	// less than the index and semantic search that quietly answers from less.
 	if n := held(); n > 0 {

@@ -78,31 +78,164 @@ func OtherWordForms(dir string, terms []string) map[string][]string {
 	return out
 }
 
+type cachedTermDFEntry struct {
+	dirKey         string
+	manifestStamp  string
+	policySig      string
+	corpusSessions int
+	avgWords       float64
+	servable       map[uint32]bool
+	df             map[string]int
+}
+
+var (
+	termDFCacheMu    sync.Mutex
+	termDFCacheByDir = map[string]*cachedTermDFEntry{}
+	termDFCacheOrder []string
+)
+
+func dropTermDFCache(dir string) {
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return
+	}
+	termDFCacheMu.Lock()
+	delete(termDFCacheByDir, norm)
+	if i := slices.Index(termDFCacheOrder, norm); i >= 0 {
+		termDFCacheOrder = slices.Delete(termDFCacheOrder, i, i+1)
+	}
+	termDFCacheMu.Unlock()
+}
+
+func resetTermDFCache() {
+	termDFCacheMu.Lock()
+	termDFCacheByDir = map[string]*cachedTermDFEntry{}
+	termDFCacheOrder = nil
+	termDFCacheMu.Unlock()
+}
+
+func termDFPolicySig() string {
+	p := policy.Path()
+	var statSig string
+	if p != "" {
+		if fi, err := os.Stat(p); err == nil {
+			statSig = fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
+		}
+	}
+	return p + "|" + statSig + "|" + os.Getenv("DEJA_POLICY_FILE") + "|" + os.Getenv("XDG_CONFIG_HOME") + "|" + os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY") + "|" + os.Getenv("DEJA_EXCLUDE_HARNESSES")
+}
+
+func lookupOrComputeTermDF(dir string, m *Manifest, terms []string) (corpusSessions int, avgWords float64, df map[string]int) {
+	norm := normSnapshotDir(dir)
+	mStamp := manifestStamp(dir)
+	pSig := termDFPolicySig()
+
+	var cachedDF map[string]int
+	var servable map[uint32]bool
+	var need []string
+
+	termDFCacheMu.Lock()
+	ent := termDFCacheByDir[norm]
+	if ent != nil && mStamp != "" && ent.manifestStamp == mStamp && ent.policySig == pSig {
+		if i := slices.Index(termDFCacheOrder, norm); i >= 0 && i != len(termDFCacheOrder)-1 {
+			copy(termDFCacheOrder[i:], termDFCacheOrder[i+1:])
+			termDFCacheOrder[len(termDFCacheOrder)-1] = norm
+		}
+		corpusSessions = ent.corpusSessions
+		avgWords = ent.avgWords
+		servable = ent.servable
+		cachedDF = ent.df
+		df = make(map[string]int, len(terms))
+		for _, t := range terms {
+			if t == "" {
+				continue
+			}
+			if v, ok := cachedDF[t]; ok {
+				df[t] = v
+			} else {
+				need = append(need, t)
+			}
+		}
+		termDFCacheMu.Unlock()
+		if len(need) == 0 || corpusSessions == 0 {
+			return corpusSessions, avgWords, df
+		}
+	} else {
+		termDFCacheMu.Unlock()
+		var man Manifest
+		if m != nil {
+			man = *m
+		} else {
+			var err error
+			man, err = readManifestCached(dir)
+			if err != nil {
+				return 0, 0, nil
+			}
+		}
+		corpusSessions, avgWords, servable = servableSessionStats(man)
+		df = make(map[string]int, len(terms))
+		need = terms
+		fresh := &cachedTermDFEntry{
+			dirKey:         norm,
+			manifestStamp:  mStamp,
+			policySig:      pSig,
+			corpusSessions: corpusSessions,
+			avgWords:       avgWords,
+			servable:       servable,
+			df:             make(map[string]int, min(len(terms)+16, 128)),
+		}
+		termDFCacheMu.Lock()
+		termDFCacheByDir[norm] = fresh
+		if i := slices.Index(termDFCacheOrder, norm); i >= 0 {
+			copy(termDFCacheOrder[i:], termDFCacheOrder[i+1:])
+			termDFCacheOrder[len(termDFCacheOrder)-1] = norm
+		} else {
+			termDFCacheOrder = append(termDFCacheOrder, norm)
+			for len(termDFCacheOrder) > maxCachedSnapshots {
+				oldest := termDFCacheOrder[0]
+				termDFCacheOrder = termDFCacheOrder[1:]
+				delete(termDFCacheByDir, oldest)
+			}
+		}
+		termDFCacheMu.Unlock()
+		if len(need) == 0 || corpusSessions == 0 {
+			return corpusSessions, avgWords, df
+		}
+	}
+
+	br := newBucketReader(dir)
+	defer br.close()
+	computed := termDocFreqsWithReader(br, servable, need)
+	for k, v := range computed {
+		df[k] = v
+	}
+
+	if mStamp != "" {
+		termDFCacheMu.Lock()
+		if cur := termDFCacheByDir[norm]; cur != nil && cur.manifestStamp == mStamp && cur.policySig == pSig {
+			if len(cur.df)+len(computed) > 4096 {
+				cur.df = make(map[string]int, len(computed)+16)
+			}
+			for k, v := range computed {
+				cur.df[k] = v
+			}
+		}
+		termDFCacheMu.Unlock()
+	}
+	return corpusSessions, avgWords, df
+}
+
 // TermDocumentFreqs returns the number of servable sessions in the corpus and
 // the distinct servable session document frequency for each term in terms.
 func TermDocumentFreqs(dir string, terms []string) (corpusSessions int, df map[string]int) {
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	m, err := readManifestCached(dir)
-	if err != nil {
-		return 0, nil
-	}
-	corpusSessions, _, servable := servableSessionStats(m)
-	df = make(map[string]int, len(terms))
-	if len(terms) == 0 || corpusSessions == 0 {
-		return corpusSessions, df
-	}
-	br := newBucketReader(dir)
-	defer br.close()
-	return corpusSessions, termDocFreqsWithReader(br, servable, terms)
+	corpusSessions, _, df = lookupOrComputeTermDF(dir, nil, terms)
+	return corpusSessions, df
 }
 
 func corpusStatsForQuery(dir string, m Manifest, o query.Options, variants map[string][]string) search.CorpusStats {
-	corpusSessions, avgWords, servable := servableSessionStats(m)
-	if corpusSessions == 0 {
-		return search.CorpusStats{}
-	}
 	qtoks, _ := query.QueryParts(o.Query)
 	seen := make(map[string]bool, len(qtoks)*2)
 	terms := make([]string, 0, len(qtoks)*2)
@@ -127,11 +260,9 @@ func corpusStatsForQuery(dir string, m Manifest, o query.Options, variants map[s
 			addTerm(f)
 		}
 	}
-	var df map[string]int
-	if len(terms) > 0 {
-		br := newBucketReader(dir)
-		defer br.close()
-		df = termDocFreqsWithReader(br, servable, terms)
+	corpusSessions, avgWords, df := lookupOrComputeTermDF(dir, &m, terms)
+	if corpusSessions == 0 {
+		return search.CorpusStats{}
 	}
 	return search.CorpusStats{
 		CorpusSessions:  corpusSessions,
@@ -961,6 +1092,26 @@ type recordMatcher struct {
 	cjkDiffers bool
 	cjkTerms   []string
 	cjkPhrases []string
+}
+
+// postingsAreExactWords reports whether every query clause is a single bare
+// word token without quotes, regex, punctuation splits, or fallback variants,
+// so downsampling postings per session cannot skip surface phrase/path matches.
+func postingsAreExactWords(o query.Options, variants map[string][]string) bool {
+	if o.Regex || len(variants) > 0 {
+		return false
+	}
+	terms, phrases := query.QueryParts(o.Query)
+	if len(phrases) > 0 {
+		return false
+	}
+	for _, t := range terms {
+		toks := tokens(t)
+		if len(toks) != 1 || toks[0] != strings.ToLower(t) {
+			return false
+		}
+	}
+	return true
 }
 
 func newRecordMatcher(o query.Options, variants map[string][]string) recordMatcher {

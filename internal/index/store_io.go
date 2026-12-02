@@ -152,50 +152,84 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return nil, err
 	}
-	root, err := openIndexRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
+	var lastErr error
+	for attempt := range 3 {
+		before := manifestGeneration(dir)
+		root, err := openIndexRoot(dir)
+		if err != nil {
+			return nil, err
+		}
 
-	// Open records.bin first so missing/unreadable log errors surface matching
-	// openRecordLog / WalkRecords expectations before manifest handling.
-	rf, err := root.Open("records.bin")
-	if err != nil {
-		return nil, err
-	}
-	mf, err := root.Open("manifest.gob")
-	if err != nil {
-		_ = rf.Close()
-		return nil, err
-	}
-	manifestDecodes.Add(1)
-	var core manifestCore
-	decErr := gob.NewDecoder(bufio.NewReader(mf)).Decode(&core) //nolint:gosec,nolintlint // decodes the index's own manifest
-	_ = mf.Close()
-	if decErr != nil {
-		_ = rf.Close()
-		return nil, fmt.Errorf("read manifest.gob: %w", decErr)
-	}
-	gen := core.Generation
-	if gen == "" {
-		gen = core.BuiltAt.UTC().Format(time.RFC3339Nano)
-	}
-	gen = gen + "+" + strconv.FormatInt(core.RecordsSize, 10)
-	tables := tablesFromStrings(core.RecordStrings)
-	tables.dead = core.DeadRecords
+		// Open records.bin first so missing/unreadable log errors surface matching
+		// openRecordLog / WalkRecords expectations before manifest handling.
+		rf, err := root.Open("records.bin")
+		if err != nil {
+			_ = root.Close()
+			if errors.Is(err, fs.ErrNotExist) && attempt < 2 && (before != nil || swapInFlight(filepath.Join(dir, "manifest.gob")) || manifestGeneration(dir) != nil) {
+				lastErr = err
+				waitOutSwapWindow()
+				continue
+			}
+			return nil, err
+		}
+		mf, err := root.Open("manifest.gob")
+		if err != nil {
+			_ = rf.Close()
+			_ = root.Close()
+			if errors.Is(err, fs.ErrNotExist) && attempt < 2 && (before != nil || swapInFlight(filepath.Join(dir, "manifest.gob")) || manifestGeneration(dir) != nil) {
+				lastErr = err
+				waitOutSwapWindow()
+				continue
+			}
+			return nil, err
+		}
+		manifestDecodes.Add(1)
+		var core manifestCore
+		decErr := gob.NewDecoder(bufio.NewReader(mf)).Decode(&core) //nolint:gosec,nolintlint // decodes the index's own manifest
+		_ = mf.Close()
+		_ = root.Close()
+		if decErr != nil {
+			_ = rf.Close()
+			return nil, fmt.Errorf("read manifest.gob: %w", decErr)
+		}
+		rfi, statErr := rf.Stat()
+		after := manifestGeneration(dir)
+		coherent := statErr == nil && rfi.Size() >= core.RecordsSize && (before != nil && sameGeneration(before, after))
+		if !coherent && attempt < 2 {
+			_ = rf.Close()
+			lastErr = fmt.Errorf("index snapshot changed while opening (%s)", dir)
+			waitOutSwapWindow()
+			continue
+		}
+		if !coherent {
+			_ = rf.Close()
+			if statErr == nil && rfi.Size() < core.RecordsSize {
+				return nil, fmt.Errorf("%w: records.bin truncated during snapshot open (%d < %d)", errCorruptIndex, rfi.Size(), core.RecordsSize)
+			}
+			return nil, lastErr
+		}
 
-	if runtime.GOOS == "windows" {
-		_ = rf.Close()
-		rf = nil
+		gen := core.Generation
+		if gen == "" {
+			gen = core.BuiltAt.UTC().Format(time.RFC3339Nano)
+		}
+		gen = gen + "+" + strconv.FormatInt(core.RecordsSize, 10)
+		tables := tablesFromStrings(core.RecordStrings)
+		tables.dead = core.DeadRecords
+
+		if runtime.GOOS == "windows" {
+			_ = rf.Close()
+			rf = nil
+		}
+		return &RecordSnapshot{
+			dir:    dir,
+			gen:    gen,
+			size:   core.RecordsSize,
+			tables: tables,
+			f:      rf,
+		}, nil
 	}
-	return &RecordSnapshot{
-		dir:    dir,
-		gen:    gen,
-		size:   core.RecordsSize,
-		tables: tables,
-		f:      rf,
-	}, nil
+	return nil, lastErr
 }
 
 // Close releases the pinned records.bin descriptor. Idempotent.
@@ -1076,7 +1110,8 @@ func eachRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, roles map
 }
 
 func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, roles map[string]bool, fn func(int64, Record)) error {
-	buf := make([]byte, 0, 64*1024)
+	type offSpan struct{ i, j int }
+	var spans []offSpan
 	for i := 0; i < len(offsets); {
 		j := i + 1
 		for j < len(offsets) &&
@@ -1084,12 +1119,19 @@ func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, rol
 			offsets[j]-offsets[i] < spanSizeMax {
 			j++
 		}
-		start := offsets[i]
-		want := int(offsets[j-1]-start) + readAheadSize
-		if cap(buf) < want {
-			buf = make([]byte, want)
+		spans = append(spans, offSpan{i: i, j: j})
+		i = j
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	decodeSpan := func(sp offSpan, buf *[]byte, emit func(int64, Record)) error {
+		start := offsets[sp.i]
+		want := int(offsets[sp.j-1]-start) + readAheadSize
+		if cap(*buf) < want {
+			*buf = make([]byte, want)
 		}
-		b := buf[:want]
+		b := (*buf)[:want]
 		// A failed span is not fatal: every record in it falls back to its own
 		// read below, which is exactly what the caller used to do for all of
 		// them. Aborting here would silently drop the rest of the results.
@@ -1098,7 +1140,7 @@ func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, rol
 			n = 0
 		}
 		b = b[:n]
-		for _, off := range offsets[i:j] {
+		for _, off := range offsets[sp.i:sp.j] {
 			if t.isDead(off) {
 				continue
 			}
@@ -1113,16 +1155,9 @@ func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, rol
 				}
 			}
 			if r, ok := decodeRecordIn(b, rel, t); ok {
-				fn(off, r)
+				emit(off, r)
 				continue
 			}
-			// decodeRecordIn only failed because the span did not hold the whole
-			// record, so re-read it on its own. This offset came from a committed
-			// posting, so it must resolve: a torn tail (EOF) is tolerated like the
-			// scan paths. Anything else is surfaced rather than dropping the
-			// message — readRecordAt already tags a corrupt record with
-			// errCorruptIndex and leaves a real IO error (a closed file, a denied
-			// read) as itself, so it is returned unwrapped and each keeps its kind.
 			r, err := readRecordAt(f, off, t)
 			if err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -1133,9 +1168,60 @@ func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, rol
 			if !roleWanted(roles, r.Role) {
 				continue
 			}
-			fn(off, r)
+			emit(off, r)
 		}
-		i = j
+		return nil
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), 8, len(spans))
+	if len(offsets) < 192 || len(spans) < 4 || workers <= 1 || runtime.GOOS == "windows" {
+		buf := make([]byte, 0, 64*1024)
+		for _, sp := range spans {
+			if err := decodeSpan(sp, &buf, fn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type offRec struct {
+		off int64
+		rec Record
+	}
+	results := make([][]offRec, len(spans))
+	errs := make([]error, len(spans))
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			buf := make([]byte, 0, 64*1024)
+			for !failed.Load() {
+				sidx := int(next.Add(1) - 1)
+				if sidx >= len(spans) {
+					return
+				}
+				sp := spans[sidx]
+				recs := make([]offRec, 0, sp.j-sp.i)
+				if err := decodeSpan(sp, &buf, func(off int64, r Record) {
+					recs = append(recs, offRec{off: off, rec: r})
+				}); err != nil {
+					errs[sidx] = err
+					failed.Store(true)
+					return
+				}
+				results[sidx] = recs
+			}
+		})
+	}
+	wg.Wait()
+	for sidx := range spans {
+		if errs[sidx] != nil {
+			return errs[sidx]
+		}
+		for _, item := range results[sidx] {
+			fn(item.off, item.rec)
+		}
 	}
 	return nil
 }

@@ -3,7 +3,7 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const SPARKLINE_BINS = 44;
-  const SEARCH_DEBOUNCE_MS = 30;
+  const SEARCH_DEBOUNCE_MS = 90;
   const PAGE_LIMIT = 30;
   const FACET_ORDER = ['repo', 'host', 'harness', 'lang', 'kind'];
   const FACET_TOP_DEFAULT = 7;

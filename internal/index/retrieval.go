@@ -187,6 +187,9 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 	if len(posts) > 0 {
 		pool := poolPostings(posts, m, o, holding)
 		posts, unread, scoped, scopeWhole = pool.read, pool.unread, pool.scoped, pool.whole
+		if unread != nil && postingsAreExactWords(o, fallbackVariants) {
+			posts = capPostingsPerSession(posts, 16)
+		}
 		// With the variants the rung above collected, not without them. A
 		// substring variant needs none — the text holding "opencode" holds
 		// "code" too — but a compound spelled apart is not a substring of

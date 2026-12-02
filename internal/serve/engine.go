@@ -27,7 +27,7 @@ import (
 const (
 	searchCacheCap        = 64
 	sessionCacheCap       = 64
-	snippetCacheCap       = 256
+	snippetCacheCap       = 1024
 	maxCachedSessionBytes = 2 << 20  // 2 MiB max single cached transcript
 	maxSessionCacheBytes  = 48 << 20 // 48 MiB total sessionCache cap
 )
@@ -62,24 +62,25 @@ type catalogEntry struct {
 }
 
 type catalogSnapshot struct {
-	stamp          string
-	topicsStamp    string
-	policyStamp    string
-	vecStamp       string
-	vec            *sidecarHandle
-	policyRule     string
-	policyWithheld int
-	hiddenProjects map[string]bool
-	entries        []*catalogEntry
-	byKey          map[string]*catalogEntry
-	byID           map[string][]*catalogEntry
-	visibleCount   int
-	collapsedCount int
-	preservedCount int
-	harnesses      int
-	harnessColors  map[string]string
-	dateStart      string
-	dateEnd        string
+	stamp                string
+	topicsStamp          string
+	policyStamp          string
+	vecStamp             string
+	noteMetaSig          string
+	vec                  *sidecarHandle
+	policyRule           string
+	policyWithheld       int
+	hiddenProjects       map[string]bool
+	entries              []*catalogEntry
+	byKey                map[string]*catalogEntry
+	byID                 map[string][]*catalogEntry
+	visibleCount         int
+	collapsedCount       int
+	preservedCount       int
+	harnesses            int
+	harnessColors        map[string]string
+	dateStart            string
+	dateEnd              string
 	topics         []parsedTopic
 	topicSlugs     []string
 	autoTopics     *autoTopicCatalog
@@ -87,8 +88,10 @@ type catalogSnapshot struct {
 }
 
 type searchCacheEntry struct {
-	key     string
-	msgHits map[string]messageScoreHits
+	key        string
+	hits       map[string]model.Session
+	msgHits    map[string]messageScoreHits
+	sessionIDF map[string]float64
 }
 
 type sessionCacheEntry struct {
@@ -129,6 +132,9 @@ type Engine struct {
 	sessionCache      []sessionCacheEntry
 	sessionCacheBytes int64
 	snippetCache      []snippetCacheEntry
+	notesCacheStamp   string
+	notesCacheResp    NotesRecallsResponse
+	notesCacheOK      bool
 
 	semMu          sync.Mutex
 	queryVecCache  []queryVecCacheEntry
@@ -384,12 +390,17 @@ func (e *Engine) clearCaches() {
 	e.sessionCache = nil
 	e.sessionCacheBytes = 0
 	e.snippetCache = nil
+	e.notesCacheStamp = ""
+	e.notesCacheResp = NotesRecallsResponse{}
+	e.notesCacheOK = false
 	e.cacheMu.Unlock()
 }
 
 func (e *Engine) clearSearchAndSnippetCaches() {
 	e.cacheMu.Lock()
 	e.searchCache = nil
+	e.sessionCache = nil
+	e.sessionCacheBytes = 0
 	e.snippetCache = nil
 	e.cacheMu.Unlock()
 }
@@ -569,6 +580,8 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	}
 
 	curVecStamp := vectorsSidecarStamp(dir)
+	curTopicsStamp := topicsDirStamp(e.cfg.TopicsDir)
+	curPolicyStamp := policyFileStamp()
 	var vec *sidecarHandle
 	if prev != nil && prev.vec != nil && curVecStamp != "" && prev.vecStamp == curVecStamp && prev.vec.acquire() {
 		vec = prev.vec
@@ -581,7 +594,33 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	if vec != nil {
 		vecDir = dir
 	}
+	vecStamp := ""
+	if vec != nil {
+		vecStamp = vec.stamp
+	} else {
+		vecStamp = curVecStamp
+	}
 	autoTopics := buildAutoTopicsWithSidecar(entries, topics, rules, e.now(), true, vecDir, vec)
+
+	var noteSigB strings.Builder
+	for _, ent := range entries {
+		m := ent.meta
+		if m.Lifecycle == "" && m.Harness != model.NotesHarness {
+			continue
+		}
+		noteSigB.WriteString(ent.key)
+		noteSigB.WriteByte(':')
+		noteSigB.WriteString(strconv.FormatInt(m.Updated.UnixNano(), 10))
+		noteSigB.WriteByte(':')
+		noteSigB.WriteString(strconv.Itoa(m.Counted))
+		noteSigB.WriteByte(':')
+		noteSigB.WriteString(m.Lifecycle)
+		noteSigB.WriteByte(':')
+		noteSigB.WriteString(m.Title)
+		noteSigB.WriteByte(':')
+		noteSigB.WriteString(m.LifecycleNote)
+		noteSigB.WriteByte(';')
+	}
 
 	dateStart, dateEnd := "", ""
 	if len(entries) > 0 {
@@ -592,35 +631,30 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	for _, t := range topics {
 		topicSlugs = append(topicSlugs, t.slug)
 	}
-	vecStamp := ""
-	if vec != nil {
-		vecStamp = vec.stamp
-	} else {
-		vecStamp = curVecStamp
-	}
 	return &catalogSnapshot{
-		stamp:          index.Stamp(dir),
-		topicsStamp:    topicsDirStamp(e.cfg.TopicsDir),
-		policyStamp:    policyFileStamp(),
-		vecStamp:       vecStamp,
-		vec:            vec,
-		policyRule:     policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
-		policyWithheld: withheld,
-		hiddenProjects: hiddenProjects,
-		entries:        entries,
-		byKey:          byKey,
-		byID:           byID,
-		visibleCount:   visibleCount,
-		collapsedCount: collapsedCount,
-		preservedCount: preservedCount,
-		harnesses:      len(harnessNames),
-		harnessColors:  harnesscolor.Map(harnessNames),
-		dateStart:      dateStart,
-		dateEnd:        dateEnd,
-		topics:         topics,
-		topicSlugs:     topicSlugs,
-		autoTopics:     autoTopics,
-		rules:          rules,
+		stamp:                index.Stamp(dir),
+		topicsStamp:          curTopicsStamp,
+		policyStamp:          curPolicyStamp,
+		vecStamp:             vecStamp,
+		noteMetaSig:          noteSigB.String(),
+		vec:                  vec,
+		policyRule:           policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
+		policyWithheld:       withheld,
+		hiddenProjects:       hiddenProjects,
+		entries:              entries,
+		byKey:                byKey,
+		byID:                 byID,
+		visibleCount:         visibleCount,
+		collapsedCount:       collapsedCount,
+		preservedCount:       preservedCount,
+		harnesses:            len(harnessNames),
+		harnessColors:        harnesscolor.Map(harnessNames),
+		dateStart:            dateStart,
+		dateEnd:              dateEnd,
+		topics:          topics,
+		topicSlugs:      topicSlugs,
+		autoTopics:      autoTopics,
+		rules:           rules,
 	}, nil
 }
 
@@ -745,7 +779,22 @@ func policyFileStamp() string {
 	return p + ":" + fi.ModTime().UTC().Format(time.RFC3339Nano) + ":" + strconv.FormatInt(fi.Size(), 10) + ":" + envFlag
 }
 
+func entryVersionKey(ent *catalogEntry) string {
+	return strconv.FormatInt(ent.meta.Updated.UnixNano(), 10) + ":" +
+		strconv.Itoa(ent.meta.Words) + ":" +
+		strconv.Itoa(ent.meta.Counted) + ":" +
+		ent.key
+}
+
 func (e *Engine) getSearchCache(key string) (map[string]messageScoreHits, bool) {
+	entry, ok := e.getSearchCacheFull(key)
+	if !ok {
+		return nil, false
+	}
+	return entry.msgHits, true
+}
+
+func (e *Engine) getSearchCacheFull(key string) (searchCacheEntry, bool) {
 	e.cacheMu.Lock()
 	defer e.cacheMu.Unlock()
 	for i := range e.searchCache {
@@ -753,18 +802,22 @@ func (e *Engine) getSearchCache(key string) (map[string]messageScoreHits, bool) 
 			hit := e.searchCache[i]
 			copy(e.searchCache[i:], e.searchCache[i+1:])
 			e.searchCache[len(e.searchCache)-1] = hit
-			return hit.msgHits, true
+			return hit, true
 		}
 	}
-	return nil, false
+	return searchCacheEntry{}, false
 }
 
 func (e *Engine) putSearchCache(key string, msgHits map[string]messageScoreHits) {
+	e.putSearchCacheFull(searchCacheEntry{key: key, msgHits: msgHits})
+}
+
+func (e *Engine) putSearchCacheFull(entry searchCacheEntry) {
 	e.cacheMu.Lock()
 	defer e.cacheMu.Unlock()
 	for i := range e.searchCache {
-		if e.searchCache[i].key == key {
-			e.searchCache[i].msgHits = msgHits
+		if e.searchCache[i].key == entry.key {
+			e.searchCache[i] = entry
 			return
 		}
 	}
@@ -772,7 +825,7 @@ func (e *Engine) putSearchCache(key string, msgHits map[string]messageScoreHits)
 		copy(e.searchCache, e.searchCache[1:])
 		e.searchCache = e.searchCache[:len(e.searchCache)-1]
 	}
-	e.searchCache = append(e.searchCache, searchCacheEntry{key: key, msgHits: msgHits})
+	e.searchCache = append(e.searchCache, entry)
 }
 
 func (e *Engine) getSnippetCache(key string) (snippetCacheValue, bool) {
@@ -861,7 +914,7 @@ func (e *Engine) putSessionCache(cacheKey string, s model.Session, ok bool) {
 }
 
 func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model.Session, bool, error) {
-	ver := stamp
+	cacheKey := "full\x00" + stamp + "\x00" + harness + ":" + id
 	if snap := e.snapshot(); snap != nil {
 		var ent *catalogEntry
 		if harness != "" {
@@ -870,12 +923,9 @@ func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model
 			ent = list[0]
 		}
 		if ent != nil {
-			ver = strconv.FormatInt(ent.meta.Updated.UnixNano(), 10) + ":" +
-				strconv.Itoa(ent.meta.Words) + ":" +
-				strconv.Itoa(ent.meta.Counted)
+			cacheKey = "full\x00" + entryVersionKey(ent)
 		}
 	}
-	cacheKey := ver + "\x00" + harness + ":" + id
 	if s, ok, hit := e.getSessionCache(cacheKey); hit {
 		return s, ok, nil
 	}
