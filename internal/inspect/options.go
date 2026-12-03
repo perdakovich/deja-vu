@@ -17,6 +17,7 @@ type Options struct {
 	Tool        string   `json:"tool,omitempty"`
 	Fields      string   `json:"fields,omitempty"`
 	Activation  string   `json:"activation,omitempty"`
+	ClientName  string   `json:"clientName,omitempty"`
 	filterTerms []string `json:"-"`
 }
 

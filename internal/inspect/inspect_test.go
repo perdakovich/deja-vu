@@ -713,3 +713,216 @@ func TestMultiParagraphCarveThinkingAndBidiScrub(t *testing.T) {
 		t.Fatalf("BuildSpine = %+v", sp)
 	}
 }
+
+func TestReviewFixesC4_ObfuscatedSecretsRedactedBeforeControlStrip(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	plainGH := "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD"
+	obfGH := "ghp_01234\u200b56789\ufeffabcdefghij\u202eklmnopqrstuvwxyz\u202cABCD"
+	plainAnt := "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+	obfAnt := "sk-ant-api03-abc\ufeffdef\rghij\U000e0041klmnopqrstuvwxyz0123456789ABCDEF"
+	plainAWS := "AKIA0123456789ABCDEF"
+	obfAWS := "AKIA\x1b]52;c;ZXZpbA==\x0701234\u206056789ABCDEF"
+
+	unredacted := model.Session{
+		ID:      "c4-raw",
+		Harness: "claude",
+		Title:   "Title leaking " + obfGH,
+		Project: "work/proj",
+		ToolCalls: map[string]int{
+			"tool_" + obfAWS: 2,
+		},
+		Touched: []string{"/tmp/" + obfGH + ".txt"},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Use token " + obfGH + " and key " + obfAnt, Time: now},
+			{Role: sources.RoleSummary, Text: "Compacted secret " + obfAnt, Time: now.Add(time.Second)},
+			{Role: sources.RoleCommand, Text: "AWS_ACCESS_KEY_ID=" + obfAWS + " curl https://api.example.com/" + obfGH, Time: now.Add(2 * time.Second)},
+			{Role: sources.RoleToolOutput, Text: "error: failed with token " + obfGH, Time: now.Add(3 * time.Second)},
+			{Role: model.RoleUser, Text: "Status?", Time: now.Add(4 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Checked " + obfGH + " and " + obfAnt + " and " + obfAWS, Time: now.Add(5 * time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:c4-raw", Harness: "claude", ID: "c4-raw"}
+	for _, view := range []string{"session", "state", "spine", "compactions", "timeline", "resources", "effects"} {
+		resp := BuildSessionProjection(unredacted, target, Options{View: view})
+		dumped := fmtViewsForLeakCheck(resp)
+		if resp.Resources != nil {
+			for _, tu := range resp.Resources.Tools {
+				dumped += "\n" + tu.Name
+			}
+			dumped += "\n" + strings.Join(resp.Resources.Files, "\n")
+		}
+		if resp.Session != nil {
+			dumped += "\n" + strings.Join(resp.Session.Touched, "\n")
+		}
+		for _, plain := range []string{plainGH, plainAnt, plainAWS} {
+			if strings.Contains(dumped, plain) {
+				t.Errorf("C4 bypass: view=%s reassembled plaintext secret %q in:\n%s", view, plain, dumped)
+			}
+		}
+	}
+}
+
+func TestReviewFixesC2AndM1_ClientProjectScopeAndLineageMetadataScrub(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	t.Setenv("DEJA_INCLUDE_SUBAGENTS", "1")
+	alphaDir := filepath.Join(claudeRoot, "-work-alpha")
+	betaDir := filepath.Join(claudeRoot, "-work-beta")
+	for _, d := range []string{alphaDir, betaDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parentID := "alpha-parent-1"
+	allowedSubID := "alpha-child-1"
+	forbiddenSubID := "beta-child-secret"
+
+	parentRec := `{"type":"user","sessionId":"` + parentID + `","cwd":"/work/alpha","timestamp":"2026-12-03T10:00:00Z","message":{"role":"user","content":"Parent task in alpha"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(alphaDir, parentID+".jsonl"), []byte(parentRec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Allowed child in work/alpha whose raw title holds a zero-width-split secret (M1 filter oracle check; index.Ensure leaves obfuscated secret unredacted!).
+	obfChildSecret := "ghp_99999\u200b88888abcdefghijklmnopqrstuvwxyzABCD"
+	alphaChildRec := `{"type":"user","isSidechain":true,"agentId":"` + allowedSubID + `","sessionId":"` + parentID + `","cwd":"/work/alpha","timestamp":"2026-12-03T10:01:00Z","message":{"role":"user","content":"Worker ` + obfChildSecret + `"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(alphaDir, allowedSubID+".jsonl"), []byte(alphaChildRec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Forbidden child in work/beta linked to alpha-parent-1!
+	betaChildRec := `{"type":"user","isSidechain":true,"agentId":"` + forbiddenSubID + `","sessionId":"` + parentID + `","cwd":"/work/beta","timestamp":"2026-12-03T10:02:00Z","message":{"role":"user","content":"Beta confidential worker"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(betaDir, forbiddenSubID+".jsonl"), []byte(betaChildRec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	polPath := os.Getenv("DEJA_POLICY_FILE")
+	if err := os.MkdirAll(filepath.Dir(polPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	polJSON := `{"clients":{"restricted":{"read":true,"projects":["work/alpha"]}}}`
+	if err := os.WriteFile(polPath, []byte(polJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct Run on forbidden beta session with ClientName="restricted" must be withheld!
+	betaResp, err := Run(dir, Options{Target: forbiddenSubID, View: "session", ClientName: "restricted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if betaResp.Notice != withheldNotice || betaResp.Session != nil {
+		t.Fatalf("C2: expected beta session to be withheld for ClientName=restricted, got %+v", betaResp)
+	}
+
+	// 2. Lineage view on allowed alpha parent with ClientName="restricted" must strip forbidden beta child!
+	linResp, err := Run(dir, Options{Target: parentID, View: "lineage", ClientName: "restricted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linResp.Lineage == nil {
+		t.Fatal("expected non-nil LineageView")
+	}
+	for _, ch := range linResp.Lineage.Children {
+		if ch.ID == forbiddenSubID || strings.Contains(ch.Project, "beta") {
+			t.Fatalf("C2: lineage leaked out-of-scope child session %+v", ch)
+		}
+		if strings.Contains(ch.Title, "ghp_9999988888") {
+			t.Fatalf("C4/M1: child lineage title reassembled obfuscated secret: %+v", ch)
+		}
+	}
+	if len(linResp.Lineage.Children) != 1 || linResp.Lineage.Children[0].ID != allowedSubID {
+		t.Fatalf("expected only allowed alpha child, got %+v", linResp.Lineage.Children)
+	}
+
+	// 3. M1: Filtering lineage by secret substring present in raw child Title must NOT match (zero oracle)!
+	oracleResp, err := Run(dir, Options{Target: parentID, View: "lineage", ClientName: "restricted", Filter: "ghp_99999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oracleResp.Lineage == nil || len(oracleResp.Lineage.Children) != 0 {
+		t.Fatalf("M1 oracle: lineage filter matched redacted secret in raw child Title: %+v", oracleResp.Lineage)
+	}
+}
+
+func TestReviewFixesH1_BuildSessionProjectionNormalizesInlineFilterOperators(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	sess := model.Session{
+		ID:      "h1-proj",
+		Harness: "claude",
+		Touched: []string{"/work/rbac.go"},
+		ToolCalls: map[string]int{
+			"Bash": 1,
+		},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Check https://internal.local/spec", Time: now},
+			{Role: sources.RoleCommand, Text: "go test ./internal/rbac", Time: now.Add(time.Second)},
+			{Role: sources.RoleToolOutput, Text: "ok internal/rbac", Time: now.Add(2 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Verified spec and rbac tests.", Time: now.Add(3 * time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:h1-proj", Harness: "claude", ID: "h1-proj"}
+
+	// 1. filter: "role:dialogue" on timeline via BuildSessionProjection
+	tl := BuildSessionProjection(sess, target, Options{View: "timeline", Filter: "role:dialogue"})
+	if tl.Timeline == nil || len(tl.Timeline.Items) != 2 {
+		t.Fatalf("H1: BuildSessionProjection(timeline, filter='role:dialogue') got %+v, want 2 dialogue items", tl.Timeline)
+	}
+
+	// 2. filter: "tool:command" on effects via BuildSessionProjection
+	eff := BuildSessionProjection(sess, target, Options{View: "effects", Filter: "tool:command rbac"})
+	if eff.Effects == nil || len(eff.Effects.Items) != 1 || eff.Effects.Items[0].Tool != "bash" {
+		t.Fatalf("H1: BuildSessionProjection(effects, filter='tool:command rbac') got %+v, want 1 bash item", eff.Effects)
+	}
+
+	// 3. filter: "fields:urls" on resources via BuildSessionProjection
+	res := BuildSessionProjection(sess, target, Options{View: "resources", Filter: "fields:urls"})
+	if res.Resources == nil || len(res.Resources.URLs) != 1 || len(res.Resources.Tools) != 0 || len(res.Resources.Files) != 0 {
+		t.Fatalf("H1: BuildSessionProjection(resources, filter='fields:urls') got %+v, want URLs only", res.Resources)
+	}
+}
+
+func TestReviewFixesH3_StripThinkingNoiseRegressions(t *testing.T) {
+	// 1. Leading BOM / ZWSP / bidi before [Thinking] or ::: thoughts (direct callers like transmute.go).
+	for _, pfx := range []string{"\ufeff", "\u200b", "\u202e", "\ufeff\u200b"} {
+		in := pfx + "[Thinking]\n**Analyzing**\n\nI need to check SECRET_COT.\n\nClean final answer."
+		if got := StripThinkingNoise(in); got != "Clean final answer." {
+			t.Errorf("H3a: leading control %q leaked CoT: got %q", pfx, got)
+		}
+	}
+
+	// 2. Trailing colon in **Root Cause:** / **Summary:** must NOT be treated as a Carve thought heading.
+	colonAnswer := "[Thinking]\n**Analyzing Logs**\n\nI inspected the crash dump.\n\n**Root Cause:**\n\nI found that the channel was closed twice."
+	wantColon := "**Root Cause:**\n\nI found that the channel was closed twice."
+	if got := StripThinkingNoise(colonAnswer); got != wantColon {
+		t.Errorf("H3b: trailing-colon heading wiped: got %q, want %q", got, wantColon)
+	}
+
+	// 3. Generic declarative words (This, First, Next, Finally, We, Now) must NEVER wipe bold-headed answers.
+	for _, opener := range []string{
+		"This service shards state across 16 partitions.",
+		"First, drain active HTTP connections.",
+		"Next, flip the feature flag in config.",
+		"Finally, remove the legacy migration table.",
+		"We enforce 64-byte alignment on ring slots.",
+		"Now all production nodes run kernel 6.12.",
+	} {
+		in := "[Thinking]\n**Evaluating Options**\n\nI need to structure the rollout guide clearly.\n\n**Implementation Plan**\n\n" + opener
+		want := "**Implementation Plan**\n\n" + opener
+		if got := StripThinkingNoise(in); got != want {
+			t.Errorf("H3c: declarative opener %q wiped bold answer: got %q, want %q", opener, got, want)
+		}
+	}
+
+	// 4. Consecutive bold headings + adversarial multi-paragraph CoT without artificial "Now let's verify".
+	consec := "[Thinking]\n**Step 1**\n\n**Step 2**\n\nI need to check X.\n\nFinal answer."
+	if got := StripThinkingNoise(consec); got != "Final answer." {
+		t.Errorf("H3d: consecutive bold headings leaked CoT: got %q, want %q", got, "Final answer.")
+	}
+
+	advMulti := "[Thinking]\n**Step 1**\n\n**Analyzing Cache**\n\nSECRET_RAW_COT_PARAGRAPH_1\n\n**Step 2**\n\n**Evaluating Eviction**\n\nConsidering window admission trade-offs before replying.\n\n**Checking Bounds**\n\nLet me confirm 16 MiB cap.\n\nUse W-TinyLFU."
+	if got := StripThinkingNoise(advMulti); got != "Use W-TinyLFU." {
+		t.Errorf("H3d: adversarial multi-paragraph CoT failed: got %q, want %q", got, "Use W-TinyLFU.")
+	}
+}
