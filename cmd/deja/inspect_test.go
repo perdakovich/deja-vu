@@ -144,3 +144,90 @@ func TestCLISearchRoleDialogueValidationAndMatch(t *testing.T) {
 		t.Errorf("search --role dialogue missed spoken assistant turn:\n%s", out)
 	}
 }
+
+func TestCLIInspectSecurityProjectGateRedactionAndSymmetricParity(t *testing.T) {
+	hermeticEnv(t)
+	alpha := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-alpha")
+	beta := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-beta")
+	if err := os.MkdirAll(alpha, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretTok := "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD"
+	writeClaudeFixture(t, filepath.Join(alpha, "alpha-insp-1.jsonl"), "alpha-insp-1", []string{
+		`{"type":"user","sessionId":"alpha-insp-1","cwd":"/work/alpha","timestamp":"2026-11-25T10:00:00Z","message":{"role":"user","content":"Tune alpha shard with token ` + secretTok + `"}}`,
+		`{"type":"assistant","sessionId":"alpha-insp-1","cwd":"/work/alpha","timestamp":"2026-11-25T10:01:00Z","message":{"role":"assistant","content":"Configured alpha shard pool and rotated ` + secretTok + `."}}`,
+	})
+	writeClaudeFixture(t, filepath.Join(beta, "beta-insp-1.jsonl"), "beta-insp-1", []string{
+		`{"type":"user","sessionId":"beta-insp-1","cwd":"/work/beta","timestamp":"2026-11-25T10:02:00Z","message":{"role":"user","content":"Beta confidential migration plan"}}`,
+		`{"type":"assistant","sessionId":"beta-insp-1","cwd":"/work/beta","timestamp":"2026-11-25T10:03:00Z","message":{"role":"assistant","content":"Beta migration complete."}}`,
+	})
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Secret redaction across CLI inspect text, CLI inspect --json, and MCP mode=inspect.
+	var buf bytes.Buffer
+	if err := runInspect(dir, []string{"alpha-insp-1", "--view", "spine"}, &buf); err != nil {
+		t.Fatalf("runInspect alpha spine: %v", err)
+	}
+	if strings.Contains(buf.String(), secretTok) {
+		t.Errorf("CLI inspect spine leaked secret token:\n%s", buf.String())
+	}
+	buf.Reset()
+	if err := runInspect(dir, []string{"alpha-insp-1", "--view", "spine", "--json"}, &buf); err != nil {
+		t.Fatalf("runInspect alpha json: %v", err)
+	}
+	if strings.Contains(buf.String(), secretTok) {
+		t.Errorf("CLI inspect --json leaked secret token:\n%s", buf.String())
+	}
+	mcpOut, err := callMCPTool(dir, "deja", json.RawMessage(`{"mode":"inspect","q":"alpha-insp-1","view":"spine"}`))
+	if err != nil {
+		t.Fatalf("MCP inspect failed: %v", err)
+	}
+	if strings.Contains(mcpOut, secretTok) {
+		t.Errorf("MCP inspect leaked secret token:\n%s", mcpOut)
+	}
+
+	// 2. Symmetric CLI `deja ctx <id> --view spine` routes to inspect (matching MCP mode="context", view="spine").
+	ctxViewOut, err := captureRun(t, "ctx", "alpha-insp-1", "--view", "spine")
+	if err != nil {
+		t.Fatalf("deja ctx --view spine failed: %v", err)
+	}
+	if !strings.Contains(ctxViewOut, "Dialogue Spine") || strings.Contains(ctxViewOut, secretTok) {
+		t.Errorf("unexpected deja ctx --view spine output:\n%s", ctxViewOut)
+	}
+
+	// 3. Symmetric CLI `deja recall -q ... -q ...` executes deduped 4 KB batch recall.
+	batchOut, err := captureRun(t, "recall", "-q", "alpha shard", "-q", "Beta confidential proj:*")
+	if err != nil {
+		t.Fatalf("deja recall -q batch failed: %v", err)
+	}
+	if !strings.Contains(batchOut, "### Q1:") || !strings.Contains(batchOut, "### Q2:") || len(batchOut) > recallMCPBudget+64 {
+		t.Errorf("unexpected CLI batch recall output (len=%d):\n%s", len(batchOut), batchOut)
+	}
+
+	// 4. #6071: restricted DEJA_CLIENT scoped to work/alpha must be denied on bare `deja inspect beta-insp-1`
+	// AND on `deja recall -q ... -q "proj:work/beta ..."`.
+	polFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"access":"read","projects":["work/alpha"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	t.Setenv("DEJA_CLIENT", "restricted")
+
+	buf.Reset()
+	if err := runInspect(dir, []string{"beta-insp-1", "--view", "state"}, &buf); err == nil {
+		t.Fatalf("expected #6071 denial on bare CLI `deja inspect beta-insp-1` for restricted client, got:\n%s", buf.String())
+	}
+	buf.Reset()
+	if err := runInspect(dir, []string{"alpha-insp-1", "--view", "state"}, &buf); err != nil {
+		t.Fatalf("expected allowed CLI `deja inspect alpha-insp-1` within client scope, got: %v", err)
+	}
+	if _, err := captureRun(t, "recall", "-q", "alpha shard", "-q", "Beta confidential proj:work/beta"); err == nil {
+		t.Fatalf("expected #6071 denial on CLI batch recall crossing into work/beta")
+	}
+}

@@ -418,6 +418,18 @@ func (o ctxOptions) wantsVerbatim() bool {
 	return o.hasOffset || o.hasLimit || strings.TrimSpace(o.filter) != ""
 }
 
+func ctxArgsHaveInspectView(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--view" || a == "-v" || strings.HasPrefix(a, "--view=") || strings.HasPrefix(a, "-v=") {
+			return true
+		}
+	}
+	return false
+}
+
 func writeAmbiguousPrefixNote(w io.Writer, dir, id, action string) {
 	if w == nil {
 		return
@@ -543,6 +555,9 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	if len(rest) < 1 {
 		return idPrefixNeeded(dir, "ctx needs a query or an id-prefix",
 			"ctx needs query or id-prefix (see `deja last`)")
+	}
+	if ctxArgsHaveInspectView(rest) {
+		return runInspect(dir, rest, stdout)
 	}
 	opts, err := parseCtxArgs(rest)
 	if err != nil {

@@ -7,9 +7,12 @@ import (
 	"strconv"
 	"strings"
 
+	"unicode/utf8"
+
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
@@ -27,14 +30,21 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 	tool := ""
 	fields := ""
 	harness := ""
+	project := ""
 	limit := 0
 	asJSON := false
 
-	args = splitKnownValueFlags(args, "--view", "--role", "--filter", "--tool", "--fields", "--cursor", "--offset", "--limit", "--harness")
+	args = splitKnownValueFlags(args, "--view", "--role", "--filter", "--tool", "--fields", "--cursor", "--offset", "--limit", "--harness", "--project")
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; a {
 		case "--json":
 			asJSON = true
+		case "--project":
+			if i+1 >= len(args) {
+				return fmt.Errorf("inspect: --project needs value")
+			}
+			i++
+			project = args[i]
 		case "--view", "-v":
 			if i+1 >= len(args) {
 				return fmt.Errorf("inspect: --view needs value")
@@ -108,8 +118,27 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 	if err := checkRole(role); err != nil {
 		return err
 	}
+	if gp := strings.TrimSpace(project); gp != "" {
+		if search.IsGlobalProject(gp) {
+			gp = "*"
+		}
+		if err := checkCLIAccess(dir, "read", gp); err != nil {
+			return err
+		}
+	}
 	if harness != "" && !strings.Contains(target, ":") && !strings.HasPrefix(target, "deja://") {
 		target = model.SessionKey(harness, target)
+	}
+
+	tty := search.ColorOK(stdout)
+	effLimit := limit
+	if effLimit <= 0 && !asJSON && !tty {
+		switch strings.ToLower(strings.TrimSpace(view)) {
+		case "spine", "dialogue", "chat", "lineage":
+			effLimit = 20
+		case "timeline", "effects":
+			effLimit = 25
+		}
 	}
 
 	_ = ensureForCLIRead(dir)
@@ -117,7 +146,7 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 		Target:     target,
 		View:       view,
 		Cursor:     cursor,
-		Limit:      limit,
+		Limit:      effLimit,
 		Filter:     filter,
 		Role:       role,
 		Tool:       tool,
@@ -126,6 +155,23 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	// #6071: enforce AllowsClientProject on the resolved session's project even
+	// when inspect was invoked by bare session ID without --project.
+	pol := policy.Load()
+	if resp.Target.Project != "" && !pol.AllowsClientProject(cliClientName(), resp.Target.Project) {
+		if err := checkCLIAccess(dir, "read", resp.Target.Project); err != nil {
+			return err
+		}
+		return fmt.Errorf("client not permitted to read project %q", resp.Target.Project)
+	}
+	if p := strings.TrimSpace(project); p != "" && !search.IsGlobalProject(p) && resp.Target.Project != "" {
+		rp := strings.ToLower(resp.Target.Project)
+		wp := strings.ToLower(p)
+		if rp != wp && !strings.HasSuffix(rp, "/"+wp) {
+			return fmt.Errorf("no session matching %q in project %q", target, p)
+		}
 	}
 
 	var ids []string
@@ -149,7 +195,7 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 	}
 
 	var buf strings.Builder
-	formatInspectText(&buf, resp)
+	formatInspectTextMode(&buf, resp, tty)
 	out := buf.String()
 	fmt.Fprint(stdout, out)
 	usage.RecordServedFromInto(dir, "inspect", out, "cli", 1, 0, ids, projects, policy.Load().Describe(policy.ActivationInspect))
@@ -157,23 +203,32 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 }
 
 func formatInspectText(w io.Writer, resp inspect.Response) {
-	fmt.Fprintf(w, "Target:       %s:%s\n", resp.Target.Harness, resp.Target.ID)
-	fmt.Fprintf(w, "View:         %s\n", resp.View)
-	fmt.Fprintf(w, "Completeness: %s\n", resp.Completeness)
+	formatInspectTextMode(w, resp, true)
+}
+
+func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
+	fmt.Fprintf(w, "Target:       %s:%s\n", search.SafeLine(resp.Target.Harness), search.SafeLine(resp.Target.ID))
+	fmt.Fprintf(w, "View:         %s\n", search.SafeLine(resp.View))
+	fmt.Fprintf(w, "Completeness: %s\n", search.SafeLine(resp.Completeness))
 	if resp.SourceCoverage.LogFile != "" {
-		fmt.Fprintf(w, "Source:       %s (%d events)\n", resp.SourceCoverage.LogFile, resp.SourceCoverage.TotalEvents)
+		fmt.Fprintf(w, "Source:       %s (%d events)\n", search.SafePath(resp.SourceCoverage.LogFile), resp.SourceCoverage.TotalEvents)
 	}
 	if resp.Completeness == inspect.CompletenessUnknown && resp.Notice != "" {
-		fmt.Fprintf(w, "Notice:       %s\n", resp.Notice)
+		fmt.Fprintf(w, "Notice:       %s\n", search.SafeLine(resp.Notice))
 		return
 	}
 	fmt.Fprintln(w)
+
+	maxTurnRunes := 0
+	if !tty {
+		maxTurnRunes = 1200
+	}
 
 	switch resp.View {
 	case "session":
 		if s := resp.Session; s != nil {
 			if s.Title != "" {
-				fmt.Fprintf(w, "Title:        %s\n", s.Title)
+				fmt.Fprintf(w, "Title:        %s\n", search.SafeLine(s.Title))
 			}
 			if !s.CreatedAt.IsZero() {
 				fmt.Fprintf(w, "Created:      %s\n", s.CreatedAt.Format("2006-01-02 15:04:05"))
@@ -182,23 +237,23 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 				fmt.Fprintf(w, "Updated:      %s\n", s.UpdatedAt.Format("2006-01-02 15:04:05"))
 			}
 			if s.Project != "" {
-				fmt.Fprintf(w, "Project:      %s\n", s.Project)
+				fmt.Fprintf(w, "Project:      %s\n", search.SafeLine(s.Project))
 			}
 			if s.ParentSession != "" {
-				fmt.Fprintf(w, "Parent:       %s\n", s.ParentSession)
+				fmt.Fprintf(w, "Parent:       %s\n", search.SafeLine(s.ParentSession))
 			}
 			if s.Kind != "" {
-				fmt.Fprintf(w, "Kind:         %s\n", s.Kind)
+				fmt.Fprintf(w, "Kind:         %s\n", search.SafeLine(s.Kind))
 			}
 			if s.AgentPreset != "" {
-				fmt.Fprintf(w, "Agent:        %s\n", s.AgentPreset)
+				fmt.Fprintf(w, "Agent:        %s\n", search.SafeLine(s.AgentPreset))
 			}
 			if s.Model != nil && s.Model.ID != "" {
 				mLabel := s.Model.ID
 				if s.Model.Provider != "" {
 					mLabel = s.Model.Provider + "/" + mLabel
 				}
-				fmt.Fprintf(w, "Model:        %s\n", mLabel)
+				fmt.Fprintf(w, "Model:        %s\n", search.SafeLine(mLabel))
 			}
 			if s.Tokens != nil {
 				fmt.Fprintf(w, "Tokens:       in=%d out=%d reasoning=%d cache=%d\n",
@@ -212,7 +267,11 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 			fmt.Fprintf(w, "Total Events: %d\n", s.TotalEvents)
 			fmt.Fprintf(w, "Compactions:  %d\n", s.Compactions)
 			if len(s.Touched) > 0 {
-				fmt.Fprintf(w, "Touched:      %s\n", strings.Join(s.Touched[:min(len(s.Touched), 10)], ", "))
+				clean := make([]string, 0, min(len(s.Touched), 10))
+				for _, p := range s.Touched[:min(len(s.Touched), 10)] {
+					clean = append(clean, search.SafePath(p))
+				}
+				fmt.Fprintf(w, "Touched:      %s\n", strings.Join(clean, ", "))
 			}
 		}
 	case "compactions":
@@ -223,17 +282,17 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 				if !entry.Time.IsZero() {
 					timeStr = " at " + entry.Time.Format("2006-01-02 15:04:05")
 				}
-				fmt.Fprintf(w, "=== Checkpoint #%d (seq:%d%s) ===\n%s\n\n", i+1, entry.Seq, timeStr, entry.SummaryText)
+				fmt.Fprintf(w, "=== Checkpoint #%d (seq:%d%s) ===\n%s\n\n", i+1, entry.Seq, timeStr, clipInspectBody(search.SafeText(entry.SummaryText), maxTurnRunes, resp.Target.ID, entry.Seq))
 			}
 		}
 	case "spine":
 		if sp := resp.Spine; sp != nil {
 			fmt.Fprintf(w, "Dialogue Spine (%d turns):\n\n", sp.TotalTurns)
 			for _, t := range sp.Turns {
-				printSpineTurn(w, "Turn", t)
+				printSpineTurn(w, "Turn", t, resp.Target.ID, maxTurnRunes)
 			}
 			if resp.NextCursor != "" {
-				fmt.Fprintf(w, "Next cursor: %s\n", resp.NextCursor)
+				fmt.Fprintf(w, "Next cursor: %s\n", search.SafeLine(resp.NextCursor))
 			}
 		}
 	case "state":
@@ -241,49 +300,53 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 			fmt.Fprintf(w, "Session State (Total Turns: %d | Milestones: %d | Live Tail: %d)\n\n",
 				st.TotalTurns, st.TotalCompacted, len(st.LiveTail))
 			for i, entry := range st.Compactions {
-				fmt.Fprintf(w, "### Milestone #%d (seq:%d)\n%s\n\n", i+1, entry.Seq, entry.SummaryText)
+				fmt.Fprintf(w, "### Milestone #%d (seq:%d)\n%s\n\n", i+1, entry.Seq, clipInspectBody(search.SafeText(entry.SummaryText), maxTurnRunes, resp.Target.ID, entry.Seq))
 			}
 			for _, t := range st.LiveTail {
-				printSpineTurn(w, "Live Turn", t)
+				printSpineTurn(w, "Live Turn", t, resp.Target.ID, maxTurnRunes)
 			}
 		}
 	case "lineage":
 		if l := resp.Lineage; l != nil {
 			if l.ParentSession != "" {
-				fmt.Fprintf(w, "Parent Session: %s\n", l.ParentSession)
+				fmt.Fprintf(w, "Parent Session: %s\n", search.SafeLine(l.ParentSession))
 			}
 			if len(l.Children) > 0 {
 				fmt.Fprintf(w, "Child Sessions (%d):\n", len(l.Children))
 				for _, c := range l.Children {
 					kindTag := ""
 					if c.Kind != "" {
-						kindTag = " [" + c.Kind + "]"
+						kindTag = " [" + search.SafeLine(c.Kind) + "]"
 					}
-					fmt.Fprintf(w, "  - %s:%s%s (%s)\n", c.Harness, c.ID, kindTag, c.Updated.Format("2006-01-02 15:04"))
+					titleSuffix := ""
+					if c.Title != "" {
+						titleSuffix = " — " + search.SafeLine(c.Title)
+					}
+					fmt.Fprintf(w, "  - %s:%s%s (%s)%s\n", search.SafeLine(c.Harness), search.SafeLine(c.ID), kindTag, c.Updated.Format("2006-01-02 15:04"), titleSuffix)
 				}
 			} else {
 				fmt.Fprintln(w, "Child Sessions: none")
 			}
 			if resp.NextCursor != "" {
-				fmt.Fprintf(w, "\nNext cursor: %s\n", resp.NextCursor)
+				fmt.Fprintf(w, "\nNext cursor: %s\n", search.SafeLine(resp.NextCursor))
 			}
 		}
 	case "resources":
 		if r := resp.Resources; r != nil {
 			for _, t := range r.Tools {
-				fmt.Fprintf(w, "Tool %-12s %d calls\n", t.Name+":", t.Calls)
+				fmt.Fprintf(w, "Tool %-12s %d calls\n", search.SafeLine(t.Name)+":", t.Calls)
 			}
 			for _, c := range r.Commands {
-				fmt.Fprintf(w, "$ %s\n", c)
+				fmt.Fprintf(w, "$ %s\n", search.SafeLine(c))
 			}
 			for _, f := range r.Files {
-				fmt.Fprintf(w, "file: %s\n", f)
+				fmt.Fprintf(w, "file: %s\n", search.SafePath(f))
 			}
 			for _, u := range r.URLs {
-				fmt.Fprintf(w, "url:  %s\n", u)
+				fmt.Fprintf(w, "url:  %s\n", search.SafeLine(u))
 			}
 			for _, e := range r.Errors {
-				fmt.Fprintf(w, "err[seq:%d]: %s\n", e.Seq, e.Message)
+				fmt.Fprintf(w, "err[seq:%d]: %s\n", e.Seq, search.SafeLine(e.Message))
 			}
 		}
 	case "timeline":
@@ -293,25 +356,34 @@ func formatInspectText(w io.Writer, resp inspect.Response) {
 				if !item.Time.IsZero() {
 					timeStr = item.Time.Format("15:04:05") + " "
 				}
-				fmt.Fprintf(w, "[seq:%d] %s(%s) %s\n", item.Seq, timeStr, item.Role, item.Summary)
+				fmt.Fprintf(w, "[seq:%d] %s(%s) %s\n", item.Seq, timeStr, search.SafeLine(item.Role), search.SafeLine(item.Summary))
 			}
 			if resp.NextCursor != "" {
-				fmt.Fprintf(w, "\nNext cursor: %s\n", resp.NextCursor)
+				fmt.Fprintf(w, "\nNext cursor: %s\n", search.SafeLine(resp.NextCursor))
 			}
 		}
 	case "effects":
 		if ef := resp.Effects; ef != nil {
 			for _, it := range ef.Items {
-				fmt.Fprintf(w, "[seq:%d] %s (%s): %s\n", it.Seq, it.Tool, it.Stage, it.Details)
+				fmt.Fprintf(w, "[seq:%d] %s (%s): %s\n", it.Seq, search.SafeLine(it.Tool), search.SafeLine(it.Stage), search.SafeLine(it.Details))
 			}
 			if resp.NextCursor != "" {
-				fmt.Fprintf(w, "\nNext cursor: %s\n", resp.NextCursor)
+				fmt.Fprintf(w, "\nNext cursor: %s\n", search.SafeLine(resp.NextCursor))
 			}
 		}
 	}
 }
 
-func printSpineTurn(w io.Writer, label string, t inspect.SpineTurn) {
+func clipInspectBody(s string, maxRunes int, sessionID string, seq int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return fmt.Sprintf("%s\n[… clipped at %d chars — run `deja --framed ctx %s --offset %d --limit 2` for verbatim turn]",
+		strings.TrimSpace(string(r[:maxRunes])), maxRunes, search.SafeLine(sessionID), max(0, seq))
+}
+
+func printSpineTurn(w io.Writer, label string, t inspect.SpineTurn, sessionID string, maxRunes int) {
 	timeStr := ""
 	if t.Time != nil && !t.Time.IsZero() {
 		timeStr = " at " + t.Time.Format("2006-01-02 15:04:05")
@@ -322,9 +394,9 @@ func printSpineTurn(w io.Writer, label string, t inspect.SpineTurn) {
 	}
 	fmt.Fprintf(w, "=== %s %d (seq:%d%s%s) ===\n", label, t.Turn, t.UserSeq, timeStr, toolsStr)
 	if t.UserPrompt != "" {
-		fmt.Fprintf(w, "[USER]:\n%s\n\n", t.UserPrompt)
+		fmt.Fprintf(w, "[USER]:\n%s\n\n", clipInspectBody(search.SafeText(t.UserPrompt), maxRunes, sessionID, t.UserSeq))
 	}
 	if t.AssistantAnswer != "" {
-		fmt.Fprintf(w, "[ASSISTANT (seq:%d)]:\n%s\n\n", t.AssistantSeq, t.AssistantAnswer)
+		fmt.Fprintf(w, "[ASSISTANT (seq:%d)]:\n%s\n\n", t.AssistantSeq, clipInspectBody(search.SafeText(t.AssistantAnswer), maxRunes, sessionID, t.AssistantSeq))
 	}
 }

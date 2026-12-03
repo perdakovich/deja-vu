@@ -32,13 +32,14 @@ When the MCP server is wired, expose one tool, `deja`, with a `mode` matched to 
 When the MCP tool is not wired in this session, call the `deja` binary directly (or `npx -y @vshulcz/deja-vu ...` if `deja` is not on `PATH`):
 
 ```sh
-deja recall "<query>"                  # short ranked session summary, this project first
-deja --framed ctx <query|id-prefix>    # full digest of the top matching session
-deja --framed blame <path>             # sessions that shaped a file or path:line
-deja --framed fix "<pasted error>"     # commands run after the same failing output
-deja --framed how <what>               # real commands and flags used in this repo
-deja remember "<fact>"                 # store one settled decision
-deja --framed wip                      # in-flight task, modified files, and last command
+deja recall "<query>"                              # short ranked session summary (or -q "<q1>" -q "<q2>" batch)
+deja --framed inspect <id> --view state|spine      # structural milestones/tail, clean dialogue, lineage, effects
+deja --framed ctx <query|id> [--offset N --limit 8]# full digest or verbatim turns around a landmark
+deja --framed blame <path>                         # sessions that shaped a file or path:line
+deja --framed fix "<pasted error>"                 # commands run after the same failing output
+deja --framed how <what>                           # real commands and flags used in this repo
+deja remember "<fact>"                             # store one settled decision
+deja --framed wip                                  # in-flight task, modified files, and last command
 ```
 
 Install if missing:

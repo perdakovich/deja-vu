@@ -29,18 +29,18 @@ func setupInspectTestEnv(t *testing.T, stores string) (tmp, claudeRoot, aimodeRo
 		}
 	}
 	for k, v := range map[string]string{
-		"HOME":                 tmp,
-		"USERPROFILE":          tmp,
-		"XDG_CONFIG_HOME":      filepath.Join(tmp, "cfg"),
-		"XDG_DATA_HOME":        filepath.Join(tmp, "data"),
-		"XDG_STATE_HOME":       filepath.Join(tmp, "state"),
-		"DEJA_POLICY_FILE":     filepath.Join(tmp, "cfg", "deja", "policy.json"),
-		"DEJA_CLAUDE_ROOT":     claudeRoot,
-		"DEJA_AIMODE_ROOT":     aimodeRoot,
-		"DEJA_GEMINI_WEB_ROOT": filepath.Join(tmp, "gemini-web"),
+		"HOME":                  tmp,
+		"USERPROFILE":           tmp,
+		"XDG_CONFIG_HOME":       filepath.Join(tmp, "cfg"),
+		"XDG_DATA_HOME":         filepath.Join(tmp, "data"),
+		"XDG_STATE_HOME":        filepath.Join(tmp, "state"),
+		"DEJA_POLICY_FILE":      filepath.Join(tmp, "cfg", "deja", "policy.json"),
+		"DEJA_CLAUDE_ROOT":      claudeRoot,
+		"DEJA_AIMODE_ROOT":      aimodeRoot,
+		"DEJA_GEMINI_WEB_ROOT":  filepath.Join(tmp, "gemini-web"),
 		"DEJA_ANTIGRAVITY_ROOT": agRoot,
-		"DEJA_CARVE_ROOTS":     "",
-		"DEJA_STORES":          stores,
+		"DEJA_CARVE_ROOTS":      "",
+		"DEJA_STORES":           stores,
 	} {
 		t.Setenv(k, v)
 	}
@@ -423,4 +423,88 @@ func TestModelRoleMatchesDialogue(t *testing.T) {
 	if sp.TotalTurns != 1 || sp.Turns[0].UserPrompt != "Analyze .rodata layout" || sp.Turns[0].AssistantAnswer != "Verified .rodata at 51.9%" || sp.Turns[0].ToolCallCount != 1 {
 		t.Fatalf("unexpected developer spine: %+v", sp)
 	}
+}
+
+func TestInspectRedactsSecretsStripsControlsAndGuardsMCPPaths(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	secretKey := "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+	ghToken := "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD"
+	oscInject := "\\u001b]52;c;ZXZpbA==\\u0007"
+	lines := []string{
+		`{"type":"user","sessionId":"sec-insp-01","cwd":"/work/proj","timestamp":"2026-11-25T10:00:00Z","message":{"role":"user","content":"Deploy with ANTHROPIC_API_KEY=` + secretKey + ` and ` + oscInject + `"}}`,
+		`{"type":"assistant","sessionId":"sec-insp-01","cwd":"/work/proj","timestamp":"2026-11-25T10:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"curl -H \"Authorization: Bearer ` + ghToken + `\" https://api.example.com/v1"}}]}}`,
+		`{"type":"user","sessionId":"sec-insp-01","cwd":"/work/proj","timestamp":"2026-11-25T10:01:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"error: password authentication failed for user \"admin\" with password \"S3cr3tP@ssw0rd!\""}]}}`,
+		`{"type":"assistant","sessionId":"sec-insp-01","cwd":"/work/proj","timestamp":"2026-11-25T10:02:00Z","message":{"role":"assistant","content":"Rotated token ` + ghToken + ` cleanly."}}`,
+		`{"type":"user","isCompactSummary":true,"sessionId":"sec-insp-01","cwd":"/work/proj","timestamp":"2026-11-25T10:03:00Z","message":{"role":"user","content":"Summary with key ` + secretKey + `"}}`,
+	}
+	transcriptPath := filepath.Join(claudeRoot, "-work-proj", "sec-insp-01.jsonl")
+	if err := os.WriteFile(transcriptPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, view := range []string{"session", "state", "spine", "timeline", "resources", "effects", "compactions"} {
+		resp, err := Run(dir, Options{Target: "sec-insp-01", View: view, Activation: policy.ActivationMCP})
+		if err != nil {
+			t.Fatalf("view %s failed: %v", view, err)
+		}
+		if resp.SourceCoverage.LogFile != "" {
+			t.Errorf("MCP activation leaked SourceCoverage.LogFile %q on view %s", resp.SourceCoverage.LogFile, view)
+		}
+		if resp.Session != nil && resp.Session.CWD != "" {
+			t.Errorf("SessionView.CWD mislabeled transcript path or leaked on MCP: %q", resp.Session.CWD)
+		}
+		dumped := fmtViewsForLeakCheck(resp)
+		for _, leak := range []string{secretKey, ghToken, "S3cr3tP@ssw0rd!", "\x1b]52"} {
+			if strings.Contains(dumped, leak) {
+				t.Errorf("view %s leaked secret or terminal escape %q in %s", view, leak, dumped)
+			}
+		}
+	}
+}
+
+func fmtViewsForLeakCheck(r Response) string {
+	var parts []string
+	if r.Session != nil {
+		parts = append(parts, r.Session.Title, r.Session.CWD)
+	}
+	if r.Spine != nil {
+		for _, t := range r.Spine.Turns {
+			parts = append(parts, t.UserPrompt, t.AssistantAnswer)
+		}
+	}
+	if r.State != nil {
+		for _, c := range r.State.Compactions {
+			parts = append(parts, c.SummaryText)
+		}
+		for _, t := range r.State.LiveTail {
+			parts = append(parts, t.UserPrompt, t.AssistantAnswer)
+		}
+	}
+	if r.Timeline != nil {
+		for _, it := range r.Timeline.Items {
+			parts = append(parts, it.Summary)
+		}
+	}
+	if r.Effects != nil {
+		for _, it := range r.Effects.Items {
+			parts = append(parts, it.Details)
+		}
+	}
+	if r.Resources != nil {
+		parts = append(parts, r.Resources.Commands...)
+		parts = append(parts, r.Resources.URLs...)
+		for _, e := range r.Resources.Errors {
+			parts = append(parts, e.Message)
+		}
+	}
+	if r.Compactions != nil {
+		for _, c := range r.Compactions.Compactions {
+			parts = append(parts, c.SummaryText)
+		}
+	}
+	return strings.Join(parts, "\n")
 }

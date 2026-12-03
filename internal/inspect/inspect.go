@@ -18,6 +18,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
@@ -156,6 +157,11 @@ func canonicalView(raw string) string {
 }
 
 func projectSession(indexDir string, s model.Session, target TargetInfo, view string, options Options, pol policy.Policy, activation string) Response {
+	scrubSession(&s)
+	logFile := ""
+	if activation != policy.ActivationMCP {
+		logFile = sanitize(scrubLine(s.Path), 200)
+	}
 	resp := Response{
 		SchemaVersion: 2,
 		Target:        target,
@@ -163,7 +169,7 @@ func projectSession(indexDir string, s model.Session, target TargetInfo, view st
 		Completeness:  CompletenessComplete,
 		SourceCoverage: SourceCoverage{
 			IndexFound:  true,
-			LogFile:     sanitize(s.Path, 200),
+			LogFile:     logFile,
 			TotalEvents: len(s.Messages),
 		},
 		Cursor: options.Cursor,
@@ -205,12 +211,18 @@ func projectSession(indexDir string, s model.Session, target TargetInfo, view st
 			u := s.Updated
 			updatedAt = &u
 		}
+		cwd := ""
+		if activation != policy.ActivationMCP && s.Path != "" {
+			if fi, err := os.Stat(s.Path); err == nil && fi.IsDir() {
+				cwd = scrubLine(s.Path)
+			}
+		}
 		resp.Session = &SessionView{
 			ID:             s.ID,
 			Title:          sanitize(s.Title, 200),
 			CreatedAt:      s.Started,
 			UpdatedAt:      updatedAt,
-			CWD:            s.Path,
+			CWD:            cwd,
 			Project:        s.Project,
 			ParentSession:  parentSession,
 			Kind:           s.Kind,
@@ -760,10 +772,10 @@ func buildLineagePaged(indexDir string, s model.Session, options Options, pol po
 				ID:      m.ID,
 				Harness: m.Harness,
 				Project: m.Project,
-				Title:   m.Title,
+				Title:   sanitize(scrubLine(m.Title), 200),
 				Updated: m.Updated,
 				Kind:    m.Kind,
-				Agent:   m.Agent,
+				Agent:   scrubLine(m.Agent),
 			})
 		}
 		sort.Slice(children, func(i, j int) bool {
@@ -840,6 +852,57 @@ func stampedTurnTime(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
+}
+
+var ansiEscapeRE = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])`)
+
+func scrubText(s string) string {
+	if s == "" {
+		return ""
+	}
+	redacted, _ := redact.Text(s)
+	if strings.ContainsRune(redacted, '\x1b') {
+		redacted = ansiEscapeRE.ReplaceAllString(redacted, "")
+	}
+	var b strings.Builder
+	b.Grow(len(redacted))
+	for _, r := range redacted {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r == '\r':
+			// Normalize CRLF/CR control noise.
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+			// Strip C0/DEL/C1 terminal control characters.
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func scrubLine(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(scrubText(s), "\n", " "), "\t", " ")
+}
+
+func scrubSession(s *model.Session) {
+	s.Title = scrubLine(s.Title)
+	s.Agent = scrubLine(s.Agent)
+	if len(s.Touched) > 0 {
+		clean := make([]string, len(s.Touched))
+		for i, p := range s.Touched {
+			clean[i] = scrubLine(p)
+		}
+		s.Touched = clean
+	}
+	if len(s.Messages) > 0 {
+		msgs := make([]model.Message, len(s.Messages))
+		copy(msgs, s.Messages)
+		for i := range msgs {
+			msgs[i].Text = scrubText(msgs[i].Text)
+		}
+		s.Messages = msgs
+	}
 }
 
 func sanitize(s string, maxRunes int) string {

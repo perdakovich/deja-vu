@@ -44,6 +44,7 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	limit, offset := 0, 0
 	project, harness := "", ""
 	var terms []string
+	var batchQs []string
 	value := func(i int, flag string) (string, error) {
 		if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 			return "", fmt.Errorf("recall: %s needs a value", flag)
@@ -58,7 +59,7 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 			norm = append(norm, args[i:]...)
 			break
 		}
-		if k, v, ok := strings.Cut(a, "="); ok && strings.HasPrefix(k, "--") {
+		if k, v, ok := strings.Cut(a, "="); ok && (strings.HasPrefix(k, "--") || k == "-q") {
 			norm = append(norm, k, v)
 			continue
 		}
@@ -67,6 +68,13 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	args = norm
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; a {
+		case "-q", "--query":
+			v, err := value(i, a)
+			if err != nil {
+				return err
+			}
+			batchQs = append(batchQs, v)
+			i++
 		case "--limit":
 			v, err := value(i, a)
 			if err != nil {
@@ -118,6 +126,55 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 		}
 	}
 	q := strings.TrimSpace(strings.Join(terms, " "))
+	queries := collectRecallBatchQueries(q, batchQs)
+	if len(queries) > 1 {
+		if err := checkHarness(&harness); err != nil {
+			return err
+		}
+		if gp := strings.TrimSpace(project); gp != "" {
+			if search.IsGlobalProject(gp) {
+				gp = "*"
+			}
+			if err := checkCLIAccess(dir, "read", gp); err != nil {
+				return err
+			}
+		}
+		for _, subQ := range queries {
+			subOps := search.ParseQueryOps(subQ, search.Options{}.Clock())
+			effProj := strings.TrimSpace(project)
+			if effProj == "" {
+				if subOps.AllProjects {
+					effProj = "*"
+				} else if subOps.Project != "" {
+					effProj = subOps.Project
+				}
+			}
+			if effProj != "" {
+				if err := checkCLIAccess(dir, "read", effProj); err != nil {
+					return err
+				}
+			}
+		}
+		text, err := callMCPRecallBatchFor(dir, queries, mcpRecallArgs{
+			Harness: harness,
+			Project: project,
+			Limit:   mcpNumber(limit),
+			Offset:  mcpNumber(offset),
+		}, nil, cliClientName(), "")
+		if err != nil {
+			return err
+		}
+		if f, ok := stdout.(*os.File); ok && briefWanted(f) {
+			if color, width := search.ColorOK(stdout), printableWidth(stdout); color || width > 0 {
+				text = recallForScreen(text, color, width)
+			}
+		}
+		_, err = fmt.Fprintln(stdout, text)
+		return err
+	}
+	if q == "" && len(queries) == 1 {
+		q = queries[0]
+	}
 	if q == "" {
 		return errors.New("recall: what to recall? deja recall <words>")
 	}
