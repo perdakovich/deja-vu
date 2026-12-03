@@ -69,6 +69,10 @@
     selectedTopicIndex: -1,
     graphData: null,
     notesData: null,
+    pinnedBasket: new Map(),
+    pendingPointerCopy: '',
+    loadedQuerySig: '',
+    hasSourceFileField: false,
     reader: {
       open: false,
       harness: '',
@@ -83,6 +87,9 @@
       foldWork: true,
       expandedWorkGroups: new Set(),
       lineageExpanded: false,
+      lastCopiedTurnIndex: null,
+      lens: 'turns',
+      inspectCache: new Map(),
     },
   };
 
@@ -93,13 +100,17 @@
   let searchTimer = null;
   let searchAbort = null;
   let readerAbort = null;
+  let inspectAbort = null;
   let topicsAbort = null;
   let graphAbort = null;
   let notesAbort = null;
   let toastTimer = null;
   let readerOpenStatusTimer = null;
+  let replaceUrlTimer = null;
+  let readerPushedHistory = false;
   let searchSeq = 0;
   let readerSeq = 0;
+  let inspectSeq = 0;
   let topicsSeq = 0;
   let activeScrubLine = null;
   let kbLockOriginX = null;
@@ -414,7 +425,10 @@
   /* ── UTF-16 Highlighting & Safe Inline Markdown (Zero HTML Sinks) ── */
 
   function foldSearchJS(s) {
-    return String(s || '').toLowerCase().replace(/ё/g, 'е');
+    return String(s || '')
+      .replace(/\u0130/g, 'i')
+      .toLowerCase()
+      .replace(/ё/g, 'е');
   }
 
   function normalizeSpans(len, rawSpans, fallbackTerms, text) {
@@ -528,7 +542,7 @@
   function scanNextInlineToken(text, fromPos, rangeEnd, opts) {
     const allowBold = opts.allowBold !== false;
     const allowEm = opts.allowEm !== false;
-    const allowSlashEm = opts.allowSlashEm !== false;
+    const allowSlashEm = Boolean(opts.isCarve) && opts.allowSlashEm !== false;
     const allowLink = !opts.inLink;
 
     let i = fromPos;
@@ -660,7 +674,7 @@
                 continue;
               }
               const beforeClose = text[k - 1];
-              const afterClose = k + 1 < text.length ? text[k + 1] : '';
+              const afterClose = k + 1 < rangeEnd ? text[k + 1] : '';
               const afterOk = !afterClose || (afterClose !== '*' && afterClose !== '`' && !isWordChar(afterClose));
               if (beforeClose && !/\s/.test(beforeClose) && beforeClose !== '/' && afterOk) {
                 closeIdx = k;
@@ -692,6 +706,10 @@
           let closeIdx = -1;
           let pathAbort = false;
           while (k < scanLim && text[k] !== '\n') {
+            if (text[k] === '\\' && k + 1 < scanLim) {
+              k += 2;
+              continue;
+            }
             if (text[k] === '`') {
               k = skipBacktickSpanInLine(text, k, scanLim);
               continue;
@@ -702,7 +720,7 @@
             }
             if (text[k] === '/') {
               const beforeSlash = text[k - 1];
-              const afterSlash = k + 1 < text.length ? text[k + 1] : '';
+              const afterSlash = k + 1 < rangeEnd ? text[k + 1] : '';
               if (/\s/.test(beforeSlash) && /\s/.test(afterSlash)) {
                 // Spaced " / " inside e.g. /(Nuance / Second-Order Reasoning)/ is allowed
                 k++;
@@ -732,9 +750,33 @@
         }
       }
 
+      // 6. Cited session reference deja:<id> or deja:<harness>:<id>
+      if (allowLink && (ch === 'd' || ch === 'D') && text.slice(i, i + 5).toLowerCase() === 'deja:') {
+        const prevCh = i > 0 ? text[i - 1] : '';
+        if (!prevCh || (!isWordChar(prevCh) && prevCh !== '/' && prevCh !== ':')) {
+          const rest = text.slice(i + 5, Math.min(rangeEnd, i + 80));
+          const citeM = /^([A-Za-z0-9][A-Za-z0-9._:-]{3,63})/.exec(rest);
+          if (citeM) {
+            const rawTarget = citeM[1].replace(/[.,;:!?)]+$/, '');
+            if (rawTarget.length >= 4) {
+              return { kind: 'deja-cite', start: i, end: i + 5 + rawTarget.length, target: rawTarget };
+            }
+          }
+        }
+      }
+
       i++;
     }
     return null;
+  }
+
+  function openCitedTarget(rawTarget) {
+    const clean = String(rawTarget || '').trim().replace(/^deja:/i, '');
+    if (!clean) return;
+    const parsed = parseSessionParam(clean);
+    if (parsed && parsed.id) {
+      openSessionReader(parsed.harness, parsed.id, undefined, { pushHistory: true });
+    }
   }
 
   function appendInlineFormattedRange(parent, text, rangeStart, rangeEnd, spans, rawOpts) {
@@ -752,9 +794,37 @@
       if (tok.kind === 'dangling-tick') {
         // Drop orphan unclosed backtick right before trailing ellipsis
       } else if (tok.kind === 'code') {
-        const codeNode = el('code', { className: 'md-code' });
-        appendHighlightedRange(codeNode, text, tok.innerStart, tok.innerEnd, spans);
-        parent.appendChild(codeNode);
+        const innerText = text.slice(tok.innerStart, tok.innerEnd);
+        const citeCodeM = /^deja:([A-Za-z0-9][A-Za-z0-9._:-]{3,63})$/i.exec(innerText.trim());
+        if (citeCodeM && !opts.inLink) {
+          const citeBtn = el('button', {
+            type: 'button',
+            className: 'recall-id-link',
+            title: `Read cited session ${citeCodeM[1]}`,
+            onClick: (ev) => {
+              ev.stopPropagation();
+              openCitedTarget(citeCodeM[1]);
+            },
+          });
+          appendHighlightedRange(citeBtn, text, tok.innerStart, tok.innerEnd, spans);
+          parent.appendChild(citeBtn);
+        } else {
+          const codeNode = el('code', { className: 'md-code' });
+          appendHighlightedRange(codeNode, text, tok.innerStart, tok.innerEnd, spans);
+          parent.appendChild(codeNode);
+        }
+      } else if (tok.kind === 'deja-cite') {
+        const citeBtn = el('button', {
+          type: 'button',
+          className: 'recall-id-link',
+          title: `Read cited session ${tok.target}`,
+          onClick: (ev) => {
+            ev.stopPropagation();
+            openCitedTarget(tok.target);
+          },
+        });
+        appendHighlightedRange(citeBtn, text, tok.start, tok.end, spans);
+        parent.appendChild(citeBtn);
       } else if (tok.kind === 'strong') {
         const strongNode = el('strong', { className: 'md-strong' });
         appendInlineFormattedRange(strongNode, text, tok.innerStart, tok.innerEnd, spans, {
@@ -1081,6 +1151,30 @@
     return null;
   }
 
+  function buildCodeFenceNode(text, codeLines, spans) {
+    const rawCode = codeLines.map((cl) => text.slice(cl.start, cl.end)).join('\n');
+    const codeEl = el('code');
+    codeLines.forEach((cl, idx) => {
+      if (idx > 0) codeEl.appendChild(document.createTextNode('\n'));
+      appendHighlightedRange(codeEl, text, cl.start, cl.end, spans);
+    });
+    const copyBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'code-copy-btn',
+        title: 'Copy code block',
+        'aria-label': 'Copy code block',
+        onClick: (ev) => {
+          ev.stopPropagation();
+          copyText(rawCode, ev.currentTarget, 'Copied code', { preserveIndent: true, echo: false });
+        },
+      },
+      'Copy'
+    );
+    return el('div', { className: 'turn-code-block' }, el('pre', { className: 'md-pre' }, codeEl), copyBtn);
+  }
+
   function renderBlockLinesInto(frag, text, lines, fromIdx, toIdx, spans, fmtOpts) {
     let i = fromIdx;
     while (i < toIdx) {
@@ -1140,12 +1234,7 @@
           codeLines.push(lines[j]);
           j++;
         }
-        const codeEl = el('code');
-        codeLines.forEach((cl, idx) => {
-          if (idx > 0) codeEl.appendChild(document.createTextNode('\n'));
-          appendHighlightedRange(codeEl, text, cl.start, cl.end, spans);
-        });
-        frag.appendChild(el('pre', { className: 'md-pre' }, codeEl));
+        frag.appendChild(buildCodeFenceNode(text, codeLines, spans));
         i = j;
         continue;
       }
@@ -1212,7 +1301,10 @@
           captionLine = lines[j];
           j++;
         }
-        const tblNode = buildPipeTableNode(text, tableLines, captionLine, spans, fmtOpts);
+        const tblNode =
+          tableLines.length >= 2 || /^\s*\|=/.test(ln.raw)
+            ? buildPipeTableNode(text, tableLines, captionLine, spans, fmtOpts)
+            : null;
         if (tblNode) {
           frag.appendChild(tblNode);
           i = j;
@@ -1324,7 +1416,7 @@
 
   /* ── Booru Query Tokenizer & Facet Toggler ── */
 
-  const KNOWN_FACET_NS = new Set(['repo', 'host', 'harness', 'lang', 'kind', 'topic', 'since']);
+  const KNOWN_FACET_NS = new Set(['repo', 'host', 'harness', 'lang', 'kind', 'topic', 'file', 'since']);
 
   function tokenizeQuery(q) {
     const tokens = [];
@@ -1438,55 +1530,413 @@
     }, 2200);
   }
 
-  async function copyText(value, btn, statusMsg) {
-    const str = String(value || '').trim();
-    if (!str) return;
+  function lockButtonMinWidth(btn, fallbackPx) {
+    if (!btn) return;
+    if (!btn.dataset.lockedMinW) {
+      const w = btn.offsetWidth > 0 ? Math.ceil(btn.offsetWidth) : fallbackPx || 0;
+      if (w > 0) {
+        btn.dataset.lockedMinW = String(w);
+        btn.style.minWidth = `${w}px`;
+      }
+    }
+  }
+
+  function formatCopyStatus(statusMsg, str, options) {
+    const prefix = String(statusMsg || 'Copied')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (options && (options.echo === false || options.echoValue === false)) {
+      return prefix.length > 56 ? `${prefix.slice(0, 55).trimEnd()}…` : prefix;
+    }
+    const single = String(str || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!single) {
+      return prefix.length > 56 ? `${prefix.slice(0, 55).trimEnd()}…` : prefix;
+    }
+    const combined = `${prefix}: ${single}`;
+    return combined.length > 56 ? `${combined.slice(0, 55).trimEnd()}…` : combined;
+  }
+
+  async function writeClipboardString(str) {
     let ok = false;
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(str);
         ok = true;
       }
     } catch (_err) {
       ok = false;
     }
-    if (!ok) {
+    if (!ok && document.body && typeof document.execCommand === 'function') {
+      const prevFocus = document.activeElement;
       const ta = document.createElement('textarea');
       ta.value = str;
       ta.setAttribute('readonly', '');
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
-      ta.select();
       try {
-        ok = document.execCommand('copy');
+        if (typeof ta.select === 'function') ta.select();
+        ok = Boolean(document.execCommand('copy'));
       } catch (_err) {
         ok = false;
+      } finally {
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
+        if (prevFocus && prevFocus !== document.body && typeof prevFocus.focus === 'function') {
+          try {
+            prevFocus.focus({ preventScroll: true });
+          } catch (_focusErr) {
+            prevFocus.focus();
+          }
+        }
       }
-      document.body.removeChild(ta);
+    }
+    return ok;
+  }
+
+  function flashCopyButton(btn, ok, fallbackMinW) {
+    if (!btn) return;
+    lockButtonMinWidth(btn, fallbackMinW);
+    if (btn._copyTimer) clearTimeout(btn._copyTimer);
+    const prevLabel = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = prevLabel;
+    delete btn.dataset.pendingCopy;
+    btn.dataset.state = ok ? 'copied' : 'error';
+    const compact = prevLabel.trim().length <= 5;
+    btn.textContent = ok ? (compact ? '✓' : '✓ copied') : compact ? '!' : 'failed';
+    btn._copyTimer = setTimeout(() => {
+      delete btn.dataset.state;
+      btn.textContent = prevLabel;
+      btn._copyTimer = null;
+    }, 1600);
+  }
+
+  async function copyText(value, btn, statusMsg, opts) {
+    const options = opts || {};
+    const raw = String(value ?? '');
+    const str = options.preserveIndent ? raw.replace(/\r?\n$/, '') : raw.trim();
+    if (!str || !str.trim()) return false;
+
+    const ok = await writeClipboardString(str);
+    flashCopyButton(btn, ok, options.minWidth);
+
+    if (statusMsg || !btn || options.alwaysToast) {
+      showStatus(ok ? formatCopyStatus(statusMsg, str, options) : 'Clipboard write blocked', ok ? '' : 'error');
+    }
+    return ok;
+  }
+
+  function armReaderOpenCopyFallback(text, labelHint) {
+    state.pendingPointerCopy = text;
+    const slot = document.getElementById('reader-open-status');
+    if (!slot) return;
+    if (readerOpenStatusTimer) clearTimeout(readerOpenStatusTimer);
+    slot.dataset.armed = '1';
+    delete slot.dataset.tone;
+    slot.textContent = labelHint || 'Click to copy';
+    slot.title = text;
+    readerOpenStatusTimer = setTimeout(() => {
+      if (slot.dataset.armed === '1') {
+        delete slot.dataset.armed;
+        slot.textContent = '';
+        slot.removeAttribute('title');
+      }
+    }, 15000);
+  }
+
+  async function copyWithAsyncLoader(loaderFn, btn, statusMsgOrFn, opts) {
+    const options = opts || {};
+    const resolveMsg = (txt) => (typeof statusMsgOrFn === 'function' ? statusMsgOrFn(txt) : statusMsgOrFn);
+
+    if (btn && btn.dataset.pendingCopy) {
+      const cached = btn.dataset.pendingCopy;
+      delete btn.dataset.pendingCopy;
+      delete btn.dataset.state;
+      if (btn.dataset.origLabel) btn.textContent = btn.dataset.origLabel;
+      const slot = document.getElementById('reader-open-status');
+      if (slot && slot.dataset.armed === '1') {
+        delete slot.dataset.armed;
+        slot.textContent = '';
+      }
+      return copyText(cached, btn, resolveMsg(cached), options);
     }
 
     if (btn) {
-      if (!btn.dataset.lockedMinW && btn.offsetWidth > 0) {
-        btn.dataset.lockedMinW = String(Math.ceil(btn.offsetWidth));
-        btn.style.minWidth = `${btn.dataset.lockedMinW}px`;
-      }
-      const prevLabel = btn.dataset.origLabel || btn.textContent;
-      btn.dataset.origLabel = prevLabel;
-      btn.dataset.state = ok ? 'copied' : 'error';
-      const compact = prevLabel.trim().length <= 5;
-      btn.textContent = ok ? (compact ? '✓' : '✓ copied') : (compact ? '!' : 'failed');
-      setTimeout(() => {
-        delete btn.dataset.state;
-        btn.textContent = prevLabel;
-      }, 1600);
+      lockButtonMinWidth(btn, options.minWidth);
+      btn.dataset.origLabel = btn.dataset.origLabel || btn.textContent;
+      btn.disabled = true;
+      btn.dataset.state = 'busy';
     }
-    if (statusMsg || !btn) {
-      showStatus(ok ? `${statusMsg || 'Copied'}: ${str}` : 'Clipboard write blocked', ok ? '' : 'error');
+
+    const normalizeOut = (rawVal) =>
+      options.preserveIndent ? String(rawVal ?? '').replace(/\r?\n$/, '') : String(rawVal ?? '').trim();
+
+    const textPromise = Promise.resolve().then(loaderFn);
+    let itemWritePromise = null;
+    if (
+      navigator.clipboard &&
+      typeof navigator.clipboard.write === 'function' &&
+      typeof ClipboardItem !== 'undefined' &&
+      typeof Blob !== 'undefined'
+    ) {
+      try {
+        const blobPromise = textPromise.then((txt) => {
+          const clean = normalizeOut(txt);
+          if (!clean || !clean.trim()) throw new Error('empty clipboard payload');
+          return new Blob([clean], { type: 'text/plain' });
+        });
+        const clipItem = new ClipboardItem({ 'text/plain': blobPromise });
+        itemWritePromise = navigator.clipboard.write([clipItem]);
+        if (itemWritePromise && typeof itemWritePromise.catch === 'function') {
+          itemWritePromise.catch(() => {});
+        }
+      } catch (_syncClipErr) {
+        itemWritePromise = null;
+      }
+    }
+
+    try {
+      const rawResolved = await textPromise;
+      const str = normalizeOut(rawResolved);
+      if (!str || !str.trim()) {
+        if (btn) {
+          btn.disabled = false;
+          delete btn.dataset.state;
+        }
+        return false;
+      }
+
+      let ok = false;
+      if (itemWritePromise) {
+        try {
+          await itemWritePromise;
+          ok = true;
+        } catch (_asyncClipErr) {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        ok = await writeClipboardString(str);
+      }
+
+      if (btn) btn.disabled = false;
+      if (ok) {
+        flashCopyButton(btn, true, options.minWidth);
+        const msg = resolveMsg(str);
+        if (msg || !btn || options.alwaysToast) {
+          showStatus(formatCopyStatus(msg, str, options), options.tone || '');
+        }
+        if (options.readerStatusOnOk) {
+          showReaderOpenStatus(options.readerStatusOnOk(str), 'ok');
+        }
+        return true;
+      }
+
+      // LAN HTTP (!window.isSecureContext) 2nd-click fallback with cached payload
+      if (btn) {
+        if (btn._copyTimer) clearTimeout(btn._copyTimer);
+        btn.dataset.pendingCopy = str;
+        btn.dataset.state = 'armed';
+        btn.textContent = 'Click to copy';
+      }
+      if (options.armReaderSlot) {
+        armReaderOpenCopyFallback(str, options.armedSlotLabel || 'Click to copy');
+      }
+      showStatus('Loaded · click to copy', '');
+      return false;
+    } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        flashCopyButton(btn, false, options.minWidth);
+      }
+      const errMsg = (err && err.message) || 'request failed';
+      showStatus(`Copy failed: ${errMsg}`, 'error');
+      if (options.armReaderSlot) {
+        showReaderOpenStatus(errMsg, 'error');
+      }
+      return false;
     }
   }
 
-  /* ── DSH-Style 1-Click Native Open (POST /api/open + X-Deja-Action) ── */
+  /* ── DSH-Style 1-Click Native Open, Gorge Pointer & Session Transmute ── */
+
+  const SAFE_RAW_POINTER_PATH_RE = /^[A-Za-z0-9_./:@+-]+$/;
+
+  function formatPointerPath(rawPath) {
+    const p = String(rawPath || '').trim();
+    if (!p) return '';
+    if (SAFE_RAW_POINTER_PATH_RE.test(p)) return p;
+    return `'${p.replace(/'/g, "'\\''")}'`;
+  }
+
+  function canPointSession(item) {
+    if (!item || !item.id || item.is_note) return false;
+    if (item.has_source_file === true) return true;
+    if (item.has_source_file === false) return false;
+    if (state.hasSourceFileField) return false;
+    const h = String(item.harness || '').toLowerCase();
+    return h !== 'cursor' && h !== 'hermes';
+  }
+
+  function canTransmuteSession(item) {
+    if (!item || !item.id || item.is_note) return false;
+    const h = String(item.harness || '').toLowerCase();
+    if (item.source_kind === 'crv' || isCarveHarnessName(h)) return true;
+    return Boolean(h && h !== 'antigravity');
+  }
+
+  function basketKey(item) {
+    if (!item || !item.id) return '';
+    const h = String(item.harness || '').trim();
+    const id = String(item.id || '').trim();
+    return h ? `${h}:${id}` : id;
+  }
+
+  function syncEpisodeRowPinStates() {
+    document.querySelectorAll('.ep-row').forEach((row) => {
+      const key = row.dataset.basketKey || '';
+      const pinned = Boolean(key && state.pinnedBasket.has(key));
+      row.classList.toggle('is-pinned', pinned);
+      const left = row.querySelector('.ep-head-left');
+      const existingMark = left ? left.querySelector('.ep-pin-mark') : null;
+      if (pinned && left && !existingMark) {
+        left.insertBefore(el('span', { className: 'ep-pin-mark', title: 'Pinned to Gorge basket (x)' }, '●'), left.firstChild);
+      } else if (!pinned && existingMark && existingMark.parentNode) {
+        existingMark.parentNode.removeChild(existingMark);
+      }
+    });
+  }
+
+  function renderBasketBar() {
+    const bar = document.getElementById('basket-bar');
+    const summaryEl = document.getElementById('basket-summary');
+    const pointBtn = document.getElementById('basket-point-btn');
+    if (!bar) return;
+
+    const count = state.pinnedBasket.size;
+    if (count <= 0) {
+      bar.hidden = true;
+      if (summaryEl) summaryEl.textContent = '';
+      return;
+    }
+
+    bar.hidden = false;
+    const entries = Array.from(state.pinnedBasket.values());
+    const previewNames = entries
+      .slice(0, 3)
+      .map((it) => it.short_id || String(it.id || '').slice(0, 8))
+      .join(', ');
+    if (summaryEl) {
+      summaryEl.textContent = `${fmtNum(count)} pinned${previewNames ? ` · ${previewNames}${count > 3 ? '…' : ''}` : ''}`;
+      summaryEl.title = entries.map((it) => `[${it.harness || 'agent'}] ${it.title || it.id}`).join('\n');
+    }
+    if (pointBtn && !pointBtn.dataset.state) {
+      delete pointBtn.dataset.origLabel;
+      delete pointBtn.dataset.pendingCopy;
+      pointBtn.textContent = `Point ${fmtNum(count)}`;
+    }
+  }
+
+  function toggleEpisodeBasket(item) {
+    const key = basketKey(item);
+    if (!key) return;
+    if (state.pinnedBasket.has(key)) {
+      state.pinnedBasket.delete(key);
+    } else {
+      state.pinnedBasket.set(key, {
+        harness: String(item.harness || ''),
+        id: String(item.id || ''),
+        short_id: String(item.short_id || ''),
+        title: String(item.title || item.short_id || item.id || ''),
+      });
+    }
+    const pointBtn = document.getElementById('basket-point-btn');
+    if (pointBtn) {
+      delete pointBtn.dataset.state;
+      delete pointBtn.dataset.origLabel;
+      delete pointBtn.dataset.pendingCopy;
+    }
+    syncEpisodeRowPinStates();
+    renderBasketBar();
+  }
+
+  function clearEpisodeBasket() {
+    if (!state.pinnedBasket.size) return;
+    state.pinnedBasket.clear();
+    syncEpisodeRowPinStates();
+    renderBasketBar();
+  }
+
+  async function requestOpenBucketPointer(bodyObj) {
+    const res = await fetch('/api/open', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Deja-Action': 'open',
+      },
+      body: JSON.stringify(bodyObj),
+    });
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch (_err) {
+      payload = null;
+    }
+    if (!res.ok) {
+      throw new Error((payload && payload.error) || `HTTP ${res.status}`);
+    }
+    const rawPath = (payload && (payload.path || payload.pointer_path || payload.staging_dir)) || '';
+    const formatted = formatPointerPath(rawPath);
+    if (!formatted) {
+      throw new Error('empty pointer path');
+    }
+    return formatted;
+  }
+
+  function triggerPointSession(item, btn) {
+    if (!canPointSession(item)) return Promise.resolve(false);
+    const harness = String(item.harness || '');
+    const id = String(item.id || '');
+    return copyWithAsyncLoader(
+      () => requestOpenBucketPointer({ harness, id, target: 'bucket' }),
+      btn,
+      'Copied pointer',
+      {
+        preserveIndent: true,
+        alwaysToast: true,
+        tone: 'ok',
+        minWidth: 44,
+        armReaderSlot: Boolean(state.reader.open && state.reader.id === id),
+        armedSlotLabel: 'Click to copy pointer',
+        readerStatusOnOk: (p) => (state.reader.open && state.reader.id === id ? `pointed ${leafName(p)}` : ''),
+      }
+    );
+  }
+
+  function triggerPointBasket(btn) {
+    if (!state.pinnedBasket.size) return Promise.resolve(false);
+    const items = Array.from(state.pinnedBasket.values()).map((it) => ({
+      harness: String(it.harness || ''),
+      id: String(it.id || ''),
+    }));
+    const n = items.length;
+    return copyWithAsyncLoader(
+      () => requestOpenBucketPointer({ items, target: 'bucket' }),
+      btn,
+      `Staged ${fmtNum(n)}`,
+      {
+        preserveIndent: true,
+        alwaysToast: true,
+        tone: 'ok',
+        minWidth: 58,
+        armReaderSlot: state.reader.open,
+        armedSlotLabel: `Click to copy (${fmtNum(n)})`,
+        readerStatusOnOk: (p) => (state.reader.open ? `staged ${fmtNum(n)} -> ${leafName(p)}` : ''),
+      }
+    );
+  }
 
   function isOpenable(item) {
     if (!item || !item.id) return false;
@@ -1494,6 +1944,9 @@
   }
 
   function openTooltip(item, target) {
+    if (target === 'transmute') {
+      return 'Fork in agy';
+    }
     if (target === 'agy-web') {
       return 'Open in agy-web (Firefox)';
     }
@@ -1512,6 +1965,8 @@
   function showReaderOpenStatus(msg, tone) {
     const slot = document.getElementById('reader-open-status');
     if (!slot) return;
+    delete slot.dataset.armed;
+    slot.removeAttribute('title');
     slot.textContent = msg || '';
     if (tone) {
       slot.dataset.tone = tone;
@@ -1590,16 +2045,21 @@
 
       const label =
         (payload && payload.label) ||
-        (resolvedTarget === 'agy-web' || item.open_kind === 'browser' ? 'opened in Firefox' : 'opened in st');
+        (resolvedTarget === 'transmute'
+          ? 'forked in agy'
+          : resolvedTarget === 'agy-web' || item.open_kind === 'browser'
+          ? 'opened in Firefox'
+          : 'opened in st');
       if (btn) {
         btn.dataset.state = 'opened';
         setTimeout(() => {
           if (btn.dataset.state === 'opened') delete btn.dataset.state;
         }, 1800);
       }
-      showStatus(label, 'ok');
+      const toastMsg = payload && payload.action === 'focused' && payload.pane_id ? `${label} · ${payload.pane_id}` : label;
+      showStatus(toastMsg, 'ok');
       if (state.reader.open && state.reader.id === id) {
-        showReaderOpenStatus(label, 'ok');
+        showReaderOpenStatus(toastMsg, 'ok');
       }
     } catch (err) {
       if (resolvedTarget === 'agy-web' && safeWeb) {
@@ -1752,23 +2212,38 @@
     return parsed;
   }
 
-  function syncURL(push) {
-    const next = buildAppURL();
-    const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
-    if (next === current) return;
-    if (push) {
-      window.history.pushState(
-        {
-          scrollY: 0,
-          selectedIndex: -1,
-          selectedTopicIndex: -1,
-        },
-        '',
-        next
-      );
-    } else {
-      window.history.replaceState(window.history.state || null, '', next);
+  function syncURL(push, debouncedReplace) {
+    if (replaceUrlTimer) {
+      clearTimeout(replaceUrlTimer);
+      replaceUrlTimer = null;
     }
+    const commit = () => {
+      const next = buildAppURL();
+      const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
+      if (next === current) return;
+      try {
+        if (push) {
+          window.history.pushState(
+            {
+              scrollY: 0,
+              selectedIndex: -1,
+              selectedTopicIndex: -1,
+            },
+            '',
+            next
+          );
+        } else {
+          window.history.replaceState(window.history.state || null, '', next);
+        }
+      } catch (_err) {
+        // Guard against browser history rate-limits (Firefox 200/10s, WebKit 100/30s) during rapid j/k repeat
+      }
+    };
+    if (!push && debouncedReplace) {
+      replaceUrlTimer = setTimeout(commit, 120);
+      return;
+    }
+    commit();
   }
 
   function syncTopbarStats() {
@@ -1985,7 +2460,16 @@
     }
   }
 
+  function currentQuerySig() {
+    return `${state.q}\u0000${state.sort}\u0000${state.includeSpawned ? '1' : '0'}`;
+  }
+
   async function runSearch(resetOffset) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const reqSig = currentQuerySig();
     if (resetOffset) {
       state.offset = 0;
       state.selectedIndex = -1;
@@ -1995,7 +2479,9 @@
     const mySeq = ++searchSeq;
 
     const searchBox = document.getElementById('search-form');
+    const moreBtn = document.getElementById('load-more-btn');
     if (searchBox) searchBox.dataset.state = 'loading';
+    if (moreBtn) moreBtn.disabled = true;
 
     const params = new URLSearchParams({
       q: state.q,
@@ -2009,6 +2495,7 @@
       const resp = await fetchJSON(`/api/search?${params.toString()}`, searchAbort.signal);
       if (mySeq !== searchSeq) return;
       if (searchBox) delete searchBox.dataset.state;
+      if (moreBtn) moreBtn.disabled = false;
 
       state.total = resp.total || 0;
       state.totalUncollapsed = resp.total_uncollapsed || state.total;
@@ -2020,8 +2507,12 @@
       state.topic = resp.topic || null;
 
       const incoming = Array.isArray(resp.episodes) ? resp.episodes : [];
+      if (incoming.some((e) => e && (e.has_source_file === true || Boolean(e.source_kind)))) {
+        state.hasSourceFileField = true;
+      }
       if (resetOffset) {
         state.episodes = incoming;
+        state.loadedQuerySig = reqSig;
       } else {
         state.episodes = state.episodes.concat(incoming);
       }
@@ -2035,6 +2526,7 @@
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (searchBox) searchBox.dataset.state = 'error';
+      if (moreBtn) moreBtn.disabled = false;
       showStatus(`Search failed: ${err.message || 'network error'}`, 'error');
     }
   }
@@ -2352,10 +2844,11 @@
     clear(bar);
 
     const chips = [];
-    for (const af of state.activeFacets) {
-      const ns = String(af.namespace || '').toLowerCase();
-      const val = String(af.value || '');
-      const neg = Boolean(af.negated);
+    const seenChipKeys = new Set();
+    const pushFacetChip = (ns, val, neg) => {
+      const key = `${ns}:${val.toLowerCase()}:${neg ? '1' : '0'}`;
+      if (!ns || !val || seenChipKeys.has(key)) return;
+      seenChipKeys.add(key);
       const label = `${neg ? '−' : '+'}${ns}:${val}`;
       chips.push(
         el(
@@ -2371,6 +2864,15 @@
           el('span', { 'aria-hidden': 'true' }, '×')
         )
       );
+    };
+
+    for (const af of state.activeFacets) {
+      pushFacetChip(String(af.namespace || '').toLowerCase(), String(af.value || ''), Boolean(af.negated));
+    }
+    for (const tok of tokenizeQuery(state.q)) {
+      if (tok.isFacet && tok.ns === 'file') {
+        pushFacetChip('file', tok.val, Boolean(tok.neg));
+      }
     }
 
     if (state.since) {
@@ -2904,12 +3406,16 @@
       )
     );
 
+    const bKey = basketKey(ep);
+    const isPinned = Boolean(bKey && state.pinnedBasket.has(bKey));
+
     const headRow = el(
       'div',
       { className: 'ep-head' },
       el(
         'div',
         { className: 'ep-head-left' },
+        isPinned ? el('span', { className: 'ep-pin-mark', title: 'Pinned to Gorge basket (x)' }, '●') : null,
         el('span', { className: 'harness-tag', hc }, `[${ep.harness || 'agent'}]`),
         titleLink
       ),
@@ -3047,11 +3553,21 @@
       );
     }
 
+    if (ep.is_spawned) {
+      pushMeta(el('span', { className: 'ep-meta-item' }, 'subagent'));
+    }
+
     const hitsCount = Array.isArray(ep.turn_hits) ? ep.turn_hits.length : 0;
+    const toolMatchCount = Number(ep.tool_match_count || 0);
+    const diagHitCount = Array.isArray(ep.turn_hits) ? ep.turn_hits.filter((h) => h && h.is_dialogue).length : 0;
     const scoreReasons = Array.isArray(ep.score_reasons) ? ep.score_reasons : [];
     const turnsSuffix = ep.total_turns > 0 ? ` · ${fmtNum(ep.total_turns)}t` : '';
-    if (hitsCount > 0) {
-      pushMeta(el('span', { className: 'ep-meta-item' }, `${fmtNum(hitsCount)} hits / ${fmtNum(ep.total_turns || 0)}t`));
+    if (hitsCount > 0 || toolMatchCount > 0) {
+      const hitLabel =
+        diagHitCount === 0 && toolMatchCount > 0
+          ? `${fmtNum(toolMatchCount)} tool hits / ${fmtNum(ep.total_turns || 0)}t`
+          : `${fmtNum(hitsCount)} hits / ${fmtNum(ep.total_turns || 0)}t`;
+      pushMeta(el('span', { className: 'ep-meta-item' }, hitLabel));
     } else if (state.q && scoreReasons.length === 1 && scoreReasons[0] === 'semantic') {
       pushMeta(el('span', { className: 'ep-meta-item' }, `related${turnsSuffix}`));
     } else if (state.q && scoreReasons.includes('swarm') && !scoreReasons.some((r) => r !== 'swarm' && r !== 'semantic')) {
@@ -3070,6 +3586,8 @@
     const safeWebURL = safeExternalURL(ep.web_url);
     const resumeCmd = safeResumeCommand(ep);
     const canOpen = isOpenable(ep);
+    const canTransmute = canTransmuteSession(ep);
+    const canPoint = canPointSession(ep);
     const showAgyWeb = ep.harness === 'antigravity' && Boolean(safeWebURL);
     const showFallbackWeb = !canOpen && !showAgyWeb && Boolean(safeWebURL);
 
@@ -3091,6 +3609,38 @@
               },
             },
             'Open ↗'
+          )
+        : null,
+      canTransmute
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-transmute',
+              title: 'Fork in agy',
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                triggerOpenSession(ep, 'transmute', ev.currentTarget);
+              },
+            },
+            'agy ↗'
+          )
+        : null,
+      canPoint
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-point',
+              title: 'Copy file pointer',
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                triggerPointSession(ep, ev.currentTarget);
+              },
+            },
+            'Point'
           )
         : null,
       showAgyWeb
@@ -3167,14 +3717,18 @@
 
     const footRow = el('div', { className: 'ep-foot' }, metaInline, rowActions);
 
+    const rowClassNames = ['ep-row', isSelected ? 'is-selected' : '', isPinned ? 'is-pinned' : '']
+      .filter(Boolean)
+      .join(' ');
+
     return el(
       'article',
       {
-        className: isSelected ? 'ep-row is-selected' : 'ep-row',
+        className: rowClassNames,
         hc,
         role: 'listitem',
         tabindex: '0',
-        dataset: { index },
+        dataset: { index, basketKey: bKey },
         onClick: () => {
           selectEpisode(index, false);
           openSessionReader(ep.harness, ep.id, hottestTurnForEpisode(ep), { pushHistory: true });
@@ -3206,6 +3760,7 @@
     const stream = document.getElementById('episodes-stream');
     const moreWrap = document.getElementById('load-more-wrap');
     const moreBtn = document.getElementById('load-more-btn');
+    renderBasketBar();
     if (!stream) return;
     hideSparkScrub();
     clear(stream);
@@ -3310,7 +3865,7 @@
       foldBtn.classList.toggle('is-active', state.reader.foldWork);
       foldBtn.setAttribute('aria-pressed', state.reader.foldWork ? 'true' : 'false');
       if (state.reader.foldWork) {
-        foldBtn.textContent = toolHitCount > 0 ? `Show tools (+${fmtNum(toolHitCount)})` : 'Show tools';
+        foldBtn.textContent = toolHitCount > 0 ? `Tools +${fmtNum(toolHitCount)}` : 'Show tools';
       } else {
         foldBtn.textContent = 'Fold tools';
       }
@@ -3321,7 +3876,7 @@
       if (activeHits.length > 0) {
         matchNav.hidden = false;
         const idx = Math.max(0, Math.min(activeHits.length - 1, state.reader.matchCursor));
-        matchPos.textContent = `Hit ${fmtNum(idx + 1)} / ${fmtNum(activeHits.length)}`;
+        matchPos.textContent = `${fmtNum(idx + 1)} / ${fmtNum(activeHits.length)}`;
       } else {
         matchNav.hidden = true;
       }
@@ -3414,6 +3969,10 @@
       state.reader.harness === normHarness &&
       state.reader.loadedQ === currentQ
     ) {
+      if (options.forceTurnsLens && state.reader.lens !== 'turns') {
+        state.reader.lens = 'turns';
+        syncReaderLensTabs();
+      }
       if (targetTurnIndex === undefined || targetTurnIndex === null) {
         if (state.reader.hitList.length > 0) {
           state.reader.matchCursor = 0;
@@ -3447,9 +4006,11 @@
 
     if (readerAbort) readerAbort.abort();
     readerAbort = new AbortController();
+    if (inspectAbort) inspectAbort.abort();
     const mySeq = ++readerSeq;
 
     const wasOpen = state.reader.open;
+    const isSameSession = state.reader.id === id && state.reader.harness === normHarness;
     if (options.pushHistory) {
       saveCurrentHistoryViewState();
     }
@@ -3457,6 +4018,13 @@
     state.reader.harness = normHarness;
     state.reader.id = id;
     state.reader.loadedQ = '';
+    if (!isSameSession) {
+      state.reader.session = null;
+      state.reader.lastCopiedTurnIndex = null;
+    }
+    if (options.forceTurnsLens) {
+      state.reader.lens = 'turns';
+    }
     state.facetsOverlay = false;
 
     syncShellLayout();
@@ -3465,6 +4033,9 @@
     }
     if (options.pushHistory) {
       syncURL(true);
+      readerPushedHistory = !wasOpen;
+    } else if (options.replaceHistory) {
+      syncURL(false, true);
     }
 
     const aside = document.getElementById('turn-reader');
@@ -3491,6 +4062,9 @@
     try {
       const sess = await fetchJSON(`/api/session?${params.toString()}`, readerAbort.signal);
       if (mySeq !== readerSeq) return;
+      if (sess && (sess.has_source_file === true || Boolean(sess.source_kind))) {
+        state.hasSourceFileField = true;
+      }
 
       const { displayMessages, turnAliasMap } = prepareReaderMessages(sess.messages);
       sess.display_messages = displayMessages;
@@ -3599,11 +4173,14 @@
   function closeSessionReader(opts) {
     const options = opts || {};
     if (readerAbort) readerAbort.abort();
+    if (inspectAbort) inspectAbort.abort();
     const wasOpen = state.reader.open;
     state.reader.open = false;
     state.reader.harness = '';
     state.reader.id = '';
     state.reader.session = null;
+    state.reader.lastCopiedTurnIndex = null;
+    state.reader.lens = 'turns';
     state.facetsOverlay = false;
     workGroupControllers.clear();
 
@@ -3615,7 +4192,15 @@
       renderTopicBanner();
     }
     if (options.pushHistory !== false) {
+      if (wasOpen && readerPushedHistory) {
+        readerPushedHistory = false;
+        window.history.back();
+        return;
+      }
+      readerPushedHistory = false;
       syncURL(true);
+    } else {
+      readerPushedHistory = false;
     }
     if (state.view === 'graph' && state.graphData) {
       updateSelectedGraphNode();
@@ -4043,8 +4628,19 @@
       }
 
       if (Array.isArray(hitSink)) {
+        const collectSpanSet = (root) => {
+          const s = new Set();
+          if (root && typeof root.querySelectorAll === 'function') {
+            root.querySelectorAll('mark[data-span-idx]').forEach((m) => s.add(Number(m.dataset.spanIdx)));
+          }
+          return s;
+        };
+        let pushedAny = false;
         if (proseDiv && proseSpans.length > 0) {
+          const rendered = collectSpanSet(proseDiv);
           for (let sIdx = 0; sIdx < proseSpans.length; sIdx++) {
+            if (!rendered.has(sIdx)) continue;
+            pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
               isDialogue: true,
@@ -4057,7 +4653,10 @@
           }
         }
         if (thFold && thSpans.length > 0) {
+          const rendered = collectSpanSet(thFold.bodyWrap);
           for (let sIdx = 0; sIdx < thSpans.length; sIdx++) {
+            if (!rendered.has(sIdx)) continue;
+            pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
               isDialogue: false,
@@ -4070,7 +4669,10 @@
           }
         }
         if (srcFold && srcSpans.length > 0) {
+          const rendered = collectSpanSet(srcFold.bodyWrap);
           for (let sIdx = 0; sIdx < srcSpans.length; sIdx++) {
+            if (!rendered.has(sIdx)) continue;
+            pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
               isDialogue: false,
@@ -4082,7 +4684,7 @@
             });
           }
         }
-        if (isMatch && proseSpans.length === 0 && thSpans.length === 0 && srcSpans.length === 0) {
+        if (isMatch && !pushedAny) {
           hitSink.push({
             turnIndex: tIdx,
             isDialogue: true,
@@ -4101,8 +4703,15 @@
       contentChildren.push(bodyDiv);
 
       if (Array.isArray(hitSink)) {
+        const rendered = new Set();
+        if (typeof bodyDiv.querySelectorAll === 'function') {
+          bodyDiv.querySelectorAll('mark[data-span-idx]').forEach((m) => rendered.add(Number(m.dataset.spanIdx)));
+        }
+        let pushedAny = false;
         if (richSpans.length > 0) {
           for (let sIdx = 0; sIdx < richSpans.length; sIdx++) {
+            if (!rendered.has(sIdx)) continue;
+            pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
               isDialogue: !isWork,
@@ -4113,7 +4722,8 @@
               spanLen: richSpans[sIdx][1] - richSpans[sIdx][0],
             });
           }
-        } else if (isMatch) {
+        }
+        if (isMatch && !pushedAny) {
           hitSink.push({
             turnIndex: tIdx,
             isDialogue: !isWork,
@@ -4158,8 +4768,15 @@
       contentChildren.push(bodyDiv);
 
       if (Array.isArray(hitSink)) {
+        const rendered = new Set();
+        if (typeof bodyDiv.querySelectorAll === 'function') {
+          bodyDiv.querySelectorAll('mark[data-span-idx]').forEach((m) => rendered.add(Number(m.dataset.spanIdx)));
+        }
+        let pushedAny = false;
         if (fullWorkSpans.length > 0) {
           for (let sIdx = 0; sIdx < fullWorkSpans.length; sIdx++) {
+            if (!rendered.has(sIdx)) continue;
+            pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
               isDialogue: false,
@@ -4169,7 +4786,8 @@
               spanIdx: sIdx,
             });
           }
-        } else if (isMatch) {
+        }
+        if (isMatch && !pushedAny) {
           hitSink.push({
             turnIndex: tIdx,
             isDialogue: false,
@@ -4193,6 +4811,25 @@
       .filter(Boolean)
       .join(' ');
 
+    const turnCopyBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'turn-copy-btn',
+        title: 'Copy turn (y) · Alt+Click raw · Shift+Click #A..#B range',
+        'aria-label': `Copy turn #${tIdx}`,
+        onClick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          triggerTurnCopy(msg, sess, ev.currentTarget, {
+            raw: Boolean(ev.altKey),
+            range: Boolean(ev.shiftKey),
+          });
+        },
+      },
+      'Copy'
+    );
+
     articleNode = el(
       'article',
       {
@@ -4209,11 +4846,989 @@
           el('span', { className: 'turn-role-badge' }, roleLabel(role, sess.harness)),
           el('span', { className: 'ep-turns-quiet' }, `#${tIdx}`)
         ),
-        msg.time ? el('time', { className: 'turn-time', title: msg.time }, fmtTime(msg.time)) : null
+        el(
+          'div',
+          { className: 'turn-head-right' },
+          turnCopyBtn,
+          msg.time ? el('time', { className: 'turn-time', title: msg.time }, fmtTime(msg.time)) : null
+        )
       ),
       contentChildren
     );
     return articleNode;
+  }
+
+  /* ── Turn Copy, Multi-Turn Range Copy, Truncated /api/turn Fetch & y Yank ── */
+
+  function extractTurnCopyText(msg, sessHarness, rawMode) {
+    if (!msg) return '';
+    const raw = String(msg.text || '');
+    if (rawMode) return raw;
+    const role = String(msg.role || '').toLowerCase();
+    if (!isFoldableTurnMsg(msg) && (role === 'assistant' || role === 'model')) {
+      const parts = splitCarveAssistantSections(raw, sessHarness);
+      if (parts) {
+        return (parts.prose && parts.prose.text) || raw;
+      }
+    }
+    return raw;
+  }
+
+  async function ensureFullTurnText(msg, sess) {
+    if (!msg) return '';
+    if (!msg.truncated) return String(msg.text || '');
+    const params = new URLSearchParams({
+      id: String((sess && sess.id) || ''),
+      harness: String((sess && sess.harness) || ''),
+      turn: String(msg.turn_index ?? 0),
+    });
+    const data = await fetchJSON(`/api/turn?${params.toString()}`);
+    const fullText =
+      typeof data === 'string'
+        ? data
+        : String(
+            (data && (data.text ?? (data.message && data.message.text) ?? data.content)) || ''
+          );
+    if (fullText) {
+      msg.text = fullText;
+      msg.truncated = false;
+      if (sess && Array.isArray(sess.messages)) {
+        const orig = sess.messages.find((m) => Number(m.turn_index ?? -1) === Number(msg.turn_index ?? -2));
+        if (orig) {
+          orig.text = fullText;
+          orig.truncated = false;
+        }
+      }
+      return fullText;
+    }
+    msg.truncated = false;
+    return String(msg.text || '');
+  }
+
+  function resolveRangeAnchorTurn(fallbackTurn) {
+    if (state.reader.lastCopiedTurnIndex !== null && state.reader.lastCopiedTurnIndex !== undefined) {
+      return Number(state.reader.lastCopiedTurnIndex);
+    }
+    const activeDom = document.querySelector('#reader-turns .turn-item.is-active-hit');
+    if (activeDom && activeDom.dataset && activeDom.dataset.turnIndex !== undefined) {
+      return Number(activeDom.dataset.turnIndex);
+    }
+    if (state.reader.matchCursor >= 0 && state.reader.hitList[state.reader.matchCursor]) {
+      return Number(state.reader.hitList[state.reader.matchCursor].turnIndex);
+    }
+    return Number(fallbackTurn);
+  }
+
+  function triggerTurnCopy(msg, sess, btn, opts) {
+    if (!msg || !sess) return Promise.resolve(false);
+    const options = opts || {};
+    const tIdx = Number(msg.turn_index ?? 0);
+    const rawMode = Boolean(options.raw);
+    const rangeMode = Boolean(options.range);
+
+    if (rangeMode) {
+      const anchor = resolveRangeAnchorTurn(tIdx);
+      const lo = Math.min(anchor, tIdx);
+      const hi = Math.max(anchor, tIdx);
+      const allMsgs = Array.isArray(sess.display_messages)
+        ? sess.display_messages
+        : Array.isArray(sess.messages)
+        ? sess.messages
+        : [msg];
+      let slice = allMsgs.filter((m) => {
+        const idx = Number(m.turn_index ?? 0);
+        return idx >= lo && idx <= hi;
+      });
+      if (!rawMode && state.reader.foldWork) {
+        const diagOnly = slice.filter((m) => !isFoldableTurnMsg(m));
+        if (diagOnly.length > 0) slice = diagOnly;
+      }
+      if (!slice.length) slice = [msg];
+
+      const formatSlice = () =>
+        slice
+          .map((m) => {
+            const mIdx = Number(m.turn_index ?? 0);
+            const body = extractTurnCopyText(m, sess.harness, rawMode).replace(/\r?\n$/, '');
+            return `### #${mIdx} ${roleLabel(m.role, sess.harness)}\n${body}`;
+          })
+          .join('\n\n');
+
+      const statusLabel = `Copied #${lo}..#${hi} (${fmtNum(slice.length)} turn${slice.length === 1 ? '' : 's'})`;
+      const hasTruncated = slice.some((m) => Boolean(m.truncated));
+      if (state.reader.lastCopiedTurnIndex === null) {
+        state.reader.lastCopiedTurnIndex = anchor;
+      }
+      if (!hasTruncated && !(btn && btn.dataset.pendingCopy)) {
+        return copyText(formatSlice(), btn, statusLabel, {
+          preserveIndent: true,
+          echo: false,
+          alwaysToast: true,
+          minWidth: 38,
+        });
+      }
+      return copyWithAsyncLoader(
+        async () => {
+          await Promise.all(slice.filter((m) => Boolean(m.truncated)).map((m) => ensureFullTurnText(m, sess)));
+          return formatSlice();
+        },
+        btn,
+        statusLabel,
+        { preserveIndent: true, echo: false, alwaysToast: true, minWidth: 38 }
+      );
+    }
+
+    state.reader.lastCopiedTurnIndex = tIdx;
+    const statusLabel = rawMode ? `Copied raw turn #${tIdx}` : `Copied turn #${tIdx}`;
+    if (!msg.truncated && !(btn && btn.dataset.pendingCopy)) {
+      return copyText(extractTurnCopyText(msg, sess.harness, rawMode), btn, statusLabel, {
+        preserveIndent: true,
+        echo: false,
+        alwaysToast: true,
+        minWidth: 38,
+      });
+    }
+    return copyWithAsyncLoader(
+      async () => {
+        await ensureFullTurnText(msg, sess);
+        return extractTurnCopyText(msg, sess.harness, rawMode);
+      },
+      btn,
+      statusLabel,
+      { preserveIndent: true, echo: false, alwaysToast: true, minWidth: 38 }
+    );
+  }
+
+  function resolveActiveReaderTurnForYank() {
+    const sess = state.reader.session;
+    if (!state.reader.open || !sess) return null;
+    const messages = Array.isArray(sess.display_messages)
+      ? sess.display_messages
+      : Array.isArray(sess.messages)
+      ? sess.messages
+      : [];
+    if (!messages.length) return null;
+
+    const findByTurnIdx = (idx) => messages.find((m) => Number(m.turn_index ?? 0) === Number(idx)) || null;
+
+    let targetMsg = null;
+    const activeEl = document.activeElement;
+    if (activeEl && typeof activeEl.closest === 'function') {
+      const turnDom = activeEl.closest('#reader-turns .turn-item');
+      if (turnDom && turnDom.dataset && turnDom.dataset.turnIndex !== undefined) {
+        targetMsg = findByTurnIdx(turnDom.dataset.turnIndex);
+      }
+    }
+    if (!targetMsg) {
+      const hitDom = document.querySelector('#reader-turns .turn-item.is-active-hit');
+      if (hitDom && hitDom.dataset && hitDom.dataset.turnIndex !== undefined) {
+        targetMsg = findByTurnIdx(hitDom.dataset.turnIndex);
+      }
+    }
+    if (!targetMsg && state.reader.matchCursor >= 0 && state.reader.hitList[state.reader.matchCursor]) {
+      targetMsg = findByTurnIdx(state.reader.hitList[state.reader.matchCursor].turnIndex);
+    }
+    if (!targetMsg) {
+      const turnsBox = document.getElementById('reader-turns');
+      if (turnsBox && typeof turnsBox.querySelectorAll === 'function') {
+        const boxRect = typeof turnsBox.getBoundingClientRect === 'function' ? turnsBox.getBoundingClientRect() : null;
+        const nodes = turnsBox.querySelectorAll('.turn-item');
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (boxRect && typeof n.getBoundingClientRect === 'function') {
+            const r = n.getBoundingClientRect();
+            if (r.bottom <= boxRect.top + 4) continue;
+          }
+          if (n.dataset && n.dataset.turnIndex !== undefined) {
+            targetMsg = findByTurnIdx(n.dataset.turnIndex);
+            if (targetMsg) break;
+          }
+        }
+      }
+    }
+    if (!targetMsg) {
+      targetMsg = messages.find((m) => !isFoldableTurnMsg(m)) || messages[0];
+    }
+    if (!targetMsg) return null;
+    const tIdx = Number(targetMsg.turn_index ?? 0);
+    const turnDom = document.getElementById(`reader-turn-${tIdx}`);
+    const btn = turnDom && typeof turnDom.querySelector === 'function' ? turnDom.querySelector('.turn-copy-btn') : null;
+    return { msg: targetMsg, sess, btn };
+  }
+
+  /* ── Cognitive Memex & deja inspect Reader Lenses (Turns · Spine · State · Effects · Trails) ── */
+
+  const VALID_READER_LENSES = new Set(['turns', 'spine', 'state', 'effects', 'trails']);
+
+  function syncReaderLensTabs() {
+    const lensBar = document.getElementById('reader-lens-bar');
+    const lensPanel = document.getElementById('reader-lens-panel');
+    const turnsBox = document.getElementById('reader-turns');
+    const activeLens = VALID_READER_LENSES.has(state.reader.lens) ? state.reader.lens : 'turns';
+
+    if (lensBar) {
+      lensBar.querySelectorAll('.lens-tab').forEach((btn) => {
+        const isAct = btn.dataset.lens === activeLens;
+        btn.classList.toggle('is-active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      });
+    }
+    if (lensPanel && turnsBox) {
+      const showTurns = activeLens === 'turns';
+      turnsBox.hidden = !showTurns;
+      lensPanel.hidden = showTurns;
+    }
+  }
+
+  function jumpFromLensToTurn(seq, forceExpand) {
+    const sess = state.reader.session;
+    if (!sess || seq === null || seq === undefined) return;
+    const rawSeq = Number(seq);
+    if (!Number.isFinite(rawSeq)) return;
+
+    state.reader.lens = 'turns';
+    syncReaderLensTabs();
+
+    const resolved = state.reader.turnAliasMap.has(rawSeq) ? state.reader.turnAliasMap.get(rawSeq) : rawSeq;
+    const inDom = Boolean(document.getElementById(`reader-turn-${resolved}`) || workGroupControllers.has(resolved));
+    if (inDom) {
+      if (forceExpand) {
+        const expandFn = workGroupControllers.get(resolved);
+        if (expandFn) expandFn();
+      }
+      const hitIdx = findHitCursorForTurn(state.reader.hitList, resolved, Boolean(forceExpand));
+      if (hitIdx >= 0) state.reader.matchCursor = hitIdx;
+      syncReaderFoldControls();
+      scrollToReaderTurn(resolved, hitIdx >= 0 ? state.reader.hitList[hitIdx] : null);
+      return;
+    }
+    openSessionReader(sess.harness, sess.id, rawSeq, {
+      pushHistory: false,
+      forceExpandTurn: forceExpand ? rawSeq : null,
+      forceTurnsLens: true,
+    });
+  }
+
+  function stripClientThinkingNoise(rawText, harness) {
+    const raw = String(rawText || '').trim();
+    if (!raw) return '';
+    const carveParts = splitCarveAssistantSections(raw, harness);
+    if (carveParts && carveParts.prose && carveParts.prose.text) {
+      return carveParts.prose.text.trim();
+    }
+    let s = raw.replace(/<(?:thinking|thought)>[\s\S]*?<\/(?:thinking|thought)>/gi, '').trim();
+    if (s.includes(':::')) {
+      const out = [];
+      let inThoughts = false;
+      for (const ln of s.split('\n')) {
+        const tr = ln.trim();
+        if (!inThoughts) {
+          if (/^:::\s*thoughts\b/i.test(tr)) {
+            inThoughts = true;
+            continue;
+          }
+          out.push(ln);
+        } else if (tr === ':::') {
+          inThoughts = false;
+        }
+      }
+      s = out.join('\n').trim();
+    }
+    while (s.startsWith('[Thinking]\n') || s.startsWith('[Thinking]\r\n') || s === '[Thinking]') {
+      if (s === '[Thinking]') return '';
+      const sep = s.indexOf('\n\n');
+      if (sep !== -1) {
+        s = s.slice(sep + 2).trim();
+      } else {
+        return '';
+      }
+    }
+    return s;
+  }
+
+  function projectClientSpine(sess) {
+    const msgs = Array.isArray(sess && sess.messages) ? sess.messages : [];
+    const extractByRole = (promptRole) => {
+      const pairs = [];
+      let turnNum = 1;
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (String(m.role || '').toLowerCase() !== promptRole) continue;
+        const userSeq = Number(m.turn_index ?? i);
+        let tools = 0;
+        let firstToolSeq = null;
+        let lastAsst = '';
+        let lastAsstSeq = userSeq;
+        for (let j = i + 1; j < msgs.length; j++) {
+          const mj = msgs[j];
+          const rj = String(mj.role || '').toLowerCase();
+          if (rj === promptRole || rj === 'user') break;
+          if (rj === 'assistant' || rj === 'model') {
+            const clean = stripClientThinkingNoise(mj.text, sess.harness);
+            if (clean) {
+              lastAsst = clean;
+              lastAsstSeq = Number(mj.turn_index ?? j);
+            }
+          } else if (isFoldableTurnMsg(mj)) {
+            tools++;
+            if (firstToolSeq === null) firstToolSeq = Number(mj.turn_index ?? j);
+          }
+        }
+        pairs.push({
+          turn: turnNum++,
+          time: m.time || '',
+          user: String(m.text || '').trim(),
+          userSeq,
+          assistant: lastAsst,
+          assistantSeq: lastAsstSeq,
+          toolCallCount: tools,
+          firstToolSeq,
+        });
+      }
+      return pairs;
+    };
+
+    const userTurns = extractByRole('user');
+    if (userTurns.length > 0) return userTurns;
+    const devTurns = extractByRole('developer');
+    if (devTurns.length > 0) return devTurns;
+
+    const asstOnly = [];
+    let turnNum = 1;
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const r = String(m.role || '').toLowerCase();
+      if (r !== 'assistant' && r !== 'model') continue;
+      const clean = stripClientThinkingNoise(m.text, sess.harness);
+      if (!clean) continue;
+      const seq = Number(m.turn_index ?? i);
+      asstOnly.push({
+        turn: turnNum++,
+        time: m.time || '',
+        user: '',
+        userSeq: seq,
+        assistant: clean,
+        assistantSeq: seq,
+        toolCallCount: 0,
+        firstToolSeq: null,
+      });
+    }
+    return asstOnly;
+  }
+
+  function projectClientState(sess) {
+    const msgs = Array.isArray(sess && sess.messages) ? sess.messages : [];
+    const compactions = [];
+    let lastCompSeq = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (String(m.role || '').toLowerCase() === 'summary') {
+        const seq = Number(m.turn_index ?? i);
+        lastCompSeq = Math.max(lastCompSeq, seq);
+        compactions.push({
+          seq,
+          time: m.time || '',
+          summaryText: String(m.text || '').trim(),
+        });
+      }
+    }
+    const allSpine = projectClientSpine(sess);
+    const liveTail = allSpine.filter((t) => t.userSeq > lastCompSeq);
+    return {
+      compactions,
+      liveTail,
+      tailStartsSeq: lastCompSeq + 1,
+      totalTurns: allSpine.length,
+    };
+  }
+
+  const CLIENT_FRICTION_RE =
+    /^(?:error\b|fatal\b|panic:|fail(?:ed|ure)?\b|exception\b|traceback\b|exit status [1-9]|command exited with code [1-9]|npm err!|cargo error)/i;
+
+  function projectClientEffects(sess) {
+    const msgs = Array.isArray(sess && sess.messages) ? sess.messages : [];
+    const fileMap = new Map();
+    const addFile = (rawPath, seq) => {
+      const clean = String(rawPath || '').trim().replace(/^['"`]|['"`,;:]+$/g, '');
+      if (!clean || clean === '.' || clean === '..' || clean === '/') return;
+      if (!fileMap.has(clean)) {
+        fileMap.set(clean, seq !== undefined ? seq : null);
+      } else if (fileMap.get(clean) === null && seq !== undefined && seq !== null) {
+        fileMap.set(clean, seq);
+      }
+    };
+
+    (Array.isArray(sess && sess.touched_files) ? sess.touched_files : []).forEach((f) => addFile(f, null));
+
+    const commands = [];
+    const seenCmd = new Set();
+    const errors = [];
+    const seenErr = new Set();
+
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const seq = Number(m.turn_index ?? i);
+      const role = String(m.role || '').toLowerCase();
+      const text = String(m.text || '');
+
+      if (role === 'files' || role === 'edit' || role === 'wrote') {
+        for (const line of text.split('\n')) {
+          const tok = line.trim().split(/\s+/)[0] || '';
+          if (tok && /[./\\]/.test(tok)) addFile(tok, seq);
+        }
+      } else if (role === 'command') {
+        for (const line of text.split('\n')) {
+          const cmd = line.trim().replace(/^\$\s+/, '').trim();
+          if (cmd && !seenCmd.has(cmd) && commands.length < 40) {
+            seenCmd.add(cmd);
+            commands.push({ cmd, seq });
+          }
+        }
+      } else if (role === 'tool-output' || role === 'tool') {
+        for (const line of text.split('\n')) {
+          const tr = line.trim();
+          if (!tr) continue;
+          if (CLIENT_FRICTION_RE.test(tr) && !seenErr.has(tr) && errors.length < 24) {
+            seenErr.add(tr);
+            errors.push({ message: tr.slice(0, 220), seq, tool: role });
+          }
+        }
+      }
+    }
+
+    if (!commands.length && Array.isArray(sess && sess.commands)) {
+      for (const c of sess.commands) {
+        const clean = String(c || '').trim();
+        if (clean && !seenCmd.has(clean)) {
+          seenCmd.add(clean);
+          commands.push({ cmd: clean, seq: null });
+        }
+      }
+    }
+
+    const files = Array.from(fileMap.entries()).map(([path, seq]) => ({ path, seq }));
+    return { files, commands, errors };
+  }
+
+  function extractClientCitations(sess) {
+    const msgs = Array.isArray(sess && sess.messages) ? sess.messages : [];
+    const selfId = String((sess && sess.id) || '').toLowerCase();
+    const citations = [];
+    const seen = new Set();
+    const citeRe =
+      /\bdeja:([A-Za-z0-9][A-Za-z0-9._:-]{3,63})\b|(?:deja\s+(?:show|inspect)\s+)`?([A-Za-z0-9][A-Za-z0-9._:-]{5,63})`?/gi;
+
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const seq = Number(m.turn_index ?? i);
+      const text = String(m.text || '');
+      citeRe.lastIndex = 0;
+      let match;
+      while ((match = citeRe.exec(text)) !== null) {
+        const raw = String(match[1] || match[2] || '').replace(/[.,;:!?)]+$/, '');
+        if (!raw) continue;
+        const low = raw.toLowerCase();
+        if (low === selfId || seen.has(low)) continue;
+        seen.add(low);
+        citations.push({ target: raw, seq });
+      }
+    }
+    return citations;
+  }
+
+  function inspectViewParamForLens(lens) {
+    switch (lens) {
+      case 'spine':
+        return 'spine';
+      case 'state':
+        return 'state';
+      case 'effects':
+        return 'effects';
+      case 'trails':
+        return 'lineage';
+      default:
+        return '';
+    }
+  }
+
+  async function loadReaderInspect(sess, lens) {
+    if (!sess || !sess.id || lens === 'turns') return;
+    const viewParam = inspectViewParamForLens(lens);
+    if (!viewParam) return;
+    const target = sess.harness ? `${sess.harness}:${sess.id}` : String(sess.id);
+    const cacheKey = `${target}\u0000${viewParam}`;
+    if (state.reader.inspectCache.has(cacheKey)) return;
+
+    if (inspectAbort) inspectAbort.abort();
+    inspectAbort = new AbortController();
+    const mySeq = ++inspectSeq;
+
+    const params = new URLSearchParams({
+      target,
+      view: viewParam,
+    });
+
+    try {
+      const resp = await fetchJSON(`/api/inspect?${params.toString()}`, inspectAbort.signal);
+      if (mySeq !== inspectSeq) return;
+      state.reader.inspectCache.set(cacheKey, resp || null);
+      if (state.reader.open && state.reader.session === sess && state.reader.lens === lens) {
+        renderReaderLensPanel();
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      state.reader.inspectCache.set(cacheKey, null);
+    }
+  }
+
+  function renderSpinePairNode(pair, sessHarness) {
+    const userSeq = Number(pair.userSeq ?? pair.user_seq ?? 0);
+    const asstSeq = Number(pair.assistantSeq ?? pair.assistant_seq ?? userSeq);
+    const toolCount = Number(pair.toolCallCount ?? pair.tool_call_count ?? 0);
+    const userText = String(pair.user ?? pair.user_prompt ?? '').trim();
+    const asstText = String(pair.assistant ?? pair.assistant_answer ?? '').trim();
+    const toolJumpSeq = pair.firstToolSeq !== null && pair.firstToolSeq !== undefined ? pair.firstToolSeq : userSeq + 1;
+
+    const box = el('div', { className: 'lens-spine-pair' });
+    if (userText) {
+      const promptBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'lens-jump-row',
+          title: `Jump to turn #${userSeq}`,
+          onClick: () => jumpFromLensToTurn(userSeq, false),
+        },
+        el('span', { className: 'lens-seq' }, `#${userSeq} you`),
+        el('span', { className: 'lens-prose' }, userText)
+      );
+      if (toolCount > 0) {
+        promptBtn.appendChild(
+          el(
+            'span',
+            {
+              className: 'lens-tool-pill',
+              title: `Expand ${fmtNum(toolCount)} tool step${toolCount === 1 ? '' : 's'}`,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                jumpFromLensToTurn(toolJumpSeq, true);
+              },
+            },
+            `[${fmtNum(toolCount)} tool${toolCount === 1 ? '' : 's'}]`
+          )
+        );
+      }
+      box.appendChild(promptBtn);
+    }
+    if (asstText) {
+      box.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'lens-jump-row lens-answer',
+            title: `Jump to turn #${asstSeq}`,
+            onClick: () => jumpFromLensToTurn(asstSeq, false),
+          },
+          el('span', { className: 'lens-seq' }, `→ #${asstSeq} ${sessHarness || 'agent'}`),
+          el('span', { className: 'lens-prose' }, asstText)
+        )
+      );
+    }
+    return box;
+  }
+
+  function renderReaderLensPanel() {
+    const panel = document.getElementById('reader-lens-panel');
+    const sess = state.reader.session;
+    syncReaderLensTabs();
+    if (!panel || !sess || state.reader.lens === 'turns') return;
+    clear(panel);
+
+    const lens = state.reader.lens;
+    const viewParam = inspectViewParamForLens(lens);
+    const target = sess.harness ? `${sess.harness}:${sess.id}` : String(sess.id);
+    const cacheKey = `${target}\u0000${viewParam}`;
+    const inspectData = state.reader.inspectCache.get(cacheKey) || null;
+    if (!state.reader.inspectCache.has(cacheKey)) {
+      loadReaderInspect(sess, lens);
+    }
+
+    if (lens === 'spine') {
+      const srvTurns = inspectData && inspectData.spine && Array.isArray(inspectData.spine.turns) ? inspectData.spine.turns : null;
+      const pairs = srvTurns || projectClientSpine(sess);
+      if (!pairs.length) {
+        panel.appendChild(el('div', { className: 'empty-state' }, 'No dialogue spine turns in this session.'));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const p of pairs) {
+        frag.appendChild(renderSpinePairNode(p, sess.harness));
+      }
+      panel.appendChild(frag);
+      return;
+    }
+
+    if (lens === 'state') {
+      const srvState = inspectData && inspectData.state ? inspectData.state : null;
+      const fallback = projectClientState(sess);
+      const compactions = srvState && Array.isArray(srvState.compactions) ? srvState.compactions : fallback.compactions;
+      const liveTail = srvState && Array.isArray(srvState.liveTail || srvState.live_tail)
+        ? srvState.liveTail || srvState.live_tail
+        : fallback.liveTail;
+      const tailStart = srvState && typeof (srvState.tailStartsSeq ?? srvState.tail_starts_seq) === 'number'
+        ? srvState.tailStartsSeq ?? srvState.tail_starts_seq
+        : fallback.tailStartsSeq;
+
+      const compSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Compactions (${fmtNum(compactions.length)})`)
+      );
+      if (!compactions.length) {
+        compSec.appendChild(el('div', { className: 'reader-meta' }, 'No compaction checkpoints · full context live'));
+      } else {
+        for (const c of compactions) {
+          const seq = Number(c.seq ?? 0);
+          const sumText = String(c.summaryText ?? c.summary_text ?? c.text ?? '').trim();
+          compSec.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'lens-jump-row',
+                title: `Jump to compaction #${seq}`,
+                onClick: () => jumpFromLensToTurn(seq, true),
+              },
+              el('span', { className: 'lens-seq' }, `#${seq}`),
+              el('span', { className: 'lens-prose' }, sumText || 'Compaction summary')
+            )
+          );
+        }
+      }
+      panel.appendChild(compSec);
+
+      const tailSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Live tail (${fmtNum(liveTail.length)} from #${tailStart})`)
+      );
+      if (!liveTail.length) {
+        tailSec.appendChild(el('div', { className: 'reader-meta' }, 'No uncompacted turns after checkpoint'));
+        panel.appendChild(tailSec);
+      } else {
+        panel.appendChild(tailSec);
+        const frag = document.createDocumentFragment();
+        for (const p of liveTail) {
+          frag.appendChild(renderSpinePairNode(p, sess.harness));
+        }
+        panel.appendChild(frag);
+      }
+      return;
+    }
+
+    if (lens === 'effects') {
+      const localEff = projectClientEffects(sess);
+      const srvItems = inspectData && inspectData.effects && Array.isArray(inspectData.effects.items)
+        ? inspectData.effects.items
+        : [];
+      const srvRes = inspectData && inspectData.resources ? inspectData.resources : null;
+
+      const fileSeqMap = new Map(localEff.files.map((f) => [f.path, f.seq]));
+      if (srvRes && Array.isArray(srvRes.files)) {
+        for (const f of srvRes.files) {
+          if (f && !fileSeqMap.has(f)) fileSeqMap.set(f, null);
+        }
+      }
+      const cmdList = localEff.commands.slice();
+      const seenCmds = new Set(cmdList.map((c) => c.cmd));
+      for (const it of srvItems) {
+        if ((it.tool === 'bash' || it.tool === 'command') && it.details) {
+          const cmd = String(it.details).split('\n')[0].trim().replace(/^\$\s+/, '');
+          if (cmd && !seenCmds.has(cmd) && cmdList.length < 48) {
+            seenCmds.add(cmd);
+            cmdList.push({ cmd, seq: typeof it.seq === 'number' ? it.seq : null });
+          }
+        } else if ((it.tool === 'edit' || it.tool === 'files') && (it.target || it.details)) {
+          const fp = String(it.target || it.details).split(/\s+/)[0].trim();
+          if (fp && /[./\\]/.test(fp) && !fileSeqMap.has(fp)) {
+            fileSeqMap.set(fp, typeof it.seq === 'number' ? it.seq : null);
+          }
+        }
+      }
+      const errList = localEff.errors.slice();
+      if (srvRes && Array.isArray(srvRes.errors)) {
+        const seenErrMsg = new Set(errList.map((e) => e.message));
+        for (const e of srvRes.errors) {
+          if (e && e.message && !seenErrMsg.has(e.message)) {
+            seenErrMsg.add(e.message);
+            errList.push({ message: e.message, seq: typeof e.seq === 'number' ? e.seq : null, tool: e.tool || 'tool' });
+          }
+        }
+      }
+
+      const filesSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Touched files (${fmtNum(fileSeqMap.size)})`)
+      );
+      if (!fileSeqMap.size) {
+        filesSec.appendChild(el('div', { className: 'reader-meta' }, 'No touched files recorded'));
+      } else {
+        for (const [fPath, seq] of fileSeqMap.entries()) {
+          const filterVal = leafName(fPath) || fPath;
+          filesSec.appendChild(
+            el(
+              'div',
+              { className: 'lens-effect-row' },
+              seq !== null && seq !== undefined
+                ? el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'lens-jump-row',
+                      title: `Jump to turn #${seq} (${fPath})`,
+                      onClick: () => jumpFromLensToTurn(seq, true),
+                    },
+                    el('span', { className: 'lens-seq' }, `#${seq}`),
+                    el('span', { className: 'lens-cmd' }, basename(fPath) || fPath)
+                  )
+                : el('span', { className: 'lens-cmd', title: fPath }, basename(fPath) || fPath),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lens-file-btn',
+                  title: `Filter +file:${filterVal} · Alt+Click -file:${filterVal}`,
+                  onClick: (ev) => {
+                    if (state.view !== 'episodes') setActiveView('episodes', false);
+                    applyQueryChange(toggleFacetToken(state.q, 'file', filterVal, ev.altKey), true);
+                  },
+                },
+                `+file:${filterVal}`
+              )
+            )
+          );
+        }
+      }
+      panel.appendChild(filesSec);
+
+      const cmdSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Commands (${fmtNum(cmdList.length)})`)
+      );
+      if (!cmdList.length) {
+        cmdSec.appendChild(el('div', { className: 'reader-meta' }, 'No shell commands recorded'));
+      } else {
+        for (const item of cmdList) {
+          if (item.seq !== null && item.seq !== undefined) {
+            cmdSec.appendChild(
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lens-jump-row',
+                  title: `Jump to turn #${item.seq}`,
+                  onClick: () => jumpFromLensToTurn(item.seq, true),
+                },
+                el('span', { className: 'lens-seq' }, `#${item.seq}`),
+                el('span', { className: 'lens-cmd' }, `$ ${item.cmd}`)
+              )
+            );
+          } else {
+            cmdSec.appendChild(el('div', { className: 'lens-cmd' }, `$ ${item.cmd}`));
+          }
+        }
+      }
+      panel.appendChild(cmdSec);
+
+      const errSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Errors (${fmtNum(errList.length)})`)
+      );
+      if (!errList.length) {
+        errSec.appendChild(el('div', { className: 'reader-meta' }, 'Zero recorded tool errors'));
+      } else {
+        for (const err of errList) {
+          if (err.seq !== null && err.seq !== undefined) {
+            errSec.appendChild(
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lens-jump-row',
+                  title: `Jump to error at #${err.seq}`,
+                  onClick: () => jumpFromLensToTurn(err.seq, true),
+                },
+                el('span', { className: 'lens-seq' }, `#${err.seq}`),
+                el('span', { className: 'lens-err' }, err.message)
+              )
+            );
+          } else {
+            errSec.appendChild(el('div', { className: 'lens-err' }, err.message));
+          }
+        }
+      }
+      panel.appendChild(errSec);
+      return;
+    }
+
+    if (lens === 'trails') {
+      const srvLin = inspectData && inspectData.lineage ? inspectData.lineage : null;
+      const parentObj = sess.parent && sess.parent.id
+        ? sess.parent
+        : srvLin && srvLin.parentSession
+        ? { id: srvLin.parentSession, harness: sess.harness, title: srvLin.parentSession }
+        : null;
+      const children =
+        srvLin && Array.isArray(srvLin.children) && srvLin.children.length > (sess.children || []).length
+          ? srvLin.children
+          : Array.isArray(sess.children)
+          ? sess.children
+          : [];
+      const rawRelated =
+        (inspectData &&
+          (inspectData.related_episodes ||
+            inspectData.glue ||
+            (inspectData.trails && inspectData.trails.related_episodes))) ||
+        sess.related_episodes ||
+        sess.glue;
+      const related = Array.isArray(rawRelated) ? rawRelated : [];
+      const srvCitations = inspectData && Array.isArray(inspectData.citations) ? inspectData.citations : [];
+      const citations = extractClientCitations(sess);
+      const seenCite = new Set(citations.map((c) => c.target.toLowerCase()));
+      for (const sc of srvCitations) {
+        const tgt = typeof sc === 'string' ? sc : sc && (sc.target || sc.id);
+        if (tgt && !seenCite.has(String(tgt).toLowerCase())) {
+          seenCite.add(String(tgt).toLowerCase());
+          citations.push({ target: String(tgt), seq: sc && typeof sc.seq === 'number' ? sc.seq : null });
+        }
+      }
+
+      const linSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Lineage (${(parentObj ? 1 : 0) + children.length})`)
+      );
+      if (!parentObj && !children.length) {
+        linSec.appendChild(el('div', { className: 'reader-meta' }, 'Standalone root session'));
+      } else {
+        if (parentObj) {
+          linSec.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'subagent-row',
+                onClick: () => openSessionReader(parentObj.harness || sess.harness, parentObj.id, undefined, { pushHistory: true }),
+              },
+              el('span', { className: 'harness-tag', hc: harnessColor(parentObj.harness || sess.harness) }, '↑ parent'),
+              el('span', { className: 'subagent-title' }, parentObj.title || parentObj.short_id || parentObj.id),
+              el('span', { className: 'facet-count' }, parentObj.short_id || String(parentObj.id || '').slice(0, 8))
+            )
+          );
+        }
+        for (const ch of children) {
+          linSec.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'subagent-row',
+                onClick: () => openSessionReader(ch.harness || sess.harness, ch.id, undefined, { pushHistory: true }),
+              },
+              el('span', { className: 'harness-tag', hc: harnessColor(ch.harness || sess.harness) }, `[${cleanAgentLabel(ch)}]`),
+              el('span', { className: 'subagent-title' }, ch.title || ch.short_id || ch.id),
+              el('span', { className: 'facet-count' }, ch.short_id || String(ch.id || '').slice(0, 8))
+            )
+          );
+        }
+      }
+      panel.appendChild(linSec);
+
+      const relSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Related episodes (${fmtNum(related.length)})`)
+      );
+      if (!related.length) {
+        relSec.appendChild(el('div', { className: 'reader-meta' }, 'No cross-episode trails recorded'));
+      } else {
+        for (const rel of related) {
+          if (!rel || !rel.id) continue;
+          const relHarness = rel.harness || '';
+          relSec.appendChild(
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'subagent-row',
+                onClick: () => openSessionReader(relHarness, rel.id, undefined, { pushHistory: true }),
+              },
+              el('span', { className: 'harness-tag', hc: harnessColor(relHarness) }, `[${relHarness || rel.kind || 'related'}]`),
+              el('span', { className: 'subagent-title' }, rel.title || rel.short_id || rel.id),
+              el('span', { className: 'facet-count' }, rel.reason || rel.kind || rel.short_id || String(rel.id).slice(0, 8))
+            )
+          );
+        }
+      }
+      panel.appendChild(relSec);
+
+      const citeSec = el(
+        'div',
+        { className: 'lens-sec' },
+        el('div', { className: 'lens-sec-head' }, `Citations (${fmtNum(citations.length)})`)
+      );
+      if (!citations.length) {
+        citeSec.appendChild(el('div', { className: 'reader-meta' }, 'No deja:<id> citations in transcript'));
+      } else {
+        for (const c of citations) {
+          citeSec.appendChild(
+            el(
+              'div',
+              { className: 'lens-effect-row' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lens-citation-link',
+                  title: `Open cited session ${c.target}`,
+                  onClick: () => openCitedTarget(c.target),
+                },
+                `deja:${c.target.replace(/^deja:/i, '')}`
+              ),
+              c.seq !== null && c.seq !== undefined
+                ? el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'ghost-btn',
+                      title: `Jump to turn #${c.seq}`,
+                      onClick: () => jumpFromLensToTurn(c.seq, false),
+                    },
+                    `#${c.seq}`
+                  )
+                : null
+            )
+          );
+        }
+      }
+      panel.appendChild(citeSec);
+    }
+  }
+
+  function setReaderLens(nextLens) {
+    if (!state.reader.open) return;
+    const norm = VALID_READER_LENSES.has(nextLens) ? nextLens : 'turns';
+    if (state.reader.lens === norm) return;
+    state.reader.lens = norm;
+    if (norm === 'turns') {
+      syncReaderLensTabs();
+    } else {
+      renderReaderLensPanel();
+    }
   }
 
   function renderReaderLineage(sess) {
@@ -4320,10 +5935,20 @@
     if (metaEl) {
       const cleanProj = shortProject(sess.project);
       const showProj = cleanProj && cleanProj.toLowerCase() !== String(sess.harness || '').toLowerCase() ? cleanProj : '';
+      const shownCount = Array.isArray(sess.display_messages)
+        ? sess.display_messages.length
+        : Array.isArray(sess.messages)
+        ? sess.messages.length
+        : 0;
+      const totalTurns = Number(sess.messages_total || shownCount);
+      const turnsLabel =
+        sess.messages_capped && shownCount > 0 && shownCount < totalTurns
+          ? `${fmtNum(shownCount)} / ${fmtNum(totalTurns)} turns`
+          : `${fmtNum(totalTurns)} turns`;
       const bits = [
         showProj,
         fmtTime(sess.updated),
-        `${fmtNum(sess.messages_total || (sess.messages || []).length)} turns`,
+        turnsLabel,
         sess.words ? `${fmtNum(sess.words)} words` : '',
         sess.short_id || String(sess.id || '').slice(0, 8),
       ].filter(Boolean);
@@ -4331,6 +5956,8 @@
     }
 
     const openBtn = document.getElementById('reader-open-btn');
+    const transmuteBtn = document.getElementById('reader-transmute-btn');
+    const pointBtn = document.getElementById('reader-point-btn');
     const canOpen = isOpenable(sess);
     showReaderOpenStatus('', '');
     if (openBtn) {
@@ -4345,6 +5972,19 @@
         openBtn.hidden = true;
       }
     }
+    if (transmuteBtn) {
+      delete transmuteBtn.dataset.state;
+      transmuteBtn.disabled = false;
+      transmuteBtn.removeAttribute('aria-busy');
+      transmuteBtn.hidden = !canTransmuteSession(sess);
+    }
+    if (pointBtn) {
+      delete pointBtn.dataset.state;
+      delete pointBtn.dataset.pendingCopy;
+      if (pointBtn.dataset.origLabel) pointBtn.textContent = pointBtn.dataset.origLabel;
+      pointBtn.disabled = false;
+      pointBtn.hidden = !canPointSession(sess);
+    }
 
     if (webLink) {
       delete webLink.dataset.state;
@@ -4354,7 +5994,7 @@
       const isAgyWeb = sess.harness === 'antigravity' && Boolean(safeURL);
       const isFallbackWeb = !canOpen && !isAgyWeb && Boolean(safeURL);
       if (isAgyWeb) {
-        webLink.textContent = 'agy-web ↗';
+        webLink.textContent = 'Web ↗';
         webLink.title = openTooltip(sess, 'agy-web');
         webLink.hidden = false;
       } else if (isFallbackWeb) {
@@ -4387,6 +6027,8 @@
       state.reader.matchCursor = -1;
       syncReaderFoldControls();
       turnsBox.appendChild(el('div', { className: 'empty-state' }, 'Session has no stored turns.'));
+      if (state.reader.lens !== 'turns') renderReaderLensPanel();
+      else syncReaderLensTabs();
       return;
     }
 
@@ -4512,9 +6154,14 @@
     state.reader.hitList = computeActiveHitList(rawHits);
     state.reader.matchCursor = findHitCursorForTurn(state.reader.hitList, jumpTurnIndex, false);
     syncReaderFoldControls();
+    if (state.reader.lens !== 'turns') {
+      renderReaderLensPanel();
+    } else {
+      syncReaderLensTabs();
+    }
 
     const initialHit = state.reader.matchCursor >= 0 ? state.reader.hitList[state.reader.matchCursor] : null;
-    if (jumpTurnIndex !== null && jumpTurnIndex !== undefined) {
+    if (state.reader.lens === 'turns' && jumpTurnIndex !== null && jumpTurnIndex !== undefined) {
       requestAnimationFrame(() => scrollToReaderTurn(jumpTurnIndex, initialHit));
     }
   }
@@ -4524,13 +6171,7 @@
     if (!activeHit || activeHit.spanIdx < 0 || typeof activeHit.getContainer !== 'function') return null;
     const container = activeHit.getContainer();
     if (!container || typeof container.querySelectorAll !== 'function') return null;
-    let marks = container.querySelectorAll(`mark[data-span-idx="${activeHit.spanIdx}"]`);
-    if (!marks.length) {
-      const allMarks = container.querySelectorAll('mark');
-      if (activeHit.spanIdx < allMarks.length) {
-        marks = [allMarks[activeHit.spanIdx]];
-      }
-    }
+    const marks = container.querySelectorAll(`mark[data-span-idx="${activeHit.spanIdx}"]`);
     let first = null;
     marks.forEach((m) => {
       m.classList.add('is-current-mark');
@@ -4775,6 +6416,27 @@
         ? el('span', { className: 'topic-drift-tag', title: `${fmtNum(driftCount)} newer sessions since 5C update` }, `▲ ${fmtNum(driftCount)} drift`)
         : burstLevel >= 2
         ? el('span', { className: 'topic-burst-tag', title: 'Recent burst of activity' }, '▲ surge')
+        : null,
+      driftCount > 0 && Array.isArray(t.drift_episodes) && t.drift_episodes.length > 0
+        ? el(
+            'span',
+            { className: 'topic-drift-links' },
+            t.drift_episodes.slice(0, 2).map((dep) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'drift-link',
+                  title: dep.title || dep.id,
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    openSessionReader(dep.harness, dep.id, undefined, { pushHistory: true });
+                  },
+                },
+                dep.short_id || String(dep.id || '').slice(0, 8)
+              )
+            )
+          )
         : null
     );
 
@@ -4803,11 +6465,14 @@
     const headRow = el('div', { className: 'topic-row-head' }, left, right);
 
     const summaryText = String(t.summary || t.latest_conclusion || '').trim();
+    const latestText = !isEmergent ? String(t.latest_conclusion || '').trim() : '';
     let summaryNode = null;
     if (summaryText) {
       summaryNode = el('div', { className: 'topic-row-summary' });
       renderRichInline(summaryNode, summaryText, { isCarve: t.domain === 'research' });
     }
+    const showLatest = Boolean(latestText && (!summaryText || !isDuplicateOfHeadline(latestText, summaryText)));
+    const latestNode = showLatest ? el('div', { className: 'topic-row-latest' }, `↳ ${latestText}`) : null;
 
     const metaTokens = [];
     const seenMeta = new Set();
@@ -4820,7 +6485,7 @@
       metaTokens.push(clean);
     };
 
-    (Array.isArray(t.subsumed_tags) ? t.subsumed_tags : []).slice(0, 4).forEach(addMetaToken);
+    (Array.isArray(t.subsumed_tags) ? t.subsumed_tags : []).slice(0, 3).forEach(addMetaToken);
     (Array.isArray(t.repos) ? t.repos : []).slice(0, 3).forEach((r) => {
       if (!seenMeta.has(`repo:${String(r).toLowerCase()}`)) addMetaToken(`repo:${r}`);
     });
@@ -4828,9 +6493,9 @@
       if (!seenMeta.has(`host:${String(h).toLowerCase()}`)) addMetaToken(`ssh ${h}`);
     });
     (Array.isArray(t.top_files) ? t.top_files : []).slice(0, 2).forEach((f) => addMetaToken(leafName(f)));
-    (Array.isArray(t.top_commands) ? t.top_commands : []).slice(0, 1).forEach((c) => {
-      const cleanCmd = cleanCommandDisplay(c) || c;
-      addMetaToken(cleanCmd);
+    (Array.isArray(t.top_commands) ? t.top_commands : []).slice(0, 2).forEach((c) => {
+      const cleanCmd = cleanCommandDisplay(c);
+      if (cleanCmd) addMetaToken(cleanCmd);
     });
     if (metaTokens.length < 3 && Array.isArray(t.signature_terms)) {
       t.signature_terms.slice(0, 4).forEach(addMetaToken);
@@ -4868,6 +6533,7 @@
       },
       headRow,
       summaryNode,
+      latestNode,
       metaRow
     );
   }
@@ -5132,7 +6798,16 @@
       legendEl.appendChild(el('span', { className: 'legend-item' }, el('i', { className: 'legend-dot' }), 'edits'));
       legendEl.appendChild(el('span', { className: 'legend-item' }, el('i', { className: 'legend-hollow' }), 'chat/read'));
       legendEl.appendChild(el('span', { className: 'legend-item' }, '◌ subagents'));
-      legendEl.appendChild(el('span', { className: 'legend-item' }, '— lineage · -- continuation'));
+      const hasCiteOrGlue = edges.some(
+        (e) => e && (e.kind === 'citation' || e.kind === 'cited' || e.kind === 'glue' || e.kind === 'trail')
+      );
+      legendEl.appendChild(
+        el(
+          'span',
+          { className: 'legend-item' },
+          hasCiteOrGlue ? '— lineage · -- continuation · ·· citation/glue' : '— lineage · -- continuation'
+        )
+      );
     }
 
     if (!lanes.length || !nodes.length) {
@@ -5327,9 +7002,17 @@
         const c2x = b.x - (b.x >= a.x ? dx : -dx);
         dPath = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} C ${c1x.toFixed(1)} ${a.y.toFixed(1)}, ${c2x.toFixed(1)} ${b.y.toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
       }
+      const edgeClass =
+        e.kind === 'lineage'
+          ? 'svg-edge-lineage'
+          : e.kind === 'citation' || e.kind === 'cited'
+          ? 'svg-edge-citation'
+          : e.kind === 'glue' || e.kind === 'trail'
+          ? 'svg-edge-glue'
+          : 'svg-edge-continuation';
       const pathNode = svgEl('path', {
         d: dPath,
-        class: e.kind === 'lineage' ? 'svg-edge-lineage' : 'svg-edge-continuation',
+        class: edgeClass,
       });
       edgeGroup.appendChild(pathNode);
       edgeRecords.push({ from: e.from_id, to: e.to_id, el: pathNode });
@@ -5772,33 +7455,65 @@
   }
 
   function activeEpisodeForCopy() {
+    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
+      const sel = state.episodes[state.selectedIndex];
+      if (
+        state.reader.open &&
+        state.reader.session &&
+        state.reader.session.id === sel.id &&
+        String(state.reader.session.harness || '') === String(sel.harness || '')
+      ) {
+        return state.reader.session;
+      }
+      return sel;
+    }
     if (state.reader.open && state.reader.session) {
       return state.reader.session;
     }
     if (state.view !== 'episodes') {
       return null;
     }
-    if (state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
-      return state.episodes[state.selectedIndex];
-    }
     return state.episodes[0] || null;
   }
 
   function activeEpisodeForOpen() {
+    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
+      const sel = state.episodes[state.selectedIndex];
+      if (
+        state.reader.open &&
+        state.reader.session &&
+        state.reader.session.id === sel.id &&
+        String(state.reader.session.harness || '') === String(sel.harness || '')
+      ) {
+        return {
+          item: state.reader.session,
+          btn: document.getElementById('reader-open-btn'),
+        };
+      }
+      const rowBtn = document.querySelector(`.ep-row[data-index="${state.selectedIndex}"] .row-act-open`);
+      return {
+        item: sel,
+        btn: rowBtn || (state.reader.open ? document.getElementById('reader-open-btn') : null),
+      };
+    }
     if (state.reader.open && state.reader.session) {
       return {
         item: state.reader.session,
         btn: document.getElementById('reader-open-btn'),
       };
     }
-    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
-      const rowBtn = document.querySelector(`.ep-row[data-index="${state.selectedIndex}"] .row-act-open`);
-      return {
-        item: state.episodes[state.selectedIndex],
-        btn: rowBtn,
-      };
-    }
     return null;
+  }
+
+  function previewSelectedEpisodeInReader() {
+    if (!state.reader.open || state.view !== 'episodes') return;
+    if (state.selectedIndex < 0 || state.selectedIndex >= state.episodes.length) return;
+    const ep = state.episodes[state.selectedIndex];
+    if (!ep || !ep.id) return;
+    openSessionReader(ep.harness, ep.id, hottestTurnForEpisode(ep), {
+      pushHistory: false,
+      replaceHistory: true,
+    });
   }
 
   function firstVisibleRowIndex(selector) {
@@ -5848,6 +7563,14 @@
 
     // 0ms instant Back/Forward when only the open session reader changed
     if (!searchChanged && !viewChanged && !topicsFilterChanged && !graphDaysChanged && !noteStateChanged) {
+      if (state.view === 'episodes' && !state.reader.open) {
+        if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
+          selectEpisode(histState.selectedIndex, false);
+        }
+        if (typeof histState.scrollY === 'number' && histState.scrollY >= 0) {
+          window.scrollTo({ top: histState.scrollY, behavior: 'instant' });
+        }
+      }
       return;
     }
 
@@ -5930,6 +7653,7 @@
           input.blur();
           engageKeyboardNav();
           selectEpisode(state.selectedIndex < 0 ? 0 : state.selectedIndex, true);
+          previewSelectedEpisodeInReader();
         } else if (
           ev.key === 'ArrowDown' &&
           state.view === 'topics' &&
@@ -6038,20 +7762,29 @@
     const loadMoreBtn = document.getElementById('load-more-btn');
     if (loadMoreBtn) {
       loadMoreBtn.addEventListener('click', () => {
+        if (searchTimer || state.loadedQuerySig !== currentQuerySig()) {
+          runSearch(true);
+          return;
+        }
         state.offset = state.episodes.length;
         runSearch(false);
       });
     }
 
-    // Reader controls
+    // Reader & Basket controls
     const closeBtn = document.getElementById('reader-close');
     const prevBtn = document.getElementById('reader-prev-match');
     const nextBtn = document.getElementById('reader-next-match');
     const foldBtn = document.getElementById('reader-fold-work');
     const openBtn = document.getElementById('reader-open-btn');
+    const transmuteBtn = document.getElementById('reader-transmute-btn');
+    const pointBtn = document.getElementById('reader-point-btn');
+    const openStatusSlot = document.getElementById('reader-open-status');
     const webBtn = document.getElementById('reader-web-link');
     const copyResumeBtn = document.getElementById('reader-copy-resume');
     const copyIdBtn = document.getElementById('reader-copy-id');
+    const basketPointBtn = document.getElementById('basket-point-btn');
+    const basketClearBtn = document.getElementById('basket-clear-btn');
 
     if (closeBtn) closeBtn.addEventListener('click', () => closeSessionReader({ pushHistory: true }));
     if (prevBtn) prevBtn.addEventListener('click', () => stepReaderMatch(-1));
@@ -6062,6 +7795,39 @@
         const s = state.reader.session;
         if (s && isOpenable(s)) triggerOpenSession(s, 'auto', openBtn);
       });
+    }
+    if (transmuteBtn) {
+      transmuteBtn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && canTransmuteSession(s)) triggerOpenSession(s, 'transmute', transmuteBtn);
+      });
+    }
+    if (pointBtn) {
+      pointBtn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && canPointSession(s)) triggerPointSession(s, pointBtn);
+      });
+    }
+    if (openStatusSlot) {
+      openStatusSlot.addEventListener('click', () => {
+        if (openStatusSlot.dataset.armed === '1' && state.pendingPointerCopy) {
+          const cached = state.pendingPointerCopy;
+          state.pendingPointerCopy = '';
+          delete openStatusSlot.dataset.armed;
+          openStatusSlot.textContent = '';
+          openStatusSlot.removeAttribute('title');
+          copyText(cached, null, 'Copied pointer', { preserveIndent: true, alwaysToast: true });
+        }
+      });
+    }
+    document.querySelectorAll('#reader-lens-bar .lens-tab').forEach((tab) => {
+      tab.addEventListener('click', () => setReaderLens(tab.dataset.lens || 'turns'));
+    });
+    if (basketPointBtn) {
+      basketPointBtn.addEventListener('click', () => triggerPointBasket(basketPointBtn));
+    }
+    if (basketClearBtn) {
+      basketClearBtn.addEventListener('click', clearEpisodeBasket);
     }
     if (webBtn) {
       webBtn.addEventListener('click', () => {
@@ -6192,6 +7958,39 @@
         return;
       }
 
+      if ((ev.key === 'y' || ev.code === 'KeyY') && !ev.shiftKey && state.reader.open) {
+        const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed && String(sel.toString() || '').trim().length > 0) {
+          return;
+        }
+        const target = resolveActiveReaderTurnForYank();
+        if (target) {
+          ev.preventDefault();
+          triggerTurnCopy(target.msg, target.sess, target.btn, { raw: false, range: false });
+        }
+        return;
+      }
+
+      if ((ev.key === 'x' || ev.code === 'KeyX') && !ev.shiftKey) {
+        let epTarget = null;
+        if (state.view === 'episodes') {
+          if (state.selectedIndex < 0 && state.episodes.length > 0) {
+            const firstIdx = window.scrollY > 80 ? firstVisibleRowIndex('.ep-row') : 0;
+            selectEpisode(firstIdx, false);
+          }
+          if (state.selectedIndex >= 0 && state.episodes[state.selectedIndex]) {
+            epTarget = state.episodes[state.selectedIndex];
+          }
+        } else if (state.reader.open && state.reader.session) {
+          epTarget = state.reader.session;
+        }
+        if (epTarget && canPointSession(epTarget)) {
+          ev.preventDefault();
+          toggleEpisodeBasket(epTarget);
+        }
+        return;
+      }
+
       if (ev.key === 'o' || ev.code === 'KeyO') {
         const resolved = activeEpisodeForOpen();
         if (resolved && isOpenable(resolved.item)) {
@@ -6255,6 +8054,7 @@
               ? firstVisibleRowIndex('.ep-row')
               : state.selectedIndex + 1;
           selectEpisode(nextIdx, true);
+          previewSelectedEpisodeInReader();
         } else if (ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
           ev.preventDefault();
           engageKeyboardNav();
@@ -6265,6 +8065,7 @@
               ? 0
               : state.selectedIndex - 1;
           selectEpisode(prevIdx, true);
+          previewSelectedEpisodeInReader();
         } else if (ev.key === 'Enter' && state.selectedIndex >= 0 && state.episodes[state.selectedIndex]) {
           if (ev.target instanceof Element && ev.target.closest('button, a, summary, [role="button"]')) {
             return;

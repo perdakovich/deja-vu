@@ -239,6 +239,12 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"reader-open-btn",
 		"reader-open-status",
 		"open-status-slot",
+		"reader-transmute-btn",
+		"reader-point-btn",
+		"reader-lens-bar",
+		"reader-lens-panel",
+		"basket-bar",
+		"basket-point-btn",
 	} {
 		if !strings.Contains(html, requiredHTML) {
 			t.Errorf("index.html missing required Wave-3/4 element/class %q", requiredHTML)
@@ -266,6 +272,14 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"firstVisibleRowIndex",
 		"[Thinking]",
 		"Sources:",
+		"preserveIndent",
+		"buildCodeFenceNode",
+		"/api/turn",
+		"pinnedBasket",
+		"transmute",
+		"bucket",
+		"/api/inspect",
+		"related_episodes",
 	} {
 		if !strings.Contains(js, requiredJS) {
 			t.Errorf("app.js missing required interaction/API primitive %q", requiredJS)
@@ -301,6 +315,13 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"topic-drift-tag",
 		"facet-badge-auto",
 		"facet-badge-drift",
+		"turn-head-right",
+		"turn-copy-btn",
+		"turn-code-block",
+		"code-copy-btn",
+		"lens-tab",
+		"svg-edge-citation",
+		"svg-edge-glue",
 	} {
 		if !strings.Contains(cleanCSS, "."+sharedClass) {
 			t.Errorf("app.css missing shared v2/v3 selector .%s", sharedClass)
