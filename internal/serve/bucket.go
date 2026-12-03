@@ -138,12 +138,20 @@ func checkBucketPathLexical(project, p string) (string, error) {
 	return clean, nil
 }
 
-// isBucketableCatalogPathFast verifies at catalog build time that rawPath
-// passes full symlink-resolved and SQLite-header validation so CanBucket and
-// HasSourceFile never disagree with POST /api/open.
+// isBucketableCatalogPathFast performs the fast lexical + non-following Lstat
+// regular-file precheck during catalog load (avoiding open()/read() storms on
+// thousands of entries); full ValidateBucketTranscriptPath runs lazily on the
+// paginated EpisodeSummary slice and SessionWithFocus.
 func isBucketableCatalogPathFast(project, rawPath string) bool {
-	_, _, err := ValidateBucketTranscriptPath(project, rawPath)
-	return err == nil
+	clean, err := checkBucketPathLexical(project, rawPath)
+	if err != nil {
+		return false
+	}
+	lfi, err := os.Lstat(clean)
+	if err != nil || !lfi.Mode().IsRegular() {
+		return false
+	}
+	return true
 }
 
 // ValidateBucketTranscriptPath verifies that rawPath is an existing regular

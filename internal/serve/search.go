@@ -2058,6 +2058,15 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		resumeCmd = openInfo.ResumeCmd
 	}
 
+	canBucket := ent.canBucket
+	sourceKind := ent.sourceKind
+	if canBucket {
+		if _, _, verr := ValidateBucketTranscriptPath(ent.meta.Project, ent.meta.Path); verr != nil {
+			canBucket = false
+			sourceKind = ""
+		}
+	}
+
 	return EpisodeSummary{
 		ID:             safeSessionID(ent.meta.ID),
 		ShortID:        ent.shortID,
@@ -2092,10 +2101,10 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		OpenKind:       openInfo.OpenKind,
 		OpenLabel:      openInfo.OpenLabel,
 		TermURI:        openInfo.TermURI,
-		CanBucket:      ent.canBucket,
+		CanBucket:      canBucket,
 		CanTransmute:   ent.canTransmute,
-		HasSourceFile:  ent.canBucket,
-		SourceKind:     ent.sourceKind,
+		HasSourceFile:  canBucket,
+		SourceKind:     sourceKind,
 	}
 }
 
