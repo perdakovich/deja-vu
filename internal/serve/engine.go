@@ -43,6 +43,8 @@ type catalogEntry struct {
 	isSpawned      bool
 	isPreserved    bool
 	isNote         bool
+	canBucket      bool
+	canTransmute   bool
 	primaryRepo    string
 	commands       []string
 	touchedSafe    []string
@@ -62,25 +64,25 @@ type catalogEntry struct {
 }
 
 type catalogSnapshot struct {
-	stamp                string
-	topicsStamp          string
-	policyStamp          string
-	vecStamp             string
-	noteMetaSig          string
-	vec                  *sidecarHandle
-	policyRule           string
-	policyWithheld       int
-	hiddenProjects       map[string]bool
-	entries              []*catalogEntry
-	byKey                map[string]*catalogEntry
-	byID                 map[string][]*catalogEntry
-	visibleCount         int
-	collapsedCount       int
-	preservedCount       int
-	harnesses            int
-	harnessColors        map[string]string
-	dateStart            string
-	dateEnd              string
+	stamp          string
+	topicsStamp    string
+	policyStamp    string
+	vecStamp       string
+	noteMetaSig    string
+	vec            *sidecarHandle
+	policyRule     string
+	policyWithheld int
+	hiddenProjects map[string]bool
+	entries        []*catalogEntry
+	byKey          map[string]*catalogEntry
+	byID           map[string][]*catalogEntry
+	visibleCount   int
+	collapsedCount int
+	preservedCount int
+	harnesses      int
+	harnessColors  map[string]string
+	dateStart      string
+	dateEnd        string
 	topics         []parsedTopic
 	topicSlugs     []string
 	autoTopics     *autoTopicCatalog
@@ -632,29 +634,29 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 		topicSlugs = append(topicSlugs, t.slug)
 	}
 	return &catalogSnapshot{
-		stamp:                index.Stamp(dir),
-		topicsStamp:          curTopicsStamp,
-		policyStamp:          curPolicyStamp,
-		vecStamp:             vecStamp,
-		noteMetaSig:          noteSigB.String(),
-		vec:                  vec,
-		policyRule:           policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
-		policyWithheld:       withheld,
-		hiddenProjects:       hiddenProjects,
-		entries:              entries,
-		byKey:                byKey,
-		byID:                 byID,
-		visibleCount:         visibleCount,
-		collapsedCount:       collapsedCount,
-		preservedCount:       preservedCount,
-		harnesses:            len(harnessNames),
-		harnessColors:        harnesscolor.Map(harnessNames),
-		dateStart:            dateStart,
-		dateEnd:              dateEnd,
-		topics:          topics,
-		topicSlugs:      topicSlugs,
-		autoTopics:      autoTopics,
-		rules:           rules,
+		stamp:          index.Stamp(dir),
+		topicsStamp:    curTopicsStamp,
+		policyStamp:    curPolicyStamp,
+		vecStamp:       vecStamp,
+		noteMetaSig:    noteSigB.String(),
+		vec:            vec,
+		policyRule:     policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
+		policyWithheld: withheld,
+		hiddenProjects: hiddenProjects,
+		entries:        entries,
+		byKey:          byKey,
+		byID:           byID,
+		visibleCount:   visibleCount,
+		collapsedCount: collapsedCount,
+		preservedCount: preservedCount,
+		harnesses:      len(harnessNames),
+		harnessColors:  harnesscolor.Map(harnessNames),
+		dateStart:      dateStart,
+		dateEnd:        dateEnd,
+		topics:         topics,
+		topicSlugs:     topicSlugs,
+		autoTopics:     autoTopics,
+		rules:          rules,
 	}, nil
 }
 
@@ -688,6 +690,9 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 	}
 	title, rawTitle := synthesizeTitle(meta, cmds)
 	projSafe := safePath(meta.Project)
+	isNote := meta.IsPromotedNote() || meta.Lifecycle != "" || strings.EqualFold(meta.Harness, model.NotesHarness)
+	canBucket := !meta.IsImported() && !isNote && isBucketableCatalogPathFast(meta.Project, meta.Path)
+	canTransmute := !meta.IsImported() && !isNote && !strings.EqualFold(strings.TrimSpace(meta.Harness), "antigravity")
 	return &catalogEntry{
 		key:            meta.Key(),
 		shortID:        digest.Short(safeSessionID(meta.ID)),
@@ -698,7 +703,9 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		harnessColor:   harnesscolor.Hex(meta.Harness),
 		isSpawned:      isSpawnedSession(meta),
 		isPreserved:    !meta.IsImported() && isPreservedFile(meta),
-		isNote:         meta.IsPromotedNote() || meta.Lifecycle != "",
+		isNote:         isNote,
+		canBucket:      canBucket,
+		canTransmute:   canTransmute,
 		commands:       cmds,
 		touchedSafe:    touchedSafe,
 		touchedLow:     touchedLow,

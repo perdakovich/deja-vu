@@ -556,14 +556,20 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 	harness := strings.TrimSpace(req.Harness)
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 
+	if target == "" {
+		target = "auto"
+	}
+	if target == "bucket" {
+		return e.openBucket(ctx, e.snapshot(), req)
+	}
+	if target == "transmute" {
+		return e.openTransmute(ctx, e.snapshot(), req)
+	}
 	if id == "" || !safeIDPattern.MatchString(id) {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
 	}
 	if harness != "" && !safeIDPattern.MatchString(harness) {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid harness")
-	}
-	if target == "" {
-		target = "auto"
 	}
 	switch target {
 	case "auto", "terminal", "browser", "agy-web":
@@ -573,7 +579,7 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 
 	snap := e.snapshot()
 	ent := findCatalogEntry(snap, harness, id)
-	if ent == nil {
+	if ent == nil || isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, ent.meta.Path, "") {
 		return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 	}
 	if ent.meta.IsImported() {
@@ -669,12 +675,13 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 // DesktopLauncher spawns local terminals (st + wrapthrone) and routes browser
 // sessions through the Gorge/gb UDS daemon with OS opener fallback.
 type DesktopLauncher struct {
-	lookPath func(bin string, env []string) (string, error)
-	startCmd func(cmd *exec.Cmd) (int, error)
-	environ  func() []string
-	homeDir  func() string
-	gbSocket func() string
-	goos     string
+	lookPath   func(bin string, env []string) (string, error)
+	startCmd   func(cmd *exec.Cmd) (int, error)
+	environ    func() []string
+	homeDir    func() string
+	gbSocket   func() string
+	copyBucket func(goos, uriList, pointerPath string, env []string) bool
+	goos       string
 }
 
 // NewDesktopLauncher constructs the production local desktop launcher.
@@ -687,8 +694,9 @@ func NewDesktopLauncher() *DesktopLauncher {
 			h, _ := os.UserHomeDir()
 			return h
 		},
-		gbSocket: defaultGBSocketPath,
-		goos:     runtime.GOOS,
+		gbSocket:   defaultGBSocketPath,
+		copyBucket: defaultCopyBucketClipboard,
+		goos:       runtime.GOOS,
 	}
 }
 
@@ -792,10 +800,12 @@ func isExecutableFile(p string) bool {
 // Gorge UDS daemon (with OS browser opener fallback).
 func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
 	switch spec.Target {
-	case "terminal":
+	case "terminal", "transmute":
 		return l.launchTerminal(spec)
 	case "browser", "agy-web":
 		return l.launchBrowser(ctx, spec)
+	case "bucket":
+		return l.launchBucket(spec)
 	default:
 		return OpenResponse{}, fmt.Errorf("unsupported launch target %q", spec.Target)
 	}
@@ -854,14 +864,28 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 	if _, err := l.startCmd(cmd); err != nil {
 		return OpenResponse{}, err
 	}
+	action := "spawned"
+	outTarget := "terminal"
+	label := "opened in st"
+	if spec.Target == "transmute" {
+		action = "transmuted"
+		outTarget = "transmute"
+		binName := "agy"
+		if len(spec.Argv) > 0 && spec.Argv[0] != "" {
+			binName = filepath.Base(spec.Argv[0])
+		}
+		label = "continued in " + binName
+	}
 	return OpenResponse{
-		OK:      true,
-		Action:  "spawned",
-		Target:  "terminal",
-		Label:   "opened in st",
-		Harness: spec.Harness,
-		ID:      spec.ID,
-		ShortID: spec.ShortID,
+		OK:          true,
+		Action:      action,
+		Target:      outTarget,
+		Label:       label,
+		Harness:     spec.Harness,
+		ID:          spec.ID,
+		ShortID:     spec.ShortID,
+		PointerPath: spec.PointerPath,
+		URI:         spec.URI,
 	}, nil
 }
 

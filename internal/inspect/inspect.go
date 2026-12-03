@@ -131,6 +131,18 @@ func CanonicalView(raw string) string {
 	return canonicalView(raw)
 }
 
+// BuildSpine projects the clean Q->A dialogue spine directly from an already
+// loaded model.Session with reasoning blocks stripped.
+func BuildSpine(s model.Session) *SpineView {
+	return buildSpine(s, "")
+}
+
+// BuildState projects compaction summaries and live uncompacted dialogue turns
+// directly from an already loaded model.Session.
+func BuildState(s model.Session) *StateView {
+	return buildState(s, "")
+}
+
 func canonicalView(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {

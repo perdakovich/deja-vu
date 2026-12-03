@@ -203,17 +203,18 @@ var (
 		"--json", "--html", "--redaction", "--impact", "--card", "--year", "--no-index",
 		"--harness", "--project", "--since", "--role",
 	}
-	doctorFlags   = []string{"--json", "--offline", "--deep", "--all"}
-	viewFlags     = []string{"--out", "--no-open"}
-	serveFlags    = []string{"--addr", "--no-open", "--read-only", "--topics-dir"}
-	logFlags      = []string{"--json", "--jsonl", "--last"}
-	rememberFlags = []string{"--project", "--tag", "--repo"}
-	restoreFlags  = []string{"--force", "--span", "--out", "--all"}
-	promoteFlags  = []string{"--state", "--note", "--to", "--tag", "--repo"}
-	handoffFlags  = []string{"--to", "--project", "--harness", "--exec"}
-	statusFlags   = []string{"--json", "--harness"}
-	trailFlags    = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}
-	auditFlags    = []string{"--json", "--secrets", "--fail-on-secrets"}
+	doctorFlags    = []string{"--json", "--offline", "--deep", "--all"}
+	viewFlags      = []string{"--out", "--no-open"}
+	serveFlags     = []string{"--addr", "--no-open", "--read-only", "--topics-dir"}
+	logFlags       = []string{"--json", "--jsonl", "--last"}
+	rememberFlags  = []string{"--project", "--tag", "--repo"}
+	restoreFlags   = []string{"--force", "--span", "--out", "--all"}
+	promoteFlags   = []string{"--state", "--note", "--to", "--tag", "--repo"}
+	handoffFlags   = []string{"--to", "--project", "--harness", "--exec"}
+	transmuteFlags = []string{"--to", "--project", "--harness", "--exec"}
+	statusFlags    = []string{"--json", "--harness"}
+	trailFlags     = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}
+	auditFlags     = []string{"--json", "--secrets", "--fail-on-secrets"}
 )
 
 var searchFlags = []string{

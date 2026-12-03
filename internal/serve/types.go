@@ -20,35 +20,45 @@ type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string
 
 // OpenRequest is the wire payload for POST /api/open.
 type OpenRequest struct {
-	Harness string `json:"harness"` // optional if id unique; if set, must match safeIDPattern
-	ID      string `json:"id"`      // required; must match safeIDPattern
-	Target  string `json:"target"`  // ""|"auto" (default), "terminal", "browser", "agy-web"
+	Harness string   `json:"harness"`       // optional if id unique; if set, must match safeIDPattern
+	ID      string   `json:"id"`            // required unless target=="bucket" with non-empty ids
+	IDs     []string `json:"ids,omitempty"` // optional multi-session basket for target=="bucket" ("<id>" or "<harness>:<id>")
+	Target  string   `json:"target"`        // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket"
+	To      string   `json:"to,omitempty"`  // optional target agent for target=="transmute" (defaults to "antigravity")
 }
 
 // OpenResponse is the wire payload returned by POST /api/open.
 type OpenResponse struct {
-	OK        bool   `json:"ok"`
-	Action    string `json:"action"` // "spawned" | "focused" | "opened"
-	Target    string `json:"target"` // "terminal" | "browser" | "agy-web"
-	Label     string `json:"label"`  // "opened in st" | "focused Firefox tab" | "opened in Firefox" | "opened in browser"
-	Harness   string `json:"harness"`
-	ID        string `json:"id"`
-	ShortID   string `json:"short_id"`
-	WebURL    string `json:"web_url,omitempty"`
-	Container string `json:"container,omitempty"`
+	OK              bool   `json:"ok"`
+	Action          string `json:"action"` // "spawned" | "focused" | "opened" | "transmuted" | "bucketed"
+	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	Label           string `json:"label"`
+	Harness         string `json:"harness"`
+	ID              string `json:"id"`
+	ShortID         string `json:"short_id"`
+	WebURL          string `json:"web_url,omitempty"`
+	Container       string `json:"container,omitempty"`
+	PointerPath     string `json:"pointer_path,omitempty"`
+	URI             string `json:"uri,omitempty"`
+	Count           int    `json:"count,omitempty"`
+	ClipboardCopied bool   `json:"clipboard_copied,omitempty"`
 }
 
 // LaunchSpec holds validated, server-resolved launch parameters handed to a Launcher.
 type LaunchSpec struct {
-	Harness   string
-	ID        string
-	ShortID   string
-	Target    string   // resolved: "terminal" | "browser" | "agy-web"
-	WorkDir   string   // validated existing absolute dir (or "")
-	Argv      []string // raw argv without shell interpolation
-	Title     string   // terminal window title
-	WebURL    string   // validated http/https URL
-	Container string   // optional Firefox cookieStoreId
+	Harness     string
+	ID          string
+	ShortID     string
+	Target      string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	WorkDir     string   // validated existing absolute dir (or "")
+	Argv        []string // raw argv without shell interpolation
+	Title       string   // terminal window title
+	WebURL      string   // validated http/https URL
+	Container   string   // optional Firefox cookieStoreId
+	PointerPath string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
+	URI         string   // RFC 8089 file:// URI for target=="bucket"
+	URIList     string   // CRLF-delimited file:// URIs for X11/Wayland text/uri-list clipboard
+	Count       int      // number of staged/pointed files for target=="bucket"
 }
 
 // Launcher executes a server-resolved LaunchSpec on the local desktop.
@@ -283,6 +293,8 @@ type EpisodeSummary struct {
 	OpenKind       string         `json:"open_kind,omitempty"`
 	OpenLabel      string         `json:"open_label,omitempty"`
 	TermURI        string         `json:"term_uri,omitempty"`
+	CanBucket      bool           `json:"can_bucket"`
+	CanTransmute   bool           `json:"can_transmute"`
 }
 
 // ChildSummary is a compact collapsed subagent or worker summary.
@@ -341,6 +353,8 @@ type SessionResponse struct {
 	OpenKind             string           `json:"open_kind,omitempty"`
 	OpenLabel            string           `json:"open_label,omitempty"`
 	TermURI              string           `json:"term_uri,omitempty"`
+	CanBucket            bool             `json:"can_bucket"`
+	CanTransmute         bool             `json:"can_transmute"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`
 	Children             []ChildSummary   `json:"children"`
 	MessagesTotal        int              `json:"messages_total"`

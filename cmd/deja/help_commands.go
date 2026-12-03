@@ -175,6 +175,11 @@ var helpEntries = []helpEntry{
 		desc:     "what the next agent needs to carry on",
 		more:     "The problem, what was tried, what was settled and where it stopped. --to phrases it for one agent; --project and --harness narrow which session is handed off; --exec opens it there.",
 		examples: []string{"deja handoff", "deja handoff --project deja-vu --harness claude --to codex", "deja handoff --to codex --exec"}},
+	{name: "transmute", group: groupAsk,
+		usage:    []string{"deja transmute [id-prefix] [--to <agent>] [--project name] [--harness name] [--exec]"},
+		desc:     "continue any session or .crv thread in Antigravity",
+		more:     "Packages a compact IR continuation seed (spine summary, verbatim recent turns, and raw transcript file pointer) and targets Antigravity (agy -i) by default. --to targets another agent; --exec launches it interactively.",
+		examples: []string{"deja transmute 002dde10 --exec", "deja transmute gemini-web:002dde10", "deja transmute 01a00feb --to codex --exec"}},
 	{name: "resume", group: groupAsk,
 		usage:    []string{"deja resume <id-prefix> [--write-back] [--exec] [--app]"},
 		desc:     "the command that reopens a session in its agent",
@@ -536,7 +541,7 @@ func helpForCommand(name string) string {
 		b.WriteString("    targets:\n" + wrapTargets(installTargetNames(), "      ", usageWidth()) + "\n")
 	}
 	b.WriteString("\n" + wrapProse(sentence(e.desc)+" "+e.more, proseWidth()) + "\n")
-	if name == "handoff" {
+	if name == "handoff" || name == "transmute" {
 		b.WriteString("\n" + wrapProse("--to takes: "+strings.Join(handoffTargets(), ", "), proseWidth()) + "\n")
 	}
 	if name == "delete" {

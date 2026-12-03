@@ -2092,6 +2092,8 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		OpenKind:       openInfo.OpenKind,
 		OpenLabel:      openInfo.OpenLabel,
 		TermURI:        openInfo.TermURI,
+		CanBucket:      ent.canBucket,
+		CanTransmute:   ent.canTransmute,
 	}
 }
 
@@ -3511,6 +3513,13 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		resumeCmd = openInfo.ResumeCmd
 	}
 
+	canBucket := ent.canBucket
+	if canBucket {
+		if _, _, verr := ValidateBucketTranscriptPath(ent.meta.Project, ent.meta.Path); verr != nil {
+			canBucket = false
+		}
+	}
+
 	return SessionResponse{
 		ID:                   safeSessionID(ent.meta.ID),
 		ShortID:              ent.shortID,
@@ -3530,6 +3539,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		OpenKind:             openInfo.OpenKind,
 		OpenLabel:            openInfo.OpenLabel,
 		TermURI:              openInfo.TermURI,
+		CanBucket:            canBucket,
+		CanTransmute:         ent.canTransmute,
 		Parent:               parent,
 		Children:             makeChildSummaries(ent.childEntries, 0),
 		MessagesTotal:        len(rawMsgs),
