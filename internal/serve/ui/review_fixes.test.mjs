@@ -1,0 +1,824 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INDEX_HTML = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+const APP_JS = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+class ClassList {
+  constructor(el) {
+    this.el = el;
+    this.set = new Set();
+  }
+  _sync() {
+    this.el._className = Array.from(this.set).join(' ');
+  }
+  _parse(v) {
+    this.set = new Set(String(v || '').split(/\s+/).filter(Boolean));
+  }
+  add(...c) {
+    c.forEach((x) => x && this.set.add(x));
+    this._sync();
+  }
+  remove(...c) {
+    c.forEach((x) => this.set.delete(x));
+    this._sync();
+  }
+  toggle(c, force) {
+    const has = force !== undefined ? Boolean(force) : !this.set.has(c);
+    if (has) this.set.add(c);
+    else this.set.delete(c);
+    this._sync();
+    return has;
+  }
+  contains(c) {
+    return this.set.has(c);
+  }
+}
+
+function matchSimpleToken(el, tok) {
+  if (!el || !el.tagName || el.tagName === '#TEXT') return false;
+  if (tok.startsWith('#')) return el.id === tok.slice(1);
+  if (tok.startsWith('.')) {
+    const m = /^\.([A-Za-z0-9_-]+)(?:\[data-([a-z-]+)="([^"]*)"\])?$/.exec(tok);
+    if (m) {
+      const okClass = el.classList.contains(m[1]);
+      if (!m[2]) return okClass;
+      const dk = m[2].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return okClass && String(el.dataset[dk] || '') === m[3];
+    }
+    return tok
+      .slice(1)
+      .split('.')
+      .every((c) => el.classList.contains(c));
+  }
+  const tagClassM = /^([a-z0-9_-]+)((?:\.[A-Za-z0-9_-]+)+)$/i.exec(tok);
+  if (tagClassM) {
+    if (el.tagName !== tagClassM[1].toUpperCase()) return false;
+    return tagClassM[2]
+      .slice(1)
+      .split('.')
+      .every((c) => el.classList.contains(c));
+  }
+  const attrM = /^([a-z0-9_-]*)\[data-([a-z-]+)(?:="([^"]*)")?\]$/i.exec(tok);
+  if (attrM) {
+    if (attrM[1] && el.tagName !== attrM[1].toUpperCase()) return false;
+    const dk = attrM[2].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    if (attrM[3] !== undefined) return String(el.dataset[dk] ?? '') === attrM[3];
+    return el.dataset[dk] !== undefined;
+  }
+  return el.tagName === tok.toUpperCase();
+}
+
+function matchesChain(el, chain) {
+  const parts = chain.trim().split(/\s+/);
+  if (!matchSimpleToken(el, parts[parts.length - 1])) return false;
+  let cur = el.parentNode;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    while (cur && !matchSimpleToken(cur, parts[i])) cur = cur.parentNode;
+    if (!cur) return false;
+    cur = cur.parentNode;
+  }
+  return true;
+}
+
+function matchesSel(el, sel) {
+  return sel.split(',').some((s) => matchesChain(el, s));
+}
+
+function bootHarness(customFetch, opts = {}) {
+  const byId = new Map();
+  class NodeEl {
+    constructor(tag) {
+      this.tagName = String(tag || 'DIV').toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = {
+        setProperty(k, v) {
+          this[k] = v;
+        },
+      };
+      this.listeners = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.value = '';
+      this.scrollTop = 0;
+      this.clientHeight = 600;
+      this.offsetWidth = 44;
+      this._className = '';
+      this.classList = new ClassList(this);
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    get childNodes() {
+      return this.children;
+    }
+    get lastChild() {
+      return this.children[this.children.length - 1] || null;
+    }
+    get id() {
+      return this.attributes.get('id') || '';
+    }
+    set id(v) {
+      if (v) {
+        this.attributes.set('id', String(v));
+        byId.set(String(v), this);
+      }
+    }
+    get className() {
+      return this._className;
+    }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList._parse(this._className);
+    }
+    get textContent() {
+      if (this.tagName === '#TEXT') return this._text || '';
+      return this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.children = [];
+      if (v !== '' && v !== null && v !== undefined) {
+        const t = new NodeEl('#text');
+        t._text = String(v);
+        t.parentNode = this;
+        this.children.push(t);
+      }
+    }
+    replaceChildren(...kids) {
+      this.children = [];
+      kids.forEach((k) => this.appendChild(k));
+    }
+    cloneNode() {
+      return new NodeEl(this.tagName);
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === 'id') byId.set(String(v), this);
+      if (k === 'class') this.className = String(v);
+      if (k.startsWith('data-')) {
+        const dk = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[dk] = String(v);
+      }
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    appendChild(ch) {
+      if (!ch) return ch;
+      if (ch.tagName === '#FRAG') {
+        ch.children.slice().forEach((x) => this.appendChild(x));
+        ch.children = [];
+        return ch;
+      }
+      ch.parentNode = this;
+      this.children.push(ch);
+      return ch;
+    }
+    insertBefore(ch, ref) {
+      ch.parentNode = this;
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(ch);
+      else this.children.splice(idx, 0, ch);
+      return ch;
+    }
+    removeChild(ch) {
+      const idx = this.children.indexOf(ch);
+      if (idx !== -1) {
+        this.children.splice(idx, 1);
+        ch.parentNode = null;
+      }
+      return ch;
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    dispatchEvent(ev) {
+      ev.target ||= this;
+      ev.currentTarget = this;
+      ev.preventDefault ||= () => {
+        ev.defaultPrevented = true;
+      };
+      ev.stopPropagation ||= () => {};
+      (this.listeners[ev.type] || []).forEach((fn) => fn(ev));
+    }
+    click(extra = {}) {
+      this.dispatchEvent({ type: 'click', button: 0, ...extra });
+    }
+    focus() {
+      doc.activeElement = this;
+    }
+    blur() {
+      if (doc.activeElement === this) doc.activeElement = doc.body;
+    }
+    select() {}
+    getBoundingClientRect() {
+      return { top: 40, bottom: 80, left: 0, right: 400, width: 400, height: 40 };
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.tagName && cur.tagName !== '#FRAG') {
+        if (matchesSel(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.children || []) {
+          if (ch.tagName !== '#TEXT' && matchesSel(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+  NodeEl.prototype.content = new NodeEl('#frag');
+
+  const doc = new NodeEl('document');
+  doc.documentElement = new NodeEl('html');
+  doc.body = new NodeEl('body');
+  doc.documentElement.appendChild(doc.body);
+  doc.activeElement = doc.body;
+  doc.createElement = (t) => new NodeEl(t);
+  doc.createElementNS = (_ns, t) => new NodeEl(t);
+  doc.createTextNode = (v) => {
+    const n = new NodeEl('#text');
+    n._text = String(v);
+    return n;
+  };
+  doc.createDocumentFragment = () => new NodeEl('#frag');
+  doc.getElementById = (id) => byId.get(id) || null;
+  doc.querySelectorAll = (s) => doc.body.querySelectorAll(s);
+  doc.querySelector = (s) => doc.body.querySelector(s);
+  doc.execCommand = opts.execCommand || (() => false);
+
+  const tagRe = /<([a-z0-9]+)\b([\s\S]*?)>/gi;
+  let m;
+  while ((m = tagRe.exec(INDEX_HTML)) !== null) {
+    const tag = m[1];
+    const attrs = m[2];
+    const idM = /\bid="([^"]+)"/.exec(attrs);
+    const clsM = /\bclass="([^"]+)"/.exec(attrs);
+    const dlM = /\bdata-lens="([^"]+)"/.exec(attrs);
+    const dvM = /\bdata-view="([^"]+)"/.exec(attrs);
+    if (idM || dlM || dvM) {
+      const n = new NodeEl(tag);
+      if (idM) n.setAttribute('id', idM[1]);
+      if (clsM) n.className = clsM[1];
+      if (dlM) n.dataset.lens = dlM[1];
+      if (dvM) n.dataset.view = dvM[1];
+      if (/\bhidden\b/.test(attrs)) n.hidden = true;
+      const parent = dlM ? byId.get('reader-lens-bar') || doc.body : doc.body;
+      parent.appendChild(n);
+    }
+  }
+
+  const clipboardWrites = [];
+  const histStack = [{ state: null, url: opts.initialURL || '/' }];
+  let backCalls = 0;
+
+  const setLocFromUrl = (url) => {
+    const qIdx = url.indexOf('?');
+    win.location.pathname = qIdx === -1 ? url : url.slice(0, qIdx);
+    win.location.search = qIdx === -1 ? '' : url.slice(qIdx);
+  };
+
+  const winListeners = {};
+  const win = {
+    location: { pathname: '/', search: '', hash: '', origin: 'http://127.0.0.1:8071' },
+    isSecureContext: opts.isSecureContext !== undefined ? opts.isSecureContext : true,
+    innerWidth: 1280,
+    innerHeight: 900,
+    scrollY: 0,
+    scrollTo: ({ top }) => {
+      if (typeof top === 'number') win.scrollY = top;
+    },
+    getSelection: () => ({ isCollapsed: true, toString: () => '' }),
+    addEventListener: (t, fn) => {
+      (winListeners[t] ||= []).push(fn);
+    },
+    dispatchPopState: (st) => {
+      (winListeners.popstate || []).forEach((fn) => fn({ state: st }));
+    },
+    requestAnimationFrame: (fn) => fn(),
+    history: {
+      state: null,
+      pushState(st, _t, url) {
+        this.state = st;
+        histStack.push({ state: st, url });
+        setLocFromUrl(url);
+      },
+      replaceState(st, _t, url) {
+        this.state = st;
+        histStack[histStack.length - 1] = { state: st, url };
+        setLocFromUrl(url);
+      },
+      back() {
+        backCalls++;
+        if (histStack.length > 1) histStack.pop();
+        const top = histStack[histStack.length - 1];
+        this.state = top.state;
+        setLocFromUrl(top.url);
+        win.dispatchPopState(top.state);
+      },
+    },
+  };
+  setLocFromUrl(opts.initialURL || '/');
+
+  class MockBlob {
+    constructor(parts) {
+      this.textVal = parts.join('');
+    }
+  }
+  class MockClipboardItem {
+    constructor(obj) {
+      this.obj = obj;
+    }
+  }
+
+  const nav =
+    opts.navigatorClipboard === null
+      ? {}
+      : {
+          clipboard: {
+            writeText: async (s) => {
+              clipboardWrites.push({ method: 'writeText', text: s });
+            },
+            write: async (items) => {
+              const b = await items[0].obj['text/plain'];
+              clipboardWrites.push({ method: 'write', text: b.textVal });
+            },
+          },
+        };
+
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    navigator: nav,
+    Node: NodeEl,
+    Element: NodeEl,
+    Blob: opts.navigatorClipboard === null ? undefined : MockBlob,
+    ClipboardItem: opts.navigatorClipboard === null ? undefined : MockClipboardItem,
+    AbortController,
+    URL,
+    URLSearchParams,
+    fetch: customFetch,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, Math.min(ms || 0, 20));
+      id.unref();
+      return id;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    requestAnimationFrame: (fn) => fn(),
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    WeakMap,
+    RegExp,
+    Promise,
+    Error,
+    JSON,
+    console,
+  });
+
+  vm.runInContext(APP_JS, ctx);
+  const flush = async (ticks = 8) => {
+    for (let i = 0; i < ticks; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  return { doc, byId, win, clipboardWrites, histStack, getBackCalls: () => backCalls, flush };
+}
+
+test('C1 & M1: +file:/-file: active filter count deduplicates with server activeFacets and ep-title-link suppresses nested buttons', async () => {
+  const h = bootHarness(async (url) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 1,
+          terms: [],
+          active_facets: [{ namespace: 'file', value: 'app.js', negated: false }],
+          facets: {},
+          episodes: [
+            {
+              id: 'ep1',
+              short_id: 'ep1',
+              harness: 'antigravity',
+              title: 'Fix bug cited in deja:abcd1234 and `deja:ef567890`',
+              has_source_file: true,
+              open_kind: 'terminal',
+              total_turns: 3,
+              turn_hits: [],
+            },
+          ],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  }, { initialURL: '/?q=%2Bfile%3Aapp.js+%2Bfile%3Aopen.go' });
+
+  await h.flush();
+  // Collapse facets so toggle-facets button prints Facets (N): app.js (deduped) + open.go = 2
+  h.byId.get('toggle-facets').click();
+  assert.equal(h.byId.get('toggle-facets').textContent, 'Facets (2)');
+
+  // M1: ep-title-link must NOT contain nested <button class="recall-id-link">
+  const titleLink = h.doc.querySelector('.ep-title-link');
+  assert.ok(titleLink);
+  assert.equal(titleLink.querySelectorAll('button').length, 0);
+});
+
+test('C2: collapsed Carve [Thinking] and Sources: folds retain search hits and auto-open on n stepping', async () => {
+  const carveBody = '[Thinking]\nCheck needle alpha in thoughts\n\nClean prose answer also has needle.\n\nSources:\n- [Needle doc](https://example.com/doc)';
+  const h1 = carveBody.indexOf('needle');
+  const h2 = carveBody.indexOf('needle', h1 + 1);
+  const h3 = carveBody.toLowerCase().indexOf('needle', h2 + 1);
+
+  const h = bootHarness(async (url) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 1,
+          terms: ['needle'],
+          active_facets: [],
+          facets: {},
+          episodes: [{ id: 'c1', short_id: 'c1', harness: 'ai-mode', title: 'Carve', has_source_file: true, total_turns: 1, turn_hits: [{ turn_index: 0, total_turns: 1, is_dialogue: true }] }],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'c1',
+          short_id: 'c1',
+          harness: 'ai-mode',
+          title: 'Carve',
+          matched_turns: [0],
+          dialogue_matched_turns: [0],
+          messages: [
+            {
+              turn_index: 0,
+              role: 'assistant',
+              text: carveBody,
+              is_work: false,
+              is_match: true,
+              highlights: [
+                [h1, h1 + 6],
+                [h2, h2 + 6],
+                [h3, h3 + 6],
+              ],
+            },
+          ],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await h.flush();
+  assert.equal(h.byId.get('status-pill').textContent, '', 'pill error: ' + h.byId.get('status-pill').textContent);
+  h.byId.get('episodes-stream').children[0].click();
+  await h.flush();
+
+  // All 3 hits (1 prose + 1 collapsed Thinking + 1 collapsed Sources) must be in hitList!
+  assert.equal(h.byId.get('reader-match-pos').textContent, '1 / 3');
+  const folds = h.doc.querySelectorAll('.turn-inline-fold');
+  assert.equal(folds.length, 2);
+  assert.equal(folds[0].classList.contains('is-open'), false);
+
+  // Step to next match (Thinking fold) -> auto-opens and renders <mark>!
+  h.byId.get('reader-next-match').click();
+  assert.equal(h.byId.get('reader-match-pos').textContent, '2 / 3');
+  assert.equal(folds[0].classList.contains('is-open'), true);
+  assert.ok(folds[0].querySelector('mark.is-current-mark'));
+
+  // Step to 3rd match (Sources fold) -> auto-opens Sources and highlights its <mark>!
+  assert.equal(folds[1].classList.contains('is-open'), false);
+  h.byId.get('reader-next-match').click();
+  assert.equal(h.byId.get('reader-match-pos').textContent, '3 / 3');
+  assert.equal(folds[1].classList.contains('is-open'), true);
+  assert.ok(folds[1].querySelector('mark.is-current-mark'));
+});
+
+test('C3: applying filter while reader is open clears readerPushedHistory so Esc closes reader without reverting filter', async () => {
+  const h = bootHarness(async (url) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 1,
+          terms: [],
+          active_facets: [],
+          facets: {},
+          episodes: [{ id: 'ep1', short_id: 'ep1', harness: 'antigravity', title: 'S1', has_source_file: true, total_turns: 1, turn_hits: [] }],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'ep1',
+          short_id: 'ep1',
+          harness: 'antigravity',
+          title: 'S1',
+          touched_files: ['internal/serve/ui/app.js'],
+          messages: [{ turn_index: 0, role: 'user', text: 'hi', is_work: false, is_match: false, highlights: [] }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+
+  await h.flush();
+  // Open reader -> pushes ?s=antigravity:ep1
+  h.byId.get('episodes-stream').children[0].click();
+  await h.flush();
+  assert.equal(h.byId.get('turn-reader').hidden, false);
+
+  // Switch to Effects lens and click +file:app.js -> pushes new query while reader stays open
+  h.doc.querySelectorAll('.lens-tab').find((b) => b.dataset.lens === 'effects').click();
+  await h.flush();
+  h.doc.querySelector('.lens-file-btn').click();
+  await h.flush();
+  assert.ok(h.win.location.search.includes('file%3Aapp.js'));
+
+  // Now close reader -> must NOT call history.back() (which would revert +file:app.js and reopen reader)!
+  const backsBefore = h.getBackCalls();
+  h.byId.get('reader-close').click();
+  await h.flush();
+  assert.equal(h.getBackCalls(), backsBefore);
+  assert.equal(h.byId.get('turn-reader').hidden, true);
+  assert.ok(h.win.location.search.includes('file%3Aapp.js'));
+  assert.ok(!h.win.location.search.includes('s='));
+});
+
+test('H1 & M4: clipboard_copied=true skips browser clipboard clobber; LAN 2nd-click fallback keeps button and slot synced', async () => {
+  let serverCopied = true;
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 1,
+          terms: [],
+          active_facets: [],
+          facets: {},
+          episodes: [{ id: 'ep1', short_id: 'ep1', harness: 'ai-mode', title: 'S1', has_source_file: true, source_kind: 'crv', total_turns: 1, turn_hits: [] }],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'ep1',
+          short_id: 'ep1',
+          harness: 'ai-mode',
+          title: 'S1',
+          has_source_file: true,
+          messages: [{ turn_index: 0, role: 'user', text: 'hi', is_work: false, is_match: false, highlights: [] }],
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          action: 'bucketed',
+          path: '/tmp/gorge_test/ep1.crv',
+          clipboard_copied: serverCopied,
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+
+  await h.flush();
+  assert.equal(h.byId.get('status-pill').textContent, '', 'pill error: ' + h.byId.get('status-pill').textContent);
+  h.byId.get('episodes-stream').children[0].click();
+  await h.flush();
+
+  // H1: serverCopied === true -> 0 browser clipboard writes!
+  h.byId.get('reader-point-btn').click();
+  await h.flush();
+  assert.equal(h.clipboardWrites.length, 0);
+  assert.equal(h.byId.get('reader-point-btn').dataset.state, 'copied');
+
+  // M4: LAN HTTP (!isSecureContext, no navigator.clipboard) -> arms both button & slot; clicking slot resets button!
+  let allowExecCopy = false;
+  const lan = bootHarness(
+    async (url) => {
+      if (url.startsWith('/api/search')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            total: 1,
+            terms: [],
+            active_facets: [],
+            facets: {},
+            episodes: [{ id: 'ep1', short_id: 'ep1', harness: 'ai-mode', title: 'S1', has_source_file: true, total_turns: 1, turn_hits: [] }],
+          }),
+        };
+      }
+      if (url.startsWith('/api/session')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'ep1',
+            short_id: 'ep1',
+            harness: 'ai-mode',
+            title: 'S1',
+            has_source_file: true,
+            messages: [{ turn_index: 0, role: 'user', text: 'hi', is_work: false, is_match: false, highlights: [] }],
+          }),
+        };
+      }
+      if (url.startsWith('/api/open')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, action: 'bucketed', path: '/tmp/gorge_lan/ep1.crv', clipboard_copied: false }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    { isSecureContext: false, navigatorClipboard: null, execCommand: () => allowExecCopy }
+  );
+
+  await lan.flush();
+  lan.byId.get('episodes-stream').children[0].click();
+  await lan.flush();
+
+  const pointBtn = lan.byId.get('reader-point-btn');
+  const slot = lan.byId.get('reader-open-status');
+  pointBtn.click();
+  await lan.flush();
+  assert.equal(pointBtn.dataset.state, 'armed');
+  assert.equal(slot.dataset.armed, '1');
+
+  allowExecCopy = true;
+  slot.click();
+  await lan.flush();
+  assert.equal(slot.dataset.armed, undefined);
+  assert.equal(pointBtn.dataset.pendingCopy, undefined);
+  assert.equal(pointBtn.dataset.state, 'copied');
+});
+
+test('H2, H3, M2, M3 & M4: o/c/x reader precedence, stale lens cleanup + error visibility, short-ID canonicalization, inspect retry, and stage badges', async () => {
+  const openBodies = [];
+  let inspectFail = true;
+  let failEp2 = true;
+
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 2,
+          terms: [],
+          active_facets: [],
+          facets: {},
+          episodes: [
+            { id: 'row-ep-1', short_id: 'row-ep-1', harness: 'antigravity', title: 'Row 1', has_source_file: true, open_kind: 'terminal', resume_cmd: 'deja show row-ep-1', total_turns: 1, turn_hits: [] },
+            { id: 'row-ep-2', short_id: 'row-ep-2', harness: 'antigravity', title: 'Row 2', has_source_file: true, open_kind: 'terminal', total_turns: 1, turn_hits: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      if (url.includes('id=row-ep-2') && failEp2) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (url.includes('id=child99')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'child99-full-uuid',
+            short_id: 'child99',
+            harness: 'claude',
+            title: 'Child Session',
+            has_source_file: true,
+            open_kind: 'terminal',
+            resume_cmd: 'deja show child99-full-uuid',
+            messages: [{ turn_index: 0, role: 'command', text: '$ make test', is_work: true, is_match: false, highlights: [] }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'row-ep-1',
+          short_id: 'row-ep-1',
+          harness: 'antigravity',
+          title: 'Row 1',
+          has_source_file: true,
+          open_kind: 'terminal',
+          children: [{ id: 'child99', short_id: 'child99', harness: '', title: 'Child' }],
+          messages: [{ turn_index: 0, role: 'user', text: 'Cite deja:child99', is_work: false, is_match: false, highlights: [] }],
+        }),
+      };
+    }
+    if (url.startsWith('/api/inspect')) {
+      if (inspectFail) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          view: 'effects',
+          effects: {
+            items: [{ tool: 'command', stage: 'exit:1', seq: 0, details: '$ make test' }],
+          },
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, action: 'opened', label: 'opened in st' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+
+  await h.flush();
+  const rows = h.byId.get('episodes-stream').children;
+  rows[0].click();
+  await h.flush();
+
+  // Open cited short-ID child99 while row 0 (row-ep-1) stays selected in the episode list
+  h.byId.get('reader-turn-0').querySelector('.recall-id-link').click();
+  await h.flush();
+
+  // H2 + M2: pressing 'o', 'c', and 'x' must target canonical reader session (claude:child99-full-uuid), NOT row-ep-1!
+  h.doc.dispatchEvent({ type: 'keydown', key: 'o', code: 'KeyO' });
+  await h.flush();
+  assert.equal(openBodies[openBodies.length - 1].id, 'child99-full-uuid');
+  assert.equal(openBodies[openBodies.length - 1].harness, 'claude');
+
+  h.doc.dispatchEvent({ type: 'keydown', key: 'c', code: 'KeyC' });
+  await h.flush();
+  assert.equal(h.clipboardWrites[h.clipboardWrites.length - 1].text, 'deja show child99-full-uuid');
+
+  h.doc.dispatchEvent({ type: 'keydown', key: 'x', code: 'KeyX' });
+  assert.ok(h.byId.get('basket-summary').textContent.includes('child99'));
+
+  // M3 & M4: first Effects switch hits transient 503 (must NOT permanently cache null); second switch hydrates exit:1 badge!
+  const effectsTab = h.doc.querySelectorAll('.lens-tab').find((b) => b.dataset.lens === 'effects');
+  const spineTab = h.doc.querySelectorAll('.lens-tab').find((b) => b.dataset.lens === 'spine');
+  effectsTab.click();
+  await h.flush();
+
+  inspectFail = false;
+  spineTab.click();
+  effectsTab.click();
+  await h.flush();
+  const stageBadge = h.byId.get('reader-lens-panel').querySelector('.lens-stage-badge');
+  assert.ok(stageBadge);
+  assert.equal(stageBadge.textContent, 'exit:1');
+  assert.equal(stageBadge.dataset.tone, 'error');
+
+  // H3: failing load while on non-Turns lens clears stale lens panel and makes #reader-turns error visible!
+  rows[1].click();
+  await h.flush();
+  assert.equal(h.byId.get('reader-turns').hidden, false);
+  assert.equal(h.byId.get('reader-lens-panel').hidden, true);
+  assert.ok(h.byId.get('reader-turns').textContent.includes('could not load session'));
+});

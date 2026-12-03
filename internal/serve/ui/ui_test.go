@@ -280,6 +280,9 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"bucket",
 		"/api/inspect",
 		"related_episodes",
+		"clipboard_copied",
+		"disarmPointerCopyFallback",
+		"putInspectCache",
 	} {
 		if !strings.Contains(js, requiredJS) {
 			t.Errorf("app.js missing required interaction/API primitive %q", requiredJS)
@@ -320,6 +323,7 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"turn-code-block",
 		"code-copy-btn",
 		"lens-tab",
+		"lens-stage-badge",
 		"svg-edge-citation",
 		"svg-edge-glue",
 	} {
