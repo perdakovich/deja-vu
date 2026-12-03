@@ -219,12 +219,12 @@ func parseOpenTargetSelector(defaultHarness, raw string) (harness, id string, ok
 	return defaultHarness, raw, true
 }
 
-func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req OpenRequest) (OpenResponse, int, error) {
+func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req OpenRequest, target string) (OpenResponse, int, error) {
 	defaultHarness := strings.TrimSpace(req.Harness)
 	if defaultHarness != "" && !safeIDPattern.MatchString(defaultHarness) {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid harness")
 	}
-	if len(req.IDs) > maxBucketIDs {
+	if len(req.IDs)+len(req.Items) > maxBucketIDs {
 		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("too many session ids (max %d)", maxBucketIDs)
 	}
 
@@ -242,6 +242,20 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	}
 	for _, rawItem := range req.IDs {
 		h, id, ok := parseOpenTargetSelector(defaultHarness, rawItem)
+		if !ok {
+			return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
+		}
+		requested = append(requested, selPair{harness: h, id: id})
+	}
+	for _, item := range req.Items {
+		itemHarness := strings.TrimSpace(item.Harness)
+		if itemHarness == "" {
+			itemHarness = defaultHarness
+		}
+		if itemHarness != "" && !safeIDPattern.MatchString(itemHarness) {
+			return OpenResponse{}, http.StatusBadRequest, errors.New("invalid harness")
+		}
+		h, id, ok := parseOpenTargetSelector(itemHarness, item.ID)
 		if !ok {
 			return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
 		}
@@ -299,21 +313,27 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 
 	var (
 		pointerPath string
+		stagingDir  string
+		mode        string
 		uri         string
 		uriList     string
 		label       string
 	)
 	if len(candidates) == 1 {
 		pointerPath = candidates[0].cleanPath
+		mode = "direct"
 		uri = FilePathToURI(pointerPath)
 		uriList = uri + "\r\n"
 		label = "pointed to " + filepath.Base(pointerPath)
 	} else {
-		stagingDir, stagedLinks, serr := createGorgeSymlinkBasket(e.now(), candidates)
+		var stagedLinks []string
+		var serr error
+		stagingDir, stagedLinks, serr = createGorgeSymlinkBasket(e.now(), candidates)
 		if serr != nil {
 			return OpenResponse{}, http.StatusInternalServerError, fmt.Errorf("stage bucket failed: %w", serr)
 		}
 		pointerPath = stagingDir
+		mode = "symlink"
 		uri = FilePathToURI(stagingDir)
 		var ub strings.Builder
 		for _, linkPath := range stagedLinks {
@@ -322,6 +342,47 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 		}
 		uriList = ub.String()
 		label = fmt.Sprintf("staged %d transcripts in %s", len(stagedLinks), filepath.Base(stagingDir))
+	}
+
+	launcher := e.cfg.Launcher
+	if launcher == nil {
+		launcher = NewDesktopLauncher()
+	}
+
+	if target == "bucket-lf" {
+		workDir := pointerPath
+		title := fmt.Sprintf("deja: lf (%d files)", len(candidates))
+		if mode == "direct" {
+			workDir = filepath.Dir(pointerPath)
+			title = "deja: lf " + firstEnt.shortID
+		}
+		resp, err := launcher.Launch(ctx, LaunchSpec{
+			Harness:     firstEnt.meta.Harness,
+			ID:          firstEnt.meta.ID,
+			ShortID:     firstEnt.shortID,
+			Target:      "bucket-lf",
+			WorkDir:     workDir,
+			Argv:        []string{"lf", pointerPath},
+			Title:       title,
+			PointerPath: pointerPath,
+			URI:         uri,
+			Count:       len(candidates),
+		})
+		if err != nil {
+			return OpenResponse{}, http.StatusBadGateway, fmt.Errorf("launch failed: %w", err)
+		}
+		resp.OK = true
+		resp.Target = "bucket-lf"
+		resp.Mode = mode
+		resp.Path = pointerPath
+		resp.PointerPath = pointerPath
+		resp.StagingDir = stagingDir
+		resp.URI = uri
+		resp.Count = len(candidates)
+		resp.Harness = firstEnt.meta.Harness
+		resp.ID = firstEnt.meta.ID
+		resp.ShortID = firstEnt.shortID
+		return resp, http.StatusOK, nil
 	}
 
 	spec := LaunchSpec{
@@ -335,10 +396,6 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 		Count:       len(candidates),
 	}
 
-	launcher := e.cfg.Launcher
-	if launcher == nil {
-		launcher = NewDesktopLauncher()
-	}
 	resp, err := launcher.Launch(ctx, spec)
 	if err != nil {
 		return OpenResponse{}, http.StatusBadGateway, fmt.Errorf("launch failed: %w", err)
@@ -352,7 +409,10 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	resp.Harness = firstEnt.meta.Harness
 	resp.ID = firstEnt.meta.ID
 	resp.ShortID = firstEnt.shortID
+	resp.Mode = mode
+	resp.Path = pointerPath
 	resp.PointerPath = pointerPath
+	resp.StagingDir = stagingDir
 	resp.URI = uri
 	resp.Count = len(candidates)
 	return resp, http.StatusOK, nil

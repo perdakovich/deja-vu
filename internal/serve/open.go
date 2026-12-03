@@ -559,8 +559,8 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 	if target == "" {
 		target = "auto"
 	}
-	if target == "bucket" {
-		return e.openBucket(ctx, e.snapshot(), req)
+	if target == "bucket" || target == "bucket-lf" {
+		return e.openBucket(ctx, e.snapshot(), req, target)
 	}
 	if target == "transmute" {
 		return e.openTransmute(ctx, e.snapshot(), req)
@@ -800,7 +800,7 @@ func isExecutableFile(p string) bool {
 // Gorge UDS daemon (with OS browser opener fallback).
 func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
 	switch spec.Target {
-	case "terminal", "transmute":
+	case "terminal", "transmute", "bucket-lf":
 		return l.launchTerminal(spec)
 	case "browser", "agy-web":
 		return l.launchBrowser(ctx, spec)

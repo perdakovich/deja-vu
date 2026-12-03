@@ -164,11 +164,30 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 	if resp.PointerPath != gemCRV || !strings.HasPrefix(resp.URI, "file:///") || !strings.Contains(resp.URI, "%20") || !strings.Contains(resp.URI, "%23") {
 		t.Fatalf("unexpected single bucket resp: %+v", resp)
 	}
-	if resp.Target != "bucket" || resp.Action != "bucketed" || resp.Count != 1 || !resp.ClipboardCopied {
+	if resp.Target != "bucket" || resp.Action != "bucketed" || resp.Mode != "direct" || resp.Path != gemCRV || resp.Count != 1 || !resp.ClipboardCopied {
 		t.Fatalf("unexpected single bucket metadata: %+v", resp)
 	}
 	if len(copiedURIs) != 1 || copiedURIs[0] != resp.URI+"\r\n" || copiedPrimary[0] != gemCRV {
 		t.Fatalf("unexpected clipboard calls: uris=%q primary=%q", copiedURIs, copiedPrimary)
+	}
+
+	// 1b. Verify EpisodeSummary / SessionResponse expose both CanBucket/CanTransmute and UI HasSourceFile/SourceKind!
+	sr := eng.Search(SearchRequest{Limit: 30})
+	byID := make(map[string]EpisodeSummary, len(sr.Episodes))
+	for _, ep := range sr.Episodes {
+		byID[ep.ID] = ep
+	}
+	if ep := byID["gem001"]; !ep.CanBucket || !ep.HasSourceFile || ep.SourceKind != "crv" || !ep.CanTransmute {
+		t.Fatalf("gem001 summary flags mismatch: %+v", ep)
+	}
+	if ep := byID["cl-b1"]; !ep.CanBucket || !ep.HasSourceFile || ep.SourceKind != "transcript" || !ep.CanTransmute {
+		t.Fatalf("cl-b1 summary flags mismatch: %+v", ep)
+	}
+	if ep := byID["oc-db"]; ep.CanBucket || ep.HasSourceFile || ep.SourceKind != "" {
+		t.Fatalf("oc-db SQLite store must not advertise HasSourceFile/CanBucket: %+v", ep)
+	}
+	if sessResp, okSess, _ := eng.Session("gemini-web", "gem001", ""); !okSess || !sessResp.HasSourceFile || sessResp.SourceKind != "crv" {
+		t.Fatalf("gem001 session flags mismatch: ok=%v %+v", okSess, sessResp)
 	}
 
 	// 2. Multi-session basket via ids: [...] -> creates 0700 /tmp/gorge_<ts>_<hex4> with os.Symlink entries!
@@ -189,8 +208,32 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 			_ = os.Remove(multiResp.PointerPath)
 		}
 	})
-	if !strings.HasPrefix(multiResp.PointerPath, "/tmp/gorge_") || multiResp.Count != 3 {
+	if !strings.HasPrefix(multiResp.PointerPath, "/tmp/gorge_") || multiResp.Mode != "symlink" || multiResp.Path != multiResp.PointerPath || multiResp.StagingDir != multiResp.PointerPath || multiResp.Count != 3 {
 		t.Fatalf("unexpected multi bucket resp: %+v", multiResp)
+	}
+
+	// 2b. Multi-session basket via UI items: [{harness, id}, ...] wire shape -> creates 0700 /tmp/gorge_<ts>_<hex4>!
+	codeItems, itemsResp, rawItems := postOpen(map[string]any{
+		"items": []map[string]string{
+			{"harness": "gemini-web", "id": "gem001"},
+			{"harness": "claude", "id": "cl-b1"},
+		},
+		"target": "bucket",
+	})
+	if codeItems != http.StatusOK {
+		t.Fatalf("items bucket status=%d body=%s", codeItems, rawItems)
+	}
+	t.Cleanup(func() {
+		if strings.HasPrefix(itemsResp.PointerPath, "/tmp/gorge_") {
+			entries, _ := os.ReadDir(itemsResp.PointerPath)
+			for _, e := range entries {
+				_ = os.Remove(filepath.Join(itemsResp.PointerPath, e.Name()))
+			}
+			_ = os.Remove(itemsResp.PointerPath)
+		}
+	})
+	if !strings.HasPrefix(itemsResp.PointerPath, "/tmp/gorge_") || itemsResp.Mode != "symlink" || itemsResp.StagingDir != itemsResp.PointerPath || itemsResp.Count != 2 {
+		t.Fatalf("unexpected items bucket resp: %+v", itemsResp)
 	}
 	dirInfo, err := os.Lstat(multiResp.PointerPath)
 	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0o700 {
@@ -457,6 +500,11 @@ func TestHTTPOpenTransmuteCarveAndCrossHarnessSeed(t *testing.T) {
 	code, _, raw = doPost(`{"harness":"antigravity","id":"ag-native-1","target":"transmute"}`)
 	if code != http.StatusUnprocessableEntity {
 		t.Errorf("transmute antigravity->antigravity status=%d body=%s, want 422", code, raw)
+	}
+
+	// 3. Reject one-shot print targets (kimi -p) from interactive st launch in TransmuteTargetArgv.
+	if _, _, _, ok := TransmuteTargetArgv("kimi", "seed"); ok {
+		t.Error("TransmuteTargetArgv should reject one-shot kimi -p target for interactive st launch")
 	}
 }
 

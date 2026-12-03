@@ -45,6 +45,7 @@ type catalogEntry struct {
 	isNote         bool
 	canBucket      bool
 	canTransmute   bool
+	sourceKind     string
 	primaryRepo    string
 	commands       []string
 	touchedSafe    []string
@@ -692,6 +693,14 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 	projSafe := safePath(meta.Project)
 	isNote := meta.IsPromotedNote() || meta.Lifecycle != "" || strings.EqualFold(meta.Harness, model.NotesHarness)
 	canBucket := !meta.IsImported() && !isNote && isBucketableCatalogPathFast(meta.Project, meta.Path)
+	sourceKind := ""
+	if canBucket {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(meta.Path)), ".crv") {
+			sourceKind = "crv"
+		} else {
+			sourceKind = "transcript"
+		}
+	}
 	canTransmute := !meta.IsImported() && !isNote && !strings.EqualFold(strings.TrimSpace(meta.Harness), "antigravity")
 	return &catalogEntry{
 		key:            meta.Key(),
@@ -706,6 +715,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		isNote:         isNote,
 		canBucket:      canBucket,
 		canTransmute:   canTransmute,
+		sourceKind:     sourceKind,
 		commands:       cmds,
 		touchedSafe:    touchedSafe,
 		touchedLow:     touchedLow,

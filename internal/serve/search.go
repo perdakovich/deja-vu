@@ -2094,6 +2094,8 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		TermURI:        openInfo.TermURI,
 		CanBucket:      ent.canBucket,
 		CanTransmute:   ent.canTransmute,
+		HasSourceFile:  ent.canBucket,
+		SourceKind:     ent.sourceKind,
 	}
 }
 
@@ -3514,9 +3516,11 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 	}
 
 	canBucket := ent.canBucket
+	sourceKind := ent.sourceKind
 	if canBucket {
 		if _, _, verr := ValidateBucketTranscriptPath(ent.meta.Project, ent.meta.Path); verr != nil {
 			canBucket = false
+			sourceKind = ""
 		}
 	}
 
@@ -3541,6 +3545,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		TermURI:              openInfo.TermURI,
 		CanBucket:            canBucket,
 		CanTransmute:         ent.canTransmute,
+		HasSourceFile:        canBucket,
+		SourceKind:           sourceKind,
 		Parent:               parent,
 		Children:             makeChildSummaries(ent.childEntries, 0),
 		MessagesTotal:        len(rawMsgs),

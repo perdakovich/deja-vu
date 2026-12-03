@@ -18,27 +18,37 @@ import (
 // resume command and an optional local web URL (for example Antigravity Web).
 type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string)
 
+// OpenItem identifies one session in a batch POST /api/open request.
+type OpenItem struct {
+	Harness string `json:"harness"` // optional if id unique; if set, must match safeIDPattern
+	ID      string `json:"id"`      // required; must match safeIDPattern
+}
+
 // OpenRequest is the wire payload for POST /api/open.
 type OpenRequest struct {
-	Harness string   `json:"harness"`       // optional if id unique; if set, must match safeIDPattern
-	ID      string   `json:"id"`            // required unless target=="bucket" with non-empty ids
-	IDs     []string `json:"ids,omitempty"` // optional multi-session basket for target=="bucket" ("<id>" or "<harness>:<id>")
-	Target  string   `json:"target"`        // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket"
-	To      string   `json:"to,omitempty"`  // optional target agent for target=="transmute" (defaults to "antigravity")
+	Harness string     `json:"harness"`         // optional if id unique; if set, must match safeIDPattern
+	ID      string     `json:"id"`              // required unless target=="bucket"|"bucket-lf" with non-empty ids/items
+	IDs     []string   `json:"ids,omitempty"`   // optional multi-session basket ("<id>" or "<harness>:<id>")
+	Items   []OpenItem `json:"items,omitempty"` // optional multi-session basket ({harness, id} items from web UI)
+	Target  string     `json:"target"`          // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
+	To      string     `json:"to,omitempty"`    // optional target agent for target=="transmute" (defaults to "antigravity")
 }
 
 // OpenResponse is the wire payload returned by POST /api/open.
 type OpenResponse struct {
 	OK              bool   `json:"ok"`
 	Action          string `json:"action"` // "spawned" | "focused" | "opened" | "transmuted" | "bucketed"
-	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "bucket" | "bucket-lf"
 	Label           string `json:"label"`
 	Harness         string `json:"harness"`
 	ID              string `json:"id"`
 	ShortID         string `json:"short_id"`
 	WebURL          string `json:"web_url,omitempty"`
 	Container       string `json:"container,omitempty"`
+	Mode            string `json:"mode,omitempty"` // "direct" | "symlink" for bucket targets
+	Path            string `json:"path,omitempty"` // alias of pointer_path for POST /api/open callers
 	PointerPath     string `json:"pointer_path,omitempty"`
+	StagingDir      string `json:"staging_dir,omitempty"` // /tmp/gorge_* dir when Mode == "symlink"
 	URI             string `json:"uri,omitempty"`
 	Count           int    `json:"count,omitempty"`
 	ClipboardCopied bool   `json:"clipboard_copied,omitempty"`
@@ -295,6 +305,8 @@ type EpisodeSummary struct {
 	TermURI        string         `json:"term_uri,omitempty"`
 	CanBucket      bool           `json:"can_bucket"`
 	CanTransmute   bool           `json:"can_transmute"`
+	HasSourceFile  bool           `json:"has_source_file,omitempty"`
+	SourceKind     string         `json:"source_kind,omitempty"`
 }
 
 // ChildSummary is a compact collapsed subagent or worker summary.
@@ -355,6 +367,8 @@ type SessionResponse struct {
 	TermURI              string           `json:"term_uri,omitempty"`
 	CanBucket            bool             `json:"can_bucket"`
 	CanTransmute         bool             `json:"can_transmute"`
+	HasSourceFile        bool             `json:"has_source_file,omitempty"`
+	SourceKind           string           `json:"source_kind,omitempty"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`
 	Children             []ChildSummary   `json:"children"`
 	MessagesTotal        int              `json:"messages_total"`

@@ -77,8 +77,6 @@ func TransmuteTargetArgv(rawTarget, seed string) (canonTarget, shortBin string, 
 		return canonTarget, "pi", []string{"pi", seed}, true
 	case "cursor":
 		return canonTarget, "cursor-agent", []string{"cursor-agent", seed}, true
-	case "kimi":
-		return canonTarget, "kimi", []string{"kimi", "-p", seed}, true
 	default:
 		return canonTarget, "", nil, false
 	}
@@ -498,6 +496,13 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	if workDir == "" && ent.meta.Path != "" {
 		if fi, err := os.Stat(ent.meta.Path); err == nil && fi.IsDir() {
 			workDir = ent.meta.Path
+		}
+	}
+	if workDir == "" {
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			if fi, serr := os.Stat(home); serr == nil && fi.IsDir() {
+				workDir = home
+			}
 		}
 	}
 

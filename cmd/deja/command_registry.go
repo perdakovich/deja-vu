@@ -859,6 +859,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "handoff",
 		Target:         "handoff",
+		Aliases:        []string{"transmute"},
 		Summary:        "continue a session (q: id or harness).",
 		QField:         "session",
 		AcceptsProject: true,

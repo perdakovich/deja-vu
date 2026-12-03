@@ -150,4 +150,10 @@ func TestTransmuteCLICarveAndCrossHarness(t *testing.T) {
 	if rerr := runTransmute(dir, []string{"clcli01"}, &exBuf); rerr == nil || !strings.Contains(rerr.Error(), "exclude") {
 		t.Errorf("expected exclude error for clcli01, got %v", rerr)
 	}
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+
+	// 5. MCP `mode: "transmute"` alias routes cleanly at 0 extra schema bytes.
+	if dispatcherModes["transmute"] != "handoff" {
+		t.Fatalf("dispatcherModes[\"transmute\"] = %q, want \"handoff\"", dispatcherModes["transmute"])
+	}
 }

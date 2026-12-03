@@ -33,12 +33,19 @@ const handoffBudget = 6 * 1024
 // --exec launches the target agent directly with the digest as its first
 // prompt. The source is the newest session for the current project unless an
 // id-prefix picks one explicitly.
-func runHandoff(dir string, args []string, stdout io.Writer) error {
-	target := ""
-	project := ""
-	harness := ""
-	prefix := ""
-	doExec := false
+type handoverArgs struct {
+	target      string
+	targetSet   bool
+	pasteOnly   bool
+	project     string
+	harness     string
+	prefix      string
+	rawSelector string
+	doExec      bool
+}
+
+func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string, splitHarnesses bool, dir string, args []string) (handoverArgs, error) {
+	out := handoverArgs{target: defaultTarget}
 	args = splitKnownValueFlags(args, "--to", "--project", "--harness")
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -48,76 +55,121 @@ func runHandoff(dir string, args []string, stdout io.Writer) error {
 			// a scripted `--to "$AGENT"` with the variable unset read like a
 			// handoff to an agent (#1647).
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				// Named targets, like the refusal below: the reader who typed
-				// an empty --to needs the same list as the one who typed a
-				// wrong name.
-				return fmt.Errorf("handoff: --to needs an agent name: %s", strings.Join(handoffTargets(), ", "))
+				return handoverArgs{}, fmt.Errorf("%s: --to needs an agent name: %s", cmdName, strings.Join(handoffTargets(), ", "))
 			}
-			target = args[i+1]
+			out.target = args[i+1]
+			out.targetSet = true
 			i++
 		case "--project":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return errors.New("handoff: --project needs a project name")
+				return handoverArgs{}, fmt.Errorf("%s: --project needs a project name", cmdName)
 			}
-			project = args[i+1]
+			out.project = args[i+1]
 			i++
 		case "--harness":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return errors.New("handoff: --harness needs a source name")
+				return handoverArgs{}, fmt.Errorf("%s: --harness needs a source name", cmdName)
 			}
-			harness = args[i+1]
-			if err := checkHarness(&harness); err != nil {
-				return err
+			out.harness = args[i+1]
+			if err := checkHarness(&out.harness); err != nil {
+				return handoverArgs{}, err
 			}
 			i++
 		case "--exec":
-			doExec = true
+			out.doExec = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				return unknownFlag("handoff", args[i], handoffFlags)
+				return handoverArgs{}, unknownFlag(cmdName, args[i], knownFlags)
 			}
-			sel, serr := cliarg.ParseSelector(args[i])
+			raw := args[i]
+			if splitHarnesses {
+				raw = strings.TrimPrefix(strings.TrimSpace(raw), "deja://session/")
+				if p0, p1, hasSlash := strings.Cut(raw, "/"); hasSlash && p0 != "" && p1 != "" {
+					raw = p0 + ":" + p1
+				}
+			}
+			sel, serr := cliarg.ParseSelector(raw)
 			if serr != nil {
-				return idPrefixNeeded(dir, "handoff: empty session id prefix",
-					"handoff: empty session id prefix (see `deja last`, or omit the argument to hand off the latest session)")
+				return handoverArgs{}, idPrefixNeeded(dir, cmdName+": empty session id prefix",
+					fmt.Sprintf("%s: empty session id prefix (see `deja last`, or omit the argument to %s the latest session)", cmdName, verb))
 			}
 			// The last one used to win, so a stray word replaced the id and
 			// the refusal named it as the session that was missing (#2251).
-			if prefix != "" {
-				return fmt.Errorf("handoff takes one id-prefix — got %q and %q", prefix, args[i])
+			if out.rawSelector != "" {
+				return handoverArgs{}, fmt.Errorf("%s takes one id-prefix — got %q and %q", cmdName, out.rawSelector, args[i])
 			}
-			prefix = sel.Clean
+			out.rawSelector = sel.Clean
+			if splitHarnesses && sel.Harness != "" && out.harness == "" {
+				candH := sel.Harness
+				if checkHarness(&candH) == nil {
+					out.harness = candH
+					out.prefix = sel.ID
+					continue
+				}
+			}
+			out.prefix = sel.Clean
 		}
 	}
-	if canon, ok := handoffAlias[target]; ok {
-		target = canon
-	}
-	pasteOnly := target == "" || handoffPasteOnly[target]
-	if !pasteOnly {
-		if _, ok := handoffCommand(target, ""); !ok {
-			return fmt.Errorf("don't know how to hand off to %q; targets: %s (or omit --to and paste the digest anywhere)", target, strings.Join(handoffTargets(), ", "))
+	if out.target != "" {
+		norm := strings.ToLower(strings.TrimSpace(out.target))
+		if canon, ok := handoffAlias[norm]; ok {
+			out.target = canon
+		} else if splitHarnesses {
+			out.target = norm
 		}
 	}
-	if pasteOnly && doExec {
-		if target == "" {
-			return fmt.Errorf("handoff --exec needs --to <agent>: %s", strings.Join(handoffTargets(), ", "))
+	out.pasteOnly = out.target == "" || handoffPasteOnly[out.target]
+	if !out.pasteOnly {
+		if _, ok := handoffCommand(out.target, ""); !ok {
+			return handoverArgs{}, fmt.Errorf("don't know how to %s to %q; targets: %s (or omit --to and paste the digest anywhere)", verb, out.target, strings.Join(handoffTargets(), ", "))
 		}
-		return fmt.Errorf("%s has no CLI prompt entry — run `deja handoff --to %s` and paste the digest into a new chat", target, target)
 	}
-	s, err := handoffSourceFiltered(dir, prefix, project, harness)
+	if out.pasteOnly && out.doExec {
+		if out.target == "" {
+			return handoverArgs{}, fmt.Errorf("%s --exec needs --to <agent>: %s", cmdName, strings.Join(handoffTargets(), ", "))
+		}
+		return handoverArgs{}, fmt.Errorf("%s has no CLI prompt entry — run `deja %s --to %s` and paste the digest into a new chat", out.target, cmdName, out.target)
+	}
+	return out, nil
+}
+
+func resolveHandoverSession(dir string, p handoverArgs, verb string) (model.Session, error) {
+	s, err := handoffSourceFiltered(dir, p.prefix, p.project, p.harness)
+	if err != nil {
+		return model.Session{}, err
+	}
+	denyRef := p.prefix
+	if denyRef == "" {
+		denyRef = p.rawSelector
+	}
+	if err := denyPolicyHidden(denyRef, s, os.Stderr); err != nil {
+		return model.Session{}, err
+	}
+	// The exclude list is a privacy control that only runs at ingest, so an
+	// index built before the pattern still holds the session (#1307, #2278, #2280).
+	if sources.ExcludedProject(s.Project) {
+		ref := p.prefix
+		if ref == "" {
+			ref = digest.Short(s.ID)
+		}
+		return model.Session{}, fmt.Errorf("%s is in a project your exclude list covers — `deja index --rebuild` drops it from the index, or remove the pattern to %s it", ref, verb)
+	}
+	return s, nil
+}
+
+func runHandoff(dir string, args []string, stdout io.Writer) error {
+	p, err := parseHandoverArgs("handoff", "", "hand off", handoffFlags, false, dir, args)
 	if err != nil {
 		return err
 	}
-	if err := denyPolicyHidden(prefix, s, os.Stderr); err != nil {
+	s, err := resolveHandoverSession(dir, p, "hand it off")
+	if err != nil {
 		return err
 	}
-	// The exclude list is a privacy control that only runs at ingest, so an
-	// index built before the pattern still holds the session. share refuses it
-	// for that reason (#1307) and promote followed (#2278); handing the same
-	// session to another agent is the same move with a longer extract (#2280).
-	if sources.ExcludedProject(s.Project) {
-		return fmt.Errorf("%s is in a project your exclude list covers — `deja index --rebuild` drops it from the index, or remove the pattern to hand it off", prefix)
-	}
+	target := p.target
+	prefix := p.prefix
+	pasteOnly := p.pasteOnly
+	doExec := p.doExec
 	// Source receipt: the user must always see WHAT is being handed off —
 	// wrong-project or stale handoffs should be obvious before they land.
 	age := "unknown age"
