@@ -134,8 +134,8 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	if IsSafeHTTPURL(webURL) {
 		fmt.Fprintf(&hdr, "Source URL: %s\n", webURL)
 	}
-	if transcriptPath != "" {
-		fmt.Fprintf(&hdr, "Transcript file: %s\n", transcriptPath)
+	if safePath := cleanHeaderPath(transcriptPath); safePath != "" {
+		fmt.Fprintf(&hdr, "Transcript file: %s\n", safePath)
 	}
 	if shortSel != "" {
 		fmt.Fprintf(&hdr, "Pull deeper if needed: `deja inspect %s --view spine` or `deja show %s --offset <n>`\n", shortSel, shortSel)
@@ -362,6 +362,16 @@ func cleanSingleLine(s string) string {
 	return strings.Join(strings.Fields(cleaned), " ")
 }
 
+func cleanHeaderPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	red := redactMask(p)
+	noCtrl := stripTransmuteControls(red)
+	noCtrl = strings.NewReplacer("\n", " ", "\t", " ").Replace(noCtrl)
+	return strings.TrimSpace(digest.NeutralizeHandoffMarkers(noCtrl))
+}
+
 func cleanTransmuteText(s string) string {
 	if s == "" {
 		return ""
@@ -493,10 +503,11 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	_, _, argv, _ := TransmuteTargetArgv(canonTarget, seed)
 
 	workDir := info.WorkDir
-	if workDir == "" && ent.meta.Path != "" {
-		if fi, err := os.Stat(ent.meta.Path); err == nil && fi.IsDir() {
-			workDir = ent.meta.Path
-		}
+	if workDir == "" {
+		workDir = ResolveSessionWorkDir(full.Path, full.Project)
+	}
+	if workDir == "" {
+		workDir = ResolveSessionWorkDir(ent.meta.Path, ent.meta.Project)
 	}
 	if workDir == "" {
 		if home, herr := os.UserHomeDir(); herr == nil && home != "" {

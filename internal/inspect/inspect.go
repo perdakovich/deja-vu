@@ -302,7 +302,7 @@ func effectiveParent(id, harness, parent, origID, kind, from, project string) st
 // containers, and <thinking>/<thought> XML blocks from dialogue excerpts so
 // spine/state/timeline views surface the actual answer instead of raw reasoning.
 func StripThinkingNoise(text string) string {
-	s := strings.TrimSpace(text)
+	s := strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
 	if s == "" {
 		return ""
 	}
@@ -314,21 +314,101 @@ func StripThinkingNoise(text string) string {
 	if strings.Contains(strings.ToLower(s), "<think") || strings.Contains(strings.ToLower(s), "<thought") {
 		s = xmlThoughtRE.ReplaceAllString(s, "")
 	}
-	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers.
+	// Strip leading `[Thinking]\n...` blocks emitted by Carve and thought-preserving parsers,
+	// including multi-paragraph `**Bold Heading**\n\n<reasoning>` Carve CoT sections.
 	s = strings.TrimSpace(s)
-	for strings.HasPrefix(s, "[Thinking]\n") || strings.HasPrefix(s, "[Thinking]\r\n") || s == "[Thinking]" {
+	for strings.HasPrefix(s, "[Thinking]\n") || s == "[Thinking]" {
 		if s == "[Thinking]" {
 			return ""
 		}
-		if _, after, ok := strings.Cut(s, "\n\n"); ok {
-			s = strings.TrimSpace(after)
-		} else if _, after, ok := strings.Cut(s, "\r\n\r\n"); ok {
-			s = strings.TrimSpace(after)
-		} else {
-			return ""
-		}
+		s = stripCarveThinkingPrefix(s[len("[Thinking]\n"):])
 	}
 	return strings.TrimSpace(s)
+}
+
+func stripCarveThinkingPrefix(rest string) string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return ""
+	}
+	blocks := strings.Split(rest, "\n\n")
+	if len(blocks) <= 1 {
+		return ""
+	}
+	first := strings.TrimSpace(blocks[0])
+	firstLine, firstTail, hasNewline := strings.Cut(first, "\n")
+	if !isBoldThoughtHeading(first) && (!hasNewline || !isBoldThoughtHeading(firstLine) || isStructuralAnswerBlock(firstTail)) {
+		return strings.TrimSpace(strings.Join(blocks[1:], "\n\n"))
+	}
+
+	idx := 0
+	for idx < len(blocks) {
+		cur := strings.TrimSpace(blocks[idx])
+		if cur == "" {
+			idx++
+			continue
+		}
+		if isBoldThoughtHeading(cur) {
+			idx++
+			if idx >= len(blocks) {
+				return ""
+			}
+			next := strings.TrimSpace(blocks[idx])
+			if isBoldThoughtHeading(next) {
+				continue
+			}
+			if !isStructuralAnswerBlock(next) {
+				idx++
+				continue
+			}
+			break
+		}
+		line1, tail, ok := strings.Cut(cur, "\n")
+		if ok && isBoldThoughtHeading(line1) && !isStructuralAnswerBlock(tail) {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(blocks) {
+		return ""
+	}
+	return strings.TrimSpace(strings.Join(blocks[idx:], "\n\n"))
+}
+
+func isBoldThoughtHeading(s string) bool {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "**") || !strings.HasSuffix(s, "**") || strings.Contains(s, "\n") {
+		return false
+	}
+	inner := strings.TrimSpace(s[2 : len(s)-2])
+	if len(inner) < 2 || len(inner) > 100 || strings.Contains(inner, "*") || strings.HasSuffix(inner, ":") {
+		return false
+	}
+	return true
+}
+
+func isStructuralAnswerBlock(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	for _, prefix := range []string{"#", "- ", "* ", "+ ", "```", "~~~", "|", ":::", "Sources:\n"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	// Numbered Markdown list item (`1. `, `2. `, ...).
+	for i := 0; i < len(s) && i < 6; i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			continue
+		}
+		if i > 0 && s[i] == '.' && i+1 < len(s) && s[i+1] == ' ' {
+			return true
+		}
+		break
+	}
+	return false
 }
 
 func stripFencedThoughts(s string) string {

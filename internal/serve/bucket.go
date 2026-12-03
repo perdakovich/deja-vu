@@ -138,19 +138,12 @@ func checkBucketPathLexical(project, p string) (string, error) {
 	return clean, nil
 }
 
-// isBucketableCatalogPathFast performs the fast startup check (lexical rules +
-// non-following Lstat regular-file check) used to populate CanBucket in the
-// warm catalog without adding syscalls to GET /api/search.
+// isBucketableCatalogPathFast verifies at catalog build time that rawPath
+// passes full symlink-resolved and SQLite-header validation so CanBucket and
+// HasSourceFile never disagree with POST /api/open.
 func isBucketableCatalogPathFast(project, rawPath string) bool {
-	clean, err := checkBucketPathLexical(project, rawPath)
-	if err != nil {
-		return false
-	}
-	lfi, err := os.Lstat(clean)
-	if err != nil || !lfi.Mode().IsRegular() {
-		return false
-	}
-	return true
+	_, _, err := ValidateBucketTranscriptPath(project, rawPath)
+	return err == nil
 }
 
 // ValidateBucketTranscriptPath verifies that rawPath is an existing regular
@@ -386,14 +379,15 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	}
 
 	spec := LaunchSpec{
-		Harness:     firstEnt.meta.Harness,
-		ID:          firstEnt.meta.ID,
-		ShortID:     firstEnt.shortID,
-		Target:      "bucket",
-		PointerPath: pointerPath,
-		URI:         uri,
-		URIList:     uriList,
-		Count:       len(candidates),
+		Harness:           firstEnt.meta.Harness,
+		ID:                firstEnt.meta.ID,
+		ShortID:           firstEnt.shortID,
+		Target:            "bucket",
+		PointerPath:       pointerPath,
+		URI:               uri,
+		URIList:           uriList,
+		Count:             len(candidates),
+		SkipHostClipboard: isRemoteOpenContext(ctx),
 	}
 
 	resp, err := launcher.Launch(ctx, spec)
@@ -517,12 +511,15 @@ func (l *DesktopLauncher) launchBucket(spec LaunchSpec) (OpenResponse, error) {
 	if strings.TrimSpace(spec.PointerPath) == "" || strings.TrimSpace(spec.URI) == "" {
 		return OpenResponse{}, errors.New("empty bucket pointer")
 	}
-	cleanEnv := SanitizeDesktopEnv(l.environ())
-	copyFn := l.copyBucket
-	if copyFn == nil {
-		copyFn = defaultCopyBucketClipboard
+	copied := false
+	if !spec.SkipHostClipboard {
+		cleanEnv := SanitizeDesktopEnv(l.environ())
+		copyFn := l.copyBucket
+		if copyFn == nil {
+			copyFn = defaultCopyBucketClipboard
+		}
+		copied = copyFn(l.goos, spec.URIList, spec.PointerPath, cleanEnv)
 	}
-	copied := copyFn(l.goos, spec.URIList, spec.PointerPath, cleanEnv)
 	return OpenResponse{
 		OK:              true,
 		Action:          "bucketed",
@@ -579,22 +576,15 @@ func defaultCopyBucketClipboard(goos, uriList, pointerPath string, env []string)
 		}
 	}
 
-	xEnv := env
-	disp := envValue(xEnv, "DISPLAY")
-	if disp == "" || disp == ":99" {
-		if _, statErr := os.Stat("/tmp/.X11-unix/X0"); statErr == nil {
-			xEnv = append(append([]string(nil), xEnv...), "DISPLAY=:0")
-			disp = ":0"
-		}
-	}
+	disp := strings.TrimSpace(envValue(env, "DISPLAY"))
 	if disp == "" {
 		return false
 	}
-	if runCopy("xclip", []string{"-i", "-selection", "clipboard", "-t", "text/uri-list"}, uriList, xEnv) {
+	if runCopy("xclip", []string{"-i", "-selection", "clipboard", "-t", "text/uri-list"}, uriList, env) {
 		// Also populate X11 PRIMARY with the plain filesystem path so Shift+Insert
 		// in st/herdr pastes the path without clobbering CLIPBOARD's text/uri-list.
 		if pointerPath != "" {
-			_ = runCopy("xclip", []string{"-i", "-selection", "primary"}, pointerPath, xEnv)
+			_ = runCopy("xclip", []string{"-i", "-selection", "primary"}, pointerPath, env)
 		}
 		return true
 	}

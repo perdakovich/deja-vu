@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
@@ -686,4 +688,317 @@ func TestAdversarialSecurityRaceAndUTF8Boundaries(t *testing.T) {
 			t.Errorf("live policy failed to withhold target=%s before reload: status=%d err=%v", target, status, oerr)
 		}
 	}
+}
+
+func addSyntheticCatalog(eng *Engine, metas ...index.SessionMeta) {
+	snap := eng.snapshot()
+	for _, meta := range metas {
+		ent := buildCatalogEntry(meta, index.SessionFact{})
+		snap.entries = append(snap.entries, ent)
+		snap.byKey[ent.key] = ent
+		snap.byID[meta.ID] = append(snap.byID[meta.ID], ent)
+	}
+}
+
+func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
+	t.Run("RemoteTokenHijacksHostX11AndDisplay99Bug", func(t *testing.T) {
+		tmp, indexDir, _ := hermeticServeEnv(t)
+		now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+		crvFile := filepath.Join(tmp, "remote-test.crv")
+		if err := os.WriteFile(crvFile, []byte("---yaml\nid: \"gemini:rem01\"\n---\n::: turn [#1]\n::: user\nhi\n:::\n::: model\nyo\n:::\n:::\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := index.Ensure(indexDir, "", true, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		binDir := t.TempDir()
+		logFile := filepath.Join(binDir, "xclip.log")
+		fakeXclip := filepath.Join(binDir, "xclip")
+		script := "#!/bin/sh\nprintf 'DISPLAY=%s ARGS=%s\\n' \"$DISPLAY\" \"$*\" >> '" + logFile + "'\ncat >/dev/null\nexit 0\n"
+		if err := os.WriteFile(fakeXclip, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("DISPLAY", ":99")
+
+		eng, err := NewEngine(Config{
+			IndexDir: indexDir,
+			ReadOnly: true,
+			Token:    "secret-tok",
+			Launcher: NewDesktopLauncher(),
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		addSyntheticCatalog(eng, index.SessionMeta{ID: "rem01", Harness: "gemini-web", Project: "gemini-web", Title: "Remote Bucket", Started: now, Updated: now, Path: crvFile})
+		h := NewHandler(eng, "secret-tok")
+
+		// 1a. Remote DEJA_SERVE_TOKEN request must NEVER touch host clipboard!
+		req := httptest.NewRequest(http.MethodPost, "http://100.64.0.1:8071/api/open", strings.NewReader(`{"harness":"gemini-web","id":"rem01","target":"bucket"}`))
+		req.RemoteAddr = "100.64.0.99:54321"
+		req.Header.Set("Authorization", "Bearer secret-tok")
+		req.Header.Set("X-Deja-Action", "open")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("remote bucket status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var remResp OpenResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &remResp); err != nil {
+			t.Fatal(err)
+		}
+		if remResp.ClipboardCopied {
+			t.Fatalf("remote token request hijacked host clipboard: %+v", remResp)
+		}
+		if _, err := os.Stat(logFile); err == nil {
+			t.Fatalf("remote token request spawned host xclip!")
+		}
+
+		// 1b. Local loopback request with DISPLAY=:99 must preserve DISPLAY=:99 (never override to :0)!
+		localReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8071/api/open", strings.NewReader(`{"harness":"gemini-web","id":"rem01","target":"bucket"}`))
+		localReq.RemoteAddr = "127.0.0.1:54322"
+		localReq.Header.Set("Authorization", "Bearer secret-tok")
+		localReq.Header.Set("X-Deja-Action", "open")
+		localRec := httptest.NewRecorder()
+		h.ServeHTTP(localRec, localReq)
+		if localRec.Code != http.StatusOK {
+			t.Fatalf("local bucket status=%d body=%s", localRec.Code, localRec.Body.String())
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("expected fake xclip log on loopback DISPLAY=:99: %v", err)
+		}
+		if strings.Contains(string(logBytes), "DISPLAY=:0") || !strings.Contains(string(logBytes), "DISPLAY=:99") {
+			t.Fatalf("DISPLAY=:99 was hijacked! child saw:\n%s", string(logBytes))
+		}
+
+		// 1c. Empty DISPLAY="" must NOT guess /tmp/.X11-unix/X0 or spawn xclip!
+		_ = os.Remove(logFile)
+		t.Setenv("DISPLAY", "")
+		headlessReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8071/api/open", strings.NewReader(`{"harness":"gemini-web","id":"rem01","target":"bucket"}`))
+		headlessReq.RemoteAddr = "127.0.0.1:54323"
+		headlessReq.Header.Set("Authorization", "Bearer secret-tok")
+		headlessReq.Header.Set("X-Deja-Action", "open")
+		headlessRec := httptest.NewRecorder()
+		h.ServeHTTP(headlessRec, headlessReq)
+		var headlessResp OpenResponse
+		_ = json.Unmarshal(headlessRec.Body.Bytes(), &headlessResp)
+		if headlessResp.ClipboardCopied {
+			t.Fatalf("empty DISPLAY unexpectedly reported clipboard_copied=true")
+		}
+		if _, err := os.Stat(logFile); err == nil {
+			t.Fatalf("empty DISPLAY spawned xclip via /tmp/.X11-unix/X0 fallback!")
+		}
+	})
+
+	t.Run("LimitReader32768_Accepts60ItemBasket", func(t *testing.T) {
+		_, indexDir, _ := hermeticServeEnv(t)
+		if err := index.Ensure(indexDir, "", true, nil); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Launcher: &mockLauncher{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		ts := httptest.NewServer(NewHandler(eng, ""))
+		t.Cleanup(ts.Close)
+
+		ids := make([]string, 0, 60)
+		for i := range 60 {
+			ids = append(ids, fmt.Sprintf("antigravity:artifact-550e8400-e29b-41d4-a716-%012d-implementation-plan", i))
+		}
+		payload, _ := json.Marshal(map[string]any{"ids": ids, "target": "bucket"})
+		if len(payload) <= 4096 {
+			t.Fatalf("expected >4096B payload, got %dB", len(payload))
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/open", strings.NewReader(string(payload)))
+		req.Header.Set("X-Deja-Action", "open")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(b), "invalid JSON body") {
+			t.Fatalf("60-item basket (%dB) truncated by LimitReader: status=%d body=%s", len(payload), resp.StatusCode, string(b))
+		}
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for unknown IDs after clean JSON decode, got %d body=%s", resp.StatusCode, string(b))
+		}
+	})
+
+	t.Run("MultiParagraphCarveThinkingStrippedFromTransmuteSeed", func(t *testing.T) {
+		t.Setenv("DEJA_CARVE_THOUGHTS", "1")
+		dir := t.TempDir()
+		crvPath := filepath.Join(dir, "cot.crv")
+		crvBody := "---yaml\nid: \"gemini:cot01\"\ntitle: \"Cache Design\"\n---\n{#turn-1 date=\"2026-12-03T09:00:00Z\"}\n::: turn [#1 id=\"t1\"]\n::: user\nHow should we size the cache?\n:::\n::: thoughts\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n\n**Drafting Plan**\n\nINTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK\n:::\n::: model\nUse TinyLFU with a 1% window admission filter.\n:::\n:::\n"
+		if err := os.WriteFile(crvPath, []byte(crvBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sessions, err := sources.ParseAiModeFile(crvPath)
+		if err != nil || len(sessions) != 1 {
+			t.Fatalf("ParseAiModeFile: %v (len=%d)", err, len(sessions))
+		}
+		seed := BuildTransmuteSeed(sessions[0], TransmuteOptions{Target: "antigravity"})
+		for _, forbidden := range []string{
+			"Analyzing Cache",
+			"INTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK",
+			"Drafting Plan",
+			"INTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK",
+		} {
+			if strings.Contains(seed, forbidden) {
+				t.Errorf("internal CoT %q leaked into transmute seed:\n%s", forbidden, seed)
+			}
+		}
+		if !strings.Contains(seed, "Use TinyLFU with a 1% window admission filter.") {
+			t.Errorf("model prose missing from transmute seed:\n%s", seed)
+		}
+	})
+
+	t.Run("OpenTransmuteResolvesProjectWorkDirOnFileBackedSessions", func(t *testing.T) {
+		tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+		now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+		repoDir := filepath.Join(tmp, "work", "myrepo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		projDir := filepath.Join(tmp, "home", "Projects", "myservice")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		encBase := strings.ReplaceAll(repoDir, "/", "-")
+		claudeFile := filepath.Join(claudeRoot, encBase, "c1234567.jsonl")
+		writeJSONLLines(t, claudeFile, []string{
+			mustJSON(t, map[string]any{
+				"type": "user", "sessionId": "c1234567", "cwd": repoDir,
+				"timestamp": now.Format(time.RFC3339),
+				"message":   map[string]any{"role": "user", "content": "fix race in worker"},
+			}),
+			mustJSON(t, map[string]any{
+				"type": "assistant", "sessionId": "c1234567", "cwd": repoDir,
+				"timestamp": now.Add(time.Second).Format(time.RFC3339),
+				"message":   map[string]any{"role": "assistant", "content": "Added mutex."},
+			}),
+		})
+		codexFile := filepath.Join(tmp, "codex", "sessions", "2026", "12", "03", "rollout-2026-12-03T09-00-00-codex-s1.jsonl")
+		writeJSONLLines(t, codexFile, []string{
+			mustJSON(t, map[string]any{
+				"timestamp": now.Format(time.RFC3339),
+				"type":      "session_meta",
+				"payload": map[string]any{
+					"id":  "codex-s1",
+					"cwd": projDir,
+				},
+			}),
+			mustJSON(t, map[string]any{
+				"timestamp": now.Add(time.Second).Format(time.RFC3339),
+				"type":      "response_item",
+				"payload": map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []map[string]any{
+						{"type": "input_text", "text": "wire healthz"},
+					},
+				},
+			}),
+		})
+		if err := index.Ensure(indexDir, "", true, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		ml := &mockLauncher{}
+		eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Launcher: ml})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		// Also verify ResolveSessionWorkDir directly via ~/Projects/<proj> when path has no cwd!
+		if gotWD := ResolveSessionWorkDir("", "myservice"); gotWD != projDir {
+			t.Fatalf("ResolveSessionWorkDir(\"\", \"myservice\") = %q, want %q", gotWD, projDir)
+		}
+
+		if _, status, err := eng.Open(t.Context(), OpenRequest{Harness: "claude", ID: "c1234567", Target: "transmute"}); err != nil || status != http.StatusOK {
+			t.Fatalf("claude transmute status=%d err=%v", status, err)
+		}
+		if got := ml.specs[len(ml.specs)-1].WorkDir; got != repoDir {
+			t.Fatalf("claude transmute WorkDir=%q, want %q", got, repoDir)
+		}
+
+		if _, status, err := eng.Open(t.Context(), OpenRequest{Harness: "codex", ID: "codex-s1", Target: "transmute"}); err != nil || status != http.StatusOK {
+			t.Fatalf("codex transmute status=%d err=%v", status, err)
+		}
+		if got := ml.specs[len(ml.specs)-1].WorkDir; got != projDir {
+			t.Fatalf("codex transmute WorkDir=%q, want %q", got, projDir)
+		}
+	})
+
+	t.Run("UTF8BOM_BidiSecretHeader_ParentSymlinkSQLiteCanBucket", func(t *testing.T) {
+		tmp, indexDir, _ := hermeticServeEnv(t)
+		now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+		// 5a. UTF-8 BOM \ufeff in ParseCarveFrontmatter.
+		bomCRV := filepath.Join(tmp, "bom.crv")
+		bomContent := "\ufeff---yaml\nid: \"ai-mode:aimode99\"\ncanonical_url: \"https://www.google.com/search?udm=50&q=tiny\"\ncookie_store_id: \"firefox-container-7\"\n---\n::: turn [#1]\n::: user\nhi\n:::\n:::\n"
+		if err := os.WriteFile(bomCRV, []byte(bomContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		webURL, container := ResolveWebSession("ai-mode", "aimode99", bomCRV)
+		if webURL != "https://www.google.com/search?udm=50&q=tiny" || container != "firefox-container-7" {
+			t.Fatalf("BOM ParseCarveFrontmatter failed: webURL=%q container=%q", webURL, container)
+		}
+
+		// 5b. Raw Bidi (\u202e) & secret (sk-proj-...) in Transcript file header of BuildTransmuteSeed.
+		evilPath := "/tmp/dir-\u202eevil-sk-proj-1234567890abcdefghijklmnop123456/chat.crv"
+		seed := BuildTransmuteSeed(model.Session{
+			ID:       "s1",
+			Harness:  "gemini-web",
+			Messages: []model.Message{{Role: model.RoleUser, Text: "hello"}},
+		}, TransmuteOptions{TranscriptPath: evilPath})
+		if strings.ContainsRune(seed, '\u202e') {
+			t.Errorf("raw RLO U+202E leaked in Transcript file header:\n%s", seed)
+		}
+		if strings.Contains(seed, "sk-proj-1234567890") {
+			t.Errorf("raw sk-proj secret leaked in Transcript file header:\n%s", seed)
+		}
+
+		// 5c. Parent-symlinked SQLite .json must NOT advertise CanBucket=true or HasSourceFile=true.
+		realSub := filepath.Join(tmp, "real-sub")
+		if err := os.MkdirAll(realSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sqliteJSON := filepath.Join(realSub, "session-data.json")
+		if err := os.WriteFile(sqliteJSON, append([]byte("SQLite format 3\x00"), make([]byte, 84)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkSub := filepath.Join(tmp, "link-sub")
+		if err := os.Symlink(realSub, linkSub); err != nil {
+			t.Fatal(err)
+		}
+		viaParentSymlink := filepath.Join(linkSub, "session-data.json")
+
+		if err := index.Ensure(indexDir, "", true, nil); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Launcher: &mockLauncher{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		addSyntheticCatalog(eng, index.SessionMeta{ID: "parent-sym-sqlite", Harness: "claude", Project: "proj", Title: "Parent Sym SQLite", Started: now, Updated: now, Path: viaParentSymlink})
+		sr := eng.Search(SearchRequest{Limit: 10})
+		if len(sr.Episodes) != 1 {
+			t.Fatalf("expected 1 episode, got %d", len(sr.Episodes))
+		}
+		if sr.Episodes[0].CanBucket || sr.Episodes[0].HasSourceFile {
+			t.Fatalf("parent-symlinked SQLite .json lied about CanBucket/HasSourceFile: %+v", sr.Episodes[0])
+		}
+	})
 }

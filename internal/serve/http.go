@@ -3,6 +3,7 @@ package serve
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -117,12 +118,24 @@ func allowedOpenRequest(w http.ResponseWriter, r *http.Request, token string) bo
 	return true
 }
 
+const maxOpenRequestBodyBytes = 32768
+
+type openRemoteClientKey struct{}
+
+func isRemoteOpenContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(openRemoteClientKey{}).(bool)
+	return v
+}
+
 func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
 	if err := e.TriggerReloadIfStaleAsync(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", false)
 		return
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxOpenRequestBodyBytes))
 	dec.DisallowUnknownFields()
 	var req OpenRequest
 	if err := dec.Decode(&req); err != nil {
@@ -134,7 +147,11 @@ func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body", false)
 		return
 	}
-	resp, status, err := e.Open(r.Context(), req)
+	ctx := r.Context()
+	if rem := strings.TrimSpace(r.RemoteAddr); rem != "" && !isLoopbackHost(hostFromHostPort(rem)) {
+		ctx = context.WithValue(ctx, openRemoteClientKey{}, true)
+	}
+	resp, status, err := e.Open(ctx, req)
 	if err != nil {
 		writeJSONError(w, status, err.Error(), false)
 		return

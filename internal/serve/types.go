@@ -56,19 +56,20 @@ type OpenResponse struct {
 
 // LaunchSpec holds validated, server-resolved launch parameters handed to a Launcher.
 type LaunchSpec struct {
-	Harness     string
-	ID          string
-	ShortID     string
-	Target      string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
-	WorkDir     string   // validated existing absolute dir (or "")
-	Argv        []string // raw argv without shell interpolation
-	Title       string   // terminal window title
-	WebURL      string   // validated http/https URL
-	Container   string   // optional Firefox cookieStoreId
-	PointerPath string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
-	URI         string   // RFC 8089 file:// URI for target=="bucket"
-	URIList     string   // CRLF-delimited file:// URIs for X11/Wayland text/uri-list clipboard
-	Count       int      // number of staged/pointed files for target=="bucket"
+	Harness           string
+	ID                string
+	ShortID           string
+	Target            string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	WorkDir           string   // validated existing absolute dir (or "")
+	Argv              []string // raw argv without shell interpolation
+	Title             string   // terminal window title
+	WebURL            string   // validated http/https URL
+	Container         string   // optional Firefox cookieStoreId
+	PointerPath       string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
+	URI               string   // RFC 8089 file:// URI for target=="bucket"
+	URIList           string   // CRLF-delimited file:// URIs for X11/Wayland text/uri-list clipboard
+	Count             int      // number of staged/pointed files for target=="bucket"
+	SkipHostClipboard bool     // true for non-loopback DEJA_SERVE_TOKEN HTTP requests
 }
 
 // Launcher executes a server-resolved LaunchSpec on the local desktop.

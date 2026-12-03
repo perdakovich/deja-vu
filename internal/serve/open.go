@@ -22,6 +22,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/proc"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
@@ -108,7 +109,7 @@ func ParseCarveFrontmatter(path string) CarveMeta {
 	if len(lines) < 2 {
 		return CarveMeta{}
 	}
-	first := strings.TrimSpace(lines[0])
+	first := strings.TrimSpace(strings.TrimPrefix(lines[0], "\ufeff"))
 	if first != "---" && first != "---yaml" && first != "---yml" {
 		return CarveMeta{}
 	}
@@ -535,6 +536,89 @@ func DefaultOpenResolver(harness, id, path string) OpenInfo {
 	}
 }
 
+// ResolveSessionWorkDir resolves an existing local project directory for a
+// session from its path, encoded harness project folder, JSONL cwd metadata,
+// or project label (`~/<proj>`, `~/Projects/<proj>`).
+func ResolveSessionWorkDir(path, project string) string {
+	path = strings.TrimSpace(path)
+	if path != "" && filepath.IsAbs(path) {
+		if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+			return path
+		}
+		if base := sources.ClaudeProjectDirBase(path); base != "" {
+			if resolved := sources.ResolveEncodedPath(base); resolved != "" {
+				if fi, err := os.Stat(resolved); err == nil && fi.IsDir() {
+					return resolved
+				}
+			}
+		}
+		if cwd := peekJSONLWorkDir(path); cwd != "" {
+			return cwd
+		}
+	}
+
+	proj := strings.TrimSpace(project)
+	if proj == "" || strings.EqualFold(proj, "history") || strings.HasPrefix(strings.ToLower(proj), "imported:") {
+		return ""
+	}
+	if filepath.IsAbs(proj) {
+		if fi, err := os.Stat(proj); err == nil && fi.IsDir() {
+			return proj
+		}
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	rel := filepath.FromSlash(proj)
+	for _, cand := range []string{
+		filepath.Join(home, rel),
+		filepath.Join(home, "Projects", rel),
+	} {
+		if fi, statErr := os.Stat(cand); statErr == nil && fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func peekJSONLWorkDir(path string) string {
+	low := strings.ToLower(path)
+	if !strings.HasSuffix(low, ".jsonl") {
+		return ""
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(buf[:n]), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, `"cwd"`) {
+			continue
+		}
+		var rec struct {
+			CWD string `json:"cwd"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && filepath.IsAbs(rec.CWD) {
+			if dirInfo, statErr := os.Stat(rec.CWD); statErr == nil && dirInfo.IsDir() {
+				return filepath.Clean(rec.CWD)
+			}
+		}
+	}
+	return ""
+}
+
 func (e *Engine) resolveOpenInfo(ent *catalogEntry) OpenInfo {
 	if ent == nil {
 		return OpenInfo{ErrReason: "session not found"}
@@ -542,10 +626,21 @@ func (e *Engine) resolveOpenInfo(ent *catalogEntry) OpenInfo {
 	if ent.meta.IsImported() {
 		return OpenInfo{ErrReason: "imported session cannot be opened locally"}
 	}
+	var info OpenInfo
 	if e.cfg.Open != nil {
-		return e.cfg.Open(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+		info = e.cfg.Open(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	} else {
+		info = DefaultOpenResolver(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
 	}
-	return DefaultOpenResolver(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	if info.OpenKind == "terminal" && info.WorkDir == "" {
+		if wd := ResolveSessionWorkDir(ent.meta.Path, ent.meta.Project); wd != "" {
+			info.WorkDir = wd
+			if info.ResumeCmd != "" && !strings.HasPrefix(info.ResumeCmd, "cd ") {
+				info.TermURI = BuildTermURI("cd " + posixSingleQuote(wd) + " && " + info.ResumeCmd)
+			}
+		}
+	}
+	return info
 }
 
 // Open validates an ID-only open request against the policy-filtered warm
