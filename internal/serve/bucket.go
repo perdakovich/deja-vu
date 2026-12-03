@@ -18,7 +18,6 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/cliarg"
 	"github.com/vshulcz/deja-vu/internal/digest"
-	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/sources"
@@ -78,8 +77,16 @@ func isLivePolicyWithheld(harness, project, rawPath, resolvedPath string) bool {
 	if !pol.Allows(policy.ActivationSearch, project) {
 		return true
 	}
-	if rawPath != "" && pol.Ignored(rawPath, project) {
-		return true
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath != "" {
+		if pol.Ignored(rawPath, project) {
+			return true
+		}
+		if resolvedPath == "" {
+			if r, err := filepath.EvalSymlinks(rawPath); err == nil {
+				resolvedPath = filepath.Clean(r)
+			}
+		}
 	}
 	if resolvedPath != "" && resolvedPath != rawPath && pol.Ignored(resolvedPath, project) {
 		return true
@@ -265,6 +272,9 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	if len(requested) == 0 {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
 	}
+	if len(requested) > maxBucketIDs {
+		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("too many session ids (max %d)", maxBucketIDs)
+	}
 
 	seenKeys := make(map[string]bool, len(requested))
 	seenResolved := make(map[string]bool, len(requested))
@@ -315,11 +325,21 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	var (
 		pointerPath string
 		stagingDir  string
+		stagedLinks []string
 		mode        string
 		uri         string
 		uriList     string
 		label       string
 	)
+	cleanupStaging := func() {
+		if stagingDir == "" {
+			return
+		}
+		for _, p := range stagedLinks {
+			_ = os.Remove(p)
+		}
+		_ = os.Remove(stagingDir)
+	}
 	if len(candidates) == 1 {
 		pointerPath = candidates[0].cleanPath
 		mode = "direct"
@@ -327,7 +347,6 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 		uriList = uri + "\r\n"
 		label = "pointed to " + filepath.Base(pointerPath)
 	} else {
-		var stagedLinks []string
 		var serr error
 		stagingDir, stagedLinks, serr = createGorgeSymlinkBasket(e.now(), candidates)
 		if serr != nil {
@@ -370,6 +389,7 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 			Count:       len(candidates),
 		})
 		if err != nil {
+			cleanupStaging()
 			return OpenResponse{}, http.StatusBadGateway, fmt.Errorf("launch failed: %w", err)
 		}
 		resp.OK = true
@@ -400,6 +420,7 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 
 	resp, err := launcher.Launch(ctx, spec)
 	if err != nil {
+		cleanupStaging()
 		return OpenResponse{}, http.StatusBadGateway, fmt.Errorf("launch failed: %w", err)
 	}
 	resp.OK = true
@@ -597,13 +618,4 @@ func defaultCopyBucketClipboard(goos, uriList, pointerPath string, env []string)
 		return true
 	}
 	return false
-}
-
-// CanTransmuteMeta reports whether a session can be transmuted into an
-// interactive Antigravity conversation.
-func CanTransmuteMeta(meta model.Session) bool {
-	if meta.IsImported() || meta.IsPromotedNote() || strings.EqualFold(meta.Harness, model.NotesHarness) {
-		return false
-	}
-	return !strings.EqualFold(strings.TrimSpace(meta.Harness), "antigravity")
 }

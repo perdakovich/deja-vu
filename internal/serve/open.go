@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/proc"
@@ -90,12 +93,17 @@ type gorgeLedgerCache struct {
 
 var defaultGorgeLedger gorgeLedgerCache
 
-// ParseCarveFrontmatter reads at most the first 8 KiB of a .crv file and
-// extracts canonical_url/url, account, chat_id, and optional container keys
-// from its leading YAML frontmatter block (---, ---yaml, or ---yml).
+// ParseCarveFrontmatter reads at most the first 8 KiB of a regular .crv file
+// and extracts canonical_url/url, account, chat_id, and optional container keys
+// from its leading YAML frontmatter block (---, ---yaml, or ---yml). Non-regular
+// paths (FIFOs, symlinks, devices, directories) return immediately without opening.
 func ParseCarveFrontmatter(path string) CarveMeta {
 	path = strings.TrimSpace(path)
 	if path == "" {
+		return CarveMeta{}
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
 		return CarveMeta{}
 	}
 	f, err := os.Open(path)
@@ -173,14 +181,17 @@ func unquoteYAMLValue(raw string) string {
 }
 
 // IsSafeHTTPURL reports whether raw is a well-formed http/https URL without
-// whitespace or control characters.
+// whitespace, C0/C1 control characters, or Unicode Bidi/zero-width overrides.
 func IsSafeHTTPURL(raw string) bool {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) {
+			return false
+		}
+		if (r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
 			return false
 		}
 	}
@@ -602,22 +613,36 @@ func peekJSONLWorkDir(path string) string {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	buf := make([]byte, 4096)
-	n, _ := f.Read(buf)
-	if n <= 0 {
-		return ""
-	}
-	for line := range strings.SplitSeq(string(buf[:n]), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.Contains(line, `"cwd"`) {
+
+	const maxPeekBytes = 128 * 1024
+	sc := bufio.NewScanner(io.LimitReader(f, maxPeekBytes))
+	sc.Buffer(make([]byte, 8*1024), maxPeekBytes)
+	scanned := 0
+	for sc.Scan() && scanned < 16 {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		scanned++
+		if !strings.Contains(line, `"cwd"`) {
 			continue
 		}
 		var rec struct {
-			CWD string `json:"cwd"`
+			CWD     string `json:"cwd"`
+			Payload struct {
+				CWD string `json:"cwd"`
+			} `json:"payload"`
 		}
-		if json.Unmarshal([]byte(line), &rec) == nil && filepath.IsAbs(rec.CWD) {
-			if dirInfo, statErr := os.Stat(rec.CWD); statErr == nil && dirInfo.IsDir() {
-				return filepath.Clean(rec.CWD)
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		cand := strings.TrimSpace(rec.CWD)
+		if cand == "" {
+			cand = strings.TrimSpace(rec.Payload.CWD)
+		}
+		if filepath.IsAbs(cand) {
+			if dirInfo, statErr := os.Stat(cand); statErr == nil && dirInfo.IsDir() {
+				return filepath.Clean(cand)
 			}
 		}
 	}
@@ -940,8 +965,8 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 		}
 	}
 
-	// Prepend wrapthrone unless already wrapped.
-	if filepath.Base(argv[0]) != "wrapthrone" {
+	// Prepend wrapthrone unless already wrapped or opening local file manager lf.
+	if filepath.Base(argv[0]) != "wrapthrone" && spec.Target != "bucket-lf" {
 		if wt, err := l.lookPath("wrapthrone", cleanEnv); err == nil && wt != "" {
 			argv = append([]string{wt}, argv...)
 		} else if home != "" {
@@ -978,7 +1003,8 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 	action := "spawned"
 	outTarget := "terminal"
 	label := "opened in st"
-	if spec.Target == "transmute" {
+	switch spec.Target {
+	case "transmute":
 		action = "transmuted"
 		outTarget = "transmute"
 		binName := "agy"
@@ -986,6 +1012,9 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 			binName = filepath.Base(spec.Argv[0])
 		}
 		label = "continued in " + binName
+	case "bucket-lf":
+		outTarget = "bucket-lf"
+		label = "opened bucket in lf"
 	}
 	return OpenResponse{
 		OK:          true,
@@ -1373,18 +1402,21 @@ func defaultHerdrSocketPath() string {
 			if trimmed == "" || strings.EqualFold(trimmed, "0") || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "false") {
 				return ""
 			}
-			if _, err := os.Stat(trimmed); err == nil {
+			if fi, err := os.Stat(trimmed); err == nil && fi.Mode()&os.ModeSocket != 0 {
 				return trimmed
 			}
 			return ""
 		}
+	}
+	if flag.Lookup("test.v") != nil {
+		return ""
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
 	}
 	cand := filepath.Join(home, ".config", "herdr", "herdr.sock")
-	if _, statErr := os.Stat(cand); statErr == nil {
+	if fi, statErr := os.Stat(cand); statErr == nil && fi.Mode()&os.ModeSocket != 0 {
 		return cand
 	}
 	return ""
@@ -1406,6 +1438,7 @@ type herdrRPCEnvelope struct {
 	ID     string          `json:"id"`
 	Error  json.RawMessage `json:"error"`
 	Result struct {
+		OK     *bool             `json:"ok"`
 		Agents []herdrAgentEntry `json:"agents"`
 	} `json:"result"`
 }
@@ -1434,7 +1467,8 @@ func matchHerdrAgentPane(agents []herdrAgentEntry, spec LaunchSpec) (herdrAgentE
 		return herdrAgentEntry{}, false
 	}
 	for _, a := range agents {
-		if strings.TrimSpace(a.PaneID) == "" || !safeContainerPattern.MatchString(strings.ReplaceAll(a.PaneID, ":", "_")) {
+		paneID := strings.TrimSpace(a.PaneID)
+		if paneID == "" || !safeContainerPattern.MatchString(strings.ReplaceAll(paneID, ":", "_")) {
 			continue
 		}
 		val := strings.TrimSpace(a.AgentSession.Value)
@@ -1444,7 +1478,12 @@ func matchHerdrAgentPane(agents []herdrAgentEntry, spec LaunchSpec) (herdrAgentE
 		if strings.EqualFold(spec.Harness, "antigravity") {
 			val = NormalizeAntigravityID(val)
 		}
-		if val == wantID && herdrAgentMatchesHarness(a.Agent, spec.Harness) {
+		agentKind := strings.TrimSpace(a.Agent)
+		if agentKind == "" {
+			agentKind = strings.TrimSpace(a.AgentSession.Agent)
+		}
+		if val == wantID && herdrAgentMatchesHarness(agentKind, spec.Harness) {
+			a.PaneID = paneID
 			return a, true
 		}
 	}
@@ -1452,6 +1491,12 @@ func matchHerdrAgentPane(agents []herdrAgentEntry, spec LaunchSpec) (herdrAgentE
 }
 
 func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) (herdrRPCEnvelope, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return herdrRPCEnvelope{}, err
+	}
 	var d net.Dialer
 	d.Timeout = herdrDialTimeout
 	conn, err := d.DialContext(ctx, "unix", sockPath)
@@ -1459,7 +1504,14 @@ func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) 
 		return herdrRPCEnvelope{}, err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(herdrIOTimeout))
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+
+	deadline := time.Now().Add(herdrIOTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(deadline) {
+		deadline = ctxDL
+	}
+	_ = conn.SetDeadline(deadline)
 
 	reqBytes, err := json.Marshal(map[string]any{
 		"id":     id,
@@ -1485,6 +1537,9 @@ func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) 
 	if err := json.Unmarshal(line, &env); err != nil {
 		return herdrRPCEnvelope{}, err
 	}
+	if env.ID != id {
+		return herdrRPCEnvelope{}, fmt.Errorf("herdr rpc %s id mismatch: got %q, want %q", method, env.ID, id)
+	}
 	if len(env.Error) > 0 && string(env.Error) != "null" {
 		return herdrRPCEnvelope{}, fmt.Errorf("herdr rpc %s error", method)
 	}
@@ -1500,9 +1555,13 @@ func (l *DesktopLauncher) focusViaHerdr(ctx context.Context, sockPath string, sp
 	if !ok {
 		return OpenResponse{}, false
 	}
-	if _, err := herdrRPCCall(ctx, sockPath, "deja-open-focus", "agent.focus", map[string]any{
+	focusEnv, err := herdrRPCCall(ctx, sockPath, "deja-open-focus", "agent.focus", map[string]any{
 		"target": matched.PaneID,
-	}); err != nil {
+	})
+	if err != nil {
+		return OpenResponse{}, false
+	}
+	if focusEnv.Result.OK != nil && !*focusEnv.Result.OK {
 		return OpenResponse{}, false
 	}
 	return OpenResponse{

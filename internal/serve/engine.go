@@ -1017,17 +1017,35 @@ func (e *Engine) loadSessionCached(stamp, harness, id, sourcePath string) (model
 }
 
 func parseCarveTranscriptFallback(harness, p string) (model.Session, bool) {
-	var (
-		sessions []model.Session
-		err      error
-	)
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return model.Session{}, false
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || !fi.Mode().IsRegular() {
+		return model.Session{}, false
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil || resolved == "" {
+		return model.Session{}, false
+	}
+	resolved = filepath.Clean(resolved)
+	rfi, err := os.Stat(resolved)
+	if err != nil || !rfi.Mode().IsRegular() {
+		return model.Session{}, false
+	}
+	pol := policy.Load()
+	if pol.Ignored(p, "") || pol.Ignored(resolved, "") {
+		return model.Session{}, false
+	}
+	var sessions []model.Session
 	switch strings.ToLower(strings.TrimSpace(harness)) {
 	case "gemini-web":
-		sessions, err = sources.ParseGeminiWebFile(p)
+		sessions, err = sources.ParseGeminiWebFile(resolved)
 	case "ai-mode":
-		sessions, err = sources.ParseAiModeFile(p)
+		sessions, err = sources.ParseAiModeFile(resolved)
 	default:
-		sessions, err = sources.ParseCarveFile(p)
+		sessions, err = sources.ParseCarveFile(resolved)
 	}
 	if err != nil || len(sessions) == 0 || len(sessions[0].Messages) == 0 {
 		return model.Session{}, false
