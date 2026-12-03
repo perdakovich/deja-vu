@@ -8,12 +8,12 @@ import (
 
 // Options specifies what session and view to inspect.
 type Options struct {
-	Target     string `json:"target"`
-	View       string `json:"view,omitempty"`
-	Cursor     string `json:"cursor,omitempty"`
-	Limit      int    `json:"limit,omitempty"`
-	Filter     string `json:"filter,omitempty"`
-	Role       string `json:"role,omitempty"`
+	Target      string   `json:"target"`
+	View        string   `json:"view,omitempty"`
+	Cursor      string   `json:"cursor,omitempty"`
+	Limit       int      `json:"limit,omitempty"`
+	Filter      string   `json:"filter,omitempty"`
+	Role        string   `json:"role,omitempty"`
 	Tool        string   `json:"tool,omitempty"`
 	Fields      string   `json:"fields,omitempty"`
 	Activation  string   `json:"activation,omitempty"`

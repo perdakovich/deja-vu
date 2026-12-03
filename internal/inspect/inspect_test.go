@@ -647,3 +647,69 @@ func TestInspectStripsUnicodeBidiAndMultiParagraphCoT(t *testing.T) {
 		t.Errorf("timeline filter matched stripped CoT text: %+v", tlLeak.Timeline)
 	}
 }
+
+func TestMultiParagraphCarveThinkingAndBidiScrub(t *testing.T) {
+	multiPara := "[Thinking]\n**Analyzing Cache**\n\nI need to check INTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK first.\n\n**Drafting Plan**\n\nLooking at INTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK before answering.\n\nUse TinyLFU for cache admission."
+	if got := StripThinkingNoise(multiPara); got != "Use TinyLFU for cache admission." {
+		t.Fatalf("StripThinkingNoise(multiPara) = %q, want clean prose without CoT", got)
+	}
+
+	boldAnswerSections := "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing and explain the trade-offs clearly to the user.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+	wantBoldSections := "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+	if got := StripThinkingNoise(boldAnswerSections); got != wantBoldSections {
+		t.Fatalf("StripThinkingNoise(boldAnswerSections) = %q, want %q", got, wantBoldSections)
+	}
+
+	singleBoldSection := "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer."
+	wantSingleBold := "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer."
+	if got := StripThinkingNoise(singleBoldSection); got != wantSingleBold {
+		t.Fatalf("StripThinkingNoise(singleBoldSection) = %q, want %q", got, wantSingleBold)
+	}
+
+	fenced := "::: thoughts\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n:::\n::: model\nUse TinyLFU for cache admission.\n:::"
+	if got := StripThinkingNoise(fenced); got != "Use TinyLFU for cache admission." {
+		t.Fatalf("StripThinkingNoise(fenced) = %q", got)
+	}
+
+	onlyBoldThoughts := "[Thinking]\n**Analyzing Cache**\n\nINTERNAL_COT_ONLY"
+	if got := StripThinkingNoise(onlyBoldThoughts); got != "" {
+		t.Fatalf("StripThinkingNoise(onlyBoldThoughts) = %q, want empty", got)
+	}
+
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	sess := model.Session{
+		ID:      "proj-bidi",
+		Harness: "claude",
+		Title:   "\ufeffTitle with \u202eRLO and \u2066LRI",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Fix \u202ebidi\u202c bug", Time: now},
+			{Role: sources.RoleSummary, Text: "Checkpoint \u202esummary\u202c text", Time: now.Add(time.Second)},
+			{Role: model.RoleUser, Text: "Design cache", Time: now.Add(2 * time.Second)},
+			{Role: model.RoleAssistant, Text: multiPara + " \u202eSAFE", Time: now.Add(3 * time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:proj-bidi", Harness: "claude", ID: "proj-bidi"}
+	for _, v := range []string{"session", "spine", "state", "compactions", "timeline"} {
+		resp := BuildSessionProjection(sess, target, Options{View: v})
+		if resp.View != v {
+			t.Fatalf("view = %q, want %q", resp.View, v)
+		}
+		if v == "spine" {
+			if len(resp.Spine.Turns) != 2 || strings.Contains(resp.Spine.Turns[1].AssistantAnswer, "INTERNAL_COT") {
+				t.Fatalf("spine leaked CoT: %+v", resp.Spine.Turns)
+			}
+			if strings.ContainsRune(resp.Spine.Turns[0].UserPrompt, '\u202e') || strings.ContainsRune(resp.Spine.Turns[1].AssistantAnswer, '\u202e') {
+				t.Fatalf("spine leaked RLO bidi control: %+v", resp.Spine.Turns)
+			}
+		}
+		if v == "compactions" && strings.ContainsRune(resp.Compactions.Compactions[0].SummaryText, '\u202e') {
+			t.Fatalf("compactions leaked RLO bidi control: %+v", resp.Compactions.Compactions)
+		}
+	}
+	if st := BuildState(sess); st == nil || len(st.Compactions) != 1 || len(st.LiveTail) != 1 {
+		t.Fatalf("BuildState = %+v", st)
+	}
+	if sp := BuildSpine(sess); sp == nil || len(sp.Turns) != 2 {
+		t.Fatalf("BuildSpine = %+v", sp)
+	}
+}

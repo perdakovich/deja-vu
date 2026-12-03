@@ -695,18 +695,18 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		}
 	}
 	o := search.Options{
-		Query:      nfcfold.Compose(effectiveQ),
-		Harness:    effectiveHarness,
-		Role:       ops.Role,
-		Since:      ops.Since,
-		Regex:      ops.Regex,
-		Session:    ops.Session,
-		All:        true,
+		Query:         nfcfold.Compose(effectiveQ),
+		Harness:       effectiveHarness,
+		Role:          ops.Role,
+		Since:         ops.Since,
+		Regex:         ops.Regex,
+		Session:       ops.Session,
+		All:           true,
 		RecallWorn:    usage.WornSessionsForRanking(dir),
 		RecallUtility: usage.ACTRUtility(dir, time.Now()),
-		Window:     window,
-		Activation: policy.ActivationMCP,
-		LoneWord:   true,
+		Window:        window,
+		Activation:    policy.ActivationMCP,
+		LoneWord:      true,
 	}
 	cov, err := index.EnsureForSearchCoverage(dir, o, mcpProgress())
 	if err != nil {

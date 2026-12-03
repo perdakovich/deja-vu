@@ -28,18 +28,18 @@ type parsedTopic struct {
 }
 
 var (
-	topicHeadingRE   = regexp.MustCompile(`^##\s+(.*)$`)
-	mdListPrefixRE   = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+`)
-	fileSchemeLinkRE = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
-	c4RepoPathRE     = regexp.MustCompile(`(?i)/(?:projects|repos|workspaces)/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
-	c4BeanpSrcRE     = regexp.MustCompile(`(?i)/beanp/src/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
-	c4TmpAIPathRE    = regexp.MustCompile(`(?i)/tmp/ai/([a-z0-9][a-z0-9._-]{1,40})(?:/([a-z0-9][a-z0-9._-]{1,40}))?(?:/|$)`)
-	c4SSHHostRE      = regexp.MustCompile(`(?i)\bssh\s+(?:-[a-z0-9]+\s+\S+\s+)*(?:[a-z0-9._-]+@)?([a-z0-9][a-z0-9._-]{1,40})\b`)
-	c4SessionLinkRE  = regexp.MustCompile(`(?i)\b(?:conversation|session)://([a-z0-9][a-z0-9._-]{3,80})`)
-	vaultTopicPathRE = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/wiki/topics/[^\s"'` + "`" + `()\[\]<>]*`)
+	topicHeadingRE    = regexp.MustCompile(`^##\s+(.*)$`)
+	mdListPrefixRE    = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+`)
+	fileSchemeLinkRE  = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
+	c4RepoPathRE      = regexp.MustCompile(`(?i)/(?:projects|repos|workspaces)/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
+	c4BeanpSrcRE      = regexp.MustCompile(`(?i)/beanp/src/([a-z0-9][a-z0-9._-]{1,40})(?:/|$)`)
+	c4TmpAIPathRE     = regexp.MustCompile(`(?i)/tmp/ai/([a-z0-9][a-z0-9._-]{1,40})(?:/([a-z0-9][a-z0-9._-]{1,40}))?(?:/|$)`)
+	c4SSHHostRE       = regexp.MustCompile(`(?i)\bssh\s+(?:-[a-z0-9]+\s+\S+\s+)*(?:[a-z0-9._-]+@)?([a-z0-9][a-z0-9._-]{1,40})\b`)
+	c4SessionLinkRE   = regexp.MustCompile(`(?i)\b(?:conversation|session)://([a-z0-9][a-z0-9._-]{3,80})`)
+	vaultTopicPathRE  = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/wiki/topics/[^\s"'` + "`" + `()\[\]<>]*`)
 	vaultGorgeVaultRE = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*(?:/documents/notes/gorge/|/gorge/(?:gemini|ai-mode)/)[^\s"'` + "`" + `()\[\]<>]*`)
-	vaultAnyGorgeRE  = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/gorge/[^\s"'` + "`" + `()\[\]<>]*`)
-	vaultCrvPathRE   = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*\.crv\b`)
+	vaultAnyGorgeRE   = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*/gorge/[^\s"'` + "`" + `()\[\]<>]*`)
+	vaultCrvPathRE    = regexp.MustCompile(`(?:file://)?[^\s"'` + "`" + `()\[\]<>]*\.crv\b`)
 )
 
 // builtInTopicAliases augments curated 5C cards with domain-specific bilingual

@@ -280,7 +280,7 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 		},
 	}
 	eng := &Engine{
-		cfg: Config{Now: func() time.Time { return now }},
+		cfg:  Config{Now: func() time.Time { return now }},
 		snap: snap,
 	}
 

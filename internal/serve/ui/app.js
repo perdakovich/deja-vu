@@ -1772,7 +1772,8 @@
 
   function canPointSession(item) {
     if (!item || !item.id || item.is_note) return false;
-    if (item.has_source_file === true) return true;
+    if (item.can_bucket === false) return false;
+    if (item.has_source_file === true || item.can_bucket === true) return true;
     if (item.has_source_file === false) return false;
     if (state.hasSourceFileField) return false;
     const h = String(item.harness || '').toLowerCase();
@@ -1781,6 +1782,8 @@
 
   function canTransmuteSession(item) {
     if (!item || !item.id || item.is_note) return false;
+    if (item.can_transmute === false) return false;
+    if (item.can_transmute === true) return true;
     const h = String(item.harness || '').toLowerCase();
     if (item.source_kind === 'crv' || isCarveHarnessName(h)) return true;
     return Boolean(h && h !== 'antigravity');
@@ -4882,6 +4885,7 @@
       harness: String((sess && sess.harness) || ''),
       turn: String(msg.turn_index ?? 0),
     });
+    if (state.q) params.set('q', String(state.q));
     const data = await fetchJSON(`/api/turn?${params.toString()}`);
     const fullText =
       typeof data === 'string'
@@ -4891,11 +4895,13 @@
           );
     if (fullText) {
       msg.text = fullText;
+      msg.highlights = data && Array.isArray(data.highlights) ? data.highlights : null;
       msg.truncated = false;
       if (sess && Array.isArray(sess.messages)) {
         const orig = sess.messages.find((m) => Number(m.turn_index ?? -1) === Number(msg.turn_index ?? -2));
         if (orig) {
           orig.text = fullText;
+          orig.highlights = msg.highlights;
           orig.truncated = false;
         }
       }

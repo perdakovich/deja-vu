@@ -170,17 +170,17 @@ func recallContextResultInFor(dir, q, harness, project, clientName string) (stri
 		}
 	}
 	o := search.Options{
-		Query:      nfcfold.Compose(effectiveQ),
-		Harness:    effectiveHarness,
-		Role:       ops.Role,
-		Since:      ops.Since,
-		Regex:      ops.Regex,
-		Session:    ops.Session,
-		All:        true,
+		Query:         nfcfold.Compose(effectiveQ),
+		Harness:       effectiveHarness,
+		Role:          ops.Role,
+		Since:         ops.Since,
+		Regex:         ops.Regex,
+		Session:       ops.Session,
+		All:           true,
 		RecallWorn:    usage.WornSessionsForRanking(dir),
 		RecallUtility: usage.ACTRUtility(dir, time.Now()),
-		Window:     1,
-		Activation: policy.ActivationMCP,
+		Window:        1,
+		Activation:    policy.ActivationMCP,
 	}
 	if !search.IsGlobalProject(effectiveProject) && effectiveProject != "" {
 		o.Project = effectiveProject

@@ -493,10 +493,11 @@ func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpiso
 	if len(pageSlice) == 0 {
 		return []EpisodeSummary{}
 	}
+	gs := e.getGlueSnapshot(snap)
 	e.batchHydratePageSessions(snap, pageSlice, pq, msgHits)
 	episodes := make([]EpisodeSummary, len(pageSlice))
 	if len(pageSlice) == 1 {
-		episodes[0] = e.buildEpisodeSummary(snap, pageSlice[0], pq, now)
+		episodes[0] = e.buildEpisodeSummaryWithGlue(snap, gs, pageSlice[0], pq, now)
 		return episodes
 	}
 	workers := min(4, len(pageSlice))
@@ -509,7 +510,7 @@ func (e *Engine) buildEpisodePage(snap *catalogSnapshot, pageSlice []scoredEpiso
 	for range workers {
 		wg.Go(func() {
 			for idx := range jobs {
-				episodes[idx] = e.buildEpisodeSummary(snap, pageSlice[idx], pq, now)
+				episodes[idx] = e.buildEpisodeSummaryWithGlue(snap, gs, pageSlice[idx], pq, now)
 			}
 		})
 	}
@@ -1961,6 +1962,10 @@ func isSelfRecallOrEcho(role, text string) bool {
 }
 
 func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq ParsedQuery, now time.Time) EpisodeSummary {
+	return e.buildEpisodeSummaryWithGlue(snap, e.getGlueSnapshot(snap), se, pq, now)
+}
+
+func (e *Engine) buildEpisodeSummaryWithGlue(snap *catalogSnapshot, gs *glueSnapshot, se scoredEpisode, pq ParsedQuery, now time.Time) EpisodeSummary {
 	ent := se.entry
 	title := ent.title
 	conclusion := ""
@@ -2066,6 +2071,7 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 			sourceKind = ""
 		}
 	}
+	reusedCount, citedByCount, trailCount := episodeGlueSummary(snap, gs, ent)
 
 	return EpisodeSummary{
 		ID:             safeSessionID(ent.meta.ID),
@@ -2105,6 +2111,10 @@ func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq
 		CanTransmute:   ent.canTransmute,
 		HasSourceFile:  canBucket,
 		SourceKind:     sourceKind,
+		ReusedCount:    reusedCount,
+		CitedByCount:   citedByCount,
+		TrailCount:     trailCount,
+		SharedFrom:     ent.sharedFrom,
 	}
 }
 
@@ -3381,13 +3391,14 @@ func (e *Engine) Session(harness, id, q string) (SessionResponse, bool, error) {
 // adjacent turns) at Priority 0 when capping marathon transcripts.
 func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (SessionResponse, bool, error) {
 	snap := e.snapshot()
+	gs := e.getGlueSnapshot(snap)
 	harness = strings.TrimSpace(harness)
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return SessionResponse{}, false, nil
 	}
-	ent := findCatalogEntry(snap, harness, id)
-	if ent == nil {
+	ent := findCatalogEntryWithShort(snap, gs.byShortID, harness, id)
+	if ent == nil || isLivePolicyBlocked(ent) {
 		// Never leak policy-withheld or nonexistent sessions.
 		return SessionResponse{}, false, nil
 	}
@@ -3401,7 +3412,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		rawMsgs = full.Messages
 	}
 
-	pq := ParseQuery(q, e.now(), snap.rules)
+	now := e.now()
+	pq := ParseQuery(q, now, snap.rules)
 	litRunes := literalQueryRunes(pq.FreeText)
 	termRunes := foldTermRunes(pq.Terms)
 	phraseRunes := foldTermRunes(pq.Phrases)
@@ -3419,6 +3431,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 	// a match oracle through matched_turns or is_match. Treat self-recall echoes
 	// as work turns so dialogue stepping skips injected recall noise.
 	redactedBodies := make([]string, len(rawMsgs))
+	rawByteLengths := make([]int, len(rawMsgs))
+	truncatedFlags := make([]bool, len(rawMsgs))
 	isWorkFlags := make([]bool, len(rawMsgs))
 	dialogueMatched := make([]int, 0, 8)
 	workMatched := make([]int, 0, 8)
@@ -3433,8 +3447,15 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		isEcho := isSelfRecallOrEcho(m.Role, m.Text)
 		isWork := model.IsWorkRole(m.Role) || isEcho
 		isWorkFlags[i] = isWork
-		safeBody := clipMessageBodyForHarness(ent.meta.Harness, safeText(m.Text), 16000)
+		rawSafe := safeText(m.Text)
+		rawByteLengths[i] = len(rawSafe)
+		perTurnCap := maxDialogueTurnBytes
+		if isWork {
+			perTurnCap = maxWorkTurnBytes
+		}
+		safeBody := clipMessageBodyForHarness(ent.meta.Harness, rawSafe, perTurnCap)
 		redactedBodies[i] = safeBody
+		truncatedFlags[i] = len(rawSafe) > perTurnCap || safeBody != rawSafe
 		if pq.FreeText != "" {
 			hits := countTermMatches(safeBody, pq.Terms, pq.Phrases)
 			if hits > 0 {
@@ -3462,15 +3483,28 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		effFocus = bestMatchedTurn
 	}
 	selectedIdx, capped := selectSessionMessageIndicesWithFocus(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages, effFocus)
+	turnWireCap := computeSessionWireBudgets(selectedIdx, rawMsgs, redactedBodies, matchedSet, effFocus, maxSessionWireTurnBytes)
+
 	msgs := make([]SessionMessage, 0, len(selectedIdx))
 	matchedTurns := make([]int, 0, min(len(dialogueMatched)+len(workMatched), len(selectedIdx)))
 	dialogueMatchedOut := make([]int, 0, min(len(dialogueMatched), len(selectedIdx)))
-	for _, idx := range selectedIdx {
+	for pos, idx := range selectedIdx {
 		m := rawMsgs[idx]
 		if m.Role == model.RoleWrote {
 			continue
 		}
 		safeBody := redactedBodies[idx]
+		wasTruncated := truncatedFlags[idx]
+		if pos < len(turnWireCap) && turnWireCap[pos] > 0 && len(safeBody) > turnWireCap[pos] {
+			const truncSuffix = "\n… [truncated]"
+			innerBudget := max(64, turnWireCap[pos]-len(truncSuffix))
+			baseRaw := safeText(m.Text)
+			safeBody = clipMessageBodyForHarness(ent.meta.Harness, baseRaw, innerBudget)
+			if len(safeBody) > turnWireCap[pos] {
+				safeBody = clipMessageBody(baseRaw, innerBudget)
+			}
+			wasTruncated = true
+		}
 		var hl [][2]int
 		isMatch := matchedSet[idx]
 		isWork := isWorkFlags[idx]
@@ -3483,6 +3517,10 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		} else {
 			hl = [][2]int{}
 		}
+		rawB := 0
+		if wasTruncated {
+			rawB = rawByteLengths[idx]
+		}
 		msgs = append(msgs, SessionMessage{
 			TurnIndex:  idx,
 			Role:       m.Role,
@@ -3490,13 +3528,15 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 			Time:       formatRFC3339(m.Time),
 			IsWork:     isWork,
 			IsMatch:    isMatch,
+			Truncated:  wasTruncated,
+			RawBytes:   rawB,
 			Highlights: hl,
 		})
 	}
 
 	var parent *ParentSummary
 	if ent.parentKey != "" {
-		if p, exists := snap.byKey[ent.parentKey]; exists {
+		if p, exists := snap.byKey[ent.parentKey]; exists && !isLivePolicyBlocked(p) {
 			parent = &ParentSummary{
 				ID:      safeSessionID(p.meta.ID),
 				ShortID: p.shortID,
@@ -3532,6 +3572,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 			sourceKind = ""
 		}
 	}
+	related, _, reusedCount, citedByCount := e.buildSessionGlue(snap, gs, ent, rawMsgs, now)
 
 	return SessionResponse{
 		ID:                   safeSessionID(ent.meta.ID),
@@ -3564,20 +3605,90 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		MatchedTurns:         matchedTurns,
 		DialogueMatchedTurns: dialogueMatchedOut,
 		Messages:             msgs,
+		ReusedCount:          reusedCount,
+		CitedByCount:         citedByCount,
+		TrailCount:           len(related),
+		SharedFrom:           ent.sharedFrom,
+		RelatedEpisodes:      related,
+		Glue:                 related,
 	}, true, nil
 }
 
 func findCatalogEntry(snap *catalogSnapshot, harness, id string) *catalogEntry {
-	if harness != "" {
-		if ent, ok := snap.byKey[model.SessionKey(harness, id)]; ok {
-			return ent
-		}
+	return findCatalogEntryWithShort(snap, nil, harness, id)
+}
+
+func computeSessionWireBudgets(selectedIdx []int, rawMsgs []model.Message, bodies []string, matchedSet map[int]bool, focusTurn, totalBudget int) []int {
+	if len(selectedIdx) == 0 || totalBudget <= 0 {
 		return nil
 	}
-	if cands := snap.byID[id]; len(cands) > 0 {
-		return cands[0]
+	totalBytes := 0
+	nonWrote := 0
+	for _, idx := range selectedIdx {
+		if rawMsgs[idx].Role == model.RoleWrote {
+			continue
+		}
+		totalBytes += len(bodies[idx])
+		nonWrote++
 	}
-	return nil
+	if totalBytes <= totalBudget || nonWrote == 0 {
+		return nil
+	}
+
+	caps := make([]int, len(selectedIdx))
+	remaining := totalBudget
+	remainingTurns := nonWrote
+
+	// First pass: keep small turns (<= minBudgetTurnPreview) intact and reserve focusTurn up to 32 KiB.
+	settled := make([]bool, len(selectedIdx))
+	for pos, idx := range selectedIdx {
+		if rawMsgs[idx].Role == model.RoleWrote {
+			settled[pos] = true
+			continue
+		}
+		n := len(bodies[idx])
+		if idx == focusTurn {
+			give := min(n, min(maxDialogueTurnBytes, max(minBudgetTurnPreview, remaining/2)))
+			caps[pos] = give
+			remaining -= give
+			remainingTurns--
+			settled[pos] = true
+		} else if n <= minBudgetTurnPreview && remaining >= n+max(0, (remainingTurns-1)*256) {
+			caps[pos] = n
+			remaining -= n
+			remainingTurns--
+			settled[pos] = true
+		}
+	}
+
+	// Second pass: give matched turns up to 8 KiB when budget permits.
+	for pos, idx := range selectedIdx {
+		if settled[pos] || !matchedSet[idx] {
+			continue
+		}
+		share := max(256, remaining/max(1, remainingTurns))
+		give := min(len(bodies[idx]), max(share, min(8192, remaining/max(2, remainingTurns/2))))
+		if give > remaining {
+			give = max(128, remaining)
+		}
+		caps[pos] = give
+		remaining -= give
+		remainingTurns--
+		settled[pos] = true
+	}
+
+	// Third pass: divide remaining budget evenly across unsettled turns so total <= totalBudget.
+	for pos, idx := range selectedIdx {
+		if settled[pos] {
+			continue
+		}
+		fair := max(128, remaining/max(1, remainingTurns))
+		give := min(len(bodies[idx]), fair)
+		caps[pos] = give
+		remaining -= give
+		remainingTurns--
+	}
+	return caps
 }
 
 // selectSessionMessageIndices keeps turns deterministically under capN using

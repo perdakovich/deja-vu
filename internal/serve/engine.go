@@ -46,8 +46,10 @@ type catalogEntry struct {
 	canBucket      bool
 	canTransmute   bool
 	sourceKind     string
+	sharedFrom     string
 	primaryRepo    string
 	commands       []string
+	factCmds       []index.SessionCommand
 	touchedSafe    []string
 	touchedLow     []string
 	touchedBaseLow []string
@@ -77,6 +79,9 @@ type catalogSnapshot struct {
 	entries        []*catalogEntry
 	byKey          map[string]*catalogEntry
 	byID           map[string][]*catalogEntry
+	byFileLow      map[string][]*catalogEntry
+	byOpening      map[uint64][]*catalogEntry
+	byOrigID       map[string][]*catalogEntry
 	visibleCount   int
 	collapsedCount int
 	preservedCount int
@@ -138,6 +143,10 @@ type Engine struct {
 	notesCacheStamp   string
 	notesCacheResp    NotesRecallsResponse
 	notesCacheOK      bool
+
+	glueMu    sync.Mutex
+	glueStamp string
+	glueState *glueSnapshot
 
 	semMu          sync.Mutex
 	queryVecCache  []queryVecCacheEntry
@@ -397,6 +406,10 @@ func (e *Engine) clearCaches() {
 	e.notesCacheResp = NotesRecallsResponse{}
 	e.notesCacheOK = false
 	e.cacheMu.Unlock()
+	e.glueMu.Lock()
+	e.glueStamp = ""
+	e.glueState = nil
+	e.glueMu.Unlock()
 }
 
 func (e *Engine) clearSearchAndSnippetCaches() {
@@ -406,6 +419,10 @@ func (e *Engine) clearSearchAndSnippetCaches() {
 	e.sessionCacheBytes = 0
 	e.snippetCache = nil
 	e.cacheMu.Unlock()
+	e.glueMu.Lock()
+	e.glueStamp = ""
+	e.glueState = nil
+	e.glueMu.Unlock()
 }
 
 // SessionCount returns the number of policy-visible sessions in the warm catalog.
@@ -559,6 +576,9 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	visibleCount := 0
 	collapsedCount := 0
 	preservedCount := 0
+	byFileLow := make(map[string][]*catalogEntry, 256)
+	byOpening := make(map[uint64][]*catalogEntry, 64)
+	byOrigID := make(map[string][]*catalogEntry, 32)
 	for _, ent := range entries {
 		effectiveMeta := ent.meta
 		effectiveCmds := ent.commands
@@ -576,6 +596,22 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 			collapsedCount++
 		} else {
 			visibleCount++
+			seenFile := make(map[string]bool, len(effectiveMeta.Touched))
+			for _, rawP := range effectiveMeta.Touched {
+				fk := canonicalGlueFileKey(rawP)
+				if fk != "" && !seenFile[fk] {
+					seenFile[fk] = true
+					byFileLow[fk] = append(byFileLow[fk], ent)
+				}
+			}
+		}
+		if ent.meta.Opening != 0 && !ent.isSpawned {
+			byOpening[ent.meta.Opening] = append(byOpening[ent.meta.Opening], ent)
+		}
+		if isImportedTwinCandidate(ent.meta) {
+			if orig := strings.TrimSpace(ent.meta.OrigID); orig != "" {
+				byOrigID[orig] = append(byOrigID[orig], ent)
+			}
 		}
 		if ent.isPreserved {
 			preservedCount++
@@ -647,6 +683,9 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 		entries:        entries,
 		byKey:          byKey,
 		byID:           byID,
+		byFileLow:      byFileLow,
+		byOpening:      byOpening,
+		byOrigID:       byOrigID,
 		visibleCount:   visibleCount,
 		collapsedCount: collapsedCount,
 		preservedCount: preservedCount,
@@ -664,6 +703,7 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogEntry {
 	cmds := make([]string, 0, len(fact.Commands))
 	cmdsLow := make([]string, 0, len(fact.Commands))
+	factCmds := make([]index.SessionCommand, 0, len(fact.Commands))
 	for _, c := range fact.Commands {
 		txt := safeLine(index.BareCommand(c.Text))
 		if txt == "" {
@@ -671,6 +711,11 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		}
 		cmds = append(cmds, txt)
 		cmdsLow = append(cmdsLow, strings.ToLower(txt))
+		factCmds = append(factCmds, index.SessionCommand{
+			Text:  txt,
+			Exit:  c.Exit,
+			Known: c.Known,
+		})
 	}
 	touchedSafe := make([]string, 0, len(meta.Touched))
 	touchedLow := make([]string, 0, len(meta.Touched))
@@ -716,7 +761,9 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		canBucket:      canBucket,
 		canTransmute:   canTransmute,
 		sourceKind:     sourceKind,
+		sharedFrom:     safeLine(strings.TrimSpace(meta.From)),
 		commands:       cmds,
+		factCmds:       factCmds,
 		touchedSafe:    touchedSafe,
 		touchedLow:     touchedLow,
 		touchedBaseLow: touchedBaseLow,
