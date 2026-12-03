@@ -44,6 +44,7 @@ type OpenResponse struct {
 	Harness         string `json:"harness"`
 	ID              string `json:"id"`
 	ShortID         string `json:"short_id"`
+	PaneID          string `json:"pane_id,omitempty"`
 	WebURL          string `json:"web_url,omitempty"`
 	Container       string `json:"container,omitempty"`
 	Mode            string `json:"mode,omitempty"` // "direct" | "symlink" for bucket targets

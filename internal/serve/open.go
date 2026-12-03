@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,6 +38,10 @@ const (
 	envDSHWebURL             = "DEJA_DSH_URL"
 	gbDialTimeout            = 1500 * time.Millisecond
 	gbHTTPTimeout            = 3 * time.Second
+	herdrDialTimeout         = 150 * time.Millisecond
+	herdrIOTimeout           = 150 * time.Millisecond
+	envDejaHerdrSock         = "DEJA_HERDR_SOCK"
+	envHerdrSocket           = "HERDR_SOCKET_PATH"
 )
 
 var (
@@ -770,13 +775,14 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 // DesktopLauncher spawns local terminals (st + wrapthrone) and routes browser
 // sessions through the Gorge/gb UDS daemon with OS opener fallback.
 type DesktopLauncher struct {
-	lookPath   func(bin string, env []string) (string, error)
-	startCmd   func(cmd *exec.Cmd) (int, error)
-	environ    func() []string
-	homeDir    func() string
-	gbSocket   func() string
-	copyBucket func(goos, uriList, pointerPath string, env []string) bool
-	goos       string
+	lookPath    func(bin string, env []string) (string, error)
+	startCmd    func(cmd *exec.Cmd) (int, error)
+	environ     func() []string
+	homeDir     func() string
+	gbSocket    func() string
+	herdrSocket func() string
+	copyBucket  func(goos, uriList, pointerPath string, env []string) bool
+	goos        string
 }
 
 // NewDesktopLauncher constructs the production local desktop launcher.
@@ -789,9 +795,10 @@ func NewDesktopLauncher() *DesktopLauncher {
 			h, _ := os.UserHomeDir()
 			return h
 		},
-		gbSocket:   defaultGBSocketPath,
-		copyBucket: defaultCopyBucketClipboard,
-		goos:       runtime.GOOS,
+		gbSocket:    defaultGBSocketPath,
+		herdrSocket: defaultHerdrSocketPath,
+		copyBucket:  defaultCopyBucketClipboard,
+		goos:        runtime.GOOS,
 	}
 }
 
@@ -895,7 +902,16 @@ func isExecutableFile(p string) bool {
 // Gorge UDS daemon (with OS browser opener fallback).
 func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
 	switch spec.Target {
-	case "terminal", "transmute", "bucket-lf":
+	case "terminal":
+		if l.herdrSocket != nil {
+			if sock := l.herdrSocket(); sock != "" {
+				if resp, ok := l.focusViaHerdr(ctx, sock, spec); ok {
+					return resp, nil
+				}
+			}
+		}
+		return l.launchTerminal(spec)
+	case "transmute", "bucket-lf":
 		return l.launchTerminal(spec)
 	case "browser", "agy-web":
 		return l.launchBrowser(ctx, spec)
@@ -1348,4 +1364,155 @@ func extractDSHFragmentSessionID(frag string) string {
 		}
 	}
 	return ""
+}
+
+func defaultHerdrSocketPath() string {
+	for _, key := range []string{envDejaHerdrSock, envHerdrSocket} {
+		if raw, ok := os.LookupEnv(key); ok {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" || strings.EqualFold(trimmed, "0") || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "false") {
+				return ""
+			}
+			if _, err := os.Stat(trimmed); err == nil {
+				return trimmed
+			}
+			return ""
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	cand := filepath.Join(home, ".config", "herdr", "herdr.sock")
+	if _, statErr := os.Stat(cand); statErr == nil {
+		return cand
+	}
+	return ""
+}
+
+type herdrAgentEntry struct {
+	Agent        string `json:"agent"`
+	PaneID       string `json:"pane_id"`
+	TabID        string `json:"tab_id"`
+	WorkspaceID  string `json:"workspace_id"`
+	AgentSession struct {
+		Agent string `json:"agent"`
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+	} `json:"agent_session"`
+}
+
+type herdrRPCEnvelope struct {
+	ID     string          `json:"id"`
+	Error  json.RawMessage `json:"error"`
+	Result struct {
+		Agents []herdrAgentEntry `json:"agents"`
+	} `json:"result"`
+}
+
+func herdrAgentMatchesHarness(herdrAgent, dejaHarness string) bool {
+	ha := strings.ToLower(strings.TrimSpace(herdrAgent))
+	dh := strings.ToLower(strings.TrimSpace(dejaHarness))
+	if ha == "" || dh == "" || ha == dh {
+		return true
+	}
+	if (ha == "agy" || ha == "antigravity") && (dh == "antigravity" || dh == "agy") {
+		return true
+	}
+	if (ha == "cursor" || ha == "cursor-agent") && dh == "cursor" {
+		return true
+	}
+	return false
+}
+
+func matchHerdrAgentPane(agents []herdrAgentEntry, spec LaunchSpec) (herdrAgentEntry, bool) {
+	wantID := strings.TrimSpace(spec.ID)
+	if strings.EqualFold(spec.Harness, "antigravity") {
+		wantID = NormalizeAntigravityID(wantID)
+	}
+	if wantID == "" {
+		return herdrAgentEntry{}, false
+	}
+	for _, a := range agents {
+		if strings.TrimSpace(a.PaneID) == "" || !safeContainerPattern.MatchString(strings.ReplaceAll(a.PaneID, ":", "_")) {
+			continue
+		}
+		val := strings.TrimSpace(a.AgentSession.Value)
+		if val == "" {
+			continue
+		}
+		if strings.EqualFold(spec.Harness, "antigravity") {
+			val = NormalizeAntigravityID(val)
+		}
+		if val == wantID && herdrAgentMatchesHarness(a.Agent, spec.Harness) {
+			return a, true
+		}
+	}
+	return herdrAgentEntry{}, false
+}
+
+func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) (herdrRPCEnvelope, error) {
+	var d net.Dialer
+	d.Timeout = herdrDialTimeout
+	conn, err := d.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return herdrRPCEnvelope{}, err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(herdrIOTimeout))
+
+	reqBytes, err := json.Marshal(map[string]any{
+		"id":     id,
+		"method": method,
+		"params": params,
+	})
+	if err != nil {
+		return herdrRPCEnvelope{}, err
+	}
+	reqBytes = append(reqBytes, '\n')
+	if _, err := conn.Write(reqBytes); err != nil {
+		return herdrRPCEnvelope{}, err
+	}
+	line, err := bufio.NewReader(io.LimitReader(conn, 2<<20)).ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return herdrRPCEnvelope{}, err
+	}
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return herdrRPCEnvelope{}, errors.New("empty herdr rpc response")
+	}
+	var env herdrRPCEnvelope
+	if err := json.Unmarshal(line, &env); err != nil {
+		return herdrRPCEnvelope{}, err
+	}
+	if len(env.Error) > 0 && string(env.Error) != "null" {
+		return herdrRPCEnvelope{}, fmt.Errorf("herdr rpc %s error", method)
+	}
+	return env, nil
+}
+
+func (l *DesktopLauncher) focusViaHerdr(ctx context.Context, sockPath string, spec LaunchSpec) (OpenResponse, bool) {
+	listEnv, err := herdrRPCCall(ctx, sockPath, "deja-open-list", "agent.list", map[string]any{})
+	if err != nil {
+		return OpenResponse{}, false
+	}
+	matched, ok := matchHerdrAgentPane(listEnv.Result.Agents, spec)
+	if !ok {
+		return OpenResponse{}, false
+	}
+	if _, err := herdrRPCCall(ctx, sockPath, "deja-open-focus", "agent.focus", map[string]any{
+		"target": matched.PaneID,
+	}); err != nil {
+		return OpenResponse{}, false
+	}
+	return OpenResponse{
+		OK:      true,
+		Action:  "focused",
+		Target:  "terminal",
+		Label:   "focused Herdr pane",
+		Harness: spec.Harness,
+		ID:      spec.ID,
+		ShortID: spec.ShortID,
+		PaneID:  matched.PaneID,
+	}, true
 }
