@@ -131,6 +131,29 @@ func CanonicalView(raw string) string {
 	return canonicalView(raw)
 }
 
+// BuildSpine projects the clean Q->A dialogue spine directly from an already
+// loaded model.Session with reasoning blocks stripped.
+func BuildSpine(s model.Session) *SpineView {
+	return buildSpine(scrubSessionControls(s), "")
+}
+
+// BuildState projects compaction summaries and live uncompacted dialogue turns
+// directly from an already loaded model.Session.
+func BuildState(s model.Session) *StateView {
+	return buildState(scrubSessionControls(s), "")
+}
+
+// BuildSessionProjects runs a single-session inspect projection (session,
+// spine, state, compactions, timeline, resources, or effects) directly on an
+// already-loaded, caller-sanitized model.Session without touching disk.
+func BuildSessionProjection(s model.Session, target TargetInfo, options Options) Response {
+	view := canonicalView(options.View)
+	if view == "" {
+		view = "session"
+	}
+	return projectSession("", s, target, view, options, policy.Policy{}, "")
+}
+
 func canonicalView(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
@@ -156,6 +179,11 @@ func canonicalView(raw string) string {
 }
 
 func projectSession(indexDir string, s model.Session, target TargetInfo, view string, options Options, pol policy.Policy, activation string) Response {
+	s = scrubSessionControls(s)
+	target.Raw = stripBidiAndControls(target.Raw)
+	target.ID = stripBidiAndControls(target.ID)
+	target.Harness = stripBidiAndControls(target.Harness)
+	target.Project = stripBidiAndControls(target.Project)
 	resp := Response{
 		SchemaVersion: 2,
 		Target:        target,
@@ -290,45 +318,126 @@ func effectiveParent(id, harness, parent, origID, kind, from, project string) st
 // containers, and <thinking>/<thought> XML blocks from dialogue excerpts so
 // spine/state/timeline views surface the actual answer instead of raw reasoning.
 func StripThinkingNoise(text string) string {
-	s := strings.TrimSpace(text)
+	s := strings.TrimSpace(stripBidiAndControls(text))
 	if s == "" {
 		return ""
 	}
-	// Strip Carve-style fenced `::: thoughts ... :::` blocks.
-	if strings.Contains(s, "::: thoughts") || strings.Contains(s, ":::thoughts") {
+	// Strip Carve-style fenced `::: thoughts ... :::` blocks and `::: model` markers.
+	if strings.Contains(s, ":::") {
 		s = stripFencedThoughts(s)
 	}
 	// Strip XML-style <thinking>...</thinking> and <thought>...</thought>.
 	if strings.Contains(strings.ToLower(s), "<think") || strings.Contains(strings.ToLower(s), "<thought") {
 		s = xmlThoughtRE.ReplaceAllString(s, "")
 	}
-	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers.
+	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers,
+	// including multi-paragraph `**Bold Heading**\n\n<thought paragraph>` chains.
 	s = strings.TrimSpace(s)
 	for strings.HasPrefix(s, "[Thinking]\n") || strings.HasPrefix(s, "[Thinking]\r\n") || s == "[Thinking]" {
 		if s == "[Thinking]" {
 			return ""
 		}
-		if _, after, ok := strings.Cut(s, "\n\n"); ok {
-			s = strings.TrimSpace(after)
-		} else if _, after, ok := strings.Cut(s, "\r\n\r\n"); ok {
-			s = strings.TrimSpace(after)
-		} else {
+		norm := strings.ReplaceAll(s, "\r\n", "\n")
+		rest := strings.TrimPrefix(norm, "[Thinking]\n")
+		firstSep := strings.Index(rest, "\n\n")
+		if firstSep < 0 {
 			return ""
+		}
+		firstBlock := strings.TrimSpace(rest[:firstSep])
+		if isBoldThoughtHeading(firstBlock) {
+			s = stripBoldHeadingThoughtChain(rest)
+		} else {
+			s = strings.TrimSpace(rest[firstSep+2:])
 		}
 	}
 	return strings.TrimSpace(s)
+}
+
+func isBoldThoughtHeading(line string) bool {
+	if len(line) < 6 || len(line) > 108 || strings.ContainsRune(line, '\n') {
+		return false
+	}
+	if !strings.HasPrefix(line, "**") || !strings.HasSuffix(line, "**") {
+		return false
+	}
+	inner := line[2 : len(line)-2]
+	return len(strings.TrimSpace(inner)) >= 2 && !strings.ContainsRune(inner, '*')
+}
+
+func isStructuralMarkdownStart(para string) bool {
+	p := strings.TrimSpace(para)
+	if p == "" {
+		return true
+	}
+	for _, pfx := range []string{"- ", "* ", "+ ", "#", "```", "~~~", "|", ":::"} {
+		if strings.HasPrefix(p, pfx) {
+			return true
+		}
+	}
+	for i := 0; i < len(p) && i < 6; i++ {
+		if p[i] >= '0' && p[i] <= '9' {
+			continue
+		}
+		if i > 0 && p[i] == '.' && i+1 < len(p) && p[i+1] == ' ' {
+			return true
+		}
+		break
+	}
+	return false
+}
+
+func stripBoldHeadingThoughtChain(rest string) string {
+	cur := strings.TrimLeft(rest, "\n ")
+	for cur != "" {
+		hEnd := strings.Index(cur, "\n\n")
+		if hEnd < 0 {
+			if isBoldThoughtHeading(strings.TrimSpace(cur)) {
+				return ""
+			}
+			break
+		}
+		hLine := strings.TrimSpace(cur[:hEnd])
+		if !isBoldThoughtHeading(hLine) {
+			break
+		}
+		afterHead := strings.TrimLeft(cur[hEnd+2:], "\n")
+		if afterHead == "" {
+			return ""
+		}
+		pEnd := strings.Index(afterHead, "\n\n")
+		if pEnd < 0 {
+			// Entire remainder is the thought paragraph under this heading.
+			return ""
+		}
+		para := strings.TrimSpace(afterHead[:pEnd])
+		if isStructuralMarkdownStart(para) {
+			break
+		}
+		cur = strings.TrimLeft(afterHead[pEnd+2:], "\n")
+	}
+	return strings.TrimSpace(cur)
 }
 
 func stripFencedThoughts(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	inThoughts := false
+	inModelFence := false
 	for _, line := range lines {
 		trim := strings.TrimSpace(line)
 		if !inThoughts {
 			if trim == "::: thoughts" || trim == ":::thoughts" ||
 				strings.HasPrefix(trim, "::: thoughts ") || strings.HasPrefix(trim, ":::thoughts ") {
 				inThoughts = true
+				continue
+			}
+			if trim == "::: model" || trim == ":::model" ||
+				strings.HasPrefix(trim, "::: model ") || strings.HasPrefix(trim, ":::model ") {
+				inModelFence = true
+				continue
+			}
+			if inModelFence && trim == ":::" {
+				inModelFence = false
 				continue
 			}
 			out = append(out, line)
@@ -354,7 +463,7 @@ func buildCompactions(s model.Session, filter string) *CompactionsView {
 		list = append(list, CompactionEntry{
 			Seq:         i,
 			Time:        m.Time,
-			SummaryText: m.Text,
+			SummaryText: stripBidiAndControls(m.Text),
 		})
 	}
 	return &CompactionsView{
@@ -407,7 +516,7 @@ func extractTurnsByPromptRole(s model.Session, promptRole string) []SpineTurn {
 		turn := SpineTurn{
 			Turn:       turnNum,
 			Time:       stampedTurnTime(m.Time),
-			UserPrompt: strings.TrimSpace(m.Text),
+			UserPrompt: strings.TrimSpace(stripBidiAndControls(m.Text)),
 			UserSeq:    i,
 		}
 		toolsBetween := 0
@@ -842,8 +951,65 @@ func stampedTurnTime(t time.Time) *time.Time {
 	return &t
 }
 
+func scrubSessionControls(s model.Session) model.Session {
+	s.ID = stripBidiAndControls(s.ID)
+	s.Harness = stripBidiAndControls(s.Harness)
+	s.Project = stripBidiAndControls(s.Project)
+	s.Title = stripBidiAndControls(s.Title)
+	s.Path = stripBidiAndControls(s.Path)
+	s.From = stripBidiAndControls(s.From)
+	s.OrigID = stripBidiAndControls(s.OrigID)
+	s.Kind = stripBidiAndControls(s.Kind)
+	s.Parent = stripBidiAndControls(s.Parent)
+	s.Agent = stripBidiAndControls(s.Agent)
+	if len(s.Touched) > 0 {
+		touched := make([]string, len(s.Touched))
+		for i, p := range s.Touched {
+			touched[i] = stripBidiAndControls(p)
+		}
+		s.Touched = touched
+	}
+	if len(s.Messages) > 0 {
+		msgs := make([]model.Message, len(s.Messages))
+		for i, m := range s.Messages {
+			msgs[i] = model.Message{
+				Role: stripBidiAndControls(m.Role),
+				Text: stripBidiAndControls(m.Text),
+				Time: m.Time,
+			}
+		}
+		s.Messages = msgs
+	}
+	return s
+}
+
+func isUnsafeInspectRune(r rune) bool {
+	if r == '\ufeff' || r == '\u061c' || r == '\u200e' || r == '\u200f' {
+		return true
+	}
+	if (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+		return true
+	}
+	if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	return false
+}
+
+func stripBidiAndControls(s string) string {
+	if !strings.ContainsFunc(s, isUnsafeInspectRune) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if isUnsafeInspectRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func sanitize(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(stripBidiAndControls(s))
 	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/search"
 )
@@ -283,6 +284,10 @@ type EpisodeSummary struct {
 	OpenKind       string         `json:"open_kind,omitempty"`
 	OpenLabel      string         `json:"open_label,omitempty"`
 	TermURI        string         `json:"term_uri,omitempty"`
+	ReusedCount    int            `json:"reused_count,omitempty"`
+	CitedByCount   int            `json:"cited_by_count,omitempty"`
+	TrailCount     int            `json:"trail_count,omitempty"`
+	SharedFrom     string         `json:"shared_from,omitempty"`
 }
 
 // ChildSummary is a compact collapsed subagent or worker summary.
@@ -349,6 +354,12 @@ type SessionResponse struct {
 	MatchedTurns         []int            `json:"matched_turns"`
 	DialogueMatchedTurns []int            `json:"dialogue_matched_turns"`
 	Messages             []SessionMessage `json:"messages"`
+	ReusedCount          int              `json:"reused_count,omitempty"`
+	CitedByCount         int              `json:"cited_by_count,omitempty"`
+	TrailCount           int              `json:"trail_count,omitempty"`
+	SharedFrom           string           `json:"shared_from,omitempty"`
+	RelatedEpisodes      []RelatedEpisode `json:"related_episodes,omitempty"`
+	Glue                 []RelatedEpisode `json:"glue,omitempty"`
 }
 
 // SessionMessage is one redacted turn returned in SessionResponse.
@@ -359,7 +370,66 @@ type SessionMessage struct {
 	Time       string   `json:"time"`
 	IsWork     bool     `json:"is_work"`
 	IsMatch    bool     `json:"is_match"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	RawBytes   int      `json:"raw_bytes,omitempty"`
 	Highlights [][2]int `json:"highlights"`
+}
+
+// TurnResponse is the wire payload for GET /api/turn returning one unclipped
+// redacted turn (<= 4 MiB ceiling) for lossless 1-click copy.
+type TurnResponse struct {
+	ID         string   `json:"id"`
+	Harness    string   `json:"harness"`
+	TurnIndex  int      `json:"turn_index"`
+	Role       string   `json:"role"`
+	Text       string   `json:"text"`
+	Time       string   `json:"time"`
+	IsWork     bool     `json:"is_work"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	RawBytes   int      `json:"raw_bytes"`
+	Highlights [][2]int `json:"highlights,omitempty"`
+}
+
+// RelatedEpisode represents one Memex / Glue cross-session associative or causal trail link.
+type RelatedEpisode struct {
+	Kind         string   `json:"kind"` // "cited_by" | "cites" | "file_before" | "file_after" | "shared_from" | "fork" | "co_open"
+	ID           string   `json:"id"`
+	ShortID      string   `json:"short_id"`
+	Harness      string   `json:"harness"`
+	HarnessColor string   `json:"harness_color"`
+	Project      string   `json:"project,omitempty"`
+	Title        string   `json:"title"`
+	Updated      string   `json:"updated,omitempty"`
+	RelativeTime string   `json:"relative_time,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
+	Note         string   `json:"note,omitempty"`
+	SharedFiles  []string `json:"shared_files,omitempty"`
+	TurnIndex    int      `json:"turn_index,omitempty"`
+	Count        int      `json:"count,omitempty"`
+}
+
+// CitationItem represents a resolved or inline deja:<id> / conversation://<id> citation.
+type CitationItem struct {
+	Target    string `json:"target"`
+	ID        string `json:"id,omitempty"`
+	ShortID   string `json:"short_id,omitempty"`
+	Harness   string `json:"harness,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Direction string `json:"direction,omitempty"` // "cites" | "cited_by"
+	Seq       *int   `json:"seq,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// InspectAPIResponse wraps inspect.Response with scrubbed local paths and
+// Memex Glue / citation trails for GET /api/inspect.
+type InspectAPIResponse struct {
+	inspect.Response
+	ReusedCount     int              `json:"reused_count,omitempty"`
+	CitedByCount    int              `json:"cited_by_count,omitempty"`
+	SharedFrom      string           `json:"shared_from,omitempty"`
+	RelatedEpisodes []RelatedEpisode `json:"related_episodes,omitempty"`
+	Glue            []RelatedEpisode `json:"glue,omitempty"`
+	Citations       []CitationItem   `json:"citations,omitempty"`
 }
 
 // GraphResponse is the wire payload for GET /api/graph.
@@ -400,7 +470,7 @@ type GraphNode struct {
 type GraphEdge struct {
 	FromID string `json:"from_id"`
 	ToID   string `json:"to_id"`
-	Kind   string `json:"kind"` // "lineage" or "continuation"
+	Kind   string `json:"kind"` // "lineage", "continuation", "citation", or "glue"
 }
 
 // NotesRecallsResponse is the wire payload for GET /api/notes.

@@ -424,3 +424,57 @@ func TestModelRoleMatchesDialogue(t *testing.T) {
 		t.Fatalf("unexpected developer spine: %+v", sp)
 	}
 }
+
+func TestMultiParagraphCarveThinkingAndBidiScrub(t *testing.T) {
+	multiPara := "[Thinking]\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n\n**Drafting Plan**\n\nINTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK\n\nUse TinyLFU for cache admission."
+	if got := StripThinkingNoise(multiPara); got != "Use TinyLFU for cache admission." {
+		t.Fatalf("StripThinkingNoise(multiPara) = %q, want clean prose without CoT", got)
+	}
+
+	fenced := "::: thoughts\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n:::\n::: model\nUse TinyLFU for cache admission.\n:::"
+	if got := StripThinkingNoise(fenced); got != "Use TinyLFU for cache admission." {
+		t.Fatalf("StripThinkingNoise(fenced) = %q", got)
+	}
+
+	onlyBoldThoughts := "[Thinking]\n**Analyzing Cache**\n\nINTERNAL_COT_ONLY"
+	if got := StripThinkingNoise(onlyBoldThoughts); got != "" {
+		t.Fatalf("StripThinkingNoise(onlyBoldThoughts) = %q, want empty", got)
+	}
+
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	sess := model.Session{
+		ID:      "proj-bidi",
+		Harness: "claude",
+		Title:   "\ufeffTitle with \u202eRLO and \u2066LRI",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Fix \u202ebidi\u202c bug", Time: now},
+			{Role: sources.RoleSummary, Text: "Checkpoint \u202esummary\u202c text", Time: now.Add(time.Second)},
+			{Role: model.RoleUser, Text: "Design cache", Time: now.Add(2 * time.Second)},
+			{Role: model.RoleAssistant, Text: multiPara + " \u202eSAFE", Time: now.Add(3 * time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:proj-bidi", Harness: "claude", ID: "proj-bidi"}
+	for _, v := range []string{"session", "spine", "state", "compactions", "timeline"} {
+		resp := BuildSessionProjection(sess, target, Options{View: v})
+		if resp.View != v {
+			t.Fatalf("view = %q, want %q", resp.View, v)
+		}
+		if v == "spine" {
+			if len(resp.Spine.Turns) != 2 || strings.Contains(resp.Spine.Turns[1].AssistantAnswer, "INTERNAL_COT") {
+				t.Fatalf("spine leaked CoT: %+v", resp.Spine.Turns)
+			}
+			if strings.ContainsRune(resp.Spine.Turns[0].UserPrompt, '\u202e') || strings.ContainsRune(resp.Spine.Turns[1].AssistantAnswer, '\u202e') {
+				t.Fatalf("spine leaked RLO bidi control: %+v", resp.Spine.Turns)
+			}
+		}
+		if v == "compactions" && strings.ContainsRune(resp.Compactions.Compactions[0].SummaryText, '\u202e') {
+			t.Fatalf("compactions leaked RLO bidi control: %+v", resp.Compactions.Compactions)
+		}
+	}
+	if st := BuildState(sess); st == nil || len(st.Compactions) != 1 || len(st.LiveTail) != 1 {
+		t.Fatalf("BuildState = %+v", st)
+	}
+	if sp := BuildSpine(sess); sp == nil || len(sp.Turns) != 2 {
+		t.Fatalf("BuildSpine = %+v", sp)
+	}
+}

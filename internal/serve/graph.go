@@ -195,7 +195,8 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 		})
 	}
 
-	edges := buildGraphEdges(inLanes, entryLane, nodeByKey, nodeIDByKey)
+	gs := e.getGlueSnapshot(snap)
+	edges := buildGraphEdgesWithGlue(inLanes, entryLane, nodeByKey, nodeIDByKey, snap, gs)
 	return GraphResponse{
 		DateStart: formatDay(spanStart),
 		DateEnd:   formatDay(spanEnd),
@@ -343,8 +344,25 @@ func episodeWeight(ent *catalogEntry) int {
 }
 
 func buildGraphEdges(ordered []*catalogEntry, entryLane map[string]string, nodeByKey map[string]*catalogEntry, nodeIDByKey map[string]string) []GraphEdge {
+	return buildGraphEdgesWithGlue(ordered, entryLane, nodeByKey, nodeIDByKey, nil, nil)
+}
+
+func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]string, nodeByKey map[string]*catalogEntry, nodeIDByKey map[string]string, snap *catalogSnapshot, gs *glueSnapshot) []GraphEdge {
 	edges := make([]GraphEdge, 0, len(ordered))
 	seen := make(map[string]bool)
+	seenUndirectedPair := make(map[string]bool)
+	markPair := func(a, b string) {
+		if a > b {
+			a, b = b, a
+		}
+		seenUndirectedPair[a+"\x00"+b] = true
+	}
+	hasPair := func(a, b string) bool {
+		if a > b {
+			a, b = b, a
+		}
+		return seenUndirectedPair[a+"\x00"+b]
+	}
 	addEdge := func(fromID, toID, kind string) {
 		if fromID == "" || toID == "" || fromID == toID {
 			return
@@ -352,6 +370,7 @@ func buildGraphEdges(ordered []*catalogEntry, entryLane map[string]string, nodeB
 		k := fromID + "\x00" + toID + "\x00" + kind
 		if !seen[k] {
 			seen[k] = true
+			markPair(fromID, toID)
 			edges = append(edges, GraphEdge{FromID: fromID, ToID: toID, Kind: kind})
 		}
 	}
@@ -372,7 +391,18 @@ func buildGraphEdges(ordered []*catalogEntry, entryLane map[string]string, nodeB
 		}
 	}
 
-	// 2. Same-lane file-overlap continuations within 7 days.
+	// 2. Explicit cross-session citations (cited origin -> citing session).
+	if gs != nil {
+		for _, ent := range ordered {
+			for _, dst := range gs.cites[ent.key] {
+				if _, ok := nodeByKey[dst.key]; ok {
+					addEdge(nodeIDByKey[dst.key], nodeIDByKey[ent.key], "citation")
+				}
+			}
+		}
+	}
+
+	// 3. Same-lane file-overlap continuations within 7 days.
 	const continuationWindow = 7 * 24 * time.Hour
 	byLane := make(map[string][]*catalogEntry)
 	for _, ent := range ordered {
@@ -391,6 +421,72 @@ func buildGraphEdges(ordered []*catalogEntry, entryLane map[string]string, nodeB
 			}
 		}
 		byLane[lane] = append(prevs, ent)
+	}
+
+	// 4. Memex Glue trails: co-open ACT-R pairs, synced imported twins, and rare cross-lane file trails.
+	glueAdded := 0
+	const maxGlueGraphEdges = 64
+	if gs != nil {
+		for _, cp := range gs.coOpenPairs {
+			if glueAdded >= maxGlueGraphEdges {
+				break
+			}
+			if _, okA := nodeByKey[cp.from.key]; !okA {
+				continue
+			}
+			if _, okB := nodeByKey[cp.to.key]; !okB {
+				continue
+			}
+			fromID, toID := nodeIDByKey[cp.from.key], nodeIDByKey[cp.to.key]
+			if !hasPair(fromID, toID) {
+				addEdge(fromID, toID, "glue")
+				glueAdded++
+			}
+		}
+	}
+	if snap != nil {
+		for _, ent := range ordered {
+			if glueAdded >= maxGlueGraphEdges {
+				break
+			}
+			for _, twin := range sharedTwinsForEntry(snap, ent) {
+				if _, ok := nodeByKey[twin.key]; !ok {
+					continue
+				}
+				from, to := twin, ent
+				if !twin.meta.Updated.IsZero() && !ent.meta.Updated.IsZero() && ent.meta.Updated.Before(twin.meta.Updated) {
+					from, to = ent, twin
+				}
+				fromID, toID := nodeIDByKey[from.key], nodeIDByKey[to.key]
+				if !hasPair(fromID, toID) {
+					addEdge(fromID, toID, "glue")
+					glueAdded++
+				}
+			}
+		}
+		const crossLaneWindow = 14 * 24 * time.Hour
+		lastByRareFile := make(map[string]*catalogEntry)
+		for _, ent := range ordered {
+			if glueAdded >= maxGlueGraphEdges {
+				break
+			}
+			for _, rawP := range ent.meta.Touched {
+				fk := canonicalGlueFileKey(rawP)
+				if fk == "" || len(snap.byFileLow[fk]) > 6 {
+					continue
+				}
+				if prev := lastByRareFile[fk]; prev != nil && entryLane[prev.key] != entryLane[ent.key] {
+					if ent.meta.Updated.IsZero() || prev.meta.Updated.IsZero() || ent.meta.Updated.Sub(prev.meta.Updated) <= crossLaneWindow {
+						fromID, toID := nodeIDByKey[prev.key], nodeIDByKey[ent.key]
+						if !hasPair(fromID, toID) {
+							addEdge(fromID, toID, "glue")
+							glueAdded++
+						}
+					}
+				}
+				lastByRareFile[fk] = ent
+			}
+		}
 	}
 
 	return edges

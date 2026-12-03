@@ -122,7 +122,7 @@ func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", false)
 		return
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec := json.NewDecoder(io.LimitReader(r.Body, 32768))
 	dec.DisallowUnknownFields()
 	var req OpenRequest
 	if err := dec.Decode(&req); err != nil {
@@ -223,6 +223,63 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			return
 		}
 		writeJSONRequest(w, r, http.StatusOK, sess, isHead)
+	case "/api/turn", "/api/session/turn":
+		id := strings.TrimSpace(q.Get("id"))
+		if id == "" {
+			writeJSONError(w, http.StatusBadRequest, "missing id parameter", isHead)
+			return
+		}
+		turnRaw := strings.TrimSpace(q.Get("turn"))
+		if turnRaw == "" {
+			turnRaw = strings.TrimSpace(q.Get("seq"))
+		}
+		if turnRaw == "" {
+			writeJSONError(w, http.StatusBadRequest, "missing turn parameter", isHead)
+			return
+		}
+		turnIdx, err := strconv.Atoi(turnRaw)
+		if err != nil || turnIdx < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid turn parameter", isHead)
+			return
+		}
+		turnResp, ok, err := e.TurnWithQuery(q.Get("harness"), id, turnIdx, q.Get("q"))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "turn read failed", isHead)
+			return
+		}
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "turn not found", isHead)
+			return
+		}
+		writeJSONRequest(w, r, http.StatusOK, turnResp, isHead)
+	case "/api/inspect":
+		limitVal := 0
+		if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+			parsed, err := strconv.Atoi(rawLim)
+			if err != nil || parsed < 0 {
+				writeJSONError(w, http.StatusBadRequest, "invalid limit parameter", isHead)
+				return
+			}
+			limitVal = parsed
+		}
+		req := InspectRequest{
+			Target:  q.Get("target"),
+			Harness: q.Get("harness"),
+			ID:      q.Get("id"),
+			View:    q.Get("view"),
+			Cursor:  q.Get("cursor"),
+			Limit:   limitVal,
+			Filter:  q.Get("filter"),
+			Role:    q.Get("role"),
+			Tool:    q.Get("tool"),
+			Fields:  q.Get("fields"),
+		}
+		resp, status, err := e.Inspect(req)
+		if err != nil {
+			writeJSONError(w, status, err.Error(), isHead)
+			return
+		}
+		writeJSONRequest(w, r, http.StatusOK, resp, isHead)
 	case "/api/graph":
 		req := GraphRequest{
 			Query:          q.Get("q"),
