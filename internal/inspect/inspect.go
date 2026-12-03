@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	urlRE        = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
-	xmlThoughtRE = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	urlRE                = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
+	xmlThoughtRE         = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	carveThoughtOpenerRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Now\b|Let(?:'s|\s+me)\b|The\s+user\b|This\b|First\b|Next\b|Finally\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|We\b)`)
 )
 
 // Run executes a read-only hierarchical inspection against any indexed session.
@@ -336,39 +337,30 @@ func stripCarveThinkingPrefix(rest string) string {
 		return ""
 	}
 	first := strings.TrimSpace(blocks[0])
-	firstLine, firstTail, hasNewline := strings.Cut(first, "\n")
-	if !isBoldThoughtHeading(first) && (!hasNewline || !isBoldThoughtHeading(firstLine) || isStructuralAnswerBlock(firstTail)) {
+	if !isBoldThoughtHeading(first) {
 		return strings.TrimSpace(strings.Join(blocks[1:], "\n\n"))
 	}
 
 	idx := 0
 	for idx < len(blocks) {
-		cur := strings.TrimSpace(blocks[idx])
-		if cur == "" {
-			idx++
-			continue
-		}
-		if isBoldThoughtHeading(cur) {
-			idx++
-			if idx >= len(blocks) {
-				return ""
-			}
-			next := strings.TrimSpace(blocks[idx])
-			if isBoldThoughtHeading(next) {
-				continue
-			}
-			if !isStructuralAnswerBlock(next) {
-				idx++
-				continue
-			}
+		hLine := strings.TrimSpace(blocks[idx])
+		if !isBoldThoughtHeading(hLine) {
 			break
 		}
-		line1, tail, ok := strings.Cut(cur, "\n")
-		if ok && isBoldThoughtHeading(line1) && !isStructuralAnswerBlock(tail) {
-			idx++
-			continue
+		if idx+1 >= len(blocks) {
+			return ""
 		}
-		break
+		para := strings.TrimSpace(blocks[idx+1])
+		if isStructuralAnswerBlock(para) {
+			break
+		}
+		if idx > 0 && !carveThoughtOpenerRE.MatchString(para) {
+			break
+		}
+		idx += 2
+	}
+	if idx == 0 {
+		idx = 1
 	}
 	if idx >= len(blocks) {
 		return ""

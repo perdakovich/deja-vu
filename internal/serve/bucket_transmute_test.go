@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
@@ -840,7 +841,7 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 		t.Setenv("DEJA_CARVE_THOUGHTS", "1")
 		dir := t.TempDir()
 		crvPath := filepath.Join(dir, "cot.crv")
-		crvBody := "---yaml\nid: \"gemini:cot01\"\ntitle: \"Cache Design\"\n---\n{#turn-1 date=\"2026-12-03T09:00:00Z\"}\n::: turn [#1 id=\"t1\"]\n::: user\nHow should we size the cache?\n:::\n::: thoughts\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n\n**Drafting Plan**\n\nINTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK\n:::\n::: model\nUse TinyLFU with a 1% window admission filter.\n:::\n:::\n"
+		crvBody := "---yaml\nid: \"gemini:cot01\"\ntitle: \"Cache Design\"\n---\n{#turn-1 date=\"2026-12-03T09:00:00Z\"}\n::: turn [#1 id=\"t1\"]\n::: user\nHow should we size the cache?\n:::\n::: thoughts\n**Analyzing Cache**\n\nI need to check INTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK.\n\n**Drafting Plan**\n\nNow let's verify INTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK.\n:::\n::: model\n**Recommended Architecture**\n\nThe gateway uses TinyLFU with a 1% window admission filter.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker.\n:::\n:::\n"
 		if err := os.WriteFile(crvPath, []byte(crvBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -859,8 +860,22 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 				t.Errorf("internal CoT %q leaked into transmute seed:\n%s", forbidden, seed)
 			}
 		}
-		if !strings.Contains(seed, "Use TinyLFU with a 1% window admission filter.") {
-			t.Errorf("model prose missing from transmute seed:\n%s", seed)
+		for _, want := range []string{
+			"**Recommended Architecture**",
+			"The gateway uses TinyLFU with a 1% window admission filter.",
+			"**Memory Trade-offs**",
+			"Peak resident memory stays strictly under 16 MiB per worker.",
+		} {
+			if !strings.Contains(seed, want) {
+				t.Errorf("model bold-heading answer %q destroyed in transmute seed:\n%s", want, seed)
+			}
+		}
+
+		// Exact #21 regression string on inspect.StripThinkingNoise directly:
+		raw21 := "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing and explain the trade-offs clearly to the user.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+		want21 := "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+		if got21 := inspect.StripThinkingNoise(raw21); got21 != want21 {
+			t.Fatalf("StripThinkingNoise(#21) =\n%q\nwant:\n%q", got21, want21)
 		}
 	})
 
