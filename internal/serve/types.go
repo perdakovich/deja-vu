@@ -306,7 +306,7 @@ type EpisodeSummary struct {
 	TermURI        string         `json:"term_uri,omitempty"`
 	CanBucket      bool           `json:"can_bucket"`
 	CanTransmute   bool           `json:"can_transmute"`
-	HasSourceFile  bool           `json:"has_source_file,omitempty"`
+	HasSourceFile  bool           `json:"has_source_file"`
 	SourceKind     string         `json:"source_kind,omitempty"`
 }
 
@@ -368,7 +368,7 @@ type SessionResponse struct {
 	TermURI              string           `json:"term_uri,omitempty"`
 	CanBucket            bool             `json:"can_bucket"`
 	CanTransmute         bool             `json:"can_transmute"`
-	HasSourceFile        bool             `json:"has_source_file,omitempty"`
+	HasSourceFile        bool             `json:"has_source_file"`
 	SourceKind           string           `json:"source_kind,omitempty"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`
 	Children             []ChildSummary   `json:"children"`

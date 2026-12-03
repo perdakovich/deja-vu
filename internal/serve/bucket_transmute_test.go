@@ -188,6 +188,9 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 	if ep := byID["oc-db"]; ep.CanBucket || ep.HasSourceFile || ep.SourceKind != "" {
 		t.Fatalf("oc-db SQLite store must not advertise HasSourceFile/CanBucket: %+v", ep)
 	}
+	if ocJSON, jerr := json.Marshal(byID["oc-db"]); jerr != nil || !strings.Contains(string(ocJSON), `"has_source_file":false`) {
+		t.Fatalf("oc-db JSON must serialize explicit has_source_file:false for UI canPointSession, got %s (err=%v)", string(ocJSON), jerr)
+	}
 	if sessResp, okSess, _ := eng.Session("gemini-web", "gem001", ""); !okSess || !sessResp.HasSourceFile || sessResp.SourceKind != "crv" {
 		t.Fatalf("gem001 session flags mismatch: ok=%v %+v", okSess, sessResp)
 	}
