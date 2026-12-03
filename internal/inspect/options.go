@@ -14,9 +14,10 @@ type Options struct {
 	Limit      int    `json:"limit,omitempty"`
 	Filter     string `json:"filter,omitempty"`
 	Role       string `json:"role,omitempty"`
-	Tool       string `json:"tool,omitempty"`
-	Fields     string `json:"fields,omitempty"`
-	Activation string `json:"activation,omitempty"`
+	Tool        string   `json:"tool,omitempty"`
+	Fields      string   `json:"fields,omitempty"`
+	Activation  string   `json:"activation,omitempty"`
+	filterTerms []string `json:"-"`
 }
 
 // Completeness status values.

@@ -125,8 +125,17 @@ func TestWarmDaemonCLIFastPathAllSixCommandsAndProxyImmunity(t *testing.T) {
 		t.Errorf("daemon ctx missing verbatim turn:\n%s", ctxOut)
 	}
 
-	if got := cliHits.Load(); got != 6 {
-		t.Errorf("expected all 6 CLI commands to hit warm daemon /cli, got %d hits", got)
+	// 7. inspect (warm daemon /cli fast-path)
+	out.Reset()
+	if err := runInspect(dir, []string{"daemon-sess-1", "--view", "state"}, &out); err != nil {
+		t.Fatalf("daemon inspect: %v", err)
+	}
+	if !strings.Contains(out.String(), "daemon-sess-1") || !strings.Contains(out.String(), "Fixed veloxdialer timeout") {
+		t.Errorf("daemon inspect missing state output:\n%s", out.String())
+	}
+
+	if got := cliHits.Load(); got != 7 {
+		t.Errorf("expected all 7 CLI commands to hit warm daemon /cli, got %d hits", got)
 	}
 }
 

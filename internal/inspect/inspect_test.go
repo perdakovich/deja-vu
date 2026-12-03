@@ -230,6 +230,21 @@ func TestStripThinkingNoise(t *testing.T) {
 			in:   "Ordinary response with no tags.",
 			want: "Ordinary response with no tags.",
 		},
+		{
+			name: "multi paragraph carve thinking headings stripped",
+			in:   "[Thinking]\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n\n**Drafting Plan**\n\nI will now outline INTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK\n\nUse TinyLFU admission with segmented LRU.",
+			want: "Use TinyLFU admission with segmented LRU.",
+		},
+		{
+			name: "multi paragraph carve thinking only",
+			in:   "[Thinking]\n**Analyzing Cache**\n\nSECRET_COT_PARA_1\n\n**Drafting Plan**\n\nNow checking SECRET_COT_PARA_2_IN_INSPECT",
+			want: "",
+		},
+		{
+			name: "carve thinking preserves multi section bold heading answer",
+			in:   "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing and explain the trade-offs clearly to the user.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker.",
+			want: "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker.",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -507,4 +522,128 @@ func fmtViewsForLeakCheck(r Response) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func TestInspectInlineFilterOperatorsAndToolAliases(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	lines := []string{
+		`{"type":"user","sessionId":"inline-ops-1","cwd":"/work/proj","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"Audit role:admin RBAC in https://internal.local/rbac and std::vector"}}`,
+		`{"type":"assistant","sessionId":"inline-ops-1","cwd":"/work/proj","timestamp":"2026-11-26T10:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"go test ./internal/rbac"}}]}}`,
+		`{"type":"user","sessionId":"inline-ops-1","cwd":"/work/proj","timestamp":"2026-11-26T10:01:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":false,"content":"ok internal/rbac"}]}}`,
+		`{"type":"assistant","sessionId":"inline-ops-1","cwd":"/work/proj","timestamp":"2026-11-26T10:02:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/work/proj/rbac.go","old_string":"allow := false","new_string":"allow := true"}}]}}`,
+		`{"type":"assistant","sessionId":"inline-ops-1","cwd":"/work/proj","timestamp":"2026-11-26T10:03:00Z","message":{"role":"assistant","content":"Updated rbac.go guard and verified tests."}}`,
+	}
+	if err := os.WriteFile(filepath.Join(claudeRoot, "-work-proj", "inline-ops-1.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. filter="role:dialogue" on timeline returns only user/assistant items without requiring Role field.
+	tl, err := Run(dir, Options{Target: "inline-ops-1", View: "timeline", Filter: "role:dialogue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tl.Timeline == nil || len(tl.Timeline.Items) != 2 {
+		t.Fatalf("expected 2 dialogue items via filter=\"role:dialogue\", got %+v", tl.Timeline)
+	}
+	for _, it := range tl.Timeline.Items {
+		if it.Role != model.RoleUser && it.Role != model.RoleAssistant {
+			t.Errorf("unexpected non-dialogue item %+v", it)
+		}
+	}
+
+	// 2. filter="tool:command" (alias for bash/RoleCommand) + text term on effects.
+	effCmd, err := Run(dir, Options{Target: "inline-ops-1", View: "effects", Filter: "tool:command rbac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effCmd.Effects == nil || len(effCmd.Effects.Items) != 1 || effCmd.Effects.Items[0].Tool != "bash" {
+		t.Fatalf("expected 1 bash effect for filter=\"tool:command rbac\", got %+v", effCmd.Effects)
+	}
+
+	// 3. Explicit --tool command also matches RoleCommand ("bash").
+	effExplicit, err := Run(dir, Options{Target: "inline-ops-1", View: "effects", Tool: "command"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effExplicit.Effects == nil || len(effExplicit.Effects.Items) != 1 {
+		t.Fatalf("expected Tool=\"command\" to match bash effect, got %+v", effExplicit.Effects)
+	}
+
+	// 4. filter="fields:urls internal.local" on resources selects URLs only and filters them.
+	resURLs, err := Run(dir, Options{Target: "inline-ops-1", View: "resources", Filter: "fields:urls internal.local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resURLs.Resources == nil || len(resURLs.Resources.URLs) != 1 || len(resURLs.Resources.Tools) != 0 || len(resURLs.Resources.Commands) != 0 {
+		t.Fatalf("unexpected resources for fields:urls: %+v", resURLs.Resources)
+	}
+
+	// 5. Unrecognized role:admin, URLs, and C++ :: tokens stay literal text in spine/timeline!
+	spLiteral, err := Run(dir, Options{Target: "inline-ops-1", View: "spine", Filter: "role:admin std::vector"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spLiteral.Spine == nil || len(spLiteral.Spine.Turns) != 1 {
+		t.Fatalf("expected literal role:admin std::vector to match turn 1, got %+v", spLiteral.Spine)
+	}
+
+	// 6. Quoted "role:dialogue" stays literal text (matches 0 turns since prompt says role:admin, not role:dialogue).
+	spQuoted, err := Run(dir, Options{Target: "inline-ops-1", View: "spine", Filter: `"role:dialogue"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spQuoted.Spine == nil || len(spQuoted.Spine.Turns) != 0 {
+		t.Fatalf("expected quoted \"role:dialogue\" to search literal text, got %+v", spQuoted.Spine)
+	}
+
+	// 7. Unquoted role:dialogue on spine returns the dialogue turns cleanly instead of 0!
+	spDialogue, err := Run(dir, Options{Target: "inline-ops-1", View: "spine", Filter: "role:dialogue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spDialogue.Spine == nil || len(spDialogue.Spine.Turns) != 1 {
+		t.Fatalf("expected unquoted role:dialogue on spine to return 1 turn, got %+v", spDialogue.Spine)
+	}
+}
+
+func TestInspectStripsUnicodeBidiAndMultiParagraphCoT(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	lines := []string{
+		`{"type":"user","sessionId":"bidi-cot-1","cwd":"/work/proj","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"Check \u202egnp.exe\u202c \u2066isolated\u2069 \ufeffbom and \u200bzwsp"}}`,
+		`{"type":"assistant","sessionId":"bidi-cot-1","cwd":"/work/proj","timestamp":"2026-11-26T10:01:00Z","message":{"role":"assistant","content":"[Thinking]\n**Analyzing Input**\n\nSECRET_COT_PARA_2_IN_INSPECT\n\n**Checking Edge Cases**\n\nI need to verify SECRET_COT_PARA_4_IN_INSPECT\n\nSafe output \u202ereversed\u202c clean."}}`,
+	}
+	if err := os.WriteFile(filepath.Join(claudeRoot, "-work-proj", "bidi-cot-1.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range []string{"session", "state", "spine", "timeline"} {
+		resp, err := Run(dir, Options{Target: "bidi-cot-1", View: view})
+		if err != nil {
+			t.Fatalf("view=%s: %v", view, err)
+		}
+		flat := fmtViewsForLeakCheck(resp)
+		if strings.Contains(flat, "SECRET_COT_PARA") {
+			t.Errorf("view=%s leaked multi-paragraph CoT: %q", view, flat)
+		}
+		for _, bad := range []rune{'\u202e', '\u202c', '\u2066', '\u2069', '\ufeff', '\u200b'} {
+			if strings.ContainsRune(flat, bad) {
+				t.Errorf("view=%s retained unsafe Unicode control U+%04X in %q", view, bad, flat)
+			}
+		}
+	}
+	// Notice in timeline we also must not match filtered text inside stripped CoT!
+	tlLeak, err := Run(dir, Options{Target: "bidi-cot-1", View: "timeline", Filter: "SECRET_COT_PARA_2_IN_INSPECT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tlLeak.Timeline == nil || len(tlLeak.Timeline.Items) != 0 {
+		t.Errorf("timeline filter matched stripped CoT text: %+v", tlLeak.Timeline)
+	}
 }

@@ -17,8 +17,12 @@ import "strings"
 // of sessions with no such line reads as commands to run, and these are not
 // that: nobody ran them after this error.
 func fixFallsBackToRecall(dir, errText string) (string, int) {
+	return fixFallsBackToRecallFor(dir, errText, mcpActiveClientName())
+}
+
+func fixFallsBackToRecallFor(dir, errText, clientName string) (string, int) {
 	const lead = "No session ran a command after that error. What the sessions that hit it said about it:\n\n"
-	text, sessions, _, _, err := recallTextResult(dir, errText, "", 0, 0, recallMCPBudget-recallFrameOverhead-len(lead))
+	text, sessions, _, _, _, err := recallTextResultInFor(dir, howCwd(), errText, "", "", clientName, 0, 0, recallMCPBudget-recallFrameOverhead-len(lead))
 	if err != nil || sessions == 0 || strings.TrimSpace(text) == "" {
 		return "", 0
 	}

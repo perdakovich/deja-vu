@@ -3608,6 +3608,8 @@ func TestEveryValueFlagIsGuardedInEveryShell(t *testing.T) {
 						fishFlag = "-s c"
 					case "-o":
 						fishFlag = "-s o"
+					case "-q":
+						fishFlag = "-s q"
 					}
 					var matched bool
 					for line := range strings.SplitSeq(raw, "\n") {

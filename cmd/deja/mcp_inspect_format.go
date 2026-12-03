@@ -143,7 +143,7 @@ func formatMCPInspectResponse(resp inspect.Response, budget, startOff int) strin
 			fmt.Fprintf(&b, "touched: %s\n", strings.Join(clean, ", "))
 		}
 		if len(sv.AvailableViews) > 0 {
-			fmt.Fprintf(&b, "views: %s (pass view=\"state\"|\"spine\"|\"lineage\"|\"timeline\"|\"effects\"|\"resources\")\n", strings.Join(sv.AvailableViews, ", "))
+			fmt.Fprintf(&b, "views: %s (pass view=\"state\"|\"spine\"|\"compactions\"|\"lineage\"|\"timeline\"|\"effects\"|\"resources\")\n", strings.Join(sv.AvailableViews, ", "))
 		}
 	case resp.Lineage != nil:
 		lv := resp.Lineage

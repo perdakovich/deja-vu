@@ -14,7 +14,11 @@ import (
 
 // policyAllowsProject reports whether activation and the active client both allow project.
 func policyAllowsProject(pol policy.Policy, activation, project string) bool {
-	return pol.Allows(activation, project) && pol.AllowsClientProject(activeClientForPolicy(), project)
+	return policyAllowsProjectForClient(pol, activation, activeClientForPolicy(), project)
+}
+
+func policyAllowsProjectForClient(pol policy.Policy, activation, clientName, project string) bool {
+	return pol.Allows(activation, project) && pol.AllowsClientProject(clientName, project)
 }
 
 // metaVisible reports whether a manifest entry passes all three visibility
@@ -24,11 +28,15 @@ func policyAllowsProject(pol policy.Policy, activation, project string) bool {
 // Manifest-scanning surfaces (index.AllMeta) bypass index.Recent / index.Load,
 // so any caller that hand-rolls only one or two of these gates leaks excluded
 // or ignored sessions onto status bars, blame hints, orient counts, or recap notes.
-func metaVisible(pol policy.Policy, activation string, m index.SessionMeta) bool {
+func metaVisible(pol policy.Policy, activation string, m index.SessionMeta, client ...string) bool {
+	c := activeClientForPolicy()
+	if len(client) > 0 {
+		c = client[0]
+	}
 	if sources.HarnessExcluded(m.Harness) || pol.Ignored(m.Path, m.Project) {
 		return false
 	}
-	if !pol.AllowsClientProject(activeClientForPolicy(), m.Project) {
+	if !pol.AllowsClientProject(c, m.Project) {
 		return false
 	}
 	return activation == "" || pol.Allows(activation, m.Project)
@@ -96,10 +104,14 @@ func ignoredHiddenNoteFor(where string, hidden int) string {
 // policyFilterBlame is policyFilterHits for blame results, which carry whole
 // sessions rather than budgeted snippets — the path that most needs the rule.
 func policyFilterBlame(activation string, hits []search.BlameHit) []search.BlameHit {
+	return policyFilterBlameForClient(activation, activeClientForPolicy(), hits)
+}
+
+func policyFilterBlameForClient(activation, clientName string, hits []search.BlameHit) []search.BlameHit {
 	pol := policy.Load()
 	out := make([]search.BlameHit, 0, len(hits))
 	for _, h := range hits {
-		if policyAllowsProject(pol, activation, h.Session.Project) {
+		if policyAllowsProjectForClient(pol, activation, clientName, h.Session.Project) {
 			out = append(out, h)
 		}
 	}
@@ -109,7 +121,11 @@ func policyFilterBlame(activation string, hits []search.BlameHit) []search.Blame
 // policyFilterSessionsCounted is the same gate for paths that carry sessions
 // rather than hits — the listing, whose whole output is titles (#937).
 func policyFilterSessionsCounted(activation string, ss []model.Session) ([]model.Session, int) {
-	kept, _ := policyFilterSessionsSplit(activation, ss)
+	return policyFilterSessionsCountedForClient(activation, activeClientForPolicy(), ss)
+}
+
+func policyFilterSessionsCountedForClient(activation, clientName string, ss []model.Session) ([]model.Session, int) {
+	kept, _ := policyFilterSessionsSplitForClient(activation, clientName, ss)
 	return kept, len(ss) - len(kept)
 }
 
@@ -117,9 +133,13 @@ func policyFilterSessionsCounted(activation string, ss []model.Session) ([]model
 // sessions kept rather than counted, for a caller whose note is about the ones
 // its own filters would have shown (#2816).
 func policyFilterSessionsSplit(activation string, ss []model.Session) (keep, withheld []model.Session) {
+	return policyFilterSessionsSplitForClient(activation, activeClientForPolicy(), ss)
+}
+
+func policyFilterSessionsSplitForClient(activation, clientName string, ss []model.Session) (keep, withheld []model.Session) {
 	p := policy.Load()
 	for _, s := range ss {
-		if policyAllowsProject(p, activation, s.Project) {
+		if policyAllowsProjectForClient(p, activation, clientName, s.Project) {
 			keep = append(keep, s)
 			continue
 		}

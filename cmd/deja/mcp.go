@@ -445,13 +445,13 @@ func dejaTool() map[string]any {
 			"properties": map[string]any{
 				"mode":    map[string]any{"type": "string", "enum": declaredModeNames()},
 				"q":       map[string]any{"type": "string", "description": "Terms/ops (recall), id/query (context/inspect), path (blame), error (fix), fact (remember)."},
-				"qs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch queries for recall (deduped in 4 KB)."},
+				"qs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Batch recall queries (deduped in 4 KB)."},
 				"harness": map[string]any{"type": "string", "description": harnessFilterDescription()},
 				"project": map[string]any{"type": "string", "description": "Project filter (\"*\" for all); remember target."},
 				"limit":   map[string]any{"type": "number", "description": "Max sessions or turns."},
 				"offset":  map[string]any{"type": "number", "description": "Paging offset (recall/inspect) or turn start (context)."},
-				"filter":  map[string]any{"type": "string", "description": "Role or text filter for context/inspect."},
-				"view":    map[string]any{"type": "string", "description": "Inspect view: session, state, spine, lineage, timeline, effects, resources."},
+				"filter":  map[string]any{"type": "string", "description": "Text or role:/tool:/fields: filter (context/inspect)."},
+				"view":    map[string]any{"type": "string", "description": "Inspect view: session, state, spine, compactions, lineage, timeline, effects, resources."},
 			},
 			"required": []string{"mode"},
 		},
@@ -601,7 +601,7 @@ func inferAutoMCPMode(raw json.RawMessage) string {
 		return "orient"
 	}
 	var subj string
-	for _, key := range []string{"q", "query", "path", "file_path", "filepath", "file", "error", "output", "stderr", "what", "command", "cmd", "session", "session_id", "id"} {
+	for _, key := range []string{"q", "query", "target", "path", "file_path", "filepath", "file", "error", "output", "stderr", "what", "command", "cmd", "session", "session_id", "id"} {
 		v, ok := args[key]
 		if !ok || !nonEmptyJSONValue(v) {
 			continue
@@ -924,7 +924,7 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 		if line := buildingNowForAgent(dir); line != "" {
 			return line, nil
 		}
-		text, hits, err := blameTextResult(dir, search.BlameOptions{Harness: a.Harness, Project: a.Project, Since: since, All: a.All}, a.Path, int(a.Limit))
+		text, hits, err := blameTextResultFor(dir, clientName, search.BlameOptions{Harness: a.Harness, Project: a.Project, Since: since, All: a.All}, a.Path, int(a.Limit))
 		if err == nil {
 			// blame answers the agent the way recall does, and hands over more
 			// than either — whole sessions rather than budgeted snippets. Not
@@ -937,13 +937,13 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 		// Recorded like blame and the resource reader: `deja log` is what deja
 		// put in front of an agent, and this is the surface that hands one a
 		// command to run (#2858).
-		return recordedMCPAnswerFor(dir, connID, usage.KindFix, func() (string, int, error) { return mcpFix(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindFix, func() (string, int, error) { return mcpFixFor(dir, name, raw, clientName) })
 	case "how":
-		return recordedMCPAnswerFor(dir, connID, usage.KindHow, func() (string, int, error) { return mcpHow(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindHow, func() (string, int, error) { return mcpHowFor(dir, name, raw, clientName) })
 	case "orient":
-		return recordedMCPAnswerFor(dir, connID, usage.KindOrient, func() (string, int, error) { return mcpOrient(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindOrient, func() (string, int, error) { return mcpOrientFor(dir, name, raw, clientName) })
 	case "handoff":
-		return recordedMCPAnswerFor(dir, connID, usage.KindHandoff, func() (string, int, error) { return mcpHandoff(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindHandoff, func() (string, int, error) { return mcpHandoffFor(dir, name, raw, clientName) })
 	case "inspect":
 		var a mcpInspectArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
@@ -1066,11 +1066,15 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 
 // blameTextResult returns the answer and how many sessions it names.
 func blameTextResult(dir string, o search.BlameOptions, path string, limit int) (string, int, error) {
+	return blameTextResultFor(dir, mcpActiveClientName(), o, path, limit)
+}
+
+func blameTextResultFor(dir, clientName string, o search.BlameOptions, path string, limit int) (string, int, error) {
 	target, err := search.ResolveBlamePath(path)
 	if err != nil {
 		return "", 0, asArgError(err)
 	}
-	hits, _, _, refreshing, err := findBlameHitsStale(dir, target, o, policy.ActivationMCP, mcpProgress())
+	hits, _, _, refreshing, err := findBlameHitsStaleForClient(dir, target, o, policy.ActivationMCP, clientName, mcpProgress())
 	if err != nil {
 		return "", 0, err
 	}
@@ -1104,7 +1108,7 @@ func blameTextResult(dir string, o search.BlameOptions, path string, limit int) 
 				continue
 			}
 			active++
-			if metaVisible(pol, policy.ActivationMCP, m) {
+			if metaVisible(pol, policy.ActivationMCP, m, clientName) {
 				visible++
 			}
 		}
@@ -1155,7 +1159,7 @@ func contextDigestCut(id string) string {
 	if id == "" {
 		id = "<id>"
 	}
-	return "\n[digest trimmed to fit the ~8KB budget, the rest of this session left out — `deja show " + search.SafeLine(id) + "` in a shell prints all of it]\n"
+	return "\n[digest trimmed to fit ~8KB — pass mode=\"inspect\" view=\"state\"|\"spine\", mode=\"context\" offset=N, or `deja show " + search.SafeLine(id) + "`]\n"
 }
 
 // fitContextDigest trims a digest to budget, cutting at a line boundary where
@@ -1236,6 +1240,10 @@ func recordedMCPAnswerFor(dir, connID, kind string, answer func() (string, int, 
 }
 
 func mcpFix(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpFixFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpFixFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpFixArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -1252,16 +1260,13 @@ func mcpFix(dir, name string, raw json.RawMessage) (string, int, error) {
 		return "", 0, err
 	}
 	pol := policy.Load()
-	pairs := index.FixesFor(dir, a.Error, int(a.Limit), func(project string) bool {
-		return pol.Allows(policy.ActivationMCP, project)
-	})
+	allowProj := func(project string) bool {
+		return pol.Allows(policy.ActivationMCP, project) && pol.AllowsClientProject(clientName, project)
+	}
+	pairs := index.FixesFor(dir, a.Error, int(a.Limit), allowProj)
 	if len(pairs) == 0 {
-		if near := nearestRecordedError(dir, a.Error, func(project string) bool {
-			return pol.Allows(policy.ActivationMCP, project)
-		}); near != "" {
-			pairs = index.FixesFor(dir, near, int(a.Limit), func(project string) bool {
-				return pol.Allows(policy.ActivationMCP, project)
-			})
+		if near := nearestRecordedError(dir, a.Error, allowProj); near != "" {
+			pairs = index.FixesFor(dir, near, int(a.Limit), allowProj)
 		}
 	}
 	if len(pairs) == 0 {
@@ -1269,7 +1274,7 @@ func mcpFix(dir, name string, raw json.RawMessage) (string, int, error) {
 		// said about the error still helps.
 		if note := fixDataNote(dir); note != "" {
 			note = "deja: " + note + "."
-			if text, n := fixFallsBackToRecall(dir, a.Error); n > 0 {
+			if text, n := fixFallsBackToRecallFor(dir, a.Error, clientName); n > 0 {
 				return note + "\n\n" + text, n, nil
 			}
 			return note, 0, nil
@@ -1283,30 +1288,26 @@ func mcpFix(dir, name string, raw json.RawMessage) (string, int, error) {
 		// guidance stays and the accusation goes: the sentence says what is
 		// true either way, and what to do if it really was a summary.
 		if !index.LooksLikeError(a.Error) {
-			if text, n := fixFallsBackToRecall(dir, a.Error); n > 0 {
+			if text, n := fixFallsBackToRecallFor(dir, a.Error, clientName); n > 0 {
 				return text, n, nil
 			}
 			return "No session on this machine ran a command after that error. If that was a summary rather than the failing output, pass the output itself." + emptyStoreNote(dir), 0, nil
 		}
 		// Held-but-unconfirmed is not never-seen, and the agent asking is
 		// the one that would otherwise re-derive the remedy (#2282).
-		if index.FixCandidateSeen(dir, a.Error, func(project string) bool {
-			return pol.Allows(policy.ActivationMCP, project)
-		}) {
+		if index.FixCandidateSeen(dir, a.Error, allowProj) {
 			return "Something was run after that error before, and nothing has confirmed it worked - deja names no remedy until something does.", 0, nil
 		}
 		// A remedy exists and was held back because it cannot be taken back;
 		// saying nothing ran would be false. What sessions said still helps.
-		if index.FixWithheldAsIrreversible(dir, a.Error, func(project string) bool {
-			return pol.Allows(policy.ActivationMCP, project)
-		}) {
+		if index.FixWithheldAsIrreversible(dir, a.Error, allowProj) {
 			const withheld = "What ran after that error on this machine was a merge, a force push or a deletion - deja does not hand those over as a fix."
-			if text, n := fixFallsBackToRecall(dir, a.Error); n > 0 {
+			if text, n := fixFallsBackToRecallFor(dir, a.Error, clientName); n > 0 {
 				return withheld + "\n\n" + text, n, nil
 			}
 			return withheld, 0, nil
 		}
-		if text, n := fixFallsBackToRecall(dir, a.Error); n > 0 {
+		if text, n := fixFallsBackToRecallFor(dir, a.Error, clientName); n > 0 {
 			return text, n, nil
 		}
 		return "No session on this machine ran a command after that error." + emptyStoreNote(dir), 0, nil
@@ -1356,6 +1357,10 @@ func mcpFix(dir, name string, raw json.RawMessage) (string, int, error) {
 }
 
 func mcpHow(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpHowFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpHowFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpHowArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -1378,7 +1383,7 @@ func mcpHow(dir, name string, raw json.RawMessage) (string, int, error) {
 		Activation: policy.ActivationMCP,
 	})
 	scope := resolvedScope.Projects
-	entries, hidden, ignored, _, err := howEntriesWithFallback(dir, strings.Fields(a.What), scope, resolvedScope.CanWidenToMachine(), policy.ActivationMCP)
+	entries, hidden, ignored, _, err := howEntriesWithFallbackForClient(dir, strings.Fields(a.What), scope, resolvedScope.CanWidenToMachine(), policy.ActivationMCP, clientName)
 	if err != nil {
 		return "", 0, err
 	}

@@ -300,10 +300,18 @@ func findBlameHits(dir string, target search.BlameTarget, o search.BlameOptions,
 // edit happens without the history (#1784). The CLI keeps the blocking path —
 // someone typed it and is watching the progress (#1306).
 func findBlameHitsStale(dir string, target search.BlameTarget, o search.BlameOptions, activation string, progress io.Writer) ([]search.BlameHit, int, int, bool, error) {
-	return blameHits(dir, target, o, activation, progress, true)
+	return findBlameHitsStaleForClient(dir, target, o, activation, activeClientForPolicy(), progress)
+}
+
+func findBlameHitsStaleForClient(dir string, target search.BlameTarget, o search.BlameOptions, activation, clientName string, progress io.Writer) ([]search.BlameHit, int, int, bool, error) {
+	return blameHitsForClient(dir, target, o, activation, clientName, progress, true)
 }
 
 func blameHits(dir string, target search.BlameTarget, o search.BlameOptions, activation string, progress io.Writer, stale bool) ([]search.BlameHit, int, int, bool, error) {
+	return blameHitsForClient(dir, target, o, activation, activeClientForPolicy(), progress, stale)
+}
+
+func blameHitsForClient(dir string, target search.BlameTarget, o search.BlameOptions, activation, clientName string, progress io.Writer, stale bool) ([]search.BlameHit, int, int, bool, error) {
 	query := search.Options{Query: target.Stem, Harness: o.Harness, Project: o.Project, Since: o.Since, All: true}
 	refreshing := false
 	if stale {
@@ -321,7 +329,7 @@ func blameHits(dir string, target search.BlameTarget, o search.BlameOptions, act
 		return nil, 0, 0, false, err
 	}
 	all := search.Blame(withFileTouchers(dir, result.Sessions, target), target, o)
-	visible := policyFilterBlame(activation, all)
+	visible := policyFilterBlameForClient(activation, clientName, all)
 	// Cap after the trust filter, not before: cutting first meant a withheld
 	// session ate one of the ten slots, so a reader could get eight hits with
 	// forty sessions still waiting behind --all.

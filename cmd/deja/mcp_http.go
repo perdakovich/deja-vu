@@ -229,6 +229,8 @@ func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir st
 		runErr = runOrientIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
 	case "ctx":
 		runErr = runCtxIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
+	case "inspect":
+		runErr = runInspectIO(dir, req.CWD, req.Args, &outBuf, &errBuf)
 	default:
 		http.Error(w, "unsupported command", http.StatusBadRequest)
 		return

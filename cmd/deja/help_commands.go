@@ -62,7 +62,7 @@ var helpEntries = []helpEntry{
 		usage: []string{
 			"deja inspect <target> [--view session|state|spine|compactions|timeline|lineage|resources|effects]",
 			"    [--role name] [--filter text] [--tool name] [--fields list]",
-			"    [--cursor seq] [--offset n] [--limit n] [--harness name] [--json]",
+			"    [--cursor seq] [--offset n] [--limit n] [--harness name] [--project name] [--json]",
 		},
 		desc:     "inspect a session's state, spine, lineage and effects",
 		more:     "Target is an id prefix, <harness>:<id>, or deja://session/<id>. Views project metadata, compaction state + live tail, dialogue spine, timeline (supports --role dialogue), parent/child lineage, resources, and tool effects across every harness.",
@@ -78,7 +78,7 @@ var helpEntries = []helpEntry{
 		more:     "A query prints the best-matching session's digest, an id that session's; then the code the session changed. With --offset (and optional --limit/--filter), prints an unclipped verbatim turn window up to 8 KB.",
 		examples: []string{`deja ctx "schema migration rollback" > deja-context.md`, "deja ctx 01a00feb --offset 4 --limit 6"}},
 	{name: "recall", group: groupSearch,
-		usage:    []string{"deja recall <words> [--project name] [--harness name] [--limit n] [--offset n]"},
+		usage:    []string{"deja recall <words> [--query text] [--project name] [--harness name] [--limit n] [--offset n]"},
 		desc:     "the page the MCP recall tool gives an agent",
 		more:     "About 4 KB, this project first; DEJA_RECALL_GLOBAL=1 ranks every project the same. For skills and scripts that reach deja through the shell rather than MCP.",
 		examples: []string{`deja recall "pgbouncer prepared statements"`}},

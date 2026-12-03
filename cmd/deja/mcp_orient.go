@@ -107,6 +107,10 @@ func runOrientIO(dir, cwd string, args []string, stdout, stderr io.Writer) error
 }
 
 func mcpOrient(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpOrientFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpOrientFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	setActiveDejaDir(dir)
 	var a mcpOrientArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
@@ -116,9 +120,23 @@ func mcpOrient(dir, name string, raw json.RawMessage) (string, int, error) {
 	if limit <= 0 {
 		limit = orientCommandsShown
 	}
-	cwd := strings.TrimSpace(a.CWD)
+	explicitCWD := strings.TrimSpace(a.CWD)
+	cwd := explicitCWD
 	if cwd == "" {
 		cwd = howCwd()
+	}
+	if explicitCWD != "" {
+		cwdScope, _ := resolveQueryScope(QueryScopeInput{
+			CWD:        explicitCWD,
+			Project:    a.Project,
+			Activation: policy.ActivationMCP,
+		})
+		if p := cwdScope.Name(); p != "" && !policy.Load().AllowsClientProject(clientName, p) {
+			if err := checkMCPAccessAs(dir, clientName, "read", p); err != nil {
+				return "", 0, err
+			}
+			return "", 0, fmt.Errorf("client not permitted to read project %q", p)
+		}
 	}
 	sid := strings.TrimSpace(a.SessionID)
 	if sid == "" {
@@ -127,10 +145,14 @@ func mcpOrient(dir, name string, raw json.RawMessage) (string, int, error) {
 			sid = os.Getenv("SESSION_ID")
 		}
 	}
-	return computeOrient(dir, cwd, a.Project, sid, limit, policy.ActivationMCP, true, mcpProgress())
+	return computeOrientForClient(dir, cwd, a.Project, sid, limit, policy.ActivationMCP, clientName, true, mcpProgress())
 }
 
 func computeOrient(dir, cwd, project, sid string, limit int, activation string, framed bool, progress io.Writer) (string, int, error) {
+	return computeOrientForClient(dir, cwd, project, sid, limit, activation, activeClientForPolicy(), framed, progress)
+}
+
+func computeOrientForClient(dir, cwd, project, sid string, limit int, activation, clientName string, framed bool, progress io.Writer) (string, int, error) {
 	if line := buildingNowForAgent(dir); line != "" {
 		return line, 0, nil
 	}
@@ -144,8 +166,16 @@ func computeOrient(dir, cwd, project, sid string, limit int, activation string, 
 		Project:    project,
 		Activation: activation,
 	})
+	pol := policy.Load()
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if p := implicitScope.Name(); p != "" && !pol.AllowsClientProject(clientName, p) {
+			cwd = ""
+			sid = ""
+		}
+	}
 	scope := resolvedScope.Projects
-	cmds, hidden, ignored, err := howEntries(dir, nil, scope, activation)
+	cmds, hidden, ignored, err := howEntriesForClient(dir, nil, scope, activation, clientName)
 	if err != nil {
 		return "", 0, err
 	}
@@ -156,7 +186,7 @@ func computeOrient(dir, cwd, project, sid string, limit int, activation string, 
 			cwd = ""
 		}
 	}
-	files := orientFiles(dir, scope, cwd)
+	files := orientFilesForClient(dir, scope, cwd, clientName)
 	if cwd != "" {
 		if root := sources.RepoRoot(cwd); root != "" && fileThere(sources.RepoMemoryPath(root)) {
 			autoEvolveRepoMemory(dir, cwd)
@@ -201,15 +231,15 @@ func computeOrient(dir, cwd, project, sid string, limit int, activation string, 
 		}
 		// Sessions with nothing to orient by are still sessions: saying none
 		// worked here sent an agent away from history recall had.
-		if n := orientSessionCount(dir, scope); n > 0 {
+		if n := orientSessionCountForClient(dir, scope, clientName); n > 0 {
 			return fmt.Sprintf("%s worked in %s, but no command or file repeats across them. Recall with project %q reads what they said.", pluralSessions(n), where, where), 0, nil
 		}
 		return fmt.Sprintf("No past session on this machine worked in %s.", where) + emptyStoreNote(dir), 0, nil
 	}
 
-	coupled := orientCoChangePairs(dir, scope, cwd, files, activation)
-	fixes := orientProjectFixes(dir, scope, cwd, activation)
-	corrections := orientProjectCorrections(dir, scope, activation)
+	coupled := orientCoChangePairsForClient(dir, scope, cwd, files, activation, clientName)
+	fixes := orientProjectFixesForClient(dir, scope, cwd, activation, clientName)
+	corrections := orientProjectCorrectionsForClient(dir, scope, activation, clientName)
 	text, count := renderOrientSections(where, recoveryText, deferredText, repoEntries, cmds, files, limit, coupled, fixes, corrections)
 	if !framed {
 		text = unwrapOrientFrame(text)
@@ -615,6 +645,10 @@ type orientFile struct {
 
 // orientSessionCount is how many sessions the trust policy shows in scope.
 func orientSessionCount(dir string, projects []string) int {
+	return orientSessionCountForClient(dir, projects, activeClientForPolicy())
+}
+
+func orientSessionCountForClient(dir string, projects []string, clientName string) int {
 	metas, err := index.AllMeta(dir)
 	if err != nil {
 		return 0
@@ -622,7 +656,7 @@ func orientSessionCount(dir string, projects []string) int {
 	pol := policy.Load()
 	n := 0
 	for _, m := range metas {
-		if howProjectMatches(m.Project, projects) && metaVisible(pol, policy.ActivationMCP, m) {
+		if howProjectMatches(m.Project, projects) && metaVisible(pol, policy.ActivationMCP, m, clientName) {
 			n++
 		}
 	}
@@ -636,6 +670,10 @@ func orientSessionCount(dir string, projects []string) int {
 // the same answer cost a full pass over a 125 MB log on a surface that fires at
 // every session start.
 func orientFiles(dir string, projects []string, cwd string) []orientFile {
+	return orientFilesForClient(dir, projects, cwd, activeClientForPolicy())
+}
+
+func orientFilesForClient(dir string, projects []string, cwd, clientName string) []orientFile {
 	metas, err := index.AllMeta(dir)
 	if err != nil {
 		return nil
@@ -650,7 +688,7 @@ func orientFiles(dir string, projects []string, cwd string) []orientFile {
 		if !howProjectMatches(m.Project, projects) {
 			continue
 		}
-		if !metaVisible(pol, policy.ActivationMCP, m) {
+		if !metaVisible(pol, policy.ActivationMCP, m, clientName) {
 			continue
 		}
 		seenInSession := map[string]bool{}
@@ -812,7 +850,7 @@ func orientRecurringCommands(dir string, projects []string, activation string) [
 		failures := 0
 		var last time.Time
 		for proj, use := range cu.ByProject {
-			if !howProjectMatches(proj, projects) || !pol.Allows(activation, proj) {
+			if !howProjectMatches(proj, projects) || !policyAllowsProject(pol, activation, proj) {
 				continue
 			}
 			n += use.Sessions
@@ -900,6 +938,10 @@ func orientRecurringCommands(dir string, projects []string, activation string) [
 // sessions almost always edited together (>= 3 focused sessions and >= 2/3
 // co-change ratio), seeding from top hot files in the manifest cache.
 func orientCoChangePairs(dir string, projects []string, cwd string, files []orientFile, activation string) []string {
+	return orientCoChangePairsForClient(dir, projects, cwd, files, activation, activeClientForPolicy())
+}
+
+func orientCoChangePairsForClient(dir string, projects []string, cwd string, files []orientFile, activation, clientName string) []string {
 	metas, err := index.AllMeta(dir)
 	if err != nil {
 		return nil
@@ -915,7 +957,7 @@ func orientCoChangePairs(dir string, projects []string, cwd string, files []orie
 	var inScope []index.SessionMeta
 	hasOnDisk := false
 	for _, m := range metas {
-		if howProjectMatches(m.Project, projects) && metaVisible(pol, activation, m) {
+		if howProjectMatches(m.Project, projects) && metaVisible(pol, activation, m, clientName) {
 			inScope = append(inScope, m)
 			if !hasOnDisk && len(tree.base) > 0 {
 				for _, t := range m.Touched {
@@ -1049,6 +1091,10 @@ func orientFilterCoupledByRepoMemory(cwd string, coupled []string) []string {
 // orientProjectFixes returns confirmed (non-candidate) error->fix pairs mined
 // from past sessions in this project, newest first.
 func orientProjectFixes(dir string, projects []string, cwd, activation string) []string {
+	return orientProjectFixesForClient(dir, projects, cwd, activation, activeClientForPolicy())
+}
+
+func orientProjectFixesForClient(dir string, projects []string, cwd, activation, clientName string) []string {
 	pol := policy.Load()
 	var pairs []index.FixPair
 	for _, p := range index.ReadFixes(dir) {
@@ -1056,7 +1102,7 @@ func orientProjectFixes(dir string, projects []string, cwd, activation string) [
 			continue
 		}
 		proj := strings.TrimSpace(p.Project)
-		if proj == "" || !howProjectMatches(proj, projects) || !pol.Allows(activation, proj) {
+		if proj == "" || !howProjectMatches(proj, projects) || !policyAllowsProjectForClient(pol, activation, clientName, proj) {
 			continue
 		}
 		pairs = append(pairs, p)
@@ -1125,6 +1171,10 @@ func orientProjectFixes(dir string, projects []string, cwd, activation string) [
 }
 
 func orientProjectCorrections(dir string, projects []string, activation string) []string {
+	return orientProjectCorrectionsForClient(dir, projects, activation, activeClientForPolicy())
+}
+
+func orientProjectCorrectionsForClient(dir string, projects []string, activation, clientName string) []string {
 	if len(projects) == 0 {
 		return nil
 	}
@@ -1135,7 +1185,7 @@ func orientProjectCorrections(dir string, projects []string, activation string) 
 	pol := policy.Load()
 	var cands []index.SessionMeta
 	for _, m := range metas {
-		if !howProjectMatches(m.Project, projects) || !metaVisible(pol, activation, m) {
+		if !howProjectMatches(m.Project, projects) || !metaVisible(pol, activation, m, clientName) {
 			continue
 		}
 		if m.Harness == "deja" || m.IsSpawned() || sources.IsSubagentPath(m.Path) {

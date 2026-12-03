@@ -24,6 +24,10 @@ import (
 // of that harness in this project, or nothing for the newest session here that
 // is not being written right now.
 func mcpHandoff(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpHandoffFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpHandoffFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpHandoffArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -41,7 +45,10 @@ func mcpHandoff(dir, name string, raw json.RawMessage) (string, int, error) {
 	if line := buildingNowForAgent(dir); line != "" {
 		return frameRecall(line), 0, nil
 	}
-	s, why := handoffTargetForAgent(dir, sel, harness, project)
+	s, why, err := handoffTargetForAgentFor(dir, clientName, sel, harness, project)
+	if err != nil {
+		return "", 0, err
+	}
 	if s.ID == "" {
 		return "deja: " + why, 0, nil
 	}
@@ -58,27 +65,42 @@ func mcpHandoff(dir, name string, raw json.RawMessage) (string, int, error) {
 // blocks on the index lock, the way every MCP read does, and it applies the
 // MCP trust policy rather than the CLI's search one.
 func handoffTargetForAgent(dir, sel, harness string, projects ...string) (model.Session, string) {
+	s, why, err := handoffTargetForAgentFor(dir, mcpActiveClientName(), sel, harness, projects...)
+	if err != nil {
+		return model.Session{}, err.Error()
+	}
+	return s, why
+}
+
+func handoffTargetForAgentFor(dir, clientName, sel, harness string, projects ...string) (model.Session, string, error) {
 	project := ""
 	if len(projects) > 0 {
 		project = strings.TrimSpace(projects[0])
 	}
+	pol := policy.Load()
 	if sel != "" {
 		s, ok, err := index.FindByPrefixIn(dir, sel, harness)
 		if err != nil || !ok {
-			return model.Session{}, fmt.Sprintf("no session matches %q", sel)
+			return model.Session{}, fmt.Sprintf("no session matches %q", sel), nil
 		}
-		if policy.Load().Ignored(s.Path, s.Project) {
-			return model.Session{}, fmt.Sprintf("%q is withheld by this machine's trust policy", sel)
+		if s.Project != "" && !pol.AllowsClientProject(clientName, s.Project) {
+			if err := checkMCPAccessAs(dir, clientName, "read", s.Project); err != nil {
+				return model.Session{}, "", err
+			}
+			return model.Session{}, "", fmt.Errorf("client not permitted to read project %q", s.Project)
 		}
-		kept, _ := policyFilterSessionsCounted(policy.ActivationMCP, []model.Session{s})
+		if pol.Ignored(s.Path, s.Project) {
+			return model.Session{}, fmt.Sprintf("%q is withheld by this machine's trust policy", sel), nil
+		}
+		kept, _ := policyFilterSessionsCountedForClient(policy.ActivationMCP, clientName, []model.Session{s})
 		if len(kept) == 0 {
-			return model.Session{}, fmt.Sprintf("%q is withheld by this machine's trust policy", sel)
+			return model.Session{}, fmt.Sprintf("%q is withheld by this machine's trust policy", sel), nil
 		}
-		return kept[0], ""
+		return kept[0], "", nil
 	}
 	cwd, err := os.Getwd()
 	if err != nil && project == "" {
-		return model.Session{}, "no working directory to find this project's sessions from"
+		return model.Session{}, "no working directory to find this project's sessions from", nil
 	}
 	// The caller's own session is being written right now, and the newest one
 	// here is usually it. A named harness is different: the session it names
@@ -88,7 +110,6 @@ func handoffTargetForAgent(dir, sel, harness string, projects ...string) (model.
 	if harness == "" {
 		live = liveSessionIDs(dir)
 	}
-	pol := policy.Load()
 	metas, _ := index.AllMetaShared(dir)
 	var newestMeta index.SessionMeta
 	handoffScope, _ := resolveQueryScope(QueryScopeInput{
@@ -106,7 +127,7 @@ func handoffTargetForAgent(dir, sel, harness string, projects ...string) (model.
 			if harness != "" && m.Harness != harness {
 				continue
 			}
-			if !metaVisible(pol, policy.ActivationMCP, m) {
+			if !metaVisible(pol, policy.ActivationMCP, m, clientName) {
 				continue
 			}
 			if newestMeta.ID == "" || m.Updated.After(newestMeta.Updated) || (m.Updated.Equal(newestMeta.Updated) && m.ID > newestMeta.ID) {
@@ -117,16 +138,16 @@ func handoffTargetForAgent(dir, sel, harness string, projects ...string) (model.
 	var newest model.Session
 	if newestMeta.ID != "" {
 		if s, ok, err := index.FindByIdentity(dir, newestMeta.Harness, newestMeta.ID); err == nil && ok && isHandoverSession(s) {
-			if kept, _ := policyFilterSessionsCounted(policy.ActivationMCP, []model.Session{s}); len(kept) > 0 {
+			if kept, _ := policyFilterSessionsCountedForClient(policy.ActivationMCP, clientName, []model.Session{s}); len(kept) > 0 {
 				newest = kept[0]
 			}
 		}
 	}
 	if newest.ID == "" {
 		if harness != "" {
-			return model.Session{}, fmt.Sprintf("no %s session indexed for this project — pass a session id instead", harness)
+			return model.Session{}, fmt.Sprintf("no %s session indexed for this project — pass a session id instead", harness), nil
 		}
-		return model.Session{}, "no other session indexed for this project — pass a session id instead"
+		return model.Session{}, "no other session indexed for this project — pass a session id instead", nil
 	}
-	return newest, ""
+	return newest, "", nil
 }

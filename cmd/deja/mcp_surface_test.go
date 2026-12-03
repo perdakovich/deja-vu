@@ -31,7 +31,7 @@ func TestMCPToolsListSchemaHasHeadroomAndDeclaresAllProperties(t *testing.T) {
 	tool := tools[0].(map[string]any)
 	schema := tool["inputSchema"].(map[string]any)
 	props := schema["properties"].(map[string]any)
-	for _, want := range []string{"mode", "q", "qs", "harness", "project", "limit", "offset", "filter"} {
+	for _, want := range []string{"mode", "q", "qs", "view", "harness", "project", "limit", "offset", "filter"} {
 		if _, ok := props[want]; !ok {
 			t.Errorf("deja tool schema missing property %q", want)
 		}

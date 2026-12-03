@@ -198,10 +198,10 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "%ROLES%" -- "$cur") )
             elif [[ "$prev" == "--harness" ]]; then
                 COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
-            elif [[ "$prev" == "--filter" || "$prev" == "--tool" || "$prev" == "--fields" || "$prev" == "--cursor" || "$prev" == "--offset" || "$prev" == "--limit" ]]; then
+            elif [[ "$prev" == "--filter" || "$prev" == "--tool" || "$prev" == "--fields" || "$prev" == "--cursor" || "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--project" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--view --role --filter --tool --fields --cursor --offset --limit --harness --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--view --role --filter --tool --fields --cursor --offset --limit --harness --project --json" -- "$cur") )
             fi
             ;;
         install)
@@ -225,10 +225,12 @@ _deja_completion() {
         recall)
             if [[ "$prev" == "--harness" ]]; then
                 COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
+            elif [[ "$prev" == "--query" || "$prev" == "-q" ]]; then
+                COMPREPLY=()
             elif [[ "$prev" == "--project" || "$prev" == "--limit" || "$prev" == "--offset" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--project --harness --limit --offset" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--query -q --project --harness --limit --offset" -- "$cur") )
             fi
             ;;
         remember)
@@ -579,7 +581,7 @@ _deja() {
       _arguments '--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet[say nothing when it worked]' '-quiet[say nothing when it worked]'
       ;;
     inspect)
-      _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--harness=[filter by harness]:harness:($harnesses)' '--json[print JSON]' '1:session target:'
+      _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--json[print JSON]' '1:session target:'
       ;;
     install)
       _arguments '--no-guidance[skip guidance files]' '--no-index[skip indexing]' '--no-mcp[skip MCP server entry]' '--force[replace edited guidance files]' "1:target:($install_targets)"
@@ -591,7 +593,7 @@ _deja() {
       _arguments '--json[print JSON]' '--from=[which machine]:origin:(machine local)' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)' '1:count:'
       ;;
     recall)
-      _arguments '--project=[project name]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--limit=[maximum sessions]:count:' '--offset=[sessions to skip]:count:' '*:query:'
+      _arguments '*--query=[batch sub-query]:query:' '*-q=[batch sub-query]:query:' '--project=[project name]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--limit=[maximum sessions]:count:' '--offset=[sessions to skip]:count:' '*:query:'
       ;;
     remember)
       _arguments '--project=[note project]:project:' '*--tag=[tag the note, repeatable]:tag:' '--repo[write to .deja/notes.jsonl in the repository]' '1:text:'
@@ -824,6 +826,7 @@ complete -c deja -n '__fish_seen_subcommand_from inspect' -l cursor -r -d 'Pagin
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l offset -r -d 'Pagination offset'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l limit -r -d 'Maximum items'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l harness -r -a '%HARNESSES%' -d 'Filter by harness'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l project -r -d 'Filter by project'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from install uninstall' -a '%INSTALL_TARGETS% --all --auto'
 complete -c deja -n '__fish_seen_subcommand_from install uninstall' -l no-guidance
@@ -840,6 +843,7 @@ complete -c deja -n '__fish_seen_subcommand_from last' -l harness -r -a '%HARNES
 complete -c deja -n '__fish_seen_subcommand_from last' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from last' -l since -r
 complete -c deja -n '__fish_seen_subcommand_from last' -l role -r -a '%ROLES%'
+complete -c deja -n '__fish_seen_subcommand_from recall; and not __fish_seen_subcommand_from bench' -s q -l query -r
 complete -c deja -n '__fish_seen_subcommand_from recall; and not __fish_seen_subcommand_from bench' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from recall; and not __fish_seen_subcommand_from bench' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from recall; and not __fish_seen_subcommand_from bench' -l limit -r
@@ -1025,8 +1029,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--view') { @('session', 'state', 'spine', 'compactions', 'timeline', 'lineage', 'resources', 'effects') }
                 elseif ($previous -eq '--role') { $roles }
                 elseif ($previous -eq '--harness') { $harnesses }
-                elseif ($previous -in @('--filter', '--tool', '--fields', '--cursor', '--offset', '--limit')) { @() }
-                else { @('--view', '--role', '--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--harness', '--json') }
+                elseif ($previous -in @('--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--project')) { @() }
+                else { @('--view', '--role', '--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--harness', '--project', '--json') }
             }
             'install' { $installTargets + @('--no-guidance', '--no-index', '--no-mcp', '--force') }
             'uninstall' { $installTargets + @('--no-guidance') }
@@ -1039,8 +1043,9 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             }
             'recall' {
                 if ($previous -eq '--harness') { $harnesses }
+                elseif ($previous -in @('--query', '-q')) { @() }
                 elseif ($previous -in @('--project', '--limit', '--offset')) { @() }
-                else { @('--project', '--harness', '--limit', '--offset') }
+                else { @('--query', '-q', '--project', '--harness', '--limit', '--offset') }
             }
             'remember' {
                 if ($previous -in @('--project', '--tag')) { @() }

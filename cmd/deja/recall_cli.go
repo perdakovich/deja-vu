@@ -16,7 +16,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
-var recallFlags = []string{"--project", "--harness", "--limit", "--offset"}
+var recallFlags = []string{"--query", "--project", "--harness", "--limit", "--offset"}
 
 // runRecall prints what the MCP recall tool answers: the framed page, budgeted
 // the same way, this project first. `deja search --json` was the only answer

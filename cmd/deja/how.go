@@ -309,11 +309,19 @@ func howCapNote(found, limit int, raise string) string {
 // asked in one repository it used to answer with another's wrapper, forty runs
 // of `rtk go test ./...` above this repository's own command (#3705).
 func howEntries(dir string, terms []string, projects []string, activation string) ([]howEntry, int, int, error) {
-	entries, hidden, ignored, _, err := howEntriesWithFallback(dir, terms, projects, false, activation)
+	return howEntriesForClient(dir, terms, projects, activation, activeClientForPolicy())
+}
+
+func howEntriesForClient(dir string, terms []string, projects []string, activation, clientName string) ([]howEntry, int, int, error) {
+	entries, hidden, ignored, _, err := howEntriesWithFallbackForClient(dir, terms, projects, false, activation, clientName)
 	return entries, hidden, ignored, err
 }
 
 func howEntriesWithFallback(dir string, terms []string, projects []string, widen bool, activation string) ([]howEntry, int, int, bool, error) {
+	return howEntriesWithFallbackForClient(dir, terms, projects, widen, activation, activeClientForPolicy())
+}
+
+func howEntriesWithFallbackForClient(dir string, terms []string, projects []string, widen bool, activation, clientName string) ([]howEntry, int, int, bool, error) {
 	pol := policy.Load()
 	excluded := sources.ExcludedHarnesses()
 	lowTerms := make([]string, len(terms))
@@ -346,7 +354,7 @@ func howEntriesWithFallback(dir string, terms []string, projects []string, widen
 		if st := metaStatus[k]; st != metaUnseen {
 			return k, st
 		}
-		if !pol.Allows(activation, meta.Project) {
+		if !pol.Allows(activation, meta.Project) || !pol.AllowsClientProject(clientName, meta.Project) {
 			metaStatus[k] = metaAllowed + 1
 			return k, metaHidden
 		}

@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
-
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/inspect"
@@ -18,10 +19,19 @@ import (
 
 var inspectFlags = []string{
 	"--view", "--role", "--filter", "--tool", "--fields",
-	"--cursor", "--offset", "--limit", "--harness", "--json",
+	"--cursor", "--offset", "--limit", "--harness", "--project", "--json",
 }
 
 func runInspect(dir string, args []string, stdout io.Writer) error {
+	if !search.ColorOK(stdout) || slices.Contains(args, "--json") {
+		if handled, err := tryDaemonCLI(dir, howCwd(), "inspect", args, "", stdout, os.Stderr); handled {
+			return err
+		}
+	}
+	return runInspectIO(dir, howCwd(), args, stdout, os.Stderr)
+}
+
+func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	var target string
 	view := "session"
 	cursor := ""

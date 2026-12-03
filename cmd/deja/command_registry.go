@@ -266,6 +266,7 @@ var commandSpecs = []CommandSpec{
 			{Name: "--offset", TakesValue: true},
 			{Name: "--limit", TakesValue: true},
 			{Name: "--harness", TakesValue: true},
+			{Name: "--project", TakesValue: true},
 			{Name: "--json"},
 		},
 	},
@@ -342,6 +343,7 @@ var commandSpecs = []CommandSpec{
 	{
 		Name: "recall",
 		Flags: []FlagSpec{
+			{Name: "--query", Short: "-q", TakesValue: true},
 			{Name: "--project", TakesValue: true},
 			{Name: "--harness", TakesValue: true},
 			{Name: "--limit", TakesValue: true},
@@ -850,6 +852,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "handoff",
 		Target:         "handoff",
+		Aliases:        []string{"transmute"},
 		Summary:        "continue a session (q: id or harness).",
 		QField:         "session",
 		AcceptsProject: true,
@@ -859,7 +862,7 @@ var mcpModeSpecs = []mcpModeSpec{
 	{
 		Mode:           "inspect",
 		Target:         "inspect",
-		Summary:        "session views (q: id; view: state|spine|lineage|timeline|effects|resources).",
+		Summary:        "session views (q: id; view: state|spine|compactions|lineage|timeline|effects|resources).",
 		QField:         "target",
 		AcceptsProject: true,
 		AcceptsHarness: true,

@@ -31,8 +31,11 @@ const (
 )
 
 var (
-	urlRE        = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
-	xmlThoughtRE = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	urlRE              = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
+	xmlThoughtRE       = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	carveBoldHeadingRE = regexp.MustCompile(`^\*\*[^*\n]{2,100}\*\*$`)
+	carveStructuralRE  = regexp.MustCompile(`^(?:[-*+]\s|\d+\.\s|#|` + "```" + `|~~~|\||:::)`)
+	carveFirstPersonRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Now\b|Let(?:'s|\s+me)\b|The\s+user\b|This\b|First\b|Next\b|Finally\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|We\b)`)
 )
 
 // Run executes a read-only hierarchical inspection against any indexed session.
@@ -90,12 +93,11 @@ func Run(indexDir string, options Options) (Response, error) {
 	if activation == "" {
 		activation = policy.ActivationInspect
 	}
-	pol := policy.Load()
-	if blocked(pol, activation, s.Path, s.Project) {
+	if pol := policy.Load(); blocked(pol, activation, s.Path, s.Project) {
 		return withheldResponse(target, view), nil
 	}
 
-	return projectSession(indexDir, s, target, view, options, pol, activation), nil
+	return projectSession(indexDir, s, target, view, normalizeOptions(options), policy.Load(), activation), nil
 }
 
 func resolveSession(dir string, target *TargetInfo) (model.Session, bool, error) {
@@ -158,6 +160,10 @@ func canonicalView(raw string) string {
 
 func projectSession(indexDir string, s model.Session, target TargetInfo, view string, options Options, pol policy.Policy, activation string) Response {
 	scrubSession(&s)
+	target.Raw = scrubLine(target.Raw)
+	target.Harness = scrubLine(target.Harness)
+	target.ID = scrubLine(target.ID)
+	target.Project = scrubLine(target.Project)
 	logFile := ""
 	if activation != policy.ActivationMCP {
 		logFile = sanitize(scrubLine(s.Path), 200)
@@ -238,21 +244,21 @@ func projectSession(indexDir string, s model.Session, target TargetInfo, view st
 			AvailableViews: views,
 		}
 	case "compactions":
-		resp.Compactions = buildCompactions(s, options.Filter)
+		resp.Compactions = buildCompactionsTerms(s, filterTermsFor(options))
 	case "spine":
 		sp, next, comp := buildSpinePaged(s, options)
 		resp.Spine = sp
 		resp.NextCursor = next
 		resp.Completeness = comp
 	case "state":
-		resp.State = buildState(s, options.Filter)
+		resp.State = buildStateTerms(s, filterTermsFor(options), options.Role)
 	case "timeline":
 		tl, next, comp := buildTimeline(s, options)
 		resp.Timeline = tl
 		resp.NextCursor = next
 		resp.Completeness = comp
 	case "resources":
-		resp.Resources = buildResources(s, options.Fields)
+		resp.Resources = buildResourcesTerms(s, options.Fields, filterTermsFor(options))
 	case "effects":
 		eff, next, comp := buildEffects(s, options)
 		resp.Effects = eff
@@ -314,21 +320,94 @@ func StripThinkingNoise(text string) string {
 	if strings.Contains(strings.ToLower(s), "<think") || strings.Contains(strings.ToLower(s), "<thought") {
 		s = xmlThoughtRE.ReplaceAllString(s, "")
 	}
-	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers.
+	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers,
+	// including multi-paragraph `**Heading**\n\n<thought>` sections before answer prose.
 	s = strings.TrimSpace(s)
 	for strings.HasPrefix(s, "[Thinking]\n") || strings.HasPrefix(s, "[Thinking]\r\n") || s == "[Thinking]" {
 		if s == "[Thinking]" {
 			return ""
 		}
-		if _, after, ok := strings.Cut(s, "\n\n"); ok {
-			s = strings.TrimSpace(after)
-		} else if _, after, ok := strings.Cut(s, "\r\n\r\n"); ok {
-			s = strings.TrimSpace(after)
-		} else {
-			return ""
-		}
+		s = stripLeadingCarveThinking(s)
 	}
 	return strings.TrimSpace(s)
+}
+
+func stripLeadingCarveThinking(raw string) string {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "[Thinking]\n") {
+		return strings.TrimSpace(norm)
+	}
+	sourcesSuffix := ""
+	body := norm
+	if idx := strings.LastIndex(norm, "\n\nSources:\n"); idx >= 0 {
+		body = norm[:idx]
+		sourcesSuffix = norm[idx:]
+	}
+	contentStart := len("[Thinking]\n")
+	if len(body) <= contentStart {
+		return strings.TrimSpace(sourcesSuffix)
+	}
+	firstSep := strings.Index(body[contentStart:], "\n\n")
+	if firstSep < 0 {
+		return strings.TrimSpace(sourcesSuffix)
+	}
+	firstSep += contentStart
+	thoughtsEnd := firstSep
+	firstHeading := strings.TrimSpace(body[contentStart:firstSep])
+	if carveBoldHeadingRE.MatchString(firstHeading) {
+		cursor := contentStart
+		for cursor < len(body) {
+			relHEnd := strings.Index(body[cursor:], "\n\n")
+			if relHEnd < 0 {
+				break
+			}
+			hEnd := cursor + relHEnd
+			hLine := strings.TrimSpace(body[cursor:hEnd])
+			if !carveBoldHeadingRE.MatchString(hLine) {
+				break
+			}
+			pStart := skipCarveNewlines(body, hEnd)
+			if pStart >= len(body) {
+				thoughtsEnd = len(body)
+				break
+			}
+			relPEnd := strings.Index(body[pStart:], "\n\n")
+			paraEnd := len(body)
+			if relPEnd >= 0 {
+				paraEnd = pStart + relPEnd
+			}
+			para := strings.TrimSpace(body[pStart:paraEnd])
+			if para == "" || carveStructuralRE.MatchString(para) {
+				break
+			}
+			nextCursor := skipCarveNewlines(body, paraEnd)
+			hasMore := nextCursor < len(body)
+			if cursor > contentStart && !carveFirstPersonRE.MatchString(para) {
+				break
+			}
+			thoughtsEnd = paraEnd
+			if !hasMore {
+				break
+			}
+			cursor = nextCursor
+		}
+	}
+	proseStart := skipCarveNewlines(body, thoughtsEnd)
+	prose := strings.TrimSpace(body[proseStart:])
+	if sourcesSuffix != "" {
+		if prose == "" {
+			return strings.TrimSpace(sourcesSuffix)
+		}
+		return prose + sourcesSuffix
+	}
+	return prose
+}
+
+func skipCarveNewlines(s string, pos int) int {
+	for pos < len(s) && (s[pos] == '\n' || s[pos] == '\r') {
+		pos++
+	}
+	return pos
 }
 
 func stripFencedThoughts(s string) string {
@@ -354,13 +433,16 @@ func stripFencedThoughts(s string) string {
 }
 
 func buildCompactions(s model.Session, filter string) *CompactionsView {
-	filterLow := strings.ToLower(strings.TrimSpace(filter))
+	return buildCompactionsTerms(s, splitPlainFilterTerms(filter))
+}
+
+func buildCompactionsTerms(s model.Session, terms []string) *CompactionsView {
 	var list []CompactionEntry
 	for i, m := range s.Messages {
 		if m.Role != sources.RoleSummary {
 			continue
 		}
-		if filterLow != "" && !strings.Contains(strings.ToLower(m.Text), filterLow) {
+		if !matchesFilterTerms(terms, m.Text) {
 			continue
 		}
 		list = append(list, CompactionEntry{
@@ -448,16 +530,42 @@ func extractTurnsByPromptRole(s model.Session, promptRole string) []SpineTurn {
 	return turns
 }
 
+func matchSpineTurnTerms(t SpineTurn, terms []string, roleLow string) bool {
+	switch roleLow {
+	case model.RoleUser:
+		if strings.TrimSpace(t.UserPrompt) == "" {
+			return false
+		}
+		return matchesFilterTerms(terms, t.UserPrompt)
+	case model.RoleAssistant:
+		if strings.TrimSpace(t.AssistantAnswer) == "" {
+			return false
+		}
+		return matchesFilterTerms(terms, t.AssistantAnswer)
+	case "", "dialogue":
+		return matchesFilterTerms(terms, t.UserPrompt, t.AssistantAnswer)
+	default:
+		return false
+	}
+}
+
 func buildSpine(s model.Session, filter string) *SpineView {
+	return buildSpineRoleTerms(s, splitPlainFilterTerms(filter), "")
+}
+
+func buildSpineRole(s model.Session, filter, role string) *SpineView {
+	return buildSpineRoleTerms(s, splitPlainFilterTerms(filter), role)
+}
+
+func buildSpineRoleTerms(s model.Session, terms []string, role string) *SpineView {
 	all := extractTurns(s)
-	filterLow := strings.ToLower(strings.TrimSpace(filter))
-	if filterLow == "" {
+	roleLow := strings.ToLower(strings.TrimSpace(role))
+	if len(terms) == 0 && (roleLow == "" || roleLow == "dialogue") {
 		return &SpineView{SessionID: s.ID, TotalTurns: len(all), Turns: all}
 	}
 	var kept []SpineTurn
 	for _, t := range all {
-		if strings.Contains(strings.ToLower(t.UserPrompt), filterLow) ||
-			strings.Contains(strings.ToLower(t.AssistantAnswer), filterLow) {
+		if matchSpineTurnTerms(t, terms, roleLow) {
 			kept = append(kept, t)
 		}
 	}
@@ -465,7 +573,7 @@ func buildSpine(s model.Session, filter string) *SpineView {
 }
 
 func buildSpinePaged(s model.Session, options Options) (*SpineView, string, string) {
-	full := buildSpine(s, options.Filter)
+	full := buildSpineRoleTerms(s, filterTermsFor(options), options.Role)
 	turns := full.Turns
 	startOff, hasCursor := parseCursor(options.Cursor)
 	if hasCursor && startOff > 0 {
@@ -487,8 +595,12 @@ func buildSpinePaged(s model.Session, options Options) (*SpineView, string, stri
 	return &SpineView{SessionID: s.ID, TotalTurns: full.TotalTurns, Turns: turns}, next, comp
 }
 
-func buildState(s model.Session, filter string) *StateView {
-	comp := buildCompactions(s, filter)
+func buildState(s model.Session, filter, role string) *StateView {
+	return buildStateTerms(s, splitPlainFilterTerms(filter), role)
+}
+
+func buildStateTerms(s model.Session, terms []string, role string) *StateView {
+	comp := buildCompactionsTerms(s, terms)
 	lastCompactedSeq := -1
 	for i, m := range s.Messages {
 		if m.Role == sources.RoleSummary {
@@ -496,15 +608,13 @@ func buildState(s model.Session, filter string) *StateView {
 		}
 	}
 	allTurns := extractTurns(s)
-	filterLow := strings.ToLower(strings.TrimSpace(filter))
+	roleLow := strings.ToLower(strings.TrimSpace(role))
 	var liveTail []SpineTurn
 	for _, t := range allTurns {
 		if t.UserSeq <= lastCompactedSeq {
 			continue
 		}
-		if filterLow != "" &&
-			!strings.Contains(strings.ToLower(t.UserPrompt), filterLow) &&
-			!strings.Contains(strings.ToLower(t.AssistantAnswer), filterLow) {
+		if !matchSpineTurnTerms(t, terms, roleLow) {
 			continue
 		}
 		liveTail = append(liveTail, t)
@@ -521,7 +631,7 @@ func buildState(s model.Session, filter string) *StateView {
 
 func buildTimeline(s model.Session, options Options) (*TimelineView, string, string) {
 	limit := clampLimit(options.Limit)
-	filterLow := strings.ToLower(strings.TrimSpace(options.Filter))
+	terms := filterTermsFor(options)
 	roleLow := strings.ToLower(strings.TrimSpace(options.Role))
 	toolLow := strings.ToLower(strings.TrimSpace(options.Tool))
 	startSeq, _ := parseCursor(options.Cursor)
@@ -538,7 +648,7 @@ func buildTimeline(s model.Session, options Options) (*TimelineView, string, str
 		if roleLow != "" && !model.RoleMatches(strings.ToLower(m.Role), roleLow) {
 			continue
 		}
-		if toolLow != "" && !strings.Contains(strings.ToLower(inferredTool), toolLow) {
+		if toolLow != "" && !toolMatches(inferredTool, m.Role, toolLow) {
 			continue
 		}
 		displayText := m.Text
@@ -549,10 +659,7 @@ func buildTimeline(s model.Session, options Options) (*TimelineView, string, str
 				displayText = "[thinking]"
 			}
 		}
-		if filterLow != "" &&
-			!strings.Contains(strings.ToLower(displayText), filterLow) &&
-			!strings.Contains(strings.ToLower(m.Text), filterLow) &&
-			!strings.Contains(strings.ToLower(m.Role), filterLow) {
+		if !matchesFilterTerms(terms, displayText, m.Role) {
 			continue
 		}
 		if len(items) >= limit {
@@ -572,7 +679,11 @@ func buildTimeline(s model.Session, options Options) (*TimelineView, string, str
 	return &TimelineView{Items: items, TotalCount: len(s.Messages)}, next, comp
 }
 
-func buildResources(s model.Session, fields string) *ResourcesView {
+func buildResources(s model.Session, fields, filter string) *ResourcesView {
+	return buildResourcesTerms(s, fields, splitPlainFilterTerms(filter))
+}
+
+func buildResourcesTerms(s model.Session, fields string, terms []string) *ResourcesView {
 	toolCounts := map[string]int{}
 	for name, cnt := range s.ToolCalls {
 		if cnt > 0 && strings.TrimSpace(name) != "" {
@@ -684,6 +795,24 @@ func buildResources(s model.Session, fields string) *ResourcesView {
 		}
 	}
 
+	if len(terms) > 0 {
+		tools = slices.DeleteFunc(tools, func(tu ToolUsage) bool {
+			return !matchesFilterTerms(terms, tu.Name)
+		})
+		cmds = slices.DeleteFunc(cmds, func(c string) bool {
+			return !matchesFilterTerms(terms, c)
+		})
+		files = slices.DeleteFunc(files, func(f string) bool {
+			return !matchesFilterTerms(terms, f)
+		})
+		urls = slices.DeleteFunc(urls, func(u string) bool {
+			return !matchesFilterTerms(terms, u)
+		})
+		errs = slices.DeleteFunc(errs, func(e ResourceErr) bool {
+			return !matchesFilterTerms(terms, e.Message, e.Tool)
+		})
+	}
+
 	return &ResourcesView{
 		Tools:    tools,
 		Commands: cmds,
@@ -699,8 +828,9 @@ func buildEffects(s model.Session, options Options) (*EffectsView, string, strin
 	if startSeq < 0 {
 		startSeq = 0
 	}
+	roleLow := strings.ToLower(strings.TrimSpace(options.Role))
 	toolLow := strings.ToLower(strings.TrimSpace(options.Tool))
-	filterLow := strings.ToLower(strings.TrimSpace(options.Filter))
+	terms := filterTermsFor(options)
 
 	var all []EffectItem
 	for i, m := range s.Messages {
@@ -708,12 +838,13 @@ func buildEffects(s model.Session, options Options) (*EffectsView, string, strin
 		if tool == "" {
 			continue
 		}
-		if toolLow != "" && !strings.Contains(strings.ToLower(tool), toolLow) {
+		if roleLow != "" && !model.RoleMatches(strings.ToLower(m.Role), roleLow) {
 			continue
 		}
-		if filterLow != "" &&
-			!strings.Contains(strings.ToLower(m.Text), filterLow) &&
-			!strings.Contains(strings.ToLower(tool), filterLow) {
+		if toolLow != "" && !toolMatches(tool, m.Role, toolLow) {
+			continue
+		}
+		if !matchesFilterTerms(terms, m.Text, tool) {
 			continue
 		}
 		stage := "reported"
@@ -746,7 +877,7 @@ func buildEffects(s model.Session, options Options) (*EffectsView, string, strin
 }
 
 func buildLineagePaged(indexDir string, s model.Session, options Options, pol policy.Policy, activation string) (*LineageView, string, string) {
-	filterLow := strings.ToLower(strings.TrimSpace(options.Filter))
+	terms := filterTermsFor(options)
 	parentSession := effectiveParent(s.ID, s.Harness, s.Parent, s.OrigID, s.Kind, s.From, s.Project)
 	var children []ChildSession
 	if metas, err := index.AllMetaShared(indexDir); err == nil {
@@ -761,11 +892,7 @@ func buildLineagePaged(indexDir string, s model.Session, options Options, pol po
 			if childParent != s.ID {
 				continue
 			}
-			if filterLow != "" &&
-				!strings.Contains(strings.ToLower(m.Title), filterLow) &&
-				!strings.Contains(strings.ToLower(m.Agent), filterLow) &&
-				!strings.Contains(strings.ToLower(m.Kind), filterLow) &&
-				!strings.Contains(strings.ToLower(m.ID), filterLow) {
+			if !matchesFilterTerms(terms, m.Title, m.Agent, m.Kind, m.ID) {
 				continue
 			}
 			children = append(children, ChildSession{
@@ -825,6 +952,200 @@ func toolNameForRole(role string) string {
 	}
 }
 
+func toolMatches(inferredTool, msgRole, toolLow string) bool {
+	if toolLow == "" {
+		return true
+	}
+	tLow := strings.ToLower(inferredTool)
+	rLow := strings.ToLower(msgRole)
+	if strings.Contains(tLow, toolLow) || strings.Contains(rLow, toolLow) {
+		return true
+	}
+	return tLow == "bash" && (toolLow == "cmd" || toolLow == "shell" || toolLow == "sh")
+}
+
+var validInspectInlineRoles = map[string]bool{
+	"user":        true,
+	"assistant":   true,
+	"dialogue":    true,
+	"tool":        true,
+	"tool-output": true,
+	"files":       true,
+	"command":     true,
+	"edit":        true,
+	"wrote":       true,
+	"summary":     true,
+}
+
+func hasResourceFieldKeyword(val string) bool {
+	low := strings.ToLower(val)
+	for _, kw := range []string{"tool", "cmd", "command", "file", "url", "err"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+type inspectFilterToken struct {
+	raw    string
+	quoted bool
+}
+
+func splitInspectFilterTokens(s string) []inspectFilterToken {
+	var out []inspectFilterToken
+	var cur strings.Builder
+	quote := rune(0)
+	hadQuote := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, inspectFilterToken{raw: cur.String(), quoted: hadQuote})
+			cur.Reset()
+		}
+		hadQuote = false
+	}
+	for _, r := range s {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'', '`':
+			quote = r
+			hadQuote = true
+		case ' ', '\t', '\n', '\r':
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}
+
+// normalizeOptions extracts inline role:<x>, tool:<x>, and fields:<x> operators
+// from options.Filter when the corresponding explicit field is unset, keeping
+// MCP filter: "..." 100% symmetric with CLI --role / --tool / --fields at zero
+// schema cost while preserving literal text and unrecognized key:value tokens.
+func normalizeOptions(options Options) Options {
+	if strings.TrimSpace(options.Filter) == "" {
+		return options
+	}
+	tokens := splitInspectFilterTokens(options.Filter)
+	var plain []string
+	for _, tok := range tokens {
+		if tok.quoted || tok.raw == "" {
+			if tok.raw != "" {
+				plain = append(plain, tok.raw)
+			}
+			continue
+		}
+		idx := strings.IndexByte(tok.raw, ':')
+		if idx <= 0 || idx >= len(tok.raw)-1 {
+			plain = append(plain, tok.raw)
+			continue
+		}
+		key := strings.ToLower(tok.raw[:idx])
+		val := tok.raw[idx+1:]
+		if strings.HasPrefix(val, ":") || strings.HasPrefix(val, "//") {
+			plain = append(plain, tok.raw)
+			continue
+		}
+		switch key {
+		case "role":
+			low := strings.ToLower(val)
+			if !validInspectInlineRoles[low] {
+				plain = append(plain, tok.raw)
+				continue
+			}
+			if strings.TrimSpace(options.Role) == "" || strings.EqualFold(strings.TrimSpace(options.Role), low) {
+				options.Role = low
+				continue
+			}
+			plain = append(plain, tok.raw)
+		case "tool":
+			if strings.ContainsRune(val, ':') {
+				plain = append(plain, tok.raw)
+				continue
+			}
+			low := strings.ToLower(val)
+			if strings.TrimSpace(options.Tool) == "" || strings.EqualFold(strings.TrimSpace(options.Tool), low) {
+				options.Tool = low
+				continue
+			}
+			plain = append(plain, tok.raw)
+		case "fields", "field":
+			if !hasResourceFieldKeyword(val) {
+				plain = append(plain, tok.raw)
+				continue
+			}
+			if strings.TrimSpace(options.Fields) == "" {
+				options.Fields = val
+				continue
+			}
+			options.Fields += "," + val
+		default:
+			plain = append(plain, tok.raw)
+		}
+	}
+	options.Filter = strings.Join(plain, " ")
+	if len(plain) > 0 {
+		terms := make([]string, 0, len(plain))
+		for _, p := range plain {
+			if low := strings.ToLower(strings.TrimSpace(p)); low != "" {
+				terms = append(terms, low)
+			}
+		}
+		options.filterTerms = terms
+	}
+	return options
+}
+
+func filterTermsFor(options Options) []string {
+	if len(options.filterTerms) > 0 {
+		return options.filterTerms
+	}
+	return splitPlainFilterTerms(options.Filter)
+}
+
+func splitPlainFilterTerms(filter string) []string {
+	raw := strings.TrimSpace(filter)
+	if raw == "" {
+		return nil
+	}
+	toks := splitInspectFilterTokens(raw)
+	out := make([]string, 0, len(toks))
+	for _, tok := range toks {
+		if low := strings.ToLower(strings.TrimSpace(tok.raw)); low != "" {
+			out = append(out, low)
+		}
+	}
+	return out
+}
+
+func matchesFilterTerms(terms []string, fields ...string) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	for _, needle := range terms {
+		matched := false
+		for _, f := range fields {
+			if f != "" && strings.Contains(strings.ToLower(f), needle) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 func clampLimit(limit int) int {
 	if limit <= 0 {
 		return defaultLimit
@@ -874,6 +1195,13 @@ func scrubText(s string) string {
 			// Normalize CRLF/CR control noise.
 		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
 			// Strip C0/DEL/C1 terminal control characters.
+		case r == '\u200e' || r == '\u200f' || r == '\u061c' ||
+			(r >= '\u202a' && r <= '\u202e') ||
+			(r >= '\u2066' && r <= '\u2069'):
+			// Strip Unicode bidi marks, embeddings, overrides, and isolates (Trojan Source).
+		case r == '\u00ad' || r == '\u200b' || r == '\u2060' || r == '\ufeff' ||
+			(r >= '\U000e0000' && r <= '\U000e007f'):
+			// Strip zero-width/invisible controls and Unicode tag characters.
 		default:
 			b.WriteRune(r)
 		}
@@ -888,6 +1216,10 @@ func scrubLine(s string) string {
 func scrubSession(s *model.Session) {
 	s.Title = scrubLine(s.Title)
 	s.Agent = scrubLine(s.Agent)
+	s.Project = scrubLine(s.Project)
+	s.Parent = scrubLine(s.Parent)
+	s.OrigID = scrubLine(s.OrigID)
+	s.Kind = scrubLine(s.Kind)
 	if len(s.Touched) > 0 {
 		clean := make([]string, len(s.Touched))
 		for i, p := range s.Touched {
