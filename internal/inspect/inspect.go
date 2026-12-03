@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	urlRE        = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
-	xmlThoughtRE = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	urlRE              = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
+	xmlThoughtRE       = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
+	carveThoughtParaRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Now\b|Let(?:'s|\s+me)\b|The\s+user\b|This\b|First\b|Next\b|Finally\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|We\b)`)
 )
 
 // Run executes a read-only hierarchical inspection against any indexed session.
@@ -388,6 +389,7 @@ func isStructuralMarkdownStart(para string) bool {
 
 func stripBoldHeadingThoughtChain(rest string) string {
 	cur := strings.TrimLeft(rest, "\n ")
+	blockIdx := 0
 	for cur != "" {
 		hEnd := strings.Index(cur, "\n\n")
 		if hEnd < 0 {
@@ -405,15 +407,23 @@ func stripBoldHeadingThoughtChain(rest string) string {
 			return ""
 		}
 		pEnd := strings.Index(afterHead, "\n\n")
+		rawPara := afterHead
+		if pEnd >= 0 {
+			rawPara = afterHead[:pEnd]
+		}
+		para := strings.TrimSpace(rawPara)
+		if isStructuralMarkdownStart(para) {
+			break
+		}
+		if blockIdx > 0 && !carveThoughtParaRE.MatchString(para) {
+			break
+		}
 		if pEnd < 0 {
 			// Entire remainder is the thought paragraph under this heading.
 			return ""
 		}
-		para := strings.TrimSpace(afterHead[:pEnd])
-		if isStructuralMarkdownStart(para) {
-			break
-		}
 		cur = strings.TrimLeft(afterHead[pEnd+2:], "\n")
+		blockIdx++
 	}
 	return strings.TrimSpace(cur)
 }

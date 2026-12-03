@@ -235,6 +235,9 @@ func TestTurnUnclippedCopyUTF16SurrogateHighlightsAndSessionBudget(t *testing.T)
 			if m.RawBytes <= len(m.Text) {
 				t.Fatalf("turn %d marked truncated but raw_bytes=%d <= len=%d", m.TurnIndex, m.RawBytes, len(m.Text))
 			}
+			if !strings.HasSuffix(m.Text, "\n… [truncated]") {
+				t.Fatalf("turn %d budget-clipped text missing '\\n… [truncated]' suffix (tail=%q)", m.TurnIndex, m.Text[max(0, len(m.Text)-32):])
+			}
 		}
 		if len(m.Highlights) > 0 {
 			assertValidUTF16Highlights(t, fmt.Sprintf("wire-budget.turn%d", m.TurnIndex), m.Text, m.Highlights, "needlefocus")

@@ -3484,9 +3484,12 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		safeBody := redactedBodies[idx]
 		wasTruncated := truncatedFlags[idx]
 		if pos < len(turnWireCap) && turnWireCap[pos] > 0 && len(safeBody) > turnWireCap[pos] {
-			safeBody = clipMessageBodyForHarness(ent.meta.Harness, safeBody, turnWireCap[pos])
+			const truncSuffix = "\n… [truncated]"
+			innerBudget := max(64, turnWireCap[pos]-len(truncSuffix))
+			baseRaw := safeText(m.Text)
+			safeBody = clipMessageBodyForHarness(ent.meta.Harness, baseRaw, innerBudget)
 			if len(safeBody) > turnWireCap[pos] {
-				safeBody = clipUTF8Prefix(safeBody, turnWireCap[pos])
+				safeBody = clipMessageBody(baseRaw, innerBudget)
 			}
 			wasTruncated = true
 		}

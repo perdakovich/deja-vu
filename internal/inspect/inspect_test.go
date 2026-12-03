@@ -426,9 +426,21 @@ func TestModelRoleMatchesDialogue(t *testing.T) {
 }
 
 func TestMultiParagraphCarveThinkingAndBidiScrub(t *testing.T) {
-	multiPara := "[Thinking]\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n\n**Drafting Plan**\n\nINTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK\n\nUse TinyLFU for cache admission."
+	multiPara := "[Thinking]\n**Analyzing Cache**\n\nI need to check INTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK first.\n\n**Drafting Plan**\n\nLooking at INTERNAL_COT_PARAGRAPH_4_DO_NOT_LEAK before answering.\n\nUse TinyLFU for cache admission."
 	if got := StripThinkingNoise(multiPara); got != "Use TinyLFU for cache admission." {
 		t.Fatalf("StripThinkingNoise(multiPara) = %q, want clean prose without CoT", got)
+	}
+
+	boldAnswerSections := "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing and explain the trade-offs clearly to the user.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+	wantBoldSections := "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer with 64-byte cache-line padding.\n\n**Memory Trade-offs**\n\nPeak resident memory stays strictly under 16 MiB per worker."
+	if got := StripThinkingNoise(boldAnswerSections); got != wantBoldSections {
+		t.Fatalf("StripThinkingNoise(boldAnswerSections) = %q, want %q", got, wantBoldSections)
+	}
+
+	singleBoldSection := "[Thinking]\n**Analyzing the Problem**\n\nI need to evaluate the ring buffer sizing.\n\n**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer."
+	wantSingleBold := "**Recommended Architecture**\n\nThe gateway uses a sharded lock-free ring buffer."
+	if got := StripThinkingNoise(singleBoldSection); got != wantSingleBold {
+		t.Fatalf("StripThinkingNoise(singleBoldSection) = %q, want %q", got, wantSingleBold)
 	}
 
 	fenced := "::: thoughts\n**Analyzing Cache**\n\nINTERNAL_COT_PARAGRAPH_2_DO_NOT_LEAK\n:::\n::: model\nUse TinyLFU for cache admission.\n:::"
