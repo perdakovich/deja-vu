@@ -521,6 +521,15 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name: "transmute",
+		Flags: []FlagSpec{
+			{Name: "--to", TakesValue: true},
+			{Name: "--project", TakesValue: true},
+			{Name: "--harness", TakesValue: true},
+			{Name: "--exec"},
+		},
+	},
+	{
 		Name: "uninstall",
 		Flags: []FlagSpec{
 			{Name: "--all"},

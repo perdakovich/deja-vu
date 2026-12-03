@@ -134,6 +134,31 @@ func CanonicalView(raw string) string {
 	return canonicalView(raw)
 }
 
+// BuildSpine projects the clean Q->A dialogue spine directly from an already
+// loaded model.Session with reasoning blocks stripped.
+func BuildSpine(s model.Session) *SpineView {
+	scrubSession(&s)
+	return buildSpine(s, "")
+}
+
+// BuildState projects compaction summaries and live uncompacted dialogue turns
+// directly from an already loaded model.Session.
+func BuildState(s model.Session) *StateView {
+	scrubSession(&s)
+	return buildState(s, "", "")
+}
+
+// BuildSessionProjection runs a single-session inspect projection (session,
+// spine, state, compactions, timeline, resources, or effects) directly on an
+// already-loaded model.Session without touching disk.
+func BuildSessionProjection(s model.Session, target TargetInfo, options Options) Response {
+	view := canonicalView(options.View)
+	if view == "" {
+		view = "session"
+	}
+	return projectSession("", s, target, view, options, policy.Policy{}, policy.ActivationMCP)
+}
+
 func canonicalView(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
@@ -312,8 +337,8 @@ func StripThinkingNoise(text string) string {
 	if s == "" {
 		return ""
 	}
-	// Strip Carve-style fenced `::: thoughts ... :::` blocks.
-	if strings.Contains(s, "::: thoughts") || strings.Contains(s, ":::thoughts") {
+	// Strip Carve-style fenced `::: thoughts ... :::` blocks and `::: model` markers.
+	if strings.Contains(s, ":::") {
 		s = stripFencedThoughts(s)
 	}
 	// Strip XML-style <thinking>...</thinking> and <thought>...</thought>.
@@ -414,12 +439,22 @@ func stripFencedThoughts(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	inThoughts := false
+	inModelFence := false
 	for _, line := range lines {
 		trim := strings.TrimSpace(line)
 		if !inThoughts {
 			if trim == "::: thoughts" || trim == ":::thoughts" ||
 				strings.HasPrefix(trim, "::: thoughts ") || strings.HasPrefix(trim, ":::thoughts ") {
 				inThoughts = true
+				continue
+			}
+			if trim == "::: model" || trim == ":::model" ||
+				strings.HasPrefix(trim, "::: model ") || strings.HasPrefix(trim, ":::model ") {
+				inModelFence = true
+				continue
+			}
+			if inModelFence && trim == ":::" {
+				inModelFence = false
 				continue
 			}
 			out = append(out, line)

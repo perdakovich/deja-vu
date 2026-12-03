@@ -22,6 +22,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/proc"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
@@ -108,7 +109,7 @@ func ParseCarveFrontmatter(path string) CarveMeta {
 	if len(lines) < 2 {
 		return CarveMeta{}
 	}
-	first := strings.TrimSpace(lines[0])
+	first := strings.TrimSpace(strings.TrimPrefix(lines[0], "\ufeff"))
 	if first != "---" && first != "---yaml" && first != "---yml" {
 		return CarveMeta{}
 	}
@@ -535,6 +536,89 @@ func DefaultOpenResolver(harness, id, path string) OpenInfo {
 	}
 }
 
+// ResolveSessionWorkDir resolves an existing local project directory for a
+// session from its path, encoded harness project folder, JSONL cwd metadata,
+// or project label (`~/<proj>`, `~/Projects/<proj>`).
+func ResolveSessionWorkDir(path, project string) string {
+	path = strings.TrimSpace(path)
+	if path != "" && filepath.IsAbs(path) {
+		if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+			return path
+		}
+		if base := sources.ClaudeProjectDirBase(path); base != "" {
+			if resolved := sources.ResolveEncodedPath(base); resolved != "" {
+				if fi, err := os.Stat(resolved); err == nil && fi.IsDir() {
+					return resolved
+				}
+			}
+		}
+		if cwd := peekJSONLWorkDir(path); cwd != "" {
+			return cwd
+		}
+	}
+
+	proj := strings.TrimSpace(project)
+	if proj == "" || strings.EqualFold(proj, "history") || strings.HasPrefix(strings.ToLower(proj), "imported:") {
+		return ""
+	}
+	if filepath.IsAbs(proj) {
+		if fi, err := os.Stat(proj); err == nil && fi.IsDir() {
+			return proj
+		}
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	rel := filepath.FromSlash(proj)
+	for _, cand := range []string{
+		filepath.Join(home, rel),
+		filepath.Join(home, "Projects", rel),
+	} {
+		if fi, statErr := os.Stat(cand); statErr == nil && fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func peekJSONLWorkDir(path string) string {
+	low := strings.ToLower(path)
+	if !strings.HasSuffix(low, ".jsonl") {
+		return ""
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(buf[:n]), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, `"cwd"`) {
+			continue
+		}
+		var rec struct {
+			CWD string `json:"cwd"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && filepath.IsAbs(rec.CWD) {
+			if dirInfo, statErr := os.Stat(rec.CWD); statErr == nil && dirInfo.IsDir() {
+				return filepath.Clean(rec.CWD)
+			}
+		}
+	}
+	return ""
+}
+
 func (e *Engine) resolveOpenInfo(ent *catalogEntry) OpenInfo {
 	if ent == nil {
 		return OpenInfo{ErrReason: "session not found"}
@@ -542,10 +626,21 @@ func (e *Engine) resolveOpenInfo(ent *catalogEntry) OpenInfo {
 	if ent.meta.IsImported() {
 		return OpenInfo{ErrReason: "imported session cannot be opened locally"}
 	}
+	var info OpenInfo
 	if e.cfg.Open != nil {
-		return e.cfg.Open(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+		info = e.cfg.Open(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	} else {
+		info = DefaultOpenResolver(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
 	}
-	return DefaultOpenResolver(ent.meta.Harness, ent.meta.ID, ent.meta.Path)
+	if info.OpenKind == "terminal" && info.WorkDir == "" {
+		if wd := ResolveSessionWorkDir(ent.meta.Path, ent.meta.Project); wd != "" {
+			info.WorkDir = wd
+			if info.ResumeCmd != "" && !strings.HasPrefix(info.ResumeCmd, "cd ") {
+				info.TermURI = BuildTermURI("cd " + posixSingleQuote(wd) + " && " + info.ResumeCmd)
+			}
+		}
+	}
+	return info
 }
 
 // Open validates an ID-only open request against the policy-filtered warm
@@ -556,14 +651,20 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 	harness := strings.TrimSpace(req.Harness)
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 
+	if target == "" {
+		target = "auto"
+	}
+	if target == "bucket" || target == "bucket-lf" {
+		return e.openBucket(ctx, e.snapshot(), req, target)
+	}
+	if target == "transmute" {
+		return e.openTransmute(ctx, e.snapshot(), req)
+	}
 	if id == "" || !safeIDPattern.MatchString(id) {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid session id")
 	}
 	if harness != "" && !safeIDPattern.MatchString(harness) {
 		return OpenResponse{}, http.StatusBadRequest, errors.New("invalid harness")
-	}
-	if target == "" {
-		target = "auto"
 	}
 	switch target {
 	case "auto", "terminal", "browser", "agy-web":
@@ -573,7 +674,7 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 
 	snap := e.snapshot()
 	ent := findCatalogEntry(snap, harness, id)
-	if ent == nil {
+	if ent == nil || isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, ent.meta.Path, "") {
 		return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 	}
 	if ent.meta.IsImported() {
@@ -669,12 +770,13 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 // DesktopLauncher spawns local terminals (st + wrapthrone) and routes browser
 // sessions through the Gorge/gb UDS daemon with OS opener fallback.
 type DesktopLauncher struct {
-	lookPath func(bin string, env []string) (string, error)
-	startCmd func(cmd *exec.Cmd) (int, error)
-	environ  func() []string
-	homeDir  func() string
-	gbSocket func() string
-	goos     string
+	lookPath   func(bin string, env []string) (string, error)
+	startCmd   func(cmd *exec.Cmd) (int, error)
+	environ    func() []string
+	homeDir    func() string
+	gbSocket   func() string
+	copyBucket func(goos, uriList, pointerPath string, env []string) bool
+	goos       string
 }
 
 // NewDesktopLauncher constructs the production local desktop launcher.
@@ -687,8 +789,9 @@ func NewDesktopLauncher() *DesktopLauncher {
 			h, _ := os.UserHomeDir()
 			return h
 		},
-		gbSocket: defaultGBSocketPath,
-		goos:     runtime.GOOS,
+		gbSocket:   defaultGBSocketPath,
+		copyBucket: defaultCopyBucketClipboard,
+		goos:       runtime.GOOS,
 	}
 }
 
@@ -792,10 +895,12 @@ func isExecutableFile(p string) bool {
 // Gorge UDS daemon (with OS browser opener fallback).
 func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResponse, error) {
 	switch spec.Target {
-	case "terminal":
+	case "terminal", "transmute", "bucket-lf":
 		return l.launchTerminal(spec)
 	case "browser", "agy-web":
 		return l.launchBrowser(ctx, spec)
+	case "bucket":
+		return l.launchBucket(spec)
 	default:
 		return OpenResponse{}, fmt.Errorf("unsupported launch target %q", spec.Target)
 	}
@@ -854,14 +959,28 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 	if _, err := l.startCmd(cmd); err != nil {
 		return OpenResponse{}, err
 	}
+	action := "spawned"
+	outTarget := "terminal"
+	label := "opened in st"
+	if spec.Target == "transmute" {
+		action = "transmuted"
+		outTarget = "transmute"
+		binName := "agy"
+		if len(spec.Argv) > 0 && spec.Argv[0] != "" {
+			binName = filepath.Base(spec.Argv[0])
+		}
+		label = "continued in " + binName
+	}
 	return OpenResponse{
-		OK:      true,
-		Action:  "spawned",
-		Target:  "terminal",
-		Label:   "opened in st",
-		Harness: spec.Harness,
-		ID:      spec.ID,
-		ShortID: spec.ShortID,
+		OK:          true,
+		Action:      action,
+		Target:      outTarget,
+		Label:       label,
+		Harness:     spec.Harness,
+		ID:          spec.ID,
+		ShortID:     spec.ShortID,
+		PointerPath: spec.PointerPath,
+		URI:         spec.URI,
 	}, nil
 }
 

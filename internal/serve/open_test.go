@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,12 +24,15 @@ import (
 )
 
 type mockLauncher struct {
+	mu    sync.Mutex
 	specs []LaunchSpec
 	resp  OpenResponse
 	err   error
 }
 
 func (m *mockLauncher) Launch(_ context.Context, spec LaunchSpec) (OpenResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.specs = append(m.specs, spec)
 	if m.err != nil {
 		return OpenResponse{}, m.err

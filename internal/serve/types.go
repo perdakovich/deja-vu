@@ -18,37 +18,58 @@ import (
 // resume command and an optional local web URL (for example Antigravity Web).
 type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string)
 
-// OpenRequest is the wire payload for POST /api/open.
-type OpenRequest struct {
+// OpenItem identifies one session in a batch POST /api/open request.
+type OpenItem struct {
 	Harness string `json:"harness"` // optional if id unique; if set, must match safeIDPattern
 	ID      string `json:"id"`      // required; must match safeIDPattern
-	Target  string `json:"target"`  // ""|"auto" (default), "terminal", "browser", "agy-web"
+}
+
+// OpenRequest is the wire payload for POST /api/open.
+type OpenRequest struct {
+	Harness string     `json:"harness"`         // optional if id unique; if set, must match safeIDPattern
+	ID      string     `json:"id"`              // required unless target=="bucket"|"bucket-lf" with non-empty ids/items
+	IDs     []string   `json:"ids,omitempty"`   // optional multi-session basket ("<id>" or "<harness>:<id>")
+	Items   []OpenItem `json:"items,omitempty"` // optional multi-session basket ({harness, id} items from web UI)
+	Target  string     `json:"target"`          // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
+	To      string     `json:"to,omitempty"`    // optional target agent for target=="transmute" (defaults to "antigravity")
 }
 
 // OpenResponse is the wire payload returned by POST /api/open.
 type OpenResponse struct {
-	OK        bool   `json:"ok"`
-	Action    string `json:"action"` // "spawned" | "focused" | "opened"
-	Target    string `json:"target"` // "terminal" | "browser" | "agy-web"
-	Label     string `json:"label"`  // "opened in st" | "focused Firefox tab" | "opened in Firefox" | "opened in browser"
-	Harness   string `json:"harness"`
-	ID        string `json:"id"`
-	ShortID   string `json:"short_id"`
-	WebURL    string `json:"web_url,omitempty"`
-	Container string `json:"container,omitempty"`
+	OK              bool   `json:"ok"`
+	Action          string `json:"action"` // "spawned" | "focused" | "opened" | "transmuted" | "bucketed"
+	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "bucket" | "bucket-lf"
+	Label           string `json:"label"`
+	Harness         string `json:"harness"`
+	ID              string `json:"id"`
+	ShortID         string `json:"short_id"`
+	WebURL          string `json:"web_url,omitempty"`
+	Container       string `json:"container,omitempty"`
+	Mode            string `json:"mode,omitempty"` // "direct" | "symlink" for bucket targets
+	Path            string `json:"path,omitempty"` // alias of pointer_path for POST /api/open callers
+	PointerPath     string `json:"pointer_path,omitempty"`
+	StagingDir      string `json:"staging_dir,omitempty"` // /tmp/gorge_* dir when Mode == "symlink"
+	URI             string `json:"uri,omitempty"`
+	Count           int    `json:"count,omitempty"`
+	ClipboardCopied bool   `json:"clipboard_copied,omitempty"`
 }
 
 // LaunchSpec holds validated, server-resolved launch parameters handed to a Launcher.
 type LaunchSpec struct {
-	Harness   string
-	ID        string
-	ShortID   string
-	Target    string   // resolved: "terminal" | "browser" | "agy-web"
-	WorkDir   string   // validated existing absolute dir (or "")
-	Argv      []string // raw argv without shell interpolation
-	Title     string   // terminal window title
-	WebURL    string   // validated http/https URL
-	Container string   // optional Firefox cookieStoreId
+	Harness           string
+	ID                string
+	ShortID           string
+	Target            string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	WorkDir           string   // validated existing absolute dir (or "")
+	Argv              []string // raw argv without shell interpolation
+	Title             string   // terminal window title
+	WebURL            string   // validated http/https URL
+	Container         string   // optional Firefox cookieStoreId
+	PointerPath       string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
+	URI               string   // RFC 8089 file:// URI for target=="bucket"
+	URIList           string   // CRLF-delimited file:// URIs for X11/Wayland text/uri-list clipboard
+	Count             int      // number of staged/pointed files for target=="bucket"
+	SkipHostClipboard bool     // true for non-loopback DEJA_SERVE_TOKEN HTTP requests
 }
 
 // Launcher executes a server-resolved LaunchSpec on the local desktop.
@@ -283,6 +304,10 @@ type EpisodeSummary struct {
 	OpenKind       string         `json:"open_kind,omitempty"`
 	OpenLabel      string         `json:"open_label,omitempty"`
 	TermURI        string         `json:"term_uri,omitempty"`
+	CanBucket      bool           `json:"can_bucket"`
+	CanTransmute   bool           `json:"can_transmute"`
+	HasSourceFile  bool           `json:"has_source_file"`
+	SourceKind     string         `json:"source_kind,omitempty"`
 }
 
 // ChildSummary is a compact collapsed subagent or worker summary.
@@ -341,6 +366,10 @@ type SessionResponse struct {
 	OpenKind             string           `json:"open_kind,omitempty"`
 	OpenLabel            string           `json:"open_label,omitempty"`
 	TermURI              string           `json:"term_uri,omitempty"`
+	CanBucket            bool             `json:"can_bucket"`
+	CanTransmute         bool             `json:"can_transmute"`
+	HasSourceFile        bool             `json:"has_source_file"`
+	SourceKind           string           `json:"source_kind,omitempty"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`
 	Children             []ChildSummary   `json:"children"`
 	MessagesTotal        int              `json:"messages_total"`

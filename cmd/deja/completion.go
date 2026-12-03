@@ -148,7 +148,7 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "--list --dry-run --session --project --before --unforget --all-matches" -- "$cur") )
             fi
             ;;
-        handoff)
+        handoff|transmute)
             if [[ "$prev" == "--to" ]]; then
                 COMPREPLY=( $(compgen -W "%HANDOFF_TARGETS%" -- "$cur") )
             elif [[ "$prev" == "--harness" ]]; then
@@ -478,6 +478,7 @@ _deja() {
     'embed:build the semantic sidecar'
     'forget:remove indexed sessions'
     'handoff:continue a session in another agent'
+    'transmute:continue any session or .crv thread in Antigravity'
     'help:print the command reference'
     'index:build or refresh the index'
     'init:encrypt the memory store and personal notes at rest'
@@ -553,7 +554,7 @@ _deja() {
     forget)
       _arguments '--list[list tombstones]' '--dry-run[show changes without applying]' '--session=[session ID prefix]:session:' '--project=[project substring]:project:' '--before=[duration or date]:time:' '--unforget=[tombstone ID]:ID:' '--all-matches[act on every match]'
       ;;
-    handoff)
+    handoff|transmute)
       _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS%)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '1:session ID prefix:'
       ;;
     status)
@@ -787,10 +788,10 @@ complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_sub
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l before -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l unforget -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l all-matches
-complete -c deja -n '__fish_seen_subcommand_from handoff' -l to -r -a '%HANDOFF_TARGETS%'
-complete -c deja -n '__fish_seen_subcommand_from handoff' -l project -r
-complete -c deja -n '__fish_seen_subcommand_from handoff' -l harness -r -a '%HARNESSES%'
-complete -c deja -n '__fish_seen_subcommand_from handoff' -l exec
+complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l to -r -a '%HANDOFF_TARGETS%'
+complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l project -r
+complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l harness -r -a '%HARNESSES%'
+complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l exec
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l plain
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l once
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l strict
@@ -1005,7 +1006,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -in @('--session', '--project', '--before', '--unforget')) { @() }
                 else { @('--list', '--dry-run', '--session', '--project', '--before', '--unforget', '--all-matches') }
             }
-            'handoff' {
+            { $_ -in @('handoff', 'transmute') } {
                 if ($previous -eq '--to') { $handoffTargets }
                 elseif ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -eq '--project') { @() }
