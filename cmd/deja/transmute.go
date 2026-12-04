@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/model"
-	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/serve"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
@@ -44,12 +42,7 @@ func defaultTransmuteExecRunner(spec transmuteExecSpec) error {
 			return fmt.Errorf("transmute: %s is not installed (looked for %q in PATH)", spec.Target, argv[0])
 		}
 	}
-	c := proc.InteractiveCommandContext(context.Background(), argv[0], argv[1:]...)
-	if spec.WorkDir != "" {
-		c.Dir = spec.WorkDir
-	}
-	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return c.Run()
+	return execInteractive(spec.WorkDir, argv)
 }
 
 // runTransmute packages any indexed session (notably .crv gemini-web / ai-mode

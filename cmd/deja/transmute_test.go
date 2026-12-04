@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -213,5 +215,42 @@ func TestTransmuteCLICarveAndCrossHarness(t *testing.T) {
 	var polBuf bytes.Buffer
 	if perr := runTransmute(dir, []string{"--project", "codex-work"}, &polBuf); perr == nil {
 		t.Fatal("expected policy-ignored codex session to be skipped by handoffSourceFiltered")
+	}
+}
+
+func TestDefaultTransmuteExecRunnerUsesExecInteractive(t *testing.T) {
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+	binName := "codex"
+	if runtime.GOOS == "windows" {
+		binName = "codex.exe"
+	}
+	if err := os.WriteFile(filepath.Join(binDir, binName), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	var gotDir string
+	var gotArgv []string
+	orig := execInteractive
+	execInteractive = func(dir string, argv []string) error {
+		gotDir = dir
+		gotArgv = slices.Clone(argv)
+		return nil
+	}
+	t.Cleanup(func() { execInteractive = orig })
+
+	spec := transmuteExecSpec{Target: "codex", Argv: []string{"codex", "seed prompt"}, WorkDir: workDir}
+	if err := defaultTransmuteExecRunner(spec); err != nil {
+		t.Fatalf("defaultTransmuteExecRunner: %v", err)
+	}
+	if gotDir != workDir || !slices.Equal(gotArgv, spec.Argv) {
+		t.Fatalf("got (%q, %q), want (%q, %q)", gotDir, gotArgv, workDir, spec.Argv)
+	}
+
+	boom := errors.New("exec boom")
+	execInteractive = func(string, []string) error { return boom }
+	if err := defaultTransmuteExecRunner(spec); !errors.Is(err, boom) {
+		t.Fatalf("error = %v, want %v", err, boom)
 	}
 }
