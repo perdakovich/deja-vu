@@ -179,7 +179,8 @@ func TestInstallAntigravityMCPPreservesServerURLAndPluginWires15xHooks(t *testin
 		t.Fatalf("re-install = (%+v, %v), want Action=unchanged", res2, err)
 	}
 
-	// Plugin wires SessionStart, PreInvocation, PreToolUse(invoke_subagent), and Stop.
+	// Plugin wires SessionStart, PreInvocation, and Stop (never PreToolUse overwrite,
+	// which strips Gemini 4 thought_signature on FunctionCall parts).
 	if _, err := installAntigravityPlugin("/usr/local/bin/deja", false); err != nil {
 		t.Fatalf("installAntigravityPlugin: %v", err)
 	}
@@ -192,13 +193,13 @@ func TestInstallAntigravityMCPPreservesServerURLAndPluginWires15xHooks(t *testin
 		t.Fatalf("hooks.json unmarshal: %v", err)
 	}
 	dejaHooks := hooks["deja-recall"]
-	for _, ev := range []string{"SessionStart", "PreInvocation", "PreToolUse", "Stop"} {
+	for _, ev := range []string{"SessionStart", "PreInvocation", "Stop"} {
 		if len(dejaHooks[ev]) != 1 {
 			t.Fatalf("hooks.json missing %s handler: %s", ev, hooksRaw)
 		}
 	}
-	if m, _ := dejaHooks["PreToolUse"][0]["matcher"].(string); m != "invoke_subagent" {
-		t.Fatalf("PreToolUse matcher = %q, want invoke_subagent", m)
+	if _, hasPreTool := dejaHooks["PreToolUse"]; hasPreTool {
+		t.Fatalf("hooks.json must not wire PreToolUse (strips thought_signature): %s", hooksRaw)
 	}
 }
 
