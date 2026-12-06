@@ -1092,7 +1092,7 @@ func nudgeHasLocalizedGuidance(nudge string) bool {
 }
 
 func textHasLiveGuardrail(s string) bool {
-	for _, m := range []string{standingLabel, repoDecisionLabel, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
+	for _, m := range []string{standingLabel, repoDecisionLabel, wikiTopicLabelPrefix, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
 		if m != "" && strings.Contains(s, m) {
 			return true
 		}

@@ -204,8 +204,11 @@ func runHookTool(dir string, stdin io.Reader, stdout io.Writer) error {
 // to 154 different files, which is a line on every edit saying the same thing.
 // What repeats is the decision, not the sentence built around it.
 func dedupeFact(line string) string {
-	for _, label := range []string{standingLabel, repoDecisionLabel, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel, ranLabel, failLabel} {
+	for _, label := range []string{standingLabel, repoDecisionLabel, wikiTopicLabelPrefix, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel, ranLabel, failLabel} {
 		if i := strings.Index(line, label); i >= 0 {
+			if label == wikiTopicLabelPrefix {
+				return stripTopicFactSuffix(line[i:])
+			}
 			return line[i:]
 		}
 	}
@@ -423,7 +426,7 @@ func toolHookLineSkipping(dir, cwd string, input toolHookInput, used func(string
 		// does every edit that way — and the hook then names the tool Bash with
 		// the patch in the heredoc. That is an edit, not a command.
 		if cmd := input.ToolInput.Command; strings.Contains(cmd, "apply_patch") && strings.Contains(cmd, "*** Begin Patch") {
-			return applyPatchLine(dir, cwd, cmd, askerSkip(dir, input))
+			return applyPatchLineSkipping(dir, cwd, cmd, askerSkip(dir, input), used)
 		}
 		if !commandHintsOn() {
 			if cmd := strings.TrimSpace(input.ToolInput.Command); cmd != "" {
@@ -468,15 +471,15 @@ func toolHookLineSkipping(dir, cwd string, input toolHookInput, used func(string
 		// Devin's notebook editor names its file notebook_path, folded into
 		// FilePath above, and its matcher already fires on the lowercase name.
 		"notebook_edit":
-		return fileLineFor(dir, cwd, input)
+		return fileLineForSkipping(dir, cwd, input, used)
 	case "Read":
 		// CodeBuddy and the other Claude-shaped hosts whose only channel is
 		// the tool's result: there the read is the step before the edit, as
 		// pi's is.
 		if postToolEvent(input.HookEventName) {
-			return fileLineFor(dir, cwd, input)
+			return fileLineForSkipping(dir, cwd, input, used)
 		}
-		return fileReadGuardLine(dir, cwd, input)
+		return fileReadGuardLineSkipping(dir, cwd, input, used)
 	case "apply_patch":
 		// Codex, OpenCode and other OpenAI-style agents make file edits through
 		// an apply_patch tool: the patch text is in `command`, `patchText` or
@@ -491,12 +494,12 @@ func toolHookLineSkipping(dir, cwd string, input toolHookInput, used func(string
 			patch = strings.TrimSpace(input.ToolInput.Patch)
 		}
 		if patch != "" {
-			return applyPatchLine(dir, cwd, patch, askerSkip(dir, input))
+			return applyPatchLineSkipping(dir, cwd, patch, askerSkip(dir, input), used)
 		}
-		return fileLineFor(dir, cwd, input)
+		return fileLineForSkipping(dir, cwd, input, used)
 	default:
 		if isExternalMCPEditTool(input.ToolName) || isExternalMCPReadTool(input.ToolName) {
-			return fileLineFor(dir, cwd, input)
+			return fileLineForSkipping(dir, cwd, input, used)
 		}
 	}
 	return ""
@@ -527,6 +530,10 @@ func patchOldNewStrings(patch string) (string, string) {
 
 // applyPatchLine is the file line for the first file in a patch that has one.
 func applyPatchLine(dir, cwd, patch string, self func(index.SessionMeta, string) bool) string {
+	return applyPatchLineSkipping(dir, cwd, patch, self, nil)
+}
+
+func applyPatchLineSkipping(dir, cwd, patch string, self func(index.SessionMeta, string) bool, used func(string) bool) string {
 	oldPatch, newPatch := patchOldNewStrings(patch)
 	for _, path := range applyPatchFiles(patch) {
 		// A shell `cd sub && apply_patch` edits sub/<header> (#5306).
@@ -534,7 +541,7 @@ func applyPatchLine(dir, cwd, patch string, self func(index.SessionMeta, string)
 		if sources.IsAgentScratchPath(filepath.ToSlash(path)) {
 			continue
 		}
-		line := fileHookLineOutsideWithEdit(dir, cwd, path, patch, self)
+		line := fileHookLineOutsideWithModeSkipping(dir, cwd, path, patch, false, self, used)
 		if assertLine := testAssertionLiteralLine(cwd, path, oldPatch, newPatch); assertLine != "" {
 			if line == "" {
 				line = search.SafePath(baseName(path)) + assertLine
@@ -570,6 +577,10 @@ func postToolEvent(name string) bool {
 // fileLineFor is the file line for an editor or reader call, by whichever
 // field the host named the file in.
 func fileLineFor(dir, cwd string, input toolHookInput) string {
+	return fileLineForSkipping(dir, cwd, input, nil)
+}
+
+func fileLineForSkipping(dir, cwd string, input toolHookInput, used func(string) bool) string {
 	setActiveDejaDir(dir)
 	path := strings.TrimSpace(input.ToolInput.FilePath)
 	if path == "" {
@@ -606,7 +617,7 @@ func fileLineFor(dir, cwd string, input toolHookInput) string {
 		input.ToolInput.PatchText,
 		input.ToolInput.Patch,
 	}, "\n")
-	line := fileHookLineOutsideWithMode(dir, cwd, path, editText, isReadOnlyFileTool(input.ToolName), askerSkip(dir, input))
+	line := fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText, isReadOnlyFileTool(input.ToolName), askerSkip(dir, input), used)
 	if missing := missingFileHintLine(cwd, path, input.ToolName); missing != "" {
 		if line == "" {
 			line = search.SafePath(baseName(path)) + missing
@@ -738,8 +749,12 @@ func editTargetMismatchLine(cwd, path, oldStr, newStr string) string {
 // requested path, keeping ordinary reads silent while warning before an agent
 // designs a change to a guarded file or wastes turns hunting a moved path.
 func fileReadGuardLine(dir, cwd string, input toolHookInput) string {
-	line := fileLineFor(dir, cwd, input)
-	if strings.Contains(line, repoDecisionLabel) || strings.Contains(line, missingFileLocatedLabel) || strings.Contains(line, missingFileSiblingLabel) {
+	return fileReadGuardLineSkipping(dir, cwd, input, nil)
+}
+
+func fileReadGuardLineSkipping(dir, cwd string, input toolHookInput, used func(string) bool) string {
+	line := fileLineForSkipping(dir, cwd, input, used)
+	if strings.Contains(line, repoDecisionLabel) || strings.Contains(line, wikiTopicLabelPrefix) || strings.Contains(line, missingFileLocatedLabel) || strings.Contains(line, missingFileSiblingLabel) {
 		return line
 	}
 	return ""

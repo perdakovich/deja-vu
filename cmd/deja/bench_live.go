@@ -261,7 +261,7 @@ func classifyLiveHookLine(report *liveBenchReport, line string) {
 	case strings.Contains(line, standingLabel):
 		report.Standing++
 		actionable = true
-	case strings.Contains(line, repoDecisionLabel):
+	case strings.Contains(line, repoDecisionLabel) || strings.Contains(line, wikiTopicLabelPrefix):
 		report.RepoMemory++
 		actionable = true
 	case strings.Contains(line, decisionLabel) || strings.Contains(line, modelOrderLabel):
@@ -991,7 +991,7 @@ func liveOutputNamesAnyTarget(out string, targets []string) bool {
 }
 
 func liveOutputHasGuardrail(out string) bool {
-	for _, marker := range []string{standingLabel, repoDecisionLabel, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
+	for _, marker := range []string{standingLabel, repoDecisionLabel, wikiTopicLabelPrefix, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
 		if strings.Contains(out, marker) {
 			return true
 		}

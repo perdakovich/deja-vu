@@ -28,6 +28,10 @@ func fileHookLineOutsideWithEdit(dir, cwd, path, editText string, self func(inde
 }
 
 func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool, self func(index.SessionMeta, string) bool) string {
+	return fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText, readOnly, self, nil)
+}
+
+func fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText string, readOnly bool, self func(index.SessionMeta, string) bool, used func(string) bool) string {
 	if sources.IsAgentScratchPath(filepath.ToSlash(path)) {
 		return ""
 	}
@@ -76,6 +80,7 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 	editSymbols, fileSymbols := fileHookSymbols(cwd, path, editText)
 	allSymbols := append(slices.Clone(editSymbols), fileSymbols...)
 	repoDec := repoMemoryDecisionForFile(cwd, path, allSymbols, pol)
+	topicClause, topicSpecific := wikiTopicDecisionForFile(cwd, path, allSymbols, pol, used)
 	changedSyms := changedDeclarationSymbols(cwd, path, editText)
 	sigCallers := crossFileCallersLine(cwd, path, changedSyms)
 	testSyms := append(slices.Clone(editSymbols), changedSyms...)
@@ -87,6 +92,8 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 		var cold string
 		if repoDec != "" {
 			cold = name + repoDecisionLabel + repoDec
+		} else if topicClause != "" {
+			cold = name + topicClause
 		} else if !isTestFilePath(path) && planIndexReady(dir) {
 			var promoted string
 			if sessions > 0 {
@@ -141,8 +148,13 @@ func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool,
 		dec = standingLabel + promoted
 	case repoDec != "":
 		dec = repoDecisionLabel + repoDec
+	case topicSpecific && topicClause != "":
+		dec = topicClause
 	default:
 		dec = selectFileHookDecisionClause(dir, cwd, path, promoted, editSymbols, fileSymbols, allSymbols, inScope, projects, pol, readOnly, self)
+		if topicClause != "" && !strings.HasPrefix(dec, revertedLabel) && !strings.HasPrefix(dec, breakageLabel) {
+			dec = topicClause
+		}
 	}
 	co := fileHookCoChangeLineIn(cwd, path, inScope)
 	if sigCallers != "" {
@@ -275,6 +287,7 @@ func turn0FileGuardrail(dir, cwd, path string, inScope []index.SessionMeta, skip
 	pol := policy.Load()
 	_, fileSymbols := fileHookSymbols(cwd, path, "")
 	repoDec := repoMemoryDecisionForFile(cwd, path, fileSymbols, pol)
+	topicClause, topicSpecific := wikiTopicDecisionForFile(cwd, path, fileSymbols, pol, nil)
 	projects := func() []string { return digest.ProjectNameCandidates(cwd) }
 	self := func(m index.SessionMeta, _ string) bool {
 		return skip != nil && skip[m.ID]
@@ -282,6 +295,9 @@ func turn0FileGuardrail(dir, cwd, path string, inScope []index.SessionMeta, skip
 	if len(inScope) < toolHookMinFileSessionsWithDecision {
 		if repoDec != "" {
 			return repoDecisionLabel + repoDec
+		}
+		if topicClause != "" {
+			return topicClause
 		}
 		if !isTestFilePath(path) {
 			if rev, _ := fileReversalLineForWithTime(dir, cwd, path, nil, fileSymbols, inScope, projects, pol, self); rev != "" {
@@ -296,6 +312,9 @@ func turn0FileGuardrail(dir, cwd, path string, inScope []index.SessionMeta, skip
 	}
 	if repoDec != "" {
 		return repoDecisionLabel + repoDec
+	}
+	if topicSpecific && topicClause != "" {
+		return topicClause
 	}
 	if isTestFilePath(path) {
 		return ""
@@ -347,7 +366,7 @@ func assembleFileHookLine(head, dec, co, ran string) string {
 	}
 	var body string
 	switch {
-	case dec != "" && (strings.HasPrefix(dec, standingLabel) || strings.HasPrefix(dec, repoDecisionLabel)):
+	case dec != "" && (strings.HasPrefix(dec, standingLabel) || strings.HasPrefix(dec, repoDecisionLabel) || strings.HasPrefix(dec, wikiTopicLabelPrefix)):
 		body = dec
 		if co != "" && len(head)+len(body)+len(co) <= toolHookMaxBytes {
 			body += co
