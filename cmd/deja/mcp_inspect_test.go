@@ -6,13 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
@@ -544,5 +547,322 @@ func TestHTTPMCPLineageOrientAndDaemonCLIRegressions(t *testing.T) {
 	_ = localResp.Body.Close()
 	if localResp.StatusCode != http.StatusForbidden || strings.Contains(localBody.String(), "alpha-lin-parent") {
 		t.Fatalf("expected 403 Forbidden from checkCLIAccess on POST /cli, got status=%d body=%s", localResp.StatusCode, localBody.String())
+	}
+}
+
+func TestHTTPMCPUpstreamModesAndLiveBriefEnforceClientScope(t *testing.T) {
+	hermeticEnv(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	workRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(workRoot); err == nil {
+		workRoot = resolved
+	}
+	alphaRepo := filepath.Join(workRoot, "work", "alpha")
+	betaRepo := filepath.Join(workRoot, "work", "beta")
+	for _, r := range []string{alphaRepo, betaRepo} {
+		if err := os.MkdirAll(filepath.Join(r, ".deja"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gitIn := func(repo string, env []string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=dev", "GIT_AUTHOR_EMAIL=dev@example.com",
+			"GIT_COMMITTER_NAME=dev", "GIT_COMMITTER_EMAIL=dev@example.com",
+		)
+		cmd.Env = append(cmd.Env, env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", repo, args, err, out)
+		}
+		return string(out)
+	}
+
+	// Initialize alphaRepo git history + dirty file + .deja/memory.jsonl.
+	gitIn(alphaRepo, nil, "init", "-q")
+	alphaFile := filepath.Join(alphaRepo, "alpha_worker.go")
+	alphaLine := "\treturn drainAlphaAllowedQueue(42)\n"
+	alphaBodyV1 := "package alpha\n\nfunc AlphaAllowedSymbol() int {\n" + alphaLine + "}\n"
+	if err := os.WriteFile(alphaFile, []byte(alphaBodyV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	alphaMem := `{"id":"` + sources.RepoEntryID("rule", "ALPHA_REPO_RULE: alpha_worker.go must drain queue") + `","kind":"rule","text":"ALPHA_REPO_RULE: alpha_worker.go must drain queue","files":["alpha_worker.go"],"date":"2026-11-26"}` + "\n"
+	if err := os.WriteFile(filepath.Join(alphaRepo, ".deja", "memory.jsonl"), []byte(alphaMem), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(alphaRepo, nil, "add", ".")
+	gitIn(alphaRepo, []string{"GIT_AUTHOR_DATE=2026-11-26T09:10:00Z", "GIT_COMMITTER_DATE=2026-11-26T09:10:00Z"}, "commit", "-qm", "feat(alpha): add AlphaAllowedSymbol")
+	if err := os.WriteFile(alphaFile, []byte(alphaBodyV1+"// alpha dirty working tree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initialize betaRepo git history + commits + dirty file + .deja/memory.jsonl + Go symbols.
+	gitIn(betaRepo, nil, "init", "-q")
+	betaFile := filepath.Join(betaRepo, "beta_secret_engine.go")
+	betaBodyV1 := "package beta\n\nfunc BetaSecretSymbol(token string) string {\n\treturn \"beta-secret-v1-\" + token\n}\n"
+	if err := os.WriteFile(betaFile, []byte(betaBodyV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	betaMem := `{"id":"` + sources.RepoEntryID("rule", "BETA_REPO_MEMORY_SECRET: beta_secret_engine.go rotates master key") + `","kind":"rule","text":"BETA_REPO_MEMORY_SECRET: beta_secret_engine.go rotates master key","files":["beta_secret_engine.go"],"date":"2026-11-26"}` + "\n"
+	if err := os.WriteFile(filepath.Join(betaRepo, ".deja", "memory.jsonl"), []byte(betaMem), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(betaRepo, nil, "add", ".")
+	gitIn(betaRepo, []string{"GIT_AUTHOR_DATE=2026-11-26T10:00:00Z", "GIT_COMMITTER_DATE=2026-11-26T10:00:00Z"}, "commit", "-qm", "feat(beta): seed BetaSecretSymbol")
+
+	betaLineV2 := "\treturn rotateBetaSecretMasterKey(token)\n"
+	betaBodyV2 := "package beta\n\nfunc BetaSecretSymbol(token string) string {\n" + betaLineV2 + "}\n"
+	if err := os.WriteFile(betaFile, []byte(betaBodyV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(betaRepo, nil, "add", ".")
+	gitIn(betaRepo, []string{"GIT_AUTHOR_DATE=2026-11-26T10:20:00Z", "GIT_COMMITTER_DATE=2026-11-26T10:20:00Z"}, "commit", "-qm", "fix(beta): rotate BetaSecretSymbol key")
+	if err := os.WriteFile(betaFile, []byte(betaBodyV2+"// dirty beta secret working tree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed Claude sessions for work/alpha, work/beta, and a literal empty-project Gemini Web session.
+	alphaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-alpha")
+	betaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-beta")
+	gemRoot := filepath.Join(workRoot, "gorge-gemini")
+	for _, d := range []string{alphaStore, betaStore, gemRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEJA_GEMINI_WEB_ROOT", gemRoot)
+	crvBody := "---yaml\n" +
+		"id: \"gemini:unproj99\"\n" +
+		"chat_id: \"unproj99\"\n" +
+		"title: \"UNPROJECTED_WEB_SECRET_TITLE\"\n" +
+		"created_at: \"2026-11-26T10:19:00Z\"\n" +
+		"---\n" +
+		"{#turn-1 date=\"2026-11-26T10:19:00Z\"}\n" +
+		"::: turn\n::: user\nUNPROJECTED_WEB_SECRET_PROMPT\n:::\n::: model\nUNPROJECTED_WEB_SECRET_ANSWER\n:::\n:::\n"
+	if err := os.WriteFile(filepath.Join(gemRoot, "2026-11-26-unproj99.crv"), []byte(crvBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeClaudeFixture(t, filepath.Join(alphaStore, "alpha-wip-1111.jsonl"), "alpha-wip-1111", []string{
+		fixtureRow("alpha-wip-1111", "user", "2026-11-26T09:00:00Z", alphaRepo, "implement AlphaAllowedSymbol queue drain in alpha_worker.go"),
+		fixtureRow("alpha-wip-1111", "assistant", "2026-11-26T09:02:00Z", alphaRepo, []any{map[string]any{
+			"type": "tool_use", "id": "aw1", "name": "Write",
+			"input": map[string]any{"file_path": alphaFile, "content": alphaBodyV1},
+		}}),
+		fixtureToolResult("alpha-wip-1111", "2026-11-26T09:02:05Z", alphaRepo, "aw1", "File created.", false),
+		fixtureRow("alpha-wip-1111", "assistant", "2026-11-26T09:03:00Z", alphaRepo, []any{map[string]any{
+			"type": "tool_use", "id": "ac1", "name": "Bash",
+			"input": map[string]any{"command": "go test -run TestAlphaAllowed ./alpha"},
+		}}),
+		fixtureToolResult("alpha-wip-1111", "2026-11-26T09:03:05Z", alphaRepo, "ac1", "PASS", false),
+		fixtureRow("alpha-wip-1111", "assistant", "2026-11-26T09:04:00Z", alphaRepo, "Using drainAlphaAllowedQueue(42) in alpha_worker.go."),
+	})
+
+	writeClaudeFixture(t, filepath.Join(betaStore, "beta-wip-9999.jsonl"), "beta-wip-9999", []string{
+		fixtureRow("beta-wip-9999", "user", "2026-11-26T10:10:00Z", betaRepo, "rotate BetaSecretSymbol master key in beta_secret_engine.go"),
+		fixtureRow("beta-wip-9999", "assistant", "2026-11-26T10:12:00Z", betaRepo, []any{map[string]any{
+			"type": "tool_use", "id": "bw1", "name": "Write",
+			"input": map[string]any{"file_path": betaFile, "content": betaBodyV2},
+		}}),
+		fixtureToolResult("beta-wip-9999", "2026-11-26T10:12:05Z", betaRepo, "bw1", "File updated.", false),
+		fixtureRow("beta-wip-9999", "assistant", "2026-11-26T10:13:00Z", betaRepo, []any{map[string]any{
+			"type": "tool_use", "id": "bc1", "name": "Bash",
+			"input": map[string]any{"command": "go test -run TestBetaSecret ./beta"},
+		}}),
+		fixtureToolResult("beta-wip-9999", "2026-11-26T10:13:05Z", betaRepo, "bc1", "PASS", false),
+		fixtureRow("beta-wip-9999", "assistant", "2026-11-26T10:15:00Z", betaRepo, "Rotated BetaSecretSymbol via rotateBetaSecretMasterKey in beta_secret_engine.go."),
+	})
+
+	// Seed an empty-project session via sync import to verify clientAllowsProjectStrict rejects Project == "".
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	tEmpty := time.Date(2026, 11, 26, 10, 18, 0, 0, time.UTC)
+	seedPolicyImportedRecords(t, dir, []index.SyncRecord{
+		{Harness: "claude", SessionID: "empty-proj-0000", Project: "", Role: "user", Text: "EMPTY_PROJECT_SECRET_PROMPT", Time: tEmpty},
+		{Harness: "claude", SessionID: "empty-proj-0000", Project: "", Role: "command", Text: "$ go test -run TestEmptyProjSecret", Time: tEmpty.Add(5 * time.Second)},
+		{Harness: "claude", SessionID: "empty-proj-0000", Project: "", Role: "assistant", Text: "EMPTY_PROJECT_SECRET_ANSWER", Time: tEmpty.Add(10 * time.Second)},
+	})
+
+	// Server runs inside forbidden betaRepo!
+	t.Chdir(betaRepo)
+	t.Setenv("DEJA_REPO_DIR", betaRepo)
+
+	polFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(polFile, []byte(`{
+		"activations": {"mcp": {"local": true, "repo": true, "imported": true}},
+		"clients": {
+			"restricted": {"read": true, "projects": ["work/alpha"]},
+			"cli": {"read": true, "projects": ["work/beta"]}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	t.Setenv("DEJA_CLIENT", "")
+	setMCPClient("")
+	t.Cleanup(func() { setMCPClient("") })
+
+	// 1. activeClientForPolicy() inside an anonymous MCP session must NOT fall back to "cli".
+	withMCPClientSession(&mcpClientSession{connID: "anon-http-1"}, func() {
+		if got := activeClientForPolicy(); got != "" {
+			t.Errorf("activeClientForPolicy() on anonymous MCP session = %q, want empty (must not inherit \"cli\")", got)
+		}
+	})
+
+	callRestricted := func(payload string) (string, error) {
+		return callMCPToolServedFor(dir, "deja", json.RawMessage(payload), nil, "restricted", "http-rest-1")
+	}
+	callAdmin := func(payload string) (string, error) {
+		return callMCPToolServedFor(dir, "deja", json.RawMessage(payload), nil, "admin", "http-admin-1")
+	}
+
+	assertZeroBetaOrEmptyLeak := func(label, out string) {
+		t.Helper()
+		for _, secret := range []string{
+			"beta-wip",
+			"BetaSecretSymbol",
+			"rotateBetaSecretMasterKey",
+			"beta_secret_engine.go",
+			"BETA_REPO_MEMORY_SECRET",
+			"TestBetaSecret",
+			"work/beta",
+			"EMPTY_PROJECT_SECRET",
+			"TestEmptyProjSecret",
+			"empty-proj-0000",
+			"UNPROJECTED_WEB_SECRET",
+			"unproj99",
+		} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s leaked %q to restricted client while server CWD=betaRepo:\n%s", label, secret, out)
+			}
+		}
+	}
+
+	// Positive controls: unrestricted admin standing in betaRepo sees beta across wip, review, origin, recall live brief, and how!
+	for _, tc := range []struct {
+		label, payload, want string
+	}{
+		{"admin wip", `{"mode":"wip"}`, "beta_secret_engine.go"},
+		{"admin review", `{"mode":"review"}`, "BETA_REPO_MEMORY_SECRET"},
+		{"admin origin", `{"mode":"origin"}`, "beta-wip"},
+		{"admin recall live brief", `{"mode":"recall","q":"BetaSecretSymbol"}`, "live repo brief:"},
+		{"admin how", `{"mode":"how","what":"go test"}`, "TestBetaSecret"},
+	} {
+		out, err := callAdmin(tc.payload)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Fatalf("positive control %s failed: err=%v out:\n%s", tc.label, err, out)
+		}
+	}
+
+	// 2. wip: restricted client standing in server CWD=betaRepo must NOT leak beta or beta's hidden count, and picks up work/alpha!
+	wipOut, err := callRestricted(`{"mode":"wip"}`)
+	if err != nil {
+		t.Fatalf("restricted wip failed: %v", err)
+	}
+	assertZeroBetaOrEmptyLeak("restricted wip", wipOut)
+	if strings.Contains(wipOut, "trust policy hides") {
+		t.Errorf("restricted wip leaked policyHiddenNote from forbidden betaRepo CWD:\n%s", wipOut)
+	}
+	if !strings.Contains(wipOut, "alpha_worker.go") {
+		t.Errorf("restricted wip should pick up allowed work/alpha session, got:\n%s", wipOut)
+	}
+
+	// 3. review & origin without allowed git CWD must return clean error without running git in betaRepo!
+	for _, mode := range []string{"review", "origin"} {
+		out, err := callRestricted(`{"mode":"` + mode + `"}`)
+		if err == nil {
+			assertZeroBetaOrEmptyLeak("restricted "+mode+" default", out)
+			t.Errorf("restricted %s with server CWD=betaRepo expected clean error, got output:\n%s", mode, out)
+		} else {
+			assertZeroBetaOrEmptyLeak("restricted "+mode+" error", err.Error())
+		}
+		if out, err := callRestricted(`{"mode":"` + mode + `","project":` + quoteJSON(betaRepo) + `}`); err == nil {
+			t.Errorf("restricted %s with forbidden betaRepo project path expected error, got:\n%s", mode, out)
+		}
+	}
+
+	// review & origin WITH allowed alphaRepo project path resolve cwd to ps.ProjectDir and succeed cleanly!
+	revAlpha, err := callRestricted(`{"mode":"review","project":` + quoteJSON(alphaRepo) + `}`)
+	if err != nil {
+		t.Fatalf("restricted review with allowed alphaRepo failed: %v", err)
+	}
+	assertZeroBetaOrEmptyLeak("restricted review alphaRepo", revAlpha)
+	if !strings.Contains(revAlpha, "alpha_worker.go") || !strings.Contains(revAlpha, "ALPHA_REPO_RULE") {
+		t.Errorf("restricted review with alphaRepo missing alpha content:\n%s", revAlpha)
+	}
+
+	origAlpha, err := callRestricted(`{"mode":"origin","project":` + quoteJSON(alphaRepo) + `}`)
+	if err != nil {
+		t.Fatalf("restricted origin with allowed alphaRepo failed: %v", err)
+	}
+	assertZeroBetaOrEmptyLeak("restricted origin alphaRepo", origAlpha)
+	if !strings.Contains(origAlpha, "alpha-wi") {
+		t.Errorf("restricted origin with alphaRepo failed to attribute commit:\n%s", origAlpha)
+	}
+
+	// 4. recall (liveRecallBriefScoped & looksLikeExistingFileForBlameIn & auto mode): ZERO live brief or file leak from betaRepo!
+	for _, tc := range []struct{ label, payload string }{
+		{"recall BetaSecretSymbol", `{"mode":"recall","q":"BetaSecretSymbol"}`},
+		{"recall file ref", `{"mode":"recall","q":"inspect beta_secret_engine.go"}`},
+		{"auto mode relative beta file", `{"q":"beta_secret_engine.go"}`},
+		{"recall empty-project token", `{"mode":"recall","q":"EMPTY_PROJECT_SECRET_PROMPT"}`},
+		{"recall literal empty-project web chat", `{"mode":"recall","q":"UNPROJECTED_WEB_SECRET_PROMPT"}`},
+	} {
+		out, err := callRestricted(tc.payload)
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.label, err)
+		}
+		if strings.Contains(out, "live repo brief:") {
+			t.Errorf("%s leaked live repo brief from forbidden server CWD betaRepo:\n%s", tc.label, out)
+		}
+		// Avoid checking the echoed query string itself for beta_secret_engine.go/BetaSecretSymbol; check all body secrets:
+		for _, secret := range []string{
+			"rotateBetaSecretMasterKey",
+			"BETA_REPO_MEMORY_SECRET",
+			"beta-wip",
+			"TestBetaSecret",
+			"work/beta",
+			"Causal blame",
+			"No session touched",
+			"EMPTY_PROJECT_SECRET_ANSWER",
+			"empty-proj-0000",
+			"UNPROJECTED_WEB_SECRET_ANSWER",
+			"UNPROJECTED_WEB_SECRET_TITLE",
+			"unproj99",
+		} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s leaked %q from forbidden betaRepo / empty-project:\n%s", tc.label, secret, out)
+			}
+		}
+	}
+
+	// 5. how: restricted client widens cleanly past forbidden betaRepo CWD to work/alpha instead of hitting scoped.hidden!
+	howOut, err := callRestricted(`{"mode":"how","what":"go test"}`)
+	if err != nil {
+		t.Fatalf("restricted how failed: %v", err)
+	}
+	assertZeroBetaOrEmptyLeak("restricted how", howOut)
+	if !strings.Contains(howOut, "TestAlphaAllowed") {
+		t.Errorf("restricted how failed to widen past forbidden betaRepo CWD to work/alpha command:\n%s", howOut)
+	}
+
+	// 6. MCP resources/list and resources/read must also reject empty-project sessions for restricted client!
+	resList, code, msg := mcpResourcesListFor(dir, "restricted")
+	if code != 0 {
+		t.Fatalf("mcpResourcesListFor failed: %d %s", code, msg)
+	}
+	resJSON, _ := json.Marshal(resList)
+	assertZeroBetaOrEmptyLeak("restricted resources/list", string(resJSON))
+	if _, rCode, _ := mcpResourceReadFor(dir, "deja://session/claude:empty-proj-0000", "restricted", "http-rest-1"); rCode == 0 {
+		t.Errorf("mcpResourceReadFor allowed restricted client to read imported empty-project session")
+	}
+	if _, rCode, _ := mcpResourceReadFor(dir, "deja://session/gemini-web:unproj99", "restricted", "http-rest-1"); rCode == 0 {
+		t.Errorf("mcpResourceReadFor allowed restricted client to read literal empty-project gemini-web session")
 	}
 }

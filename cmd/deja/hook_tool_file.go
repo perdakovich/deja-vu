@@ -25,11 +25,19 @@ func fileHookLineOutsideWithEdit(dir, cwd, path, editText string, self func(inde
 	return fileHookLineOutsideWithMode(dir, cwd, path, editText, false, self)
 }
 
+func fileHookLineForRecall(dir, cwd, path string, self func(index.SessionMeta, string) bool) string {
+	return fileHookLineInternal(dir, cwd, path, "", true, false, self, nil)
+}
+
 func fileHookLineOutsideWithMode(dir, cwd, path, editText string, readOnly bool, self func(index.SessionMeta, string) bool) string {
 	return fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText, readOnly, self, nil)
 }
 
 func fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText string, readOnly bool, self func(index.SessionMeta, string) bool, used func(string) bool) string {
+	return fileHookLineInternal(dir, cwd, path, editText, readOnly, readOnly, self, used)
+}
+
+func fileHookLineInternal(dir, cwd, path, editText string, readOnly, strictReadOnlyDecision bool, self func(index.SessionMeta, string) bool, used func(string) bool) string {
 	if sources.IsAgentScratchPath(filepath.ToSlash(path)) {
 		return ""
 	}
@@ -46,6 +54,7 @@ func fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText string, readOn
 	// A hook that fires unasked is the auto activation, so a session the trust
 	// policy withholds must not even be counted here.
 	pol := policy.Load()
+	clientName := activeClientForPolicy()
 	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	var sessions int
 	var last time.Time
@@ -55,7 +64,7 @@ func fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText string, readOn
 			if !allowWeb && isWebResearchHarness(meta.Harness) {
 				continue
 			}
-			if !pol.Allows(policy.ActivationAuto, meta.Project) {
+			if !pol.Allows(policy.ActivationAuto, meta.Project) || !clientAllowsProjectStrict(pol, clientName, meta.Project) {
 				continue
 			}
 			if !fileMetaInScope(meta, path, nil) && !fileMetaInScope(meta, path, projects()) {
@@ -149,7 +158,7 @@ func fileHookLineOutsideWithModeSkipping(dir, cwd, path, editText string, readOn
 	case topicSpecific && topicClause != "":
 		dec = topicClause
 	default:
-		dec = selectFileHookDecisionClause(dir, cwd, path, promoted, editSymbols, fileSymbols, allSymbols, inScope, projects, pol, readOnly, self)
+		dec = selectFileHookDecisionClause(dir, cwd, path, promoted, editSymbols, fileSymbols, allSymbols, inScope, projects, pol, strictReadOnlyDecision, self)
 		if topicClause != "" && !strings.HasPrefix(dec, revertedLabel) && !strings.HasPrefix(dec, breakageLabel) {
 			dec = topicClause
 		}
@@ -593,6 +602,12 @@ func repoMemoryDecisionForFile(cwd, path string, allSymbols []string, pol policy
 	if root == "" || !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(root)) {
 		return ""
 	}
+	if rootClient := activeClientForPolicy(); !clientAllowsProjectStrict(pol, rootClient, sources.RepoMemoryProject(root)) {
+		rs, _ := resolveQueryScope(QueryScopeInput{CWD: root, Activation: policy.ActivationAuto})
+		if !clientAllowsProjectStrict(pol, rootClient, rs.Name()) {
+			return ""
+		}
+	}
 	entries, _, err := readRepoMemoryAndNotes(root)
 	if err != nil || len(entries) == 0 {
 		return ""
@@ -906,12 +921,13 @@ func promotedDecisionForFileIn(dir, path string, metas []index.SessionMeta) stri
 	// through an allowed session — but the note carries a project of its own,
 	// and every other reader of these notes checks it (#2506).
 	pol := policy.Load()
+	clientName := activeClientForPolicy()
 	var found []sources.PromotedNote
 	keep := func(note sources.PromotedNote) {
 		if note.State != "accepted" {
 			return
 		}
-		if note.Project != "" && !pol.Allows(policy.ActivationAuto, note.Project) {
+		if (note.Project != "" && !pol.Allows(policy.ActivationAuto, note.Project)) || !clientAllowsProjectStrict(pol, clientName, note.Project) {
 			return
 		}
 		found = append(found, note)
@@ -938,7 +954,7 @@ func promotedDecisionForFileIn(dir, path string, metas []index.SessionMeta) stri
 	}
 	if len(noteKeys) > 0 {
 		for _, note := range index.PromotedNoteMetas(dir, func(project string) bool {
-			return pol.Allows(policy.ActivationAuto, project)
+			return pol.Allows(policy.ActivationAuto, project) && clientAllowsProjectStrict(pol, clientName, project)
 		}) {
 			id := note.OrigID
 			if id == "" {

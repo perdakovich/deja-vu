@@ -179,13 +179,39 @@ func runReview(dir string, args []string, w io.Writer) error {
 }
 
 func collectReview(dir string, o reviewOptions, activation string, ensureFn func(dir, harness string) error) (reviewResult, error) {
+	return collectReviewForClient(dir, o, activation, activeClientForPolicy(), ensureFn)
+}
+
+func collectReviewForClient(dir string, o reviewOptions, activation, clientName string, ensureFn func(dir, harness string) error) (reviewResult, error) {
 	if herr := checkHarness(&o.Harness); herr != nil {
 		return reviewResult{}, herr
 	}
 	if o.Limit <= 0 {
 		o.Limit = reviewDefaultLimit
 	}
+	pol := policy.Load()
 	cwd := howCwd()
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+		}
+	}
+	if strings.TrimSpace(o.Project) != "" {
+		ps, _ := resolveQueryScope(QueryScopeInput{
+			CWD:        cwd,
+			Project:    o.Project,
+			Harness:    o.Harness,
+			Activation: activation,
+		})
+		if ps.ProjectDir != "" {
+			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: activation})
+			if !clientAllowsProjectStrict(pol, clientName, dirScope.Name()) {
+				return reviewResult{}, fmt.Errorf("project outside client scope")
+			}
+			cwd = ps.ProjectDir
+		}
+	}
 	if cwd == "" {
 		return reviewResult{}, errors.New("review needs a working directory")
 	}
@@ -194,6 +220,10 @@ func collectReview(dir string, o reviewOptions, activation string, ensureFn func
 		return reviewResult{}, errors.New("review needs a git repository")
 	}
 	repoRoot := strings.TrimSpace(rootOut)
+	repoScope, _ := resolveQueryScope(QueryScopeInput{CWD: repoRoot, Activation: activation})
+	if !clientAllowsProjectStrict(pol, clientName, repoScope.Name()) {
+		return reviewResult{}, fmt.Errorf("project outside client scope")
+	}
 
 	targetLabel, changed, err := gitReviewFiles(repoRoot, o.Rev)
 	if err != nil {
@@ -206,8 +236,7 @@ func collectReview(dir string, o reviewOptions, activation string, ensureFn func
 	}
 
 	scope := howScope(repoRoot, o.Project, false)
-	pol := policy.Load()
-	notes, notesHidden, notesIgnored := collectReviewNotes(repoRoot, scope, changed, pol, activation)
+	notes, notesHidden, notesIgnored := collectReviewNotesForClient(repoRoot, scope, changed, pol, activation, clientName)
 
 	files := changed
 	if o.Limit > 0 && len(files) > o.Limit {
@@ -228,7 +257,11 @@ func collectReview(dir string, o reviewOptions, activation string, ensureFn func
 			Project: o.Project,
 			All:     len(scope) > 0,
 		}
-		hits, bh, bi, herr := findBlameHits(dir, bt, bo, activation, io.Discard)
+		if strings.TrimSpace(o.Project) != "" && len(scope) > 0 {
+			bo.Project = ""
+			bo.Projects = scope
+		}
+		hits, bh, bi, _, herr := blameHitsForClient(dir, bt, bo, activation, clientName, io.Discard, activation == policy.ActivationMCP)
 		hidden += bh
 		ignored += bi
 		if herr != nil {
@@ -355,6 +388,10 @@ func splitNonEmptyLines(out string) []string {
 }
 
 func collectReviewNotes(repoRoot string, scope, changed []string, pol policy.Policy, activation string) ([]reviewNoteJSON, int, int) {
+	return collectReviewNotesForClient(repoRoot, scope, changed, pol, activation, activeClientForPolicy())
+}
+
+func collectReviewNotesForClient(repoRoot string, scope, changed []string, pol policy.Policy, activation, clientName string) ([]reviewNoteJSON, int, int) {
 	type fileToken struct {
 		rel  string
 		base string
@@ -374,7 +411,11 @@ func collectReviewNotes(repoRoot string, scope, changed []string, pol policy.Pol
 	var notes []reviewNoteJSON
 	var hidden, ignored int
 	seen := map[string]bool{}
-	clientProj := activeClientForPolicy()
+	var repoClientProject string
+	if repoRoot != "" {
+		rs, _ := resolveQueryScope(QueryScopeInput{CWD: repoRoot, Activation: activation})
+		repoClientProject = rs.Name()
+	}
 	addSessions := func(ss []model.Session, defaultOrigin string) {
 		for _, s := range ss {
 			inScope := len(scope) == 0 || howProjectMatches(s.Project, scope) || defaultOrigin == "repo"
@@ -411,7 +452,11 @@ func collectReviewNotes(repoRoot string, scope, changed []string, pol policy.Pol
 					ignored++
 					continue
 				}
-				if !pol.Allows(activation, policyProject) || !pol.AllowsClientProject(clientProj, policyProject) {
+				clientOK := clientAllowsProjectStrict(pol, clientName, policyProject)
+				if !clientOK && origin == "repo" && repoClientProject != "" {
+					clientOK = clientAllowsProjectStrict(pol, clientName, repoClientProject)
+				}
+				if !pol.Allows(activation, policyProject) || !clientOK {
 					hidden++
 					continue
 				}

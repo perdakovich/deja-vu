@@ -13,6 +13,9 @@ import (
 // queries `deja recall` with a symbol name, file reference, compiler diagnostic,
 // or failing test output, giving all 44 agents live repo facts even with zero history.
 func liveRecallBrief(dir, cwd, query string) string {
+	if cwd == "" {
+		cwd = howCwd()
+	}
 	return liveRecallBriefScoped(dir, cwd, "", 0, query)
 }
 
@@ -111,12 +114,17 @@ func liveRecallBriefScoped(dir, cwd, project string, offset int, query string) s
 	if policy.SourceHintsOff() || offset > 0 {
 		return ""
 	}
-	if cwd == "" {
-		cwd = howCwd()
-	}
 	query = strings.TrimSpace(query)
-	if cwd == "" || query == "" || looksLikeSessionID(query) || !cwdMatchesRecallProject(cwd, project) {
+	if query == "" || looksLikeSessionID(query) {
 		return ""
+	}
+	pol := policy.Load()
+	clientName := activeClientForPolicy()
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: policy.ActivationMCP})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+		}
 	}
 	ps, _ := resolveQueryScope(QueryScopeInput{
 		IndexDir:           dir,
@@ -126,7 +134,13 @@ func liveRecallBriefScoped(dir, cwd, project string, offset int, query string) s
 		Activation:         policy.ActivationMCP,
 	})
 	if ps.ProjectDir != "" {
-		cwd = ps.ProjectDir
+		dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: policy.ActivationMCP})
+		if clientAllowsProjectStrict(pol, clientName, dirScope.Name()) {
+			cwd = ps.ProjectDir
+		}
+	}
+	if cwd == "" || !cwdMatchesRecallProject(cwd, project) {
+		return ""
 	}
 	var self func(index.SessionMeta, string) bool
 	if len(ps.ExcludeIDs) > 0 || len(ps.ExcludeUpTo) > 0 {
@@ -138,11 +152,10 @@ func liveRecallBriefScoped(dir, cwd, project string, offset int, query string) s
 			return ok && !meta.Updated.After(cut)
 		}
 	}
-	pol := policy.Load()
 	var parts []string
 	var causal string
 	if cp := resolveRecallCausalPath(cwd, query); cp != "" {
-		if line := fileHookLineOutsideWithMode(dir, cwd, cp, "", true, self); line != "" {
+		if line := fileHookLineForRecall(dir, cwd, cp, self); line != "" {
 			causal = capRecallCausalLine(line, 320)
 		}
 	}

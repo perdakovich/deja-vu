@@ -663,10 +663,40 @@ func isOpaqueSecretToken(val string) bool {
 	return digits >= 2 && letters >= 3
 }
 
+func isInvisibleRedactRune(r rune) bool {
+	switch {
+	case r == '\u00ad' || r == '\u200b' || r == '\u2060' || r == '\ufeff':
+		return true
+	case r == '\u200e' || r == '\u200f' || r == '\u061c' ||
+		(r >= '\u202a' && r <= '\u202e') ||
+		(r >= '\u2066' && r <= '\u2069'):
+		return true
+	case r >= '\U000e0000' && r <= '\U000e007f':
+		return true
+	default:
+		return false
+	}
+}
+
+func stripInvisibleRedactRunes(s string) string {
+	if !strings.ContainsFunc(s, isInvisibleRedactRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isInvisibleRedactRune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func redactMask(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = stripInvisibleRedactRunes(s)
 	out, _ := redact.Text(s)
 	out = urlUserPassRE.ReplaceAllStringFunc(out, func(match string) string {
 		sub := urlUserPassRE.FindStringSubmatchIndex(match)

@@ -208,6 +208,10 @@ func runOrigin(dir string, args []string, w io.Writer) error {
 }
 
 func collectOrigin(dir string, o originOptions, activation string, ensureFn func(dir, harness string) error) ([]originCommitJSON, int, int, error) {
+	return collectOriginForClient(dir, o, activation, activeClientForPolicy(), ensureFn)
+}
+
+func collectOriginForClient(dir string, o originOptions, activation, clientName string, ensureFn func(dir, harness string) error) ([]originCommitJSON, int, int, error) {
 	if herr := checkHarness(&o.Harness); herr != nil {
 		return nil, 0, 0, herr
 	}
@@ -217,7 +221,32 @@ func collectOrigin(dir string, o originOptions, activation string, ensureFn func
 	if o.Limit <= 0 {
 		o.Limit = originDefaultLimit
 	}
+	pol := policy.Load()
 	cwd := howCwd()
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+		}
+	}
+	if strings.TrimSpace(o.Project) != "" {
+		ps, _ := resolveQueryScope(QueryScopeInput{
+			CWD:        cwd,
+			Project:    o.Project,
+			Harness:    o.Harness,
+			Activation: activation,
+		})
+		if ps.ProjectDir != "" {
+			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: activation})
+			if !clientAllowsProjectStrict(pol, clientName, dirScope.Name()) {
+				return nil, 0, 0, fmt.Errorf("project outside client scope")
+			}
+			cwd = ps.ProjectDir
+		}
+	}
+	if cwd == "" {
+		return nil, 0, 0, errors.New("origin: not in a git repository")
+	}
 	if _, lerr := exec.LookPath("git"); lerr != nil {
 		return nil, 0, 0, errors.New("origin: git is not installed")
 	}
@@ -226,6 +255,10 @@ func collectOrigin(dir string, o originOptions, activation string, ensureFn func
 		return nil, 0, 0, errors.New("origin: not in a git repository")
 	}
 	repoRoot := strings.TrimSpace(rootOut)
+	repoScope, _ := resolveQueryScope(QueryScopeInput{CWD: repoRoot, Activation: activation})
+	if !clientAllowsProjectStrict(pol, clientName, repoScope.Name()) {
+		return nil, 0, 0, fmt.Errorf("project outside client scope")
+	}
 
 	commits, err := gitOriginCommits(repoRoot, o.Rev, o.Limit)
 	if err != nil {
@@ -237,7 +270,7 @@ func collectOrigin(dir string, o originOptions, activation string, ensureFn func
 		}
 	}
 
-	sessions, hidden, ignored := loadOriginCandidateSessions(dir, repoRoot, commits, o, activation)
+	sessions, hidden, ignored := loadOriginCandidateSessionsForClient(dir, repoRoot, commits, o, activation, clientName)
 	results := make([]originCommitJSON, 0, len(commits))
 	for _, c := range commits {
 		results = append(results, attributeOriginCommit(repoRoot, c, sessions))
@@ -348,6 +381,10 @@ func parseOriginDiff(diff string) []originFilePatch {
 }
 
 func loadOriginCandidateSessions(dir, repoRoot string, commits []originCommit, o originOptions, activation string) ([]model.Session, int, int) {
+	return loadOriginCandidateSessionsForClient(dir, repoRoot, commits, o, activation, activeClientForPolicy())
+}
+
+func loadOriginCandidateSessionsForClient(dir, repoRoot string, commits []originCommit, o originOptions, activation, clientName string) ([]model.Session, int, int) {
 	metas, err := index.AllMeta(dir)
 	if err != nil {
 		return nil, 0, 0
@@ -390,7 +427,7 @@ func loadOriginCandidateSessions(dir, repoRoot string, commits []originCommit, o
 		if !touchedBase {
 			continue
 		}
-		if !metaVisible(pol, activation, meta) {
+		if !metaVisible(pol, activation, meta, clientName) {
 			if sources.HarnessExcluded(meta.Harness) || pol.Ignored(meta.Path, meta.Project) {
 				ignored++
 			} else {

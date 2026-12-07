@@ -11,6 +11,10 @@ import (
 )
 
 func mcpWip(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpWipFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpWipFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpWipArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -24,7 +28,7 @@ func mcpWip(dir, name string, raw json.RawMessage) (string, int, error) {
 	if _, err := index.EnsureForSearchStale(dir, search.Options{Harness: a.Harness}, mcpProgress()); err != nil {
 		return "", 0, err
 	}
-	res, err := wipSessionFor(dir, a.Project, a.Harness, policy.ActivationMCP)
+	res, err := wipSessionForClient(dir, a.Project, a.Harness, policy.ActivationMCP, clientName)
 	if err != nil {
 		return "", 0, err
 	}
@@ -62,6 +66,10 @@ func mcpWip(dir, name string, raw json.RawMessage) (string, int, error) {
 }
 
 func mcpReview(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpReviewFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpReviewFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpReviewArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -79,12 +87,12 @@ func mcpReview(dir, name string, raw json.RawMessage) (string, int, error) {
 	if line := buildingNowForAgent(dir); line != "" {
 		return line, 0, nil
 	}
-	res, err := collectReview(dir, reviewOptions{
+	res, err := collectReviewForClient(dir, reviewOptions{
 		Rev:     strings.TrimSpace(a.Rev),
 		Harness: a.Harness,
 		Project: a.Project,
 		Limit:   limit,
-	}, policy.ActivationMCP, func(d, h string) error {
+	}, policy.ActivationMCP, clientName, func(d, h string) error {
 		_, e := index.EnsureForSearchStale(d, search.Options{Harness: h}, mcpProgress())
 		return e
 	})
@@ -113,6 +121,10 @@ func mcpReview(dir, name string, raw json.RawMessage) (string, int, error) {
 }
 
 func mcpOrigin(dir, name string, raw json.RawMessage) (string, int, error) {
+	return mcpOriginFor(dir, name, raw, mcpActiveClientName())
+}
+
+func mcpOriginFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
 	var a mcpOriginArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -130,12 +142,12 @@ func mcpOrigin(dir, name string, raw json.RawMessage) (string, int, error) {
 	if line := buildingNowForAgent(dir); line != "" {
 		return line, 0, nil
 	}
-	results, hidden, ignored, err := collectOrigin(dir, originOptions{
+	results, hidden, ignored, err := collectOriginForClient(dir, originOptions{
 		Rev:     strings.TrimSpace(a.Rev),
 		Harness: a.Harness,
 		Project: a.Project,
 		Limit:   limit,
-	}, policy.ActivationMCP, func(d, h string) error {
+	}, policy.ActivationMCP, clientName, func(d, h string) error {
 		_, e := index.EnsureForSearchStale(d, search.Options{Harness: h}, mcpProgress())
 		return e
 	})

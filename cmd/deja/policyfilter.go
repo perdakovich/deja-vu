@@ -18,7 +18,7 @@ func policyAllowsProject(pol policy.Policy, activation, project string) bool {
 }
 
 func policyAllowsProjectForClient(pol policy.Policy, activation, clientName, project string) bool {
-	return pol.Allows(activation, project) && pol.AllowsClientProject(clientName, project)
+	return pol.Allows(activation, project) && clientAllowsProjectStrict(pol, clientName, project)
 }
 
 // clientAllowsProjectStrict enforces pol.AllowsClientProject while also
@@ -29,7 +29,47 @@ func clientAllowsProjectStrict(pol policy.Policy, clientName, project string) bo
 	if p == "" {
 		return pol.AllowsClientProject(clientName, "*")
 	}
-	return pol.AllowsClientProject(clientName, p)
+	if pol.AllowsClientProject(clientName, p) {
+		return true
+	}
+	if strings.HasPrefix(p, model.RepoOriginPrefix) {
+		bare := strings.TrimSpace(strings.TrimPrefix(p, model.RepoOriginPrefix))
+		if bare == "" {
+			return pol.AllowsClientProject(clientName, "*")
+		}
+		return pol.AllowsClientProject(clientName, bare)
+	}
+	return false
+}
+
+func allowedClientProjects(pol policy.Policy, clientName string) []string {
+	c := policy.NormalizeClient(clientName)
+	if c == "" {
+		return nil
+	}
+	var rule policy.ClientRule
+	var found bool
+	if r, ok := pol.Clients[c]; ok {
+		rule, found = r, true
+	} else {
+		for k, r := range pol.Clients {
+			if policy.NormalizeClient(k) == c {
+				rule, found = r, true
+				break
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	var out []string
+	for _, p := range rule.Projects {
+		p = strings.TrimSpace(p)
+		if p != "" && p != "*" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // metaVisible reports whether a manifest entry passes all three visibility
@@ -47,7 +87,7 @@ func metaVisible(pol policy.Policy, activation string, m index.SessionMeta, clie
 	if sources.HarnessExcluded(m.Harness) || pol.Ignored(m.Path, m.Project) {
 		return false
 	}
-	if !pol.AllowsClientProject(c, m.Project) {
+	if !clientAllowsProjectStrict(pol, c, m.Project) {
 		return false
 	}
 	return activation == "" || pol.Allows(activation, m.Project)
@@ -59,7 +99,7 @@ func metaVisibleAllow(pol policy.Policy, allow func(string) bool, m index.Sessio
 	if sources.HarnessExcluded(m.Harness) || pol.Ignored(m.Path, m.Project) {
 		return false
 	}
-	if !pol.AllowsClientProject(activeClientForPolicy(), m.Project) {
+	if !clientAllowsProjectStrict(pol, activeClientForPolicy(), m.Project) {
 		return false
 	}
 	return allow == nil || allow(m.Project)

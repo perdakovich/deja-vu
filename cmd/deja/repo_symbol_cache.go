@@ -91,12 +91,14 @@ type repoSymbolMap struct {
 }
 
 const (
-	repoSymbolDiskMagic   = "DJSYMM01"
-	repoSymbolDiskTTL     = 60 * time.Second
-	repoSymbolDiskVersion = 3
-	repoSymbolDiskHdrLen  = 8 + 4 + 1 + 8
-	maxSymDiskStrings     = 4_000_000
-	maxSymDiskEntries     = 4_000_000
+	repoSymbolDiskMagic       = "DJSYMM01"
+	repoSymbolDiskTTL         = 24 * time.Hour
+	repoSymbolDiskFallbackTTL = 60 * time.Second
+	repoSymbolDiskVersion     = 3
+	repoSymbolDiskHdrLen      = 8 + 4 + 1 + 8
+	maxSymDiskStrings         = 4_000_000
+	maxSymDiskEntries         = 4_000_000
+	repoSymbolMtimeMaxFiles   = 4096
 )
 
 var (
@@ -109,6 +111,31 @@ var (
 	repoSymbolScanMinFilesBeforeDeadline       = 128
 	repoSymbolScanHook                   func(string)
 )
+
+func repoSymbolMtimeLimit() int {
+	return max(repoSymbolScanMaxFiles, repoSymbolMtimeMaxFiles)
+}
+
+func repoSymbolMapHasFullMtimeCoverage(cached repoSymbolMap) bool {
+	if len(cached.dirMtimes) == 0 || cached.capped {
+		return false
+	}
+	if cached.numFiles == 0 {
+		return true
+	}
+	return len(cached.fileMtimes) > 0 && len(cached.fileMtimes) >= cached.numFiles
+}
+
+func repoSymbolDiskExpired(cached repoSymbolMap) bool {
+	if cached.at.IsZero() {
+		return true
+	}
+	age := time.Since(cached.at)
+	if repoSymbolMapHasFullMtimeCoverage(cached) {
+		return age >= repoSymbolDiskTTL
+	}
+	return age >= repoSymbolDiskFallbackTTL
+}
 
 func repoSymbolMapMtimesMatch(cached repoSymbolMap) bool {
 	if len(cached.dirMtimes) == 0 {
@@ -133,7 +160,16 @@ func repoSymbolMapMtimesMatch(cached repoSymbolMap) bool {
 }
 
 func repoSymbolMapFresh(cached repoSymbolMap) bool {
-	if cached.at.IsZero() || time.Since(cached.at) >= 5*time.Second {
+	if cached.at.IsZero() {
+		return false
+	}
+	if repoSymbolMapHasFullMtimeCoverage(cached) {
+		if time.Since(cached.at) >= repoSymbolDiskTTL {
+			return false
+		}
+		return repoSymbolMapMtimesMatch(cached)
+	}
+	if time.Since(cached.at) >= 5*time.Second {
 		return false
 	}
 	return repoSymbolMapMtimesMatch(cached)
@@ -472,7 +508,7 @@ func parseRepoSymbolHeaderSnapshot(data []byte, allowExpired bool) (time.Time, b
 		return time.Time{}, false, false
 	}
 	at := time.Unix(0, atNano)
-	expired := time.Since(at) >= repoSymbolDiskTTL
+	expired := time.Since(at) >= repoSymbolDiskTTL || (data[12] == 1 && time.Since(at) >= repoSymbolDiskFallbackTTL)
 	if expired && !allowExpired {
 		return time.Time{}, false, true
 	}
@@ -627,7 +663,7 @@ func decodeRepoSymbolMapSnapshot(data []byte, cwd string, allowExpired bool) (re
 	if cwd != "" {
 		cleanCWD = filepath.Clean(cwd)
 	}
-	return repoSymbolMap{
+	idx := repoSymbolMap{
 		at:         at,
 		cwd:        cleanCWD,
 		files:      files,
@@ -643,7 +679,14 @@ func decodeRepoSymbolMapSnapshot(data []byte, cwd string, allowExpired bool) (re
 		fileSizes:  fileSizes,
 		numFiles:   numFiles,
 		capped:     data[12] == 1,
-	}, true, expired
+	}
+	if repoSymbolDiskExpired(idx) {
+		expired = true
+		if !allowExpired {
+			return repoSymbolMap{}, false, true
+		}
+	}
+	return idx, true, expired
 }
 
 func loadRepoSymbolMapFromDisk(dir, scanRoot, cwd string) (repoSymbolMap, bool) {
@@ -686,7 +729,11 @@ func repoSymbolMapCachedForRoot(dir, scanRoot, cwd string, allowExpired bool) (r
 	cleanCWD := filepath.Clean(cwd)
 	if v, ok := repoSymbolMapCache.Load(scanRoot); ok {
 		if cached, ok := v.(repoSymbolMap); ok && cached.cwd == cleanCWD && !cached.at.IsZero() {
-			expired := time.Since(cached.at) >= 5*time.Second
+			ttl := 5 * time.Second
+			if repoSymbolMapHasFullMtimeCoverage(cached) {
+				ttl = repoSymbolDiskTTL
+			}
+			expired := time.Since(cached.at) >= ttl
 			if (!expired || allowExpired) && repoSymbolMapMtimesMatch(cached) {
 				return cached, true, expired
 			}
@@ -776,7 +823,7 @@ func loadRepoSymbolMapTo(dir, cwd string) repoSymbolMap {
 		return nil
 	})
 	idx.numFiles = len(idx.files)
-	if idx.numFiles > 64 {
+	if idx.numFiles > repoSymbolMtimeLimit() {
 		idx.fileMtimes = nil
 		idx.fileSizes = nil
 	}
@@ -809,11 +856,9 @@ func indexWalkedRepoFileBounded(cwd, scanRoot, p string, d fs.DirEntry, idx *rep
 		rel = r2
 	}
 	info, infoErr := d.Info()
-	if len(idx.files) < 64 {
+	if infoErr != nil || d.Type()&fs.ModeSymlink != 0 {
 		if st, stErr := os.Stat(p); stErr == nil {
 			info, infoErr = st, nil
-			idx.fileMtimes[p] = st.ModTime().UnixNano()
-			idx.fileSizes[p] = st.Size()
 		}
 	}
 	maxFile := maxRepoSymbolFileBytes
@@ -822,6 +867,10 @@ func indexWalkedRepoFileBounded(cwd, scanRoot, p string, d fs.DirEntry, idx *rep
 			idx.capped = true
 			return false
 		}
+	}
+	if infoErr == nil && len(idx.files) < repoSymbolMtimeLimit() {
+		idx.fileMtimes[p] = info.ModTime().UnixNano()
+		idx.fileSizes[p] = info.Size()
 	}
 	rel = filepath.ToSlash(rel)
 	ext := filepath.Ext(d.Name())

@@ -306,6 +306,9 @@ func recordOffsetsCover(dir string, f *os.File) (int64, bool) {
 		return 0, false
 	}
 	covered := int64(binary.LittleEndian.Uint64(b[8:])) //nolint:gosec // written from a non-negative size
+	if covered < 0 {
+		return 0, false
+	}
 	if fi, statErr := f.Stat(); statErr != nil || fi.Size() < covered {
 		return 0, false
 	}
@@ -420,10 +423,8 @@ func loadCachedRecordOffsets(dir string, f *os.File) (*cachedRecordOffsets, int6
 	records := int64(binary.LittleEndian.Uint64(b[16:])) //nolint:gosec // written from a non-negative count
 	var fp [sha256.Size]byte
 	copy(fp[:], b[24:24+sha256.Size])
-	nkeys := int(binary.LittleEndian.Uint32(b[24+sha256.Size:]))
-	dirStart := recordOffsetsHeaderSize
-	dataStart := dirStart + 16*nkeys
-	if nkeys < 0 || dataStart > len(b) || logSize < covered {
+	nkeys, _, _, ok := recordOffsetsDataStart(b)
+	if !ok || covered < 0 || logSize < covered {
 		return nil, 0, errNoRecordOffsets
 	}
 	if got, err := recordLogFingerprint(f, covered); err != nil || got != fp {
@@ -483,7 +484,7 @@ func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordO
 	var fp [sha256.Size]byte
 	copy(fp[:], b[24:24+sha256.Size])
 	nkeys, _, _, ok := recordOffsetsDataStart(b)
-	if !ok {
+	if !ok || covered < 0 {
 		return recordOffsets{}, errNoRecordOffsets
 	}
 	fi, err := f.Stat()

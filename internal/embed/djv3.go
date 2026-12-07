@@ -19,6 +19,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/search"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 var magicDJV3 = [4]byte{'D', 'J', 'V', '3'}
@@ -998,6 +999,7 @@ var (
 		path      string
 		size      int64
 		mod       time.Time
+		enc       bool
 		walExists bool
 		walSize   int64
 		walMod    time.Time
@@ -1010,6 +1012,8 @@ func invalidateMmapMemo() {
 	var old *mmapRegion
 	mmapMemo.Lock()
 	mmapMemo.path = ""
+	mmapMemo.enc = false
+	mmapMemo.walExists, mmapMemo.walSize, mmapMemo.walMod = false, 0, time.Time{}
 	old = mmapMemo.region
 	mmapMemo.region = nil
 	if mmapMemo.timer != nil {
@@ -1030,6 +1034,8 @@ func touchMmapMemoLocked() {
 		var old *mmapRegion
 		mmapMemo.Lock()
 		mmapMemo.path = ""
+		mmapMemo.enc = false
+		mmapMemo.walExists, mmapMemo.walSize, mmapMemo.walMod = false, 0, time.Time{}
 		old = mmapMemo.region
 		mmapMemo.region = nil
 		mmapMemo.Unlock()
@@ -1040,9 +1046,50 @@ func touchMmapMemoLocked() {
 }
 
 func openMmapRegion(dir string) (*mmapRegion, error) {
-	data, cleanup, err := mmapReadFile(Path(dir))
+	dek, err := vault.CheckUnlocked(dir)
 	if err != nil {
+		invalidateMmapMemo()
 		return nil, err
+	}
+	if len(dek) > 0 {
+		defer clear(dek)
+	}
+	return openMmapRegionWithDEK(dir, dek)
+}
+
+func openMmapRegionWithDEK(dir string, dek []byte) (*mmapRegion, error) {
+	enc := len(dek) > 0
+	var (
+		data    []byte
+		cleanup func() error
+	)
+	if enc {
+		f, err := os.Open(Path(dir))
+		if err != nil {
+			return nil, err
+		}
+		sr, sErr := vault.NewStreamReader(f, dek, vault.DomainEmbed)
+		if sErr != nil {
+			_ = f.Close()
+			return nil, sErr
+		}
+		plain, pErr := io.ReadAll(sr)
+		_ = f.Close()
+		if pErr != nil {
+			clear(plain)
+			return nil, pErr
+		}
+		data = plain
+		cleanup = func() error {
+			clear(plain)
+			return nil
+		}
+	} else {
+		var err error
+		data, cleanup, err = mmapReadFile(Path(dir))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(data) < 4 {
 		_ = cleanup()
@@ -1058,6 +1105,10 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 		if perr != nil {
 			_ = cleanup()
 			return nil, perr
+		}
+		if enc && djv3ExpectedBytes(p) != len(data) {
+			_ = cleanup()
+			return nil, errors.New("unexpected trailing data in encrypted vector sidecar")
 		}
 		reg.format = "DJV3"
 		reg.version = p.version
@@ -1078,6 +1129,10 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 			_ = cleanup()
 			return nil, perr
 		}
+		if enc && djv2ExpectedBytes(p) != len(data) {
+			_ = cleanup()
+			return nil, errors.New("unexpected trailing data in encrypted vector sidecar")
+		}
 		reg.format = "DJV2"
 		reg.version = p.version
 		reg.dim = p.dim
@@ -1092,11 +1147,15 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 		reg.keys = p.keys
 		reg.djv2 = p
 	case magic:
-		car, verr := readDJV1Body(bytes.NewReader(data[4:]))
+		br := bytes.NewReader(data[4:])
+		car, verr := readDJV1Body(br)
 		_ = cleanup()
 		reg.cleanup = nil
 		if verr != nil {
 			return nil, verr
+		}
+		if enc && br.Len() > 0 {
+			return nil, errors.New("unexpected trailing data in encrypted vector sidecar")
 		}
 		reg.format = "DJV1"
 		reg.version = car.Version
@@ -1107,6 +1166,16 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 		reg.count = len(car.Vectors)
 		reg.uniqueVecs = len(car.Vectors)
 		reg.djv1Vecs = car.Vectors
+		if enc {
+			vecs := reg.djv1Vecs
+			reg.cleanup = func() error {
+				for i := range vecs {
+					clear(vecs[i].Values)
+				}
+				clear(vecs)
+				return nil
+			}
+		}
 		keyIdx := make(map[string]struct{}, min(len(car.Vectors), 1024))
 		for _, v := range car.Vectors {
 			if _, ok := keyIdx[v.Key]; !ok {
@@ -1119,42 +1188,44 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 		return nil, errors.New("invalid vector sidecar")
 	}
 
-	walGen, walCov, rawWAL, _ := readWAL(WALPath(dir), reg.model, reg.dim)
-	if walGen != "" {
-		reg.gen = walGen
-	}
-	if walCov > 0 {
-		reg.covered = walCov
-	}
-	if len(rawWAL) > 0 {
-		// Deduplicate WAL rows by non-zero Ident, keeping the latest write.
-		dedupIdx := make(map[uint64]int, len(rawWAL))
-		dedup := make([]Vector, 0, len(rawWAL))
-		for _, v := range rawWAL {
-			if v.Ident != 0 {
-				if idx, dup := dedupIdx[v.Ident]; dup {
-					dedup[idx] = v
-					continue
-				}
-				dedupIdx[v.Ident] = len(dedup)
-			}
-			dedup = append(dedup, v)
+	if !enc {
+		walGen, walCov, rawWAL, _ := readWAL(WALPath(dir), reg.model, reg.dim)
+		if walGen != "" {
+			reg.gen = walGen
 		}
-		reg.walVecs = dedup
-		if len(dedupIdx) > 0 && reg.count > 0 {
-			var shadowed []bool
-			for i := range reg.count {
-				id := reg.baseIdentAt(i)
-				if id != 0 {
-					if _, ov := dedupIdx[id]; ov {
-						if shadowed == nil {
-							shadowed = make([]bool, reg.count)
+		if walCov > 0 {
+			reg.covered = walCov
+		}
+		if len(rawWAL) > 0 {
+			// Deduplicate WAL rows by non-zero Ident, keeping the latest write.
+			dedupIdx := make(map[uint64]int, len(rawWAL))
+			dedup := make([]Vector, 0, len(rawWAL))
+			for _, v := range rawWAL {
+				if v.Ident != 0 {
+					if idx, dup := dedupIdx[v.Ident]; dup {
+						dedup[idx] = v
+						continue
+					}
+					dedupIdx[v.Ident] = len(dedup)
+				}
+				dedup = append(dedup, v)
+			}
+			reg.walVecs = dedup
+			if len(dedupIdx) > 0 && reg.count > 0 {
+				var shadowed []bool
+				for i := range reg.count {
+					id := reg.baseIdentAt(i)
+					if id != 0 {
+						if _, ov := dedupIdx[id]; ov {
+							if shadowed == nil {
+								shadowed = make([]bool, reg.count)
+							}
+							shadowed[i] = true
 						}
-						shadowed[i] = true
 					}
 				}
+				reg.shadowed = shadowed
 			}
-			reg.shadowed = shadowed
 		}
 	}
 	if reg.corpusSigma <= 0 && reg.format != "DJV1" && reg.dim >= 2 && reg.uniqueVecs == 0 && len(reg.walVecs) >= 2 {
@@ -1184,6 +1255,16 @@ func OpenMmap(dir string) (*MmapSidecar, error) {
 // Callers must still call Close() to release their reference; underlying Munmap
 // waits until both active callers and cache eviction release all refs.
 func OpenMmapCached(dir string) (*MmapSidecar, error) {
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		invalidateMmapMemo()
+		return nil, err
+	}
+	enc := len(dek) > 0
+	if enc {
+		defer clear(dek)
+	}
+
 	path := Path(dir)
 	st, err := os.Stat(path)
 	if err != nil {
@@ -1192,8 +1273,10 @@ func OpenMmapCached(dir string) (*MmapSidecar, error) {
 	var walExists bool
 	var walSize int64
 	var walMod time.Time
-	if wst, werr := os.Stat(WALPath(dir)); werr == nil {
-		walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
+	if !enc {
+		if wst, werr := os.Stat(WALPath(dir)); werr == nil {
+			walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
+		}
 	}
 
 	check := func() (*MmapSidecar, bool) {
@@ -1201,6 +1284,7 @@ func OpenMmapCached(dir string) (*MmapSidecar, error) {
 		defer mmapMemo.Unlock()
 		if mmapMemo.region != nil &&
 			mmapMemo.path == path &&
+			mmapMemo.enc == enc &&
 			mmapMemo.size == st.Size() &&
 			mmapMemo.mod.Equal(st.ModTime()) &&
 			mmapMemo.walExists == walExists &&
@@ -1223,7 +1307,7 @@ func OpenMmapCached(dir string) (*MmapSidecar, error) {
 		return m, nil
 	}
 
-	reg, err := openMmapRegion(dir)
+	reg, err := openMmapRegionWithDEK(dir, dek)
 	if err != nil {
 		return nil, err
 	}
@@ -1235,7 +1319,7 @@ func OpenMmapCached(dir string) (*MmapSidecar, error) {
 	var prev *mmapRegion
 	mmapMemo.Lock()
 	prev = mmapMemo.region
-	mmapMemo.path, mmapMemo.size, mmapMemo.mod = path, st.Size(), st.ModTime()
+	mmapMemo.path, mmapMemo.size, mmapMemo.mod, mmapMemo.enc = path, st.Size(), st.ModTime(), enc
 	mmapMemo.walExists, mmapMemo.walSize, mmapMemo.walMod = walExists, walSize, walMod
 	mmapMemo.region = reg
 	touchMmapMemoLocked()

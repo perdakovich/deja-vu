@@ -684,9 +684,6 @@ func looksLikeExistingFileForBlameIn(cwd, subj string) bool {
 	p := cand
 	if !filepath.IsAbs(p) {
 		if cwd == "" {
-			cwd = howCwd()
-		}
-		if cwd == "" {
 			return false
 		}
 		p = filepath.Join(cwd, p)
@@ -696,6 +693,10 @@ func looksLikeExistingFileForBlameIn(cwd, subj string) bool {
 }
 
 func inferAutoMCPMode(raw json.RawMessage) string {
+	return inferAutoMCPModeFor(raw, mcpActiveClientName())
+}
+
+func inferAutoMCPModeFor(raw json.RawMessage, clientName string) string {
 	var args map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "orient"
@@ -728,11 +729,21 @@ func inferAutoMCPMode(raw json.RawMessage) string {
 		return "orient"
 	}
 	checkCWD := howCwd()
+	pol := policy.Load()
+	if checkCWD != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: checkCWD, Activation: policy.ActivationMCP})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			checkCWD = ""
+		}
+	}
 	if projRaw, ok := args["project"]; ok && nonEmptyJSONValue(projRaw) {
 		var proj string
 		if json.Unmarshal(projRaw, &proj) == nil && strings.TrimSpace(proj) != "" {
 			if ps, err := resolveQueryScope(QueryScopeInput{CWD: checkCWD, Project: proj, Activation: policy.ActivationMCP}); err == nil && ps.ProjectDir != "" {
-				checkCWD = ps.ProjectDir
+				dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: policy.ActivationMCP})
+				if clientAllowsProjectStrict(pol, clientName, dirScope.Name()) {
+					checkCWD = ps.ProjectDir
+				}
 			}
 		}
 	}
@@ -770,7 +781,7 @@ func callMCPToolServedFor(dir, name string, raw json.RawMessage, served *int, cl
 	run := func() {
 		out, err = callMCPToolRawFor(dir, name, raw, served, clientName, connID)
 	}
-	if currentMCPClientSession() == nil && (clientName != "" || connID != "") {
+	if currentMCPClientSession() == nil {
 		withMCPClientSession(&mcpClientSession{connID: connID, client: clientName}, run)
 	} else {
 		run()
@@ -912,7 +923,7 @@ func callMCPDejaDispatch(dir string, raw json.RawMessage, served *int, clientNam
 		if strings.TrimSpace(a.View) != "" {
 			mode = "inspect"
 		} else {
-			mode = inferAutoMCPMode(raw)
+			mode = inferAutoMCPModeFor(raw, clientName)
 		}
 	} else if strings.TrimSpace(a.View) != "" && (mode == "context" || mode == "digest" || mode == "recall_context") {
 		mode = "inspect"
@@ -938,7 +949,18 @@ func checkMCPReadToolAccessFor(dir, clientName, name string, raw json.RawMessage
 			Project string `json:"project"`
 		}
 		_ = json.Unmarshal(raw, &scope)
-		return checkMCPAccessAs(dir, clientName, "read", scope.Project)
+		proj := strings.TrimSpace(scope.Project)
+		if proj != "" && (filepath.IsAbs(proj) || proj == "~" || strings.HasPrefix(proj, "~/") || strings.HasPrefix(proj, "~\\")) {
+			if !policy.Load().AllowsClientProject(clientName, proj) {
+				if ps, err := resolveQueryScope(QueryScopeInput{Project: proj, Activation: policy.ActivationMCP}); err == nil && ps.ProjectDir != "" {
+					dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: policy.ActivationMCP})
+					if n := dirScope.Name(); n != "" {
+						proj = n
+					}
+				}
+			}
+		}
+		return checkMCPAccessAs(dir, clientName, "read", proj)
 	}
 	return nil
 }
@@ -1087,11 +1109,11 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 		usage.RecordServedFromInto(dir, "inspect", text, connID, 1, 0, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 		return text, nil
 	case "wip":
-		return recordedMCPAnswerFor(dir, connID, usage.KindWip, func() (string, int, error) { return mcpWip(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindWip, func() (string, int, error) { return mcpWipFor(dir, name, raw, clientName) })
 	case "review":
-		return recordedMCPAnswerFor(dir, connID, usage.KindReview, func() (string, int, error) { return mcpReview(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindReview, func() (string, int, error) { return mcpReviewFor(dir, name, raw, clientName) })
 	case "origin":
-		return recordedMCPAnswerFor(dir, connID, usage.KindOrigin, func() (string, int, error) { return mcpOrigin(dir, name, raw) })
+		return recordedMCPAnswerFor(dir, connID, usage.KindOrigin, func() (string, int, error) { return mcpOriginFor(dir, name, raw, clientName) })
 	case "remember":
 		var a mcpRememberArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
@@ -1614,8 +1636,16 @@ func mcpHowFor(dir, name string, raw json.RawMessage, clientName string) (string
 	// The project of the working directory unless the caller named one: the
 	// agent asking is standing in the repository it means, and a machine-wide
 	// answer put another project's wrapper at the top (#3705).
+	howCWD := howCwd()
+	if howCWD != "" {
+		pol := policy.Load()
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: howCWD, Activation: policy.ActivationMCP})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			howCWD = ""
+		}
+	}
 	resolvedScope, _ := resolveQueryScope(QueryScopeInput{
-		CWD:        howCwd(),
+		CWD:        howCWD,
 		Project:    a.Project,
 		Activation: policy.ActivationMCP,
 	})

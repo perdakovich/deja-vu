@@ -12,6 +12,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 func extractTargetQueryWords(cwd, asked string) map[string]bool {
@@ -384,12 +385,15 @@ func collectHistoricalMatchedDocs(dir, cwd string, qTerms []string, skip map[str
 		if (skip != nil && skip[m.ID]) || len(m.Touched) == 0 || !pol.Allows(policy.ActivationAuto, m.Project) {
 			continue
 		}
+		if !cwdAllowsWebResearchHarnesses(cwd) && isWebResearchHarness(m.Harness) {
+			continue
+		}
 		if len(projNames) > 0 && !slices.Contains(projNames, m.Project) {
 			continue
 		}
 		totalProj++
-		titleLow := strings.ToLower(m.Title)
-		hay := titleLow + " " + strings.ToLower(m.Settled)
+		titleLow := strings.ToLower(stripAntigravityBoilerplate(m.Title))
+		hay := titleLow + " " + strings.ToLower(stripAntigravityBoilerplate(m.Settled))
 		var hits []string
 		var tHits map[string]bool
 		for _, qt := range qTerms {
@@ -543,10 +547,28 @@ func historicalTitleTouchedBoost(dir, cwd, asked string, skip map[string]bool) (
 	return aggregateQualifiedHistBoosts(qualifiedDocs, fileSessionDF, hubFileCap)
 }
 
+func sessionBelongsToCwdProject(cwd, project string, projNames []string) bool {
+	if project == "" {
+		return len(projNames) == 0 && sources.RepoRoot(cwd) != ""
+	}
+	if len(projNames) > 0 {
+		for _, cand := range projNames {
+			if cand != "" && (strings.EqualFold(project, cand) || index.ProjectInScope(project, cand)) {
+				return true
+			}
+		}
+		return false
+	}
+	plain := sources.PlainProjectName(cwd)
+	return plain != "" && (strings.EqualFold(project, plain) || index.ProjectEndsWithSegment(project, plain))
+}
+
 func sessionActionMapLineForPrompt(dir, cwd, asked string, ss []model.Session, skip map[string]bool) string {
-	if dir == "" || cwd == "" || len(ss) == 0 {
+	if dir == "" || cwd == "" || len(ss) == 0 || safeScanRoot(cwd) == "" {
 		return ""
 	}
+	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	var idx repoSymbolMap
 	var byRel map[string]repoFileEntry
@@ -559,8 +581,20 @@ func sessionActionMapLineForPrompt(dir, cwd, asked string, ss []model.Session, s
 	hubFileCap := projectHubFileCap(dir, cwd, skip)
 	var targets []string
 	for _, s := range ss {
+		if !allowWeb && isWebResearchHarness(s.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s.Project, projNames) {
+			continue
+		}
 		meta, ok := sessionMetaForTouched(dir, s)
 		if !ok || len(meta.Touched) == 0 {
+			continue
+		}
+		if !allowWeb && isWebResearchHarness(meta.Harness) {
+			continue
+		}
+		if meta.Project != "" && !sessionBelongsToCwdProject(cwd, meta.Project, projNames) {
 			continue
 		}
 		resolved, okT := filterAndRankTouchedTargetsWithDFMemo(cwd, &idx, &byRel, qWords, fileSessionDF, meta.Touched, 36, pathMemo)
@@ -597,7 +631,7 @@ func rankedTouchedConsensusLine(dir, cwd string, ranked []model.Session, matched
 }
 
 func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.Session, matched, strong []int, seen, skip map[string]bool) (string, string) {
-	if dir == "" || cwd == "" || len(ranked) == 0 {
+	if dir == "" || cwd == "" || len(ranked) == 0 || safeScanRoot(cwd) == "" {
 		return "", ""
 	}
 	fi, err := os.Stat(cwd)
@@ -606,6 +640,7 @@ func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.
 	}
 	pol := policy.Load()
 	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	if asked != "" && len(qWords) == 0 {
 		return "", ""
@@ -629,7 +664,10 @@ func rankedTouchedConsensusLineForPrompt(dir, cwd, asked string, ranked []model.
 		if s.Kind == "cron" || !pol.Allows(policy.ActivationAuto, s.Project) {
 			continue
 		}
-		if len(projNames) > 0 && s.Project != "" && !slices.Contains(projNames, s.Project) {
+		if !allowWeb && isWebResearchHarness(s.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s.Project, projNames) {
 			continue
 		}
 		mCount, sCount := 0, 0
@@ -740,7 +778,11 @@ func allowTwoTermLeafMatch(qWords map[string]bool, touched []string, fileSession
 }
 
 func singleStrongSessionTouchedLineWithDF(dir, cwd, asked string, ranked []model.Session, matched, strong []int, seen, skip map[string]bool, pol policy.Policy, fileSessionDF map[string]int, hubFileCap int) (string, string) {
+	if safeScanRoot(cwd) == "" {
+		return "", ""
+	}
 	projNames := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	qWords := extractTargetQueryWords(cwd, asked)
 	if asked != "" && len(qWords) == 0 {
 		return "", ""
@@ -754,7 +796,10 @@ func singleStrongSessionTouchedLineWithDF(dir, cwd, asked string, ranked []model
 		if (skip != nil && skip[s0.ID]) || s0.Kind == "cron" || !pol.Allows(policy.ActivationAuto, s0.Project) {
 			continue
 		}
-		if len(projNames) > 0 && !slices.Contains(projNames, s0.Project) {
+		if !allowWeb && isWebResearchHarness(s0.Harness) {
+			continue
+		}
+		if !sessionBelongsToCwdProject(cwd, s0.Project, projNames) {
 			continue
 		}
 		m0, s0Count := 0, 0
@@ -819,6 +864,7 @@ func singleStrongSessionTouchedLineWithDF(dir, cwd, asked string, ranked []model
 func resolveRepoTouchedTargetsMemo(cwd string, touched []string, memo *touchedPathMemo) []string {
 	var primary, tests []string
 	seen := map[string]bool{}
+	cwdRepo := sources.RepoRoot(cwd)
 	for _, raw := range touched {
 		var rel string
 		if memo != nil {
@@ -850,6 +896,9 @@ func resolveRepoTouchedTargetsMemo(cwd string, touched []string, memo *touchedPa
 			continue
 		}
 		abs := filepath.Join(cwd, filepath.FromSlash(rel))
+		if fileRepo := sources.RepoRoot(filepath.Dir(abs)); fileRepo != "" && fileRepo != cwdRepo {
+			continue
+		}
 		var exists bool
 		if memo != nil {
 			if cached, ok := memo.exists[abs]; ok {
@@ -899,7 +948,10 @@ func formatLocalizedTargetsLine(dir, cwd, prefix string, targets []string, skip 
 			co = coupledCommitGuardForFiles(cwd, []string{primary})
 		}
 	}
-	ran := fileHookRanLineFor(dir, primary, inScope)
+	ran := fileHookRanLineFor(dir, primary, filterFocusedRanMetas(inScope))
+	if ran != "" && !ranMatchesFileTarget(cwd, primary, ran) {
+		ran = ""
+	}
 	if ran == "" {
 		_, fileSyms := fileHookSymbols(cwd, primary, "")
 		ran = siblingTestLineFor(cwd, primary, fileSyms)
@@ -919,9 +971,13 @@ func scopedFileSessionsForPrompt(dir, cwd, rel string, skip map[string]bool) []i
 	}
 	pol := policy.Load()
 	projects := cachedProjectNameCandidates(cwd)
+	allowWeb := cwdAllowsWebResearchHarnesses(cwd)
 	var inScope []index.SessionMeta
 	for _, meta := range index.FileSessions(dir, rel) {
 		if skip != nil && skip[meta.ID] {
+			continue
+		}
+		if !allowWeb && isWebResearchHarness(meta.Harness) {
 			continue
 		}
 		if !pol.Allows(policy.ActivationAuto, meta.Project) {

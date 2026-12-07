@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/vshulcz/deja-vu/internal/serve/ui"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 // ValidateBind checks that addr is a valid host:port and refuses non-loopback
@@ -131,7 +132,19 @@ func isRemoteOpenContext(ctx context.Context) bool {
 }
 
 func handleOpenAPI(w http.ResponseWriter, r *http.Request, e *Engine) {
+	if dek, err := vault.CheckUnlocked(e.cfg.IndexDir); err != nil {
+		e.purgeForVaultLock()
+		writeJSONError(w, http.StatusLocked, "vault is locked", false)
+		return
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
 	if err := e.TriggerReloadIfStaleAsync(); err != nil {
+		if errors.Is(err, vault.ErrLocked) || errors.Is(err, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+			writeJSONError(w, http.StatusLocked, "vault is locked", false)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", false)
 		return
 	}
@@ -201,7 +214,19 @@ func allowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
 
 func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 	isHead := r.Method == http.MethodHead
+	if dek, err := vault.CheckUnlocked(e.cfg.IndexDir); err != nil {
+		e.purgeForVaultLock()
+		writeJSONError(w, http.StatusLocked, "vault is locked", isHead)
+		return
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
 	if err := e.TriggerReloadIfStaleAsync(); err != nil {
+		if errors.Is(err, vault.ErrLocked) || errors.Is(err, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+			writeJSONError(w, http.StatusLocked, "vault is locked", isHead)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "reload failed", isHead)
 		return
 	}

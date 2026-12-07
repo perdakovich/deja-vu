@@ -160,6 +160,10 @@ func fileEpisodeDecisionLine(dir, path string, editSymbols, fileSymbols []string
 }
 
 func extractEpisodeDecisionFromTurn(turnText, path string, editSymbols, fileSymbols []string) string {
+	turnText = stripAntigravityBoilerplate(turnText)
+	if turnText == "" {
+		return ""
+	}
 	var fallback string
 	s := model.Session{Messages: []model.Message{{Role: "assistant", Text: turnText}}}
 	candidates := digest.Conclusions(s, toolHookDecisionBudget*4, 6)
@@ -190,6 +194,9 @@ func extractEpisodeDecisionFromTurn(turnText, path string, editSymbols, fileSymb
 
 func isEphemeralCompletionReport(s string) bool {
 	trimmed := strings.TrimSpace(s)
+	if isAntigravityBoilerplateLine(trimmed) || containsAntigravityBoilerplate(trimmed) {
+		return true
+	}
 	if isEphemeralStatusOrRolloutLine(trimmed) {
 		return true
 	}

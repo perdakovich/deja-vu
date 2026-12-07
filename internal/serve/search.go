@@ -2022,10 +2022,6 @@ func isSelfRecallOrEcho(role, text string) bool {
 		strings.Contains(text, "Déjà vu:")
 }
 
-func (e *Engine) buildEpisodeSummary(snap *catalogSnapshot, se scoredEpisode, pq ParsedQuery, now time.Time) EpisodeSummary {
-	return e.buildEpisodeSummaryWithGlue(snap, e.getGlueSnapshot(snap), se, pq, now)
-}
-
 func (e *Engine) buildEpisodeSummaryWithGlue(snap *catalogSnapshot, gs *glueSnapshot, se scoredEpisode, pq ParsedQuery, now time.Time) EpisodeSummary {
 	ent := se.entry
 	title := ent.title
@@ -3275,24 +3271,6 @@ func containsFoldFast(hay, lowerNeedle string) bool {
 		return strings.Contains(foldString(hay), foldString(lowerNeedle))
 	}
 	return indexFoldASCII(hay, lowerNeedle, 0) >= 0
-}
-
-func countFoldASCII(hay, lowerNeedle string) int {
-	if lowerNeedle == "" || len(hay) < len(lowerNeedle) {
-		return 0
-	}
-	n := 0
-	pos := 0
-	step := len(lowerNeedle)
-	for pos <= len(hay)-step {
-		idx := indexFoldASCII(hay, lowerNeedle, pos)
-		if idx < 0 {
-			break
-		}
-		n++
-		pos = idx + step
-	}
-	return n
 }
 
 func indexFoldASCII(hay, lowerNeedle string, start int) int {

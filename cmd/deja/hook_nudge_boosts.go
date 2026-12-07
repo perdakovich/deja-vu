@@ -1209,6 +1209,9 @@ func bm25SessionTouchedBoost(dir, cwd, asked string, skip map[string]bool) (map[
 		if (skip != nil && skip[s.ID]) || s.Kind == "cron" {
 			continue
 		}
+		if !cwdAllowsWebResearchHarnesses(cwd) && isWebResearchHarness(s.Harness) {
+			continue
+		}
 		m, sc := 0, 0
 		if i < len(matched) {
 			m = matched[i]

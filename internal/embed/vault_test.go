@@ -3,8 +3,11 @@ package embed
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -301,5 +304,182 @@ func TestSidecarReadErrorBranches(t *testing.T) {
 	}
 	if _, rErr := readFile(Path(uDir)); rErr == nil || !strings.Contains(rErr.Error(), "unexpected trailing data") {
 		t.Fatalf("readFile trailing = %v, want unexpected trailing data", rErr)
+	}
+}
+
+func TestVaultOpenMmapCachedAndWALMigration(t *testing.T) {
+	vault.ClearCache()
+	invalidateReadMemo()
+	t.Cleanup(func() {
+		vault.ClearCache()
+		invalidateReadMemo()
+	})
+	oldIter := vault.KDFIterations
+	vault.KDFIterations = 1000
+	t.Cleanup(func() { vault.KDFIterations = oldIter })
+
+	dir, records := threeSessionStore(t)
+	tmp := filepath.Dir(dir)
+	pass := "mmap-vault-pass"
+	t.Setenv("DEJA_VAULT_FILE", filepath.Join(tmp, "vault.json"))
+	t.Setenv("DEJA_VAULT_BACKEND", "passphrase")
+	t.Setenv("DEJA_VAULT_PASSPHRASE", pass)
+
+	const dim = 8
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			vec := make([]float32, dim)
+			vec[i%dim] = 1.0
+			data[i] = map[string]any{"embedding": vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer ts.Close()
+
+	// 1. EmbedIndex plaintext -> append incremental WAL batch -> vault.Init (unlocked).
+	plainCar, err := EmbedIndex(dir, &Client{URL: ts.URL, Model: "mmap-m", HTTP: ts.Client()}, nil)
+	if err != nil || len(plainCar.Vectors) == 0 {
+		t.Fatalf("EmbedIndex plaintext: (%+v, %v)", plainCar, err)
+	}
+	walExtraKey := "claude:WAL_FOLDED_KEY_7711"
+	walVec := make([]float32, dim)
+	walVec[dim-1] = 1.0
+	if err := appendWALBatch(dir, plainCar.Model, plainCar.Generation, dim, plainCar.Covered+1, []Vector{
+		{Offset: records[0].Offset + 9999, Ident: 0xdeadbeefcafe1234, Key: walExtraKey, Values: walVec},
+	}); err != nil {
+		t.Fatalf("appendWALBatch: %v", err)
+	}
+
+	if _, err := vault.Init(dir, pass, 0); err != nil {
+		t.Fatalf("vault.Init: %v", err)
+	}
+	if _, stErr := os.Stat(WALPath(dir)); !os.IsNotExist(stErr) {
+		t.Fatalf("expected .vectors.wal folded & removed by vault.Init, stat err = %v", stErr)
+	}
+
+	// 2. OpenMmap & OpenMmapCached succeed while unlocked (and warm memo hit works).
+	mm1, err := OpenMmapCached(dir)
+	if err != nil {
+		t.Fatalf("OpenMmapCached unlocked (cold): %v", err)
+	}
+	if mm1.Dim() != dim || mm1.Count() != len(plainCar.Vectors)+1 {
+		_ = mm1.Close()
+		t.Fatalf("OpenMmapCached count/dim = (%d, %d), want (%d, %d)", mm1.Count(), mm1.Dim(), len(plainCar.Vectors)+1, dim)
+	}
+	uniqCounts := mm1.SessionUniqueCounts()
+	if uniqCounts[walExtraKey] == 0 {
+		_ = mm1.Close()
+		t.Fatalf("folded WAL key %q missing from encrypted OpenMmapCached: %v", walExtraKey, uniqCounts)
+	}
+	mm2, err := OpenMmapCached(dir)
+	if err != nil {
+		_ = mm1.Close()
+		t.Fatalf("OpenMmapCached unlocked (warm memo hit): %v", err)
+	}
+	if mm1.region != mm2.region {
+		_ = mm1.Close()
+		_ = mm2.Close()
+		t.Fatal("expected warm OpenMmapCached to share memoized region while unlocked")
+	}
+	_ = mm1.Close()
+	_ = mm2.Close()
+
+	mmDirect, err := OpenMmap(dir)
+	if err != nil {
+		t.Fatalf("OpenMmap unlocked: %v", err)
+	}
+	_ = mmDirect.Close()
+
+	// 3. vault.Lock -> OpenMmapCached & OpenMmap MUST fail with ErrLocked (no warm memo leak!).
+	t.Setenv("DEJA_VAULT_PASSPHRASE", "")
+	if err := vault.Lock(dir, pass); err != nil {
+		t.Fatalf("vault.Lock: %v", err)
+	}
+	if mLeak, lErr := OpenMmapCached(dir); !errors.Is(lErr, vault.ErrLocked) {
+		if mLeak != nil {
+			_ = mLeak.Close()
+		}
+		t.Fatalf("OpenMmapCached while locked = (%v, %v), want ErrLocked", mLeak, lErr)
+	}
+	if mLeak, lErr := OpenMmap(dir); !errors.Is(lErr, vault.ErrLocked) {
+		if mLeak != nil {
+			_ = mLeak.Close()
+		}
+		t.Fatalf("OpenMmap while locked = (%v, %v), want ErrLocked", mLeak, lErr)
+	}
+
+	// 4. SHOULD-1: Unlock -> stray WAL beside already-encrypted sidecar is ignored by readFileWithWAL
+	// and folded + zero-removed by migrateVectorSidecar!
+	if err := vault.Unlock(dir, pass); err != nil {
+		t.Fatalf("vault.Unlock: %v", err)
+	}
+	t.Setenv("DEJA_VAULT_PASSPHRASE", pass)
+
+	walAfterKey := "claude:WAL_AFTER_ENCRYPT_9911"
+	if err := appendWALBatch(dir, plainCar.Model, plainCar.Generation, dim, plainCar.Covered+2, []Vector{
+		{Offset: records[0].Offset + 19999, Ident: 0xfeedfacecafe5678, Key: walAfterKey, Values: walVec},
+	}); err != nil {
+		t.Fatalf("appendWALBatch beside encrypted sidecar: %v", err)
+	}
+
+	// readFileWithWAL skips plaintext WAL when vault is encrypted.
+	carSkipWAL, err := readFileWithWAL(dir)
+	if err != nil {
+		t.Fatalf("readFileWithWAL encrypted: %v", err)
+	}
+	for _, v := range carSkipWAL.Vectors {
+		if v.Key == walAfterKey {
+			t.Fatal("readFileWithWAL must skip unencrypted WAL when vault is enabled")
+		}
+	}
+
+	// migrateVectorSidecar folds WAL into already-encrypted sidecar and removes WAL.
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		t.Fatalf("CheckUnlocked: %v", err)
+	}
+	defer clear(dek)
+	if err := migrateVectorSidecar(dir, dek); err != nil {
+		t.Fatalf("migrateVectorSidecar with WAL beside encrypted sidecar: %v", err)
+	}
+	if _, stErr := os.Stat(WALPath(dir)); !os.IsNotExist(stErr) {
+		t.Fatalf("expected WAL zero-removed after migrateVectorSidecar, stat err = %v", stErr)
+	}
+	mmFolded, err := OpenMmapCached(dir)
+	if err != nil {
+		t.Fatalf("OpenMmapCached after WAL fold: %v", err)
+	}
+	defer func() { _ = mmFolded.Close() }()
+	if mmFolded.SessionUniqueCounts()[walAfterKey] == 0 {
+		t.Fatalf("expected %q folded into encrypted sidecar", walAfterKey)
+	}
+	_ = mmFolded.Close()
+
+	// 5. Corrupt sidecar with valid WAL header must propagate error and NOT drop .vectors.wal!
+	errDir := filepath.Join(t.TempDir(), "idx-wal-err")
+	if err := os.MkdirAll(errDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var truncPlain [6]byte
+	copy(truncPlain[:4], magicDJV3[:])
+	binary.LittleEndian.PutUint16(truncPlain[4:6], sidecarVersion)
+	if err := os.WriteFile(Path(errDir), truncPlain[:], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendWALBatch(errDir, "mmap-m", "g1", dim, 1, []Vector{
+		{Offset: 10, Ident: 0x1111222233334444, Key: "claude:KEEP_WAL", Values: walVec},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if mErr := migrateVectorSidecar(errDir, dek); mErr == nil {
+		t.Fatal("expected migrateVectorSidecar to propagate error on corrupt base sidecar instead of dropping WAL")
+	}
+	if _, stErr := os.Stat(WALPath(errDir)); stErr != nil {
+		t.Fatalf("expected unfolded WAL preserved on migrateVectorSidecar error, stat err = %v", stErr)
 	}
 }

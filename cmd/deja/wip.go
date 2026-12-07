@@ -158,12 +158,25 @@ func wipSession(dir string) (model.Session, digest.Resume, bool, error) {
 }
 
 func wipSessionFor(dir, project, harness, activation string) (wipResult, error) {
+	return wipSessionForClient(dir, project, harness, activation, activeClientForPolicy())
+}
+
+func wipSessionForClient(dir, project, harness, activation, clientName string) (wipResult, error) {
 	// The same lookup the session-start hook uses: the project by every name it
 	// answers to, plus the working directory itself, because a session started
 	// in a subdirectory keeps that directory's name and no list of names reaches
 	// down to it (#2040). Asking by name alone missed this very session, whose
 	// stored project is the tail of a worktree path.
+	pol := policy.Load()
 	cwd := hookCWD("")
+	cwdScrubbed := false
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+			cwdScrubbed = true
+		}
+	}
 	var (
 		ss  []model.Session
 		err error
@@ -178,14 +191,23 @@ func wipSessionFor(dir, project, harness, activation string) (wipResult, error) 
 		if rerr != nil {
 			return wipResult{}, rerr
 		}
-		ss, err = index.RecentProjectsUnder(dir, resolved.Projects, "", wipScan)
+		if resolved.ProjectDir != "" {
+			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: resolved.ProjectDir, Activation: activation})
+			if !clientAllowsProjectStrict(pol, clientName, dirScope.Name()) {
+				return wipResult{}, fmt.Errorf("project outside client scope")
+			}
+		} else if !clientAllowsProjectStrict(pol, clientName, resolved.Name()) {
+			return wipResult{}, fmt.Errorf("project outside client scope")
+		}
+		ss, err = index.RecentProjectsUnder(dir, resolved.Projects, resolved.ProjectDir, wipScan)
+	} else if cwdScrubbed {
+		ss, err = index.RecentProjectsUnder(dir, allowedClientProjects(pol, clientName), "", wipScan)
 	} else {
 		ss, err = index.RecentProjectsUnder(dir, digest.ProjectNameCandidates(cwd), cwd, wipScan)
 	}
 	if err != nil {
 		return wipResult{}, err
 	}
-	pol := policy.Load()
 	done := policy.LoadDone()
 	var res wipResult
 	var fallback model.Session
@@ -201,7 +223,13 @@ func wipSessionFor(dir, project, harness, activation string) (wipResult, error) 
 			res.Ignored++
 			continue
 		}
-		if !pol.Allows(activation, s.Project) || !pol.AllowsClientProject(activeClientForPolicy(), s.Project) {
+		if !clientAllowsProjectStrict(pol, clientName, s.Project) {
+			if !cwdScrubbed {
+				res.Hidden++
+			}
+			continue
+		}
+		if !pol.Allows(activation, s.Project) {
 			res.Hidden++
 			continue
 		}

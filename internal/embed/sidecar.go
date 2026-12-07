@@ -39,51 +39,214 @@ func hasPlainSidecarHeader(raw []byte) bool {
 	return ver >= 1 && ver <= sidecarVersion
 }
 
-func migrateVectorSidecar(indexDir string, dek []byte) error {
-	if len(dek) == 0 {
-		return nil
-	}
-	path := Path(indexDir)
-	raw, err := os.ReadFile(path)
+func writeEncryptedSidecarBytes(path string, dek, payload []byte) error {
+	return atomicfile.WriteStream(path, 0o600, func(w io.Writer) error {
+		sw, swErr := vault.NewStreamWriter(w, dek, vault.DomainEmbed)
+		if swErr != nil {
+			return swErr
+		}
+		if _, wrErr := sw.Write(payload); wrErr != nil {
+			return wrErr
+		}
+		return sw.Close()
+	})
+}
+
+func zeroRemoveFile(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	if sr, sErr := vault.NewStreamReader(bytes.NewReader(raw), dek, vault.DomainEmbed); sErr == nil {
-		if _, cpErr := io.Copy(io.Discard, sr); cpErr == nil {
-			return nil
+	if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 && info.Size() > 0 {
+		f, oErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if os.IsPermission(oErr) {
+			_ = os.Chmod(path, 0o600)
+			f, oErr = os.OpenFile(path, os.O_WRONLY, 0)
+		}
+		if oErr != nil {
+			return oErr
+		}
+		zeros := make([]byte, min(info.Size(), 64<<10))
+		var wErr error
+		for left := info.Size(); left > 0; {
+			n := min(left, int64(len(zeros)))
+			if _, err := f.Write(zeros[:n]); err != nil {
+				wErr = err
+				break
+			}
+			left -= n
+		}
+		sErr := f.Sync()
+		cErr := f.Close()
+		if wErr != nil {
+			return wErr
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if cErr != nil {
+			return cErr
 		}
 	}
-	if !hasPlainSidecarHeader(raw) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func sidecarFromOrphanWAL(walPath string) (Sidecar, bool, error) {
+	data, err := os.ReadFile(walPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Sidecar{}, false, nil
+		}
+		return Sidecar{}, false, err
+	}
+	defer clear(data)
+	if len(data) == 0 {
+		return Sidecar{}, false, nil
+	}
+	if len(data) < 12 || [4]byte(data[:4]) != walFileMagic || binary.LittleEndian.Uint16(data[4:6]) != walVersion {
+		return Sidecar{}, false, errors.New("invalid vector WAL")
+	}
+	dim := int(binary.LittleEndian.Uint16(data[6:8]))
+	modelName, mErr := readString(bytes.NewReader(data[8:]))
+	if mErr != nil {
+		return Sidecar{}, false, mErr
+	}
+	gen, cov, vecs, count := readWAL(walPath, modelName, dim)
+	if count == 0 && gen == "" {
+		return Sidecar{}, false, errors.New("corrupt or empty vector WAL")
+	}
+	car := Sidecar{
+		Model:      modelName,
+		Generation: gen,
+		Dim:        dim,
+		Covered:    cov,
+		Version:    sidecarVersion,
+		Vectors:    mergeBaseAndWALVectors(nil, vecs),
+		djv2:       true,
+		djv3:       true,
+	}
+	if len(car.Vectors) >= 2 && dim >= 2 {
+		uniq := make([][]float32, 0, min(len(car.Vectors), 128))
+		for _, v := range car.Vectors {
+			uniq = append(uniq, v.Values)
+			if len(uniq) >= 128 {
+				break
+			}
+		}
+		car.corpusSigma = computeCorpusSigma(uniq)
+	}
+	return car, true, nil
+}
+
+func migrateVectorSidecar(indexDir string, dek []byte) error {
+	if len(dek) == 0 {
 		return nil
 	}
 	walPath := WALPath(indexDir)
-	hasWAL := false
-	if _, wErr := os.Stat(walPath); wErr == nil {
-		hasWAL = true
-		if car, cErr := readPlainFileWithWAL(indexDir, raw); cErr == nil {
-			var folded bytes.Buffer
-			if fErr := writeDJV3Stream(&folded, car); fErr == nil {
-				raw = folded.Bytes()
-			}
-		}
+	walInfo, walStatErr := os.Lstat(walPath)
+	if walStatErr != nil && !os.IsNotExist(walStatErr) {
+		return walStatErr
 	}
-	if wErr := atomicfile.WriteStream(path, 0o600, func(w io.Writer) error {
-		sw, swErr := vault.NewStreamWriter(w, dek, vault.DomainEmbed)
-		if swErr != nil {
-			return swErr
+	hasWAL := walStatErr == nil
+	if hasWAL && walInfo.IsDir() {
+		return fmt.Errorf("embed WAL path %s is a directory", walPath)
+	}
+
+	path := Path(indexDir)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if !hasWAL {
+				return nil
+			}
+			car, ok, wErr := sidecarFromOrphanWAL(walPath)
+			if wErr != nil {
+				return wErr
+			}
+			if ok {
+				var folded bytes.Buffer
+				if fErr := writeDJV3Stream(&folded, car); fErr != nil {
+					return fErr
+				}
+				defer clear(folded.Bytes())
+				if encErr := writeEncryptedSidecarBytes(path, dek, folded.Bytes()); encErr != nil {
+					return encErr
+				}
+			}
+			if rErr := zeroRemoveFile(walPath); rErr != nil {
+				return rErr
+			}
+			invalidateReadMemo()
+			return nil
 		}
-		if _, wrErr := sw.Write(raw); wrErr != nil {
-			return wrErr
+		return err
+	}
+	defer clear(raw)
+
+	if sr, sErr := vault.NewStreamReader(bytes.NewReader(raw), dek, vault.DomainEmbed); sErr == nil {
+		plain, cpErr := io.ReadAll(sr)
+		if cpErr == nil {
+			defer clear(plain)
+			if !hasWAL {
+				return nil
+			}
+			car, cErr := readPlainFileWithWAL(indexDir, plain)
+			if cErr != nil {
+				return cErr
+			}
+			var folded bytes.Buffer
+			if fErr := writeDJV3Stream(&folded, car); fErr != nil {
+				return fErr
+			}
+			defer clear(folded.Bytes())
+			if encErr := writeEncryptedSidecarBytes(path, dek, folded.Bytes()); encErr != nil {
+				return encErr
+			}
+			if rErr := zeroRemoveFile(walPath); rErr != nil {
+				return rErr
+			}
+			invalidateReadMemo()
+			return nil
 		}
-		return sw.Close()
-	}); wErr != nil {
+		clear(plain)
+	}
+
+	if !hasPlainSidecarHeader(raw) {
+		if hasWAL {
+			if rErr := zeroRemoveFile(walPath); rErr != nil {
+				return rErr
+			}
+			invalidateReadMemo()
+		}
+		return nil
+	}
+
+	payload := raw
+	var folded bytes.Buffer
+	if hasWAL {
+		car, cErr := readPlainFileWithWAL(indexDir, raw)
+		if cErr != nil {
+			return cErr
+		}
+		if fErr := writeDJV3Stream(&folded, car); fErr != nil {
+			return fErr
+		}
+		defer clear(folded.Bytes())
+		payload = folded.Bytes()
+	}
+	if wErr := writeEncryptedSidecarBytes(path, dek, payload); wErr != nil {
 		return wErr
 	}
 	if hasWAL {
-		_ = os.Remove(walPath)
+		if rErr := zeroRemoveFile(walPath); rErr != nil {
+			return rErr
+		}
 	}
 	invalidateReadMemo()
 	return nil

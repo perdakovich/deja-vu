@@ -111,8 +111,16 @@ func runHowIO(dir, cwd string, args []string, stdout, stderr io.Writer) error {
 	if stale && !warmupRunning(dir) {
 		requestWarmup(dir)
 	}
+	checkCWD := cwd
+	if checkCWD != "" {
+		pol := policy.Load()
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: checkCWD, Activation: policy.ActivationSearch})
+		if !clientAllowsProjectStrict(pol, activeClientForPolicy(), implicitScope.Name()) {
+			checkCWD = ""
+		}
+	}
 	resolvedScope, _ := resolveQueryScope(QueryScopeInput{
-		CWD:         cwd,
+		CWD:         checkCWD,
 		Project:     project,
 		AllProjects: allProjects,
 		Activation:  policy.ActivationSearch,
@@ -264,7 +272,7 @@ func howEntriesWithFallbackForClient(dir string, terms []string, projects []stri
 		if st := metaStatus[k]; st != metaUnseen {
 			return k, st
 		}
-		if !pol.Allows(activation, meta.Project) || !pol.AllowsClientProject(clientName, meta.Project) {
+		if !pol.Allows(activation, meta.Project) || !clientAllowsProjectStrict(pol, clientName, meta.Project) {
 			metaStatus[k] = metaAllowed + 1
 			return k, metaHidden
 		}

@@ -22,6 +22,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 	"github.com/vshulcz/deja-vu/internal/userconfig"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 const (
@@ -72,6 +73,7 @@ type catalogSnapshot struct {
 	policyStamp    string
 	vecStamp       string
 	noteMetaSig    string
+	purgedForLock  bool
 	vec            *sidecarHandle
 	policyRule     string
 	policyWithheld int
@@ -242,11 +244,65 @@ func baseVecStamp(s string) string {
 	return base
 }
 
+func emptyLockedCatalogSnapshot() *catalogSnapshot {
+	return &catalogSnapshot{
+		purgedForLock:  true,
+		hiddenProjects: map[string]bool{},
+		entries:        []*catalogEntry{},
+		byKey:          map[string]*catalogEntry{},
+		byID:           map[string][]*catalogEntry{},
+		byFileLow:      map[string][]*catalogEntry{},
+		byOpening:      map[uint64][]*catalogEntry{},
+		byOrigID:       map[string][]*catalogEntry{},
+		harnessColors:  map[string]string{},
+		topicSlugs:     []string{},
+		autoTopics:     &autoTopicCatalog{},
+	}
+}
+
+func (e *Engine) purgeForVaultLock() {
+	empty := emptyLockedCatalogSnapshot()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	prev := e.snapPtr.Load()
+	if prev == nil {
+		prev = e.snap
+	}
+	var prevVec *sidecarHandle
+	if prev != nil {
+		prevVec = prev.vec
+	}
+	e.snap = empty
+	e.snapPtr.Store(empty)
+	e.mu.Unlock()
+
+	e.clearCaches()
+	e.semMu.Lock()
+	e.queryVecCache = nil
+	e.semCosineCache = nil
+	e.semMu.Unlock()
+	if prevVec != nil {
+		_ = prevVec.retire()
+	}
+}
+
 // ReloadIfStale checks the index manifest, topics directory, policy file, and
 // DJV2 vector sidecar mtimes and atomically swaps the in-memory catalog only
 // when something changed, building the next snapshot completely outside e.mu
 // so concurrent HTTP readers experience zero lock contention.
 func (e *Engine) ReloadIfStale() error {
+	if dek, vErr := vault.CheckUnlocked(e.cfg.IndexDir); vErr != nil {
+		if errors.Is(vErr, vault.ErrLocked) || errors.Is(vErr, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+		}
+		return vErr
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
+
 	idxStamp := index.Stamp(e.cfg.IndexDir)
 	topStamp := topicsDirStamp(e.cfg.TopicsDir)
 	polStamp := policyFileStamp()
@@ -259,7 +315,7 @@ func (e *Engine) ReloadIfStale() error {
 	if isClosed {
 		return nil
 	}
-	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
+	if cur != nil && !cur.purgedForLock && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
 		return nil
 	}
 
@@ -272,18 +328,28 @@ func (e *Engine) ReloadIfStale() error {
 		return nil
 	}
 
+	if dek, vErr := vault.CheckUnlocked(e.cfg.IndexDir); vErr != nil {
+		e.reloadMu.Unlock()
+		if errors.Is(vErr, vault.ErrLocked) || errors.Is(vErr, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+		}
+		return vErr
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
+
 	cur = e.snapshot()
 	idxStamp = index.Stamp(e.cfg.IndexDir)
 	topStamp = topicsDirStamp(e.cfg.TopicsDir)
 	polStamp = policyFileStamp()
 	vecStamp = vectorsSidecarStamp(e.cfg.IndexDir)
-	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
+	if cur != nil && !cur.purgedForLock && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
 		e.reloadMu.Unlock()
 		return nil
 	}
 
 	// WAL-only fast path: reopen sidecar handle outside e.mu and swap atomically.
-	if cur != nil && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp &&
+	if cur != nil && !cur.purgedForLock && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp &&
 		cur.vec != nil && baseVecStamp(cur.vecStamp) == baseVecStamp(vecStamp) && baseVecStamp(vecStamp) != "" {
 		nextVec := openSidecarHandle(e.cfg.IndexDir)
 		if nextVec != nil {
@@ -313,7 +379,23 @@ func (e *Engine) ReloadIfStale() error {
 	next, err := e.loadSnapshotWithPrev(cur)
 	if err != nil {
 		e.reloadMu.Unlock()
+		if errors.Is(err, vault.ErrLocked) || errors.Is(err, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+		}
 		return err
+	}
+
+	if dek, vErr := vault.CheckUnlocked(e.cfg.IndexDir); vErr != nil {
+		e.reloadMu.Unlock()
+		if next.vec != nil && (cur == nil || next.vec != cur.vec) {
+			_ = next.vec.retire()
+		}
+		if errors.Is(vErr, vault.ErrLocked) || errors.Is(vErr, vault.ErrKeyUnavailable) {
+			e.purgeForVaultLock()
+		}
+		return vErr
+	} else if len(dek) > 0 {
+		clear(dek)
 	}
 
 	e.mu.Lock()
@@ -358,7 +440,7 @@ func (e *Engine) TriggerReloadIfStaleAsync() error {
 	if closed {
 		return nil
 	}
-	if cur == nil {
+	if cur == nil || cur.purgedForLock {
 		return e.ReloadIfStale()
 	}
 	if cur.stamp == index.Stamp(e.cfg.IndexDir) &&
@@ -460,10 +542,6 @@ func (e *Engine) Meta() MetaResponse {
 		TopicsRail:        s.autoTopics.railItems(),
 		IndexStamp:        s.stamp,
 	}
-}
-
-func (e *Engine) loadSnapshot() (*catalogSnapshot, error) {
-	return e.loadSnapshotWithPrev(nil)
 }
 
 func rollupChildSignalsForFacets(ent *catalogEntry) (index.SessionMeta, []string) {

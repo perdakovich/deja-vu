@@ -174,14 +174,6 @@ func countAllowedPeers(peers []*catalogEntry, selfKey string, gate *livePolicyGa
 	return len(seen)
 }
 
-func isLivePolicyBlocked(ent *catalogEntry) bool {
-	return isEntryBlocked(policy.Load(), ent, policy.ActivationSearch)
-}
-
-func isLiveInspectBlocked(ent *catalogEntry) bool {
-	return isEntryBlocked(policy.Load(), ent, policy.ActivationInspect)
-}
-
 // Turn returns a single unclipped (<= 4 MiB ceiling), redacted turn without
 // any "\n… [truncated]" suffix for lossless 1-click copy on GET /api/turn.
 func (e *Engine) Turn(harness, id string, turnIndex int) (TurnResponse, bool, error) {

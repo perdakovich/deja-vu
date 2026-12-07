@@ -25,6 +25,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/userconfig"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 const (
@@ -170,6 +171,14 @@ func vectorsSidecarStamp(dir string) string {
 	if dir == "" {
 		return ""
 	}
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		return ""
+	}
+	enc := len(dek) > 0
+	if enc {
+		clear(dek)
+	}
 	basePath := embed.Path(dir)
 	fi, err := os.Stat(basePath)
 	if err != nil {
@@ -179,6 +188,10 @@ func vectorsSidecarStamp(dir string) string {
 	b.WriteString(fi.ModTime().UTC().Format(time.RFC3339Nano))
 	b.WriteByte(':')
 	b.WriteString(strconv.FormatInt(fi.Size(), 10))
+	if enc {
+		b.WriteString("|enc")
+		return b.String()
+	}
 	if wfi, werr := os.Stat(embed.WALPath(dir)); werr == nil {
 		b.WriteString("|wal:")
 		b.WriteString(wfi.ModTime().UTC().Format(time.RFC3339Nano))
@@ -188,15 +201,52 @@ func vectorsSidecarStamp(dir string) string {
 	return b.String()
 }
 
-func readDJV2Header(path string) (djv2HeaderMeta, bool) {
+func openSidecarStream(dir, path string) (io.Reader, func(), bool, bool) {
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		return nil, nil, false, false
+	}
+	enc := len(dek) > 0
+	if enc {
+		defer clear(dek)
+	}
 	f, err := os.Open(path)
 	if err != nil {
+		return nil, nil, false, false
+	}
+	if !enc {
+		var once sync.Once
+		return f, func() {
+			once.Do(func() { _ = f.Close() })
+		}, false, true
+	}
+	sr, sErr := vault.NewStreamReader(f, dek, vault.DomainEmbed)
+	if sErr != nil {
+		_ = f.Close()
+		return nil, nil, false, false
+	}
+	plain, pErr := io.ReadAll(sr)
+	_ = f.Close()
+	if pErr != nil {
+		clear(plain)
+		return nil, nil, false, false
+	}
+	var once sync.Once
+	return bytes.NewReader(plain), func() {
+		once.Do(func() { clear(plain) })
+	}, true, true
+}
+
+func readDJV2Header(path string) (djv2HeaderMeta, bool) {
+	dir := strings.TrimSuffix(path, ".vectors.bin")
+	r, cleanup, _, ok := openSidecarStream(dir, path)
+	if !ok {
 		return djv2HeaderMeta{}, false
 	}
-	defer func() { _ = f.Close() }()
+	defer cleanup()
 
 	var hdr [18]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return djv2HeaderMeta{}, false
 	}
 	magic := [4]byte(hdr[:4])
@@ -226,7 +276,7 @@ func readDJV2Header(path string) (djv2HeaderMeta, bool) {
 	var model string
 	if modelLen > 0 {
 		mb := make([]byte, modelLen)
-		if _, err := io.ReadFull(f, mb); err != nil {
+		if _, err := io.ReadFull(r, mb); err != nil {
 			return djv2HeaderMeta{}, false
 		}
 		model = string(mb)
@@ -276,13 +326,13 @@ func discardStreamN(r *bufio.Reader, n int64, pos *int64) bool {
 }
 
 func parseDJV2SinglePassView(dir string) (djv2ParsedView, bool) {
-	f, err := os.Open(embed.Path(dir))
-	if err != nil {
+	r, cleanup, enc, ok := openSidecarStream(dir, embed.Path(dir))
+	if !ok {
 		return djv2ParsedView{}, false
 	}
-	defer func() { _ = f.Close() }()
+	defer cleanup()
 
-	br := bufio.NewReaderSize(f, 256<<10)
+	br := bufio.NewReaderSize(r, 256<<10)
 	var hdr [14]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return djv2ParsedView{}, false
@@ -497,54 +547,56 @@ func parseDJV2SinglePassView(dir string) (djv2ParsedView, bool) {
 		sumsByKid[kid] = nil
 	}
 
-	// Single WAL read: incorporate WAL vectors into sessionUniqueVecs, passageSample, and sessionMeans.
-	walSeenHash := make(map[string]map[[16]byte]bool)
-	var zeroHash [16]byte
-	readDJW2WAL(embed.WALPath(dir), storedModel, dim, func(key string, th [16]byte, vals []float32) {
-		isUnique := true
-		if th != zeroHash {
-			seen := walSeenHash[key]
-			if seen == nil {
-				seen = make(map[[16]byte]bool, 4)
-				walSeenHash[key] = seen
+	if !enc {
+		// Single WAL read: incorporate WAL vectors into sessionUniqueVecs, passageSample, and sessionMeans.
+		walSeenHash := make(map[string]map[[16]byte]bool)
+		var zeroHash [16]byte
+		readDJW2WAL(embed.WALPath(dir), storedModel, dim, func(key string, th [16]byte, vals []float32) {
+			isUnique := true
+			if th != zeroHash {
+				seen := walSeenHash[key]
+				if seen == nil {
+					seen = make(map[[16]byte]bool, 4)
+					walSeenHash[key] = seen
+				}
+				if seen[th] {
+					isUnique = false
+				} else {
+					seen[th] = true
+				}
 			}
-			if seen[th] {
-				isUnique = false
-			} else {
-				seen[th] = true
+			if !isUnique {
+				return
 			}
-		}
-		if !isUnique {
-			return
-		}
-		out.sessionUniqueVecs[key]++
-		if len(out.passageSample) < semanticSampleCap {
-			codes := make([]byte, dim)
-			mn, mx := quantizeDJV2Row(vals, codes)
-			out.passageSample = append(out.passageSample, passageSampleRow{
-				minVal: mn,
-				maxVal: mx,
-				codes:  codes,
-			})
-		}
-		var normSq float64
-		for _, v := range vals {
-			fv := float64(v)
-			normSq += fv * fv
-		}
-		if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
-			return
-		}
-		inv := 1.0 / math.Sqrt(normSq)
-		acc := sumsByKey[key]
-		if acc == nil {
-			acc = make([]float64, dim)
-			sumsByKey[key] = acc
-		}
-		for d, v := range vals {
-			acc[d] += float64(v) * inv
-		}
-	})
+			out.sessionUniqueVecs[key]++
+			if len(out.passageSample) < semanticSampleCap {
+				codes := make([]byte, dim)
+				mn, mx := quantizeDJV2Row(vals, codes)
+				out.passageSample = append(out.passageSample, passageSampleRow{
+					minVal: mn,
+					maxVal: mx,
+					codes:  codes,
+				})
+			}
+			var normSq float64
+			for _, v := range vals {
+				fv := float64(v)
+				normSq += fv * fv
+			}
+			if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+				return
+			}
+			inv := 1.0 / math.Sqrt(normSq)
+			acc := sumsByKey[key]
+			if acc == nil {
+				acc = make([]float64, dim)
+				sumsByKey[key] = acc
+			}
+			for d, v := range vals {
+				acc[d] += float64(v) * inv
+			}
+		})
+	}
 
 	if len(sumsByKey) > 0 {
 		keepExact := len(sumsByKey)*dim*4 <= exactSessionMeansByteLimit
@@ -1207,10 +1259,6 @@ func cosineAsymUINT8Row(q []float32, qSum, qNormSq float64, codes []uint8, minVa
 	return dot / math.Sqrt(prod)
 }
 
-func (e *Engine) lookupSemanticHits(snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
-	return e.lookupSemanticHitsContext(context.Background(), snap, pq, eligibleByKey, strongLexical, cacheOnly)
-}
-
 func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
 	if snap == nil || snap.vec == nil || snap.vec.count == 0 || !isMultiCharSemanticQuery(pq) {
 		return nil
@@ -1553,20 +1601,20 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 	if dir == "" || len(wantedKeys) == 0 {
 		return nil
 	}
-	f, err := os.Open(embed.Path(dir))
-	if err != nil {
+	r, cleanup, enc, ok := openSidecarStream(dir, embed.Path(dir))
+	if !ok {
 		return nil
 	}
-	defer func() { _ = f.Close() }()
+	defer cleanup()
 
-	br := bufio.NewReaderSize(f, 256<<10)
+	br := bufio.NewReaderSize(r, 256<<10)
 	var hdr [14]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return nil
 	}
 	magic := [4]byte(hdr[:4])
 	if magic == djv3FileMagic {
-		_ = f.Close()
+		cleanup()
 		mm, err := embed.OpenMmap(dir)
 		if err != nil {
 			return nil
@@ -1744,7 +1792,9 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 		}
 	}
 
-	accumulateDJW2WAL(embed.WALPath(dir), storedModel, dim, wantedKeys, addNormalized)
+	if !enc {
+		accumulateDJW2WAL(embed.WALPath(dir), storedModel, dim, wantedKeys, addNormalized)
+	}
 
 	if len(sumsByKey) == 0 {
 		return nil

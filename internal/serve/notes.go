@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -38,6 +39,7 @@ func (e *Engine) notesAndRecallsStamp(snap *catalogSnapshot) string {
 	injPath := usage.SnapshotPath(e.cfg.IndexDir)
 	return snap.stamp + "|" +
 		snap.policyStamp + "|" +
+		policyFileStamp() + "|" +
 		statStampForFile(notesPath) + "|" +
 		statStampForFile(repoNotesPath) + "|" +
 		statStampForFile(injPath) + "|" +
@@ -66,6 +68,11 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 	e.cacheMu.Unlock()
 
 	pol := policy.Load()
+	gate := newLivePolicyGate(pol, policy.ActivationSearch)
+	liveHidden := maps.Clone(snap.hiddenProjects)
+	if liveHidden == nil {
+		liveHidden = make(map[string]bool)
+	}
 
 	// 1. Local promoted notes, standalone `deja remember` notes, and synced lifecycle decisions.
 	loaded := sources.LoadPromotedNotes()
@@ -115,6 +122,12 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 
 	// 1c. Synced lifecycle decisions & indexed standalone `deja` remember sessions.
 	for _, ent := range snap.entries {
+		if gate.blocked(ent) {
+			if ent != nil && ent.meta.Project != "" && !pol.Allows(policy.ActivationSearch, ent.meta.Project) {
+				liveHidden[ent.meta.Project] = true
+			}
+			continue
+		}
 		m := ent.meta
 		if m.Lifecycle != "" && sources.NoteStates[m.Lifecycle] {
 			text := strings.TrimSpace(m.LifecycleNote)
@@ -204,7 +217,7 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 	allRecalls := usage.Snapshots(e.cfg.IndexDir, 0)
 	keptRecalls := make([]usage.Snapshot, 0, len(allRecalls))
 	for _, sn := range allRecalls {
-		if snapshotWithheld(pol, sn, snap.hiddenProjects) {
+		if snapshotWithheld(pol, sn, liveHidden) {
 			continue
 		}
 		keptRecalls = append(keptRecalls, sn)
@@ -239,7 +252,7 @@ func (e *Engine) NotesAndRecalls() NotesRecallsResponse {
 		Recalls:         recalls,
 		TotalRecalls:    totalRecalls,
 		RecallsWithheld: recallsWithheld,
-		PolicyRule:      snap.policyRule,
+		PolicyRule:      policy.ActivationSearch + ": " + pol.Describe(policy.ActivationSearch),
 	}
 	e.cacheMu.Lock()
 	e.notesCacheStamp = stamp

@@ -15,9 +15,12 @@ import (
 	"unicode/utf16"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 func assertValidUTF16Highlights(t *testing.T, label, text string, spans [][2]int, wantLowerSub string) {
@@ -1121,5 +1124,245 @@ func TestFacetFileAndGlueCrossWorktreeGraphAndShortIDLookup(t *testing.T) {
 	}
 	if resolved := findCatalogEntryWithShort(ambOnlySnap, nil, "", "abcdef12"); resolved != nil {
 		t.Fatalf("findCatalogEntryWithShort pure ambiguous prefix = %+v, want nil", resolved)
+	}
+}
+
+func TestInspectAndSessionZeroWidthSplitPATRedacted(t *testing.T) {
+	_, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	rawPrompt := "Check token ghp_12345\u200b67890abcdefghijklmnopqrstuvwx right now"
+	rawAnswer := strings.Join([]string{
+		"Rotated token ghp_12345\u200b67890abcdefghijklmnopqrstuvwx",
+		"and soft-hyphen ghp_abcde\u00adfghij1234567890klmnopqrstuvwx",
+		"and bidi-tag ghp_ZYXWV\u202e\U000e0041UTSRQ9876543210ponmlkjihgfedc.",
+	}, " ")
+
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "zw-pat.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "zw-pat", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-2 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": rawPrompt},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "zw-pat", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-1 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "assistant", "content": rawAnswer},
+		}),
+	})
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+	h := NewHandler(eng, "")
+
+	for _, path := range []string{
+		"/api/inspect?target=claude:zw-pat&view=spine",
+		"/api/session?harness=claude&id=zw-pat",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, body = %s", path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "[redacted:github-token]") {
+			t.Fatalf("GET %s missing [redacted:github-token]: %s", path, body)
+		}
+		for _, leak := range []string{
+			"ghp_12345",
+			"67890abcdefghijklmnopqrstuvwx",
+			"ghp_abcde",
+			"fghij1234567890klmnopqrstuvwx",
+			"ghp_ZYXWV",
+			"UTSRQ9876543210ponmlkjihgfedc",
+		} {
+			if strings.Contains(body, leak) {
+				t.Fatalf("GET %s leaked %q in response: %s", path, leak, body)
+			}
+		}
+	}
+}
+
+func TestVaultLockEnforcementPurgesCachesAndUnlocksSemanticSidecar(t *testing.T) {
+	vault.ClearCache()
+	oldIter := vault.KDFIterations
+	vault.KDFIterations = 1000
+	t.Cleanup(func() {
+		vault.KDFIterations = oldIter
+		vault.ClearCache()
+	})
+
+	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude,deja")
+	pass := "serve-vault-pass-423"
+	t.Setenv("DEJA_VAULT_FILE", filepath.Join(tmp, "vault.json"))
+	t.Setenv("DEJA_VAULT_BACKEND", "passphrase")
+	t.Setenv("DEJA_VAULT_PASSPHRASE", pass)
+	policyPath := filepath.Join(tmp, "policy.json")
+
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-vaultapp", "v-sess-1.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "v-sess-1", "cwd": "/home/dev/Projects/vaultapp",
+			"timestamp": now.Add(-10 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Implement AEAD chunk sealing for vector sidecar"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "v-sess-1", "cwd": "/home/dev/Projects/vaultapp",
+			"timestamp": now.Add(-9 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "assistant", "content": "Verified DJV1 stream encryption with DomainEmbed subkeys."},
+		}),
+	})
+	if err := sources.AppendNote("imported:peer/secproj", "Always enforce vault lock before serving cached episodes", now.Add(-5*time.Minute)); err != nil {
+		t.Fatalf("AppendNote: %v", err)
+	}
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	// Hide notes.jsonl after indexing so step 1c (snap.entries) is exercised directly.
+	t.Setenv("DEJA_NOTES_FILE", filepath.Join(tmp, "hidden-notes.jsonl"))
+
+	const dim = 16
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			vec := make([]float32, dim)
+			vec[i%dim] = 1.0
+			data[i] = map[string]any{"embedding": vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embedSrv.Close()
+
+	if _, err := embed.EmbedIndex(indexDir, &embed.Client{
+		URL:   embedSrv.URL,
+		Model: "vault-embed-m",
+		HTTP:  embedSrv.Client(),
+	}, nil); err != nil {
+		t.Fatalf("embed.EmbedIndex: %v", err)
+	}
+
+	if _, err := vault.Init(indexDir, pass, 0); err != nil {
+		t.Fatalf("vault.Init: %v", err)
+	}
+
+	// Verify semantic.go sidecar readers succeed on unlocked vault DJV1 stream!
+	if hdr, ok := readDJV2Header(embed.Path(indexDir)); !ok || hdr.dim != dim {
+		t.Fatalf("readDJV2Header on unlocked vault = (%+v, %v), want ok=true dim=%d", hdr, ok, dim)
+	}
+	if view, ok := parseDJV2SinglePassView(indexDir); !ok || view.meta.dim != dim {
+		t.Fatalf("parseDJV2SinglePassView on unlocked vault = (%+v, %v), want ok=true dim=%d", view.meta, ok, dim)
+	}
+	if means := loadDJV2SessionMeanVectors(indexDir, map[string]bool{"claude:v-sess-1": true}); len(means["claude:v-sess-1"]) != dim {
+		t.Fatalf("loadDJV2SessionMeanVectors on unlocked vault = %v, want dim=%d", means, dim)
+	}
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine on unlocked vault: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	if eng.snapshot().vec == nil {
+		t.Fatal("expected non-nil sidecarHandle on unlocked vault Engine")
+	}
+	h := NewHandler(eng, "")
+
+	// Warm search, session, inspect, notes, and glue caches while unlocked (all 200 OK).
+	for _, path := range []string{
+		"/api/meta",
+		"/api/search?q=AEAD",
+		"/api/session?harness=claude&id=v-sess-1",
+		"/api/inspect?target=claude:v-sess-1&view=spine",
+		"/api/notes",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unlocked GET %s status = %d, body = %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// SHOULD-5: Live policy edit withholds step-1c indexed note immediately without synchronous ReloadIfStale!
+	if err := os.WriteFile(policyPath, []byte(`{"activations":{"search":{"imported":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nrLive := eng.NotesAndRecalls()
+	for _, n := range nrLive.Notes {
+		if strings.Contains(n.Project, "secproj") || strings.Contains(n.Text, "Always enforce vault lock") {
+			t.Fatalf("NotesAndRecalls leaked live-policy-blocked indexed note before catalog reload: %+v", n)
+		}
+	}
+	_ = os.Remove(policyPath)
+	_ = eng.ReloadIfStale()
+	_ = eng.NotesAndRecalls()
+
+	// Lock vault: subsequent API requests (including POST /api/open) must immediately return 423 and purge caches!
+	t.Setenv("DEJA_VAULT_PASSPHRASE", "")
+	if err := vault.Lock(indexDir, pass); err != nil {
+		t.Fatalf("vault.Lock: %v", err)
+	}
+
+	for _, path := range []string{
+		"/api/search?q=AEAD",
+		"/api/session?harness=claude&id=v-sess-1",
+		"/api/inspect?target=claude:v-sess-1&view=spine",
+		"/api/notes",
+		"/api/meta",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusLocked {
+			t.Fatalf("locked GET %s status = %d, want 423 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"error":"vault is locked"`) {
+			t.Fatalf("locked GET %s body = %s, want vault is locked error", path, rec.Body.String())
+		}
+	}
+
+	openReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8071/api/open", strings.NewReader(`{"harness":"claude","id":"v-sess-1"}`))
+	openReq.Header.Set("X-Deja-Action", "open")
+	openRec := httptest.NewRecorder()
+	h.ServeHTTP(openRec, openReq)
+	if openRec.Code != http.StatusLocked || !strings.Contains(openRec.Body.String(), `"error":"vault is locked"`) {
+		t.Fatalf("locked POST /api/open = (%d, %s), want 423 vault is locked", openRec.Code, openRec.Body.String())
+	}
+
+	if snap := eng.snapshot(); len(snap.entries) != 0 || snap.vec != nil {
+		t.Fatalf("expected purged snapshot after vault.Lock, got entries=%d vec=%v", len(snap.entries), snap.vec)
+	}
+	eng.cacheMu.Lock()
+	cachesPurged := len(eng.searchCache) == 0 && len(eng.sessionCache) == 0 && eng.sessionCacheBytes == 0 && len(eng.snippetCache) == 0 && !eng.notesCacheOK
+	eng.cacheMu.Unlock()
+	if !cachesPurged {
+		t.Fatal("expected search/session/snippet/notes caches purged on vault lock")
+	}
+
+	// Unlock vault: first request immediately reloads synchronously and serves 200 OK!
+	if err := vault.Unlock(indexDir, pass); err != nil {
+		t.Fatalf("vault.Unlock: %v", err)
+	}
+	t.Setenv("DEJA_VAULT_PASSPHRASE", pass)
+
+	reqAfter := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071/api/search?q=AEAD", nil)
+	recAfter := httptest.NewRecorder()
+	h.ServeHTTP(recAfter, reqAfter)
+	if recAfter.Code != http.StatusOK || !strings.Contains(recAfter.Body.String(), "v-sess-1") {
+		t.Fatalf("unlocked GET /api/search after vault.Unlock = (%d, %s), want 200 with v-sess-1", recAfter.Code, recAfter.Body.String())
 	}
 }

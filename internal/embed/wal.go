@@ -9,6 +9,8 @@ import (
 	"math"
 	"os"
 	"strings"
+
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 var (
@@ -296,8 +298,16 @@ func mergeBaseAndWALVectors(base, walVecs []Vector) []Vector {
 }
 
 func readFileWithWAL(dir string) (Sidecar, error) {
-	car, err := readFile(Path(dir))
+	dek, err := vault.CheckUnlocked(dir)
 	if err != nil {
+		return Sidecar{}, err
+	}
+	enc := len(dek) > 0
+	if enc {
+		clear(dek)
+	}
+	car, err := readFile(Path(dir))
+	if err != nil || enc {
 		return car, err
 	}
 	walGen, walCov, walVecs, walCount := readWAL(WALPath(dir), car.Model, car.Dim)

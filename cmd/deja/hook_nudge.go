@@ -431,6 +431,7 @@ func promptFileBriefLineIn(dir, cwd, asked string, seen, skip map[string]bool) (
 	})
 	projects := sync.OnceValue(func() []string { return cachedProjectNameCandidates(cwd) })
 	pol := policy.Load()
+	clientName := activeClientForPolicy()
 	seenFiles := map[string]bool{}
 	var docFallbackLine string
 	var docFallbackToks []string
@@ -461,7 +462,7 @@ func promptFileBriefLineIn(dir, cwd, asked string, seen, skip map[string]bool) (
 				if skip != nil && skip[meta.ID] {
 					continue
 				}
-				if !pol.Allows(policy.ActivationAuto, meta.Project) {
+				if !pol.Allows(policy.ActivationAuto, meta.Project) || !clientAllowsProjectStrict(pol, clientName, meta.Project) {
 					continue
 				}
 				if !fileMetaInScope(meta, rel, nil) && !fileMetaInScope(meta, rel, projects()) {
@@ -594,8 +595,15 @@ func promptRepoMemoryLine(cwd, asked string, seen map[string]bool) (string, stri
 		return "", ""
 	}
 	pol := policy.Load()
+	clientName := activeClientForPolicy()
 	if !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(root)) {
 		return "", ""
+	}
+	if !clientAllowsProjectStrict(pol, clientName, sources.RepoMemoryProject(root)) {
+		rs, _ := resolveQueryScope(QueryScopeInput{CWD: root, Activation: policy.ActivationAuto})
+		if !clientAllowsProjectStrict(pol, clientName, rs.Name()) {
+			return "", ""
+		}
 	}
 	entries, _, err := sources.ReadRepoMemory(sources.RepoMemoryPath(root))
 	if err != nil || len(entries) == 0 {

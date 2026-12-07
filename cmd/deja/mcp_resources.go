@@ -47,7 +47,7 @@ func mcpResourcesListFor(dir, client string) (any, int, string) {
 	pol := policy.Load()
 	resources := make([]map[string]any, 0, mcpResourceLimit)
 	for _, s := range ss {
-		if !pol.Allows(policy.ActivationMCP, s.Project) || !pol.AllowsClientProject(client, s.Project) {
+		if !pol.Allows(policy.ActivationMCP, s.Project) || !clientAllowsProjectStrict(pol, client, s.Project) {
 			continue
 		}
 		// A title is the first thing someone typed into some session, which may
@@ -119,8 +119,8 @@ func mcpResourceReadFor(dir, uri, client, connID string) (any, int, string) {
 		return nil, -32602, fmt.Sprintf("no session matches %q", neutralizeFrameMarkers(safeForStatusline(id, mcpResourceNameMax)))
 	}
 	pol := policy.Load()
-	if !pol.Allows(policy.ActivationMCP, s.Project) || !pol.AllowsClientProject(client, s.Project) || pol.Ignored(s.Path, s.Project) {
-		if !pol.AllowsClientProject(client, s.Project) {
+	if !pol.Allows(policy.ActivationMCP, s.Project) || !clientAllowsProjectStrict(pol, client, s.Project) || pol.Ignored(s.Path, s.Project) {
+		if !clientAllowsProjectStrict(pol, client, s.Project) {
 			usage.RecordAccess(dir, "mcp", client, "read", s.Project, "deny", "project outside client scope")
 		}
 		return nil, -32602, "blocked by trust policy"
@@ -132,7 +132,7 @@ func mcpResourceReadFor(dir, uri, client, connID string) (any, int, string) {
 	// frame, so it reads as deja's own words and not as recalled text.
 	note := ""
 	if n := index.PrefixMatchesIn(dir, id, harness, func(project string) bool {
-		return pol.Allows(policy.ActivationMCP, project) && pol.AllowsClientProject(client, project)
+		return pol.Allows(policy.ActivationMCP, project) && clientAllowsProjectStrict(pol, client, project)
 	}); n > 1 {
 		note = fmt.Sprintf("deja: %d sessions match %q — this is the most recent; ask for a longer prefix to read another.\n\n",
 			n, neutralizeFrameMarkers(safeForStatusline(id, mcpResourceNameMax)))
