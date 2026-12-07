@@ -21,6 +21,17 @@ func policyAllowsProjectForClient(pol policy.Policy, activation, clientName, pro
 	return pol.Allows(activation, project) && pol.AllowsClientProject(clientName, project)
 }
 
+// clientAllowsProjectStrict enforces pol.AllowsClientProject while also
+// rejecting empty-project sessions/CWDs when clientName has a restricted
+// project allowlist (!pol.AllowsClientProject(clientName, "*")).
+func clientAllowsProjectStrict(pol policy.Policy, clientName, project string) bool {
+	p := strings.TrimSpace(project)
+	if p == "" {
+		return pol.AllowsClientProject(clientName, "*")
+	}
+	return pol.AllowsClientProject(clientName, p)
+}
+
 // metaVisible reports whether a manifest entry passes all three visibility
 // gates for activation: harness exclusion (DEJA_EXCLUDE_HARNESSES), .dejaignore
 // path/project rules, and the trust policy for activation.

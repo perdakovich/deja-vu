@@ -208,11 +208,14 @@ func showWindowNote(offset, returned, total int) string {
 // reader who found the parent could not get to it and a reader who found the
 // child could not say what asked for it (#1385).
 func printSpawnEdges(w io.Writer, dir string, s model.Session) {
+	pol := policy.Load()
+	clientName := cliClientName()
+	parentAllowed := s.Parent != "" && inspectParentAllowedForClient(dir, pol, policy.ActivationSearch, clientName, s.Parent)
 	switch {
-	case s.Parent != "" && s.Kind == "fork":
+	case parentAllowed && s.Kind == "fork":
 		// A Codex fork names the thread it branched from; nothing spawned it.
 		fmt.Fprintf(w, "deja: forked from %s — `deja show %s`\n", digest.Short(s.Parent), pasteSafe(digest.Short(s.Parent)))
-	case s.Parent != "":
+	case parentAllowed:
 		by := ""
 		if s.Agent != "" {
 			by = " as " + s.Agent
@@ -221,13 +224,25 @@ func printSpawnEdges(w io.Writer, dir string, s model.Session) {
 	case s.Kind != "" && s.IsImported():
 		// The parent is on the machine that sent it.
 		fmt.Fprintf(w, "deja: %s session from another machine\n", s.Kind)
-	case s.Kind != "":
+	case s.Kind != "" && s.Parent == "":
 		// A kind with no parent is all the harness recorded; saying which
 		// session asked for it would be a guess.
 		fmt.Fprintf(w, "deja: %s session — the harness records no parent for it\n", s.Kind)
 	}
-	children, err := ChildrenOfSession(dir, s.ID)
-	if err != nil || len(children) == 0 {
+	rawChildren, err := ChildrenOfSession(dir, s.ID)
+	if err != nil || len(rawChildren) == 0 {
+		return
+	}
+	children := make([]model.Session, 0, len(rawChildren))
+	for _, c := range rawChildren {
+		if !sources.HarnessExcluded(c.Harness) &&
+			!pol.Ignored(c.Path, c.Project) &&
+			policyAllowsProjectForClient(pol, policy.ActivationSearch, clientName, c.Project) &&
+			clientAllowsProjectStrict(pol, clientName, c.Project) {
+			children = append(children, c)
+		}
+	}
+	if len(children) == 0 {
 		return
 	}
 	// A long session spawns a hundred agents; naming them all buries the line
@@ -419,12 +434,17 @@ func (o ctxOptions) wantsVerbatim() bool {
 }
 
 func ctxArgsHaveInspectView(args []string) bool {
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			return false
 		}
 		if a == "--view" || a == "-v" || strings.HasPrefix(a, "--view=") || strings.HasPrefix(a, "-v=") {
 			return true
+		}
+		switch a {
+		case "--offset", "--limit", "--filter", "-f", "--harness", "--project", "--role", "-r", "--tool", "--fields", "--cursor", "-c", "-n":
+			i++
 		}
 	}
 	return false
@@ -498,7 +518,7 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 	}
 	if opts.wantsVerbatim() {
 		search.ScrubMessages(&s)
-		fmt.Fprint(stdout, renderVerbatimContextWindow(dir, s, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch))
+		fmt.Fprint(stdout, renderVerbatimContextWindowFor(dir, s, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch, cliClientName()))
 		return true, nil
 	}
 	// The one command an agent is told to call — the hook's lead line names
@@ -531,7 +551,7 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 	if blk := changesBlock(s, search.ContextBudget-cw.n); blk != "" {
 		fmt.Fprint(target, "\n"+blk)
 	}
-	if lineage := contextLineageLine(dir, s, policy.ActivationSearch); lineage != "" {
+	if lineage := contextLineageLineFor(dir, s, policy.ActivationSearch, cliClientName()); lineage != "" {
 		fmt.Fprintln(target, "\n"+lineage)
 	}
 	if capForPipe {
@@ -557,7 +577,7 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 			"ctx needs query or id-prefix (see `deja last`)")
 	}
 	if ctxArgsHaveInspectView(rest) {
-		return runInspect(dir, rest, stdout)
+		return runInspectIO(dir, cwd, rest, stdout, stderr)
 	}
 	opts, err := parseCtxArgs(rest)
 	if err != nil {
@@ -747,7 +767,7 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	}
 	if opts.wantsVerbatim() {
 		search.ScrubMessages(&whole)
-		fmt.Fprint(stdout, renderVerbatimContextWindow(dir, whole, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch))
+		fmt.Fprint(stdout, renderVerbatimContextWindowFor(dir, whole, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch, cliClientName()))
 		return nil
 	}
 	const cliNonTTYContextBudget = 9000
@@ -770,7 +790,7 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	if blk := changesBlockForSearch(whole, search.ContextBudget-cw.n, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)); blk != "" {
 		fmt.Fprint(target, "\n"+blk)
 	}
-	if lineage := contextLineageLine(dir, whole, policy.ActivationSearch); lineage != "" {
+	if lineage := contextLineageLineFor(dir, whole, policy.ActivationSearch, cliClientName()); lineage != "" {
 		fmt.Fprintln(target, "\n"+lineage)
 	}
 	if capForPipe {

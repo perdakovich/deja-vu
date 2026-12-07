@@ -16,10 +16,6 @@ import "strings"
 // The lead line says which of the two answers this is. Under a fix call a page
 // of sessions with no such line reads as commands to run, and these are not
 // that: nobody ran them after this error.
-func fixFallsBackToRecall(dir, errText string) (string, int) {
-	return fixFallsBackToRecallFor(dir, errText, mcpActiveClientName())
-}
-
 func fixFallsBackToRecallFor(dir, errText, clientName string) (string, int) {
 	const lead = "No session ran a command after that error. What the sessions that hit it said about it:\n\n"
 	text, sessions, _, _, _, err := recallTextResultInFor(dir, howCwd(), errText, "", "", clientName, 0, 0, recallMCPBudget-recallFrameOverhead-len(lead))

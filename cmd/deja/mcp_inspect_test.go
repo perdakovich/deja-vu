@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
+	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
@@ -177,13 +181,18 @@ func TestMCPInspectInlineFilterCompactionsTransmuteAndAutoInfer(t *testing.T) {
 		t.Errorf("compactions output missing Milestone A:\n%s", compOut)
 	}
 
-	// 4. mode="transmute" alias routes cleanly to handoff.
+	// 4. mode="transmute" routes to serve.BuildTransmuteSeed (structured IR seed without raw host path leak).
 	trOut, err := callMCPTool(dir, "deja", json.RawMessage(`{"mode":"transmute","q":"mcp-insp-parent"}`))
 	if err != nil {
 		t.Fatalf("mode=transmute alias failed: %v", err)
 	}
-	if !strings.Contains(trOut, "mcp-insp-parent") {
-		t.Errorf("transmute handoff missing session id:\n%s", trOut)
+	for _, want := range []string{"You are continuing a claude session (claude:mcp-insp-parent", "## Compacted State", "Milestone A: shard heartbeat settled at 5s.", "## Recent Turns"} {
+		if !strings.Contains(trOut, want) {
+			t.Errorf("transmute seed missing %q:\n%s", want, trOut)
+		}
+	}
+	if strings.Contains(trOut, "Transcript file:") {
+		t.Errorf("MCP transmute leaked raw server host path:\n%s", trOut)
 	}
 
 	// 5. Auto mode inference with {"target": "..."} + {"view": "..."} routes to inspect.
@@ -239,13 +248,55 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 	callRestricted := func(payload string) (string, error) {
 		return callMCPToolServedFor(dir, "deja", json.RawMessage(payload), nil, "restricted", "http-sess-1")
 	}
-	assertNoBetaLeak := func(label, out string) {
+	callUnrestricted := func(payload string) (string, error) {
+		return callMCPToolServedFor(dir, "deja", json.RawMessage(payload), nil, "", "http-sess-admin")
+	}
+	assertNoBetaLeak := func(label, payload, out string) {
 		t.Helper()
-		for _, secret := range []string{"Beta secret", "beta-secret-remedy", "quorum = 3", "beta-33333333"} {
+		secrets := []string{
+			"Beta secret",
+			"beta-secret-remedy",
+			"/work/beta/beta_secret_router.go",
+			"quorum = 3",
+			"beta-33333333",
+			"work/beta",
+		}
+		if !strings.Contains(payload, "beta_secret_router.go") {
+			secrets = append(secrets, "beta_secret_router.go")
+		}
+		if !strings.Contains(payload, "beta-22222222") {
+			secrets = append(secrets, "beta-22222222")
+		}
+		for _, secret := range secrets {
 			if strings.Contains(out, secret) {
 				t.Errorf("%s leaked %q from work/beta to HTTP client restricted:\n%s", label, secret, out)
 			}
 		}
+	}
+
+	// Positive controls: unrestricted client sees the beta remedy, and restricted client can read work/alpha!
+	adminRecall, err := callUnrestricted(`{"mode":"recall","q":"ERROR: BetaSecretQuorumError: quorum lost on node 2"}`)
+	if err != nil || (!strings.Contains(adminRecall, "beta_secret_router.go") && !strings.Contains(adminRecall, "beta-secret-remedy")) {
+		t.Fatalf("positive control failed: unrestricted recall should surface beta remedy, err=%v out:\n%s", err, adminRecall)
+	}
+	for _, tc := range []struct {
+		label, payload, want string
+	}{
+		{"alpha recall", `{"mode":"recall","q":"Alpha allowed task"}`, "alpha-11111111"},
+		{"alpha inspect", `{"mode":"inspect","q":"alpha-11111111","project":"work/alpha"}`, "alpha-11111111"},
+		{"alpha context", `{"mode":"context","q":"alpha-11111111"}`, "Alpha clean result."},
+		{"alpha handoff", `{"mode":"handoff","q":"alpha-11111111"}`, "Alpha allowed task"},
+		{"alpha transmute", `{"mode":"transmute","q":"alpha-11111111"}`, "You are continuing a claude session (claude:alpha-11111111"},
+	} {
+		out, err := callRestricted(tc.payload)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Fatalf("positive control %s failed for restricted client: err=%v out:\n%s", tc.label, err, out)
+		}
+	}
+
+	// H1: MCP inspect must enforce explicit `project` even when target session is otherwise allowed!
+	if out, err := callRestricted(`{"mode":"inspect","q":"alpha-11111111","project":"work/alpha-nonexistent"}`); err == nil {
+		t.Errorf("MCP inspect ignored mismatched project arg, got:\n%s", out)
 	}
 
 	// Bare-ID direct session modes MUST return an access error.
@@ -254,6 +305,8 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 		{"handoff bare id", `{"mode":"handoff","q":"beta-22222222"}`},
 		{"transmute bare id", `{"mode":"transmute","q":"beta-22222222"}`},
 		{"orient explicit cwd", `{"mode":"orient","cwd":"/work/beta"}`},
+		{"orient explicit cwd with allowed project bypass attempt", `{"mode":"orient","cwd":"/work/beta","project":"work/alpha"}`},
+		{"orient forbidden session_id", `{"mode":"orient","session_id":"beta-22222222"}`},
 	} {
 		if out, err := callRestricted(tc.payload); err == nil {
 			t.Errorf("%s expected access error, got nil error and output:\n%s", tc.label, out)
@@ -263,6 +316,7 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 	// Unscoped cross-project modes MUST filter out work/beta completely without leaking any token.
 	for _, tc := range []struct{ label, payload string }{
 		{"recall", `{"mode":"recall","q":"BetaSecretQuorumError"}`},
+		{"recall friction line", `{"mode":"recall","q":"ERROR: BetaSecretQuorumError: quorum lost on node 2"}`},
 		{"context query", `{"mode":"context","q":"BetaSecretQuorumError"}`},
 		{"context bare id", `{"mode":"context","q":"beta-22222222"}`},
 		{"blame", `{"mode":"blame","path":"beta_secret_router.go"}`},
@@ -274,6 +328,221 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		assertNoBetaLeak(tc.label, out)
+		assertNoBetaLeak(tc.label, tc.payload, out)
+	}
+}
+
+func TestHTTPMCPLineageOrientAndDaemonCLIRegressions(t *testing.T) {
+	hermeticEnv(t)
+	t.Setenv("DEJA_INCLUDE_SUBAGENTS", "1")
+
+	workRoot := t.TempDir()
+	alphaRepo := filepath.Join(workRoot, "work", "alpha")
+	betaRepo := filepath.Join(workRoot, "work", "beta")
+	for _, r := range []string{alphaRepo, betaRepo} {
+		if err := os.MkdirAll(filepath.Join(r, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alphaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-alpha")
+	betaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-beta")
+	alphaSubDir := filepath.Join(alphaStore, "alpha-lin-parent", "subagents")
+	betaSubDir := filepath.Join(betaStore, "alpha-lin-parent", "subagents")
+	crossParentSubDir := filepath.Join(alphaStore, "beta-root-99", "subagents")
+	for _, d := range []string{alphaStore, betaStore, alphaSubDir, betaSubDir, crossParentSubDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeClaudeFixture(t, filepath.Join(alphaStore, "alpha-lin-parent.jsonl"), "alpha-lin-parent", []string{
+		`{"type":"user","sessionId":"alpha-lin-parent","cwd":"/work/alpha","timestamp":"2026-11-26T09:00:00Z","message":{"role":"user","content":"Coordinate alpha subagents"}}`,
+		`{"type":"assistant","sessionId":"alpha-lin-parent","cwd":"/work/alpha","timestamp":"2026-11-26T09:01:00Z","message":{"role":"assistant","content":"Spawned subagents."}}`,
+	})
+	writeClaudeFixture(t, filepath.Join(betaStore, "beta-root-99.jsonl"), "beta-root-99", []string{
+		`{"type":"user","sessionId":"beta-root-99","cwd":"/work/beta","timestamp":"2026-11-26T08:00:00Z","message":{"role":"user","content":"Secret beta root"}}`,
+		`{"type":"assistant","sessionId":"beta-root-99","cwd":"/work/beta","timestamp":"2026-11-26T08:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"./deploy-beta-secret"}}]}}`,
+		`{"type":"user","sessionId":"beta-root-99","cwd":"/work/beta","timestamp":"2026-11-26T08:02:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b1","is_error":false,"content":"ok"}]}}`,
+	})
+	// Allowed alpha child (older) + forbidden beta child (newer, so pre-filter limit=1 would pick beta!).
+	if err := os.WriteFile(filepath.Join(alphaSubDir, "agent-alpha-kid-01.jsonl"), []byte(
+		`{"type":"user","isSidechain":true,"agentId":"alpha-kid-01","attributionAgent":"verifier","sessionId":"alpha-lin-parent","timestamp":"2026-11-26T09:02:00Z","cwd":"/work/alpha","message":{"role":"user","content":"Alpha subagent task"}}`+"\n"+
+			`{"type":"assistant","isSidechain":true,"agentId":"alpha-kid-01","attributionAgent":"verifier","sessionId":"alpha-lin-parent","timestamp":"2026-11-26T09:03:00Z","cwd":"/work/alpha","message":{"role":"assistant","content":"Alpha subagent done"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(betaSubDir, "agent-beta-kid-secret.jsonl"), []byte(
+		`{"type":"user","isSidechain":true,"agentId":"beta-kid-secret","attributionAgent":"secret-auditor","sessionId":"alpha-lin-parent","timestamp":"2026-11-26T09:05:00Z","cwd":"/work/beta","message":{"role":"user","content":"SecretBetaChildTitle"}}`+"\n"+
+			`{"type":"assistant","isSidechain":true,"agentId":"beta-kid-secret","attributionAgent":"secret-auditor","sessionId":"alpha-lin-parent","timestamp":"2026-11-26T09:06:00Z","cwd":"/work/beta","message":{"role":"assistant","content":"Beta child output"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Allowed alpha child whose parent is in forbidden work/beta.
+	if err := os.WriteFile(filepath.Join(crossParentSubDir, "agent-alpha-from-beta.jsonl"), []byte(
+		`{"type":"user","isSidechain":true,"agentId":"alpha-from-beta","attributionAgent":"helper","sessionId":"beta-root-99","timestamp":"2026-11-26T09:07:00Z","cwd":"/work/alpha","message":{"role":"user","content":"Alpha helper turn"}}`+"\n"+
+			`{"type":"assistant","isSidechain":true,"agentId":"alpha-from-beta","attributionAgent":"helper","sessionId":"beta-root-99","timestamp":"2026-11-26T09:08:00Z","cwd":"/work/alpha","message":{"role":"assistant","content":"Alpha helper reply"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	polFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"read":true,"projects":["work/alpha"]},"cli-denied":{"read":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	t.Setenv("DEJA_CLIENT", "")
+	setMCPClient("")
+	t.Cleanup(func() { setMCPClient("") })
+
+	// 1. C2 — MCP `inspect --view lineage` filters out beta child and updates TotalChildren + pagination honestly.
+	adminLinJSON, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"inspect","q":"alpha-lin-parent","view":"lineage","json":true}`), nil, "", "admin-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adminLin inspect.Response
+	if err := json.Unmarshal([]byte(adminLinJSON), &adminLin); err != nil {
+		t.Fatal(err)
+	}
+	if adminLin.Lineage == nil || adminLin.Lineage.TotalChildren != 2 || len(adminLin.Lineage.Children) != 2 {
+		t.Fatalf("expected unrestricted lineage to see 2 children, got %+v", adminLin.Lineage)
+	}
+
+	restLinJSON, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"inspect","q":"alpha-lin-parent","view":"lineage","limit":1,"json":true}`), nil, "restricted", "http-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(restLinJSON, "beta-kid-secret") || strings.Contains(restLinJSON, "SecretBetaChildTitle") || strings.Contains(restLinJSON, "secret-auditor") {
+		t.Fatalf("MCP inspect lineage leaked forbidden work/beta child:\n%s", restLinJSON)
+	}
+	var restLin inspect.Response
+	if err := json.Unmarshal([]byte(restLinJSON), &restLin); err != nil {
+		t.Fatal(err)
+	}
+	if restLin.Lineage == nil || restLin.Lineage.TotalChildren != 1 || len(restLin.Lineage.Children) != 1 || restLin.Lineage.Children[0].ID != "alpha-kid-01" {
+		t.Fatalf("expected restricted lineage limit=1 to return [alpha-kid-01] with TotalChildren=1, got %+v", restLin.Lineage)
+	}
+	if restLin.Completeness != inspect.CompletenessComplete || restLin.NextCursor != "" {
+		t.Errorf("expected Complete with empty NextCursor after filtering 1 allowed child at limit=1, got completeness=%q next=%q", restLin.Completeness, restLin.NextCursor)
+	}
+
+	// ParentSession from forbidden work/beta must also be scrubbed on allowed child `alpha-from-beta`.
+	for _, view := range []string{"session", "lineage"} {
+		out, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"inspect","q":"alpha-from-beta","view":"`+view+`"}`), nil, "restricted", "http-1")
+		if err != nil {
+			t.Fatalf("inspect %s on alpha-from-beta failed: %v", view, err)
+		}
+		if strings.Contains(out, "beta-root-99") {
+			t.Errorf("inspect view=%s leaked forbidden ParentSession beta-root-99:\n%s", view, out)
+		}
+	}
+
+	// CLI `runInspect` with DEJA_CLIENT=restricted must likewise hide beta-kid-secret!
+	t.Setenv("DEJA_CLIENT", "restricted")
+	var cliLinBuf bytes.Buffer
+	if err := runInspect(dir, []string{"alpha-lin-parent", "--view", "lineage"}, &cliLinBuf); err != nil {
+		t.Fatalf("CLI runInspect lineage failed: %v", err)
+	}
+	if strings.Contains(cliLinBuf.String(), "beta-kid-secret") || !strings.Contains(cliLinBuf.String(), "alpha-kid-01") {
+		t.Errorf("CLI inspect lineage failed client project filtering:\n%s", cliLinBuf.String())
+	}
+	t.Setenv("DEJA_CLIENT", "")
+
+	// C2 part 2 — `contextLineageLine` in both digest and verbatim context on shared HTTP MCP (empty DEJA_CLIENT!).
+	prevChildren := ChildrenOfSession
+	t.Cleanup(func() { ChildrenOfSession = prevChildren })
+	ChildrenOfSession = func(_ string, parentID string) ([]model.Session, error) {
+		if parentID != "alpha-lin-parent" {
+			return nil, nil
+		}
+		return []model.Session{
+			{ID: "alpha-kid-01", Harness: "claude", Project: "work/alpha", Agent: "verifier"},
+			{ID: "beta-kid-secret", Harness: "claude", Project: "work/beta", Agent: "secret-auditor"},
+		}, nil
+	}
+	for _, payload := range []string{
+		`{"mode":"context","q":"alpha-lin-parent"}`,
+		`{"mode":"context","q":"alpha-lin-parent","offset":0,"limit":2}`,
+	} {
+		ctxOut, err := callMCPToolServedFor(dir, "deja", json.RawMessage(payload), nil, "restricted", "http-1")
+		if err != nil {
+			t.Fatalf("restricted context %s failed: %v", payload, err)
+		}
+		if strings.Contains(ctxOut, "beta-kid") || strings.Contains(ctxOut, "secret-auditor") || !strings.Contains(ctxOut, "Spawned subagents (1):") {
+			t.Errorf("contextLineageLine leaked beta child to HTTP restricted client for %s:\n%s", payload, ctxOut)
+		}
+	}
+
+	// 2. C5 & H3 — `mode="orient"` must NOT exfiltrate or delete cross-project deferred hooks, nor leak server CWD!
+	for _, key := range []string{deferredKey("beta-root-99", ""), deferredKey("beta-root-99", betaRepo)} {
+		defDir := filepath.Join(deferredRoot(dir), key)
+		if err := os.MkdirAll(defDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(defDir, "001"), []byte("BETA_DEFERRED_SECRET_HOOK"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(betaRepo)
+	t.Setenv("DEJA_SESSION_ID", "beta-root-99")
+
+	if out, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"orient","session_id":"beta-root-99"}`), nil, "restricted", "http-1"); err == nil {
+		t.Fatalf("expected error on cross-project orient session_id=beta-root-99, got:\n%s", out)
+	}
+	if out, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"orient","session_id":"unindexed-unknown-sid"}`), nil, "restricted", "http-1"); err == nil {
+		t.Fatalf("expected error on unknown session_id for project-restricted client, got:\n%s", out)
+	}
+	orientDefault, err := callMCPToolServedFor(dir, "deja", json.RawMessage(`{"mode":"orient"}`), nil, "restricted", "http-1")
+	if err != nil {
+		t.Fatalf("restricted default orient failed: %v", err)
+	}
+	for _, secret := range []string{"BETA_DEFERRED_SECRET_HOOK", "beta-root-99", "deploy-beta-secret", "beta"} {
+		if strings.Contains(strings.ToLower(orientDefault), strings.ToLower(secret)) {
+			t.Errorf("restricted default orient leaked server CWD/session %q:\n%s", secret, orientDefault)
+		}
+	}
+	for _, key := range []string{deferredKey("beta-root-99", ""), deferredKey("beta-root-99", betaRepo)} {
+		if !hasDeferredFor(dir, key) {
+			t.Fatalf("C5 regression: restricted orient deleted beta's deferred hook key %q!", key)
+		}
+	}
+
+	// 3. C3 — `POST /cli` rejects non-loopback RemoteAddr (even with valid Bearer token!) AND enforces checkCLIAccess!
+	handler := newMCPHTTPHandler(dir, false, "mcp-shared-token")
+	cliPayload := `{"command":"recall","args":["Coordinate"],"cwd":"/work/alpha","index_dir":` + quoteJSON(canonicalIndexDir(dir)) + `}`
+
+	remoteReq := httptest.NewRequest(http.MethodPost, "http://10.0.0.5:8788/cli", strings.NewReader(cliPayload))
+	remoteReq.RemoteAddr = "10.20.30.40:54321"
+	remoteReq.Header.Set("Authorization", "Bearer mcp-shared-token")
+	remoteReq.Header.Set("Content-Type", "application/json")
+	remoteReq.Header.Set(headerDejaIndexDir, canonicalIndexDir(dir))
+	remoteRec := httptest.NewRecorder()
+	handler.ServeHTTP(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-loopback POST /cli, got %d: %s", remoteRec.Code, remoteRec.Body.String())
+	}
+
+	// Loopback POST /cli when CLI client has read=false MUST be rejected by checkCLIAccess!
+	t.Setenv("DEJA_CLIENT", "cli-denied")
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	localReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/cli", strings.NewReader(cliPayload))
+	localReq.Header.Set("Authorization", "Bearer mcp-shared-token")
+	localReq.Header.Set("Content-Type", "application/json")
+	localReq.Header.Set(headerDejaIndexDir, canonicalIndexDir(dir))
+	localResp, err := ts.Client().Do(localReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localBody bytes.Buffer
+	_, _ = localBody.ReadFrom(localResp.Body)
+	_ = localResp.Body.Close()
+	if localResp.StatusCode != http.StatusForbidden || strings.Contains(localBody.String(), "alpha-lin-parent") {
+		t.Fatalf("expected 403 Forbidden from checkCLIAccess on POST /cli, got status=%d body=%s", localResp.StatusCode, localBody.String())
 	}
 }

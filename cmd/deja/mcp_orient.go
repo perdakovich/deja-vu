@@ -125,27 +125,67 @@ func mcpOrientFor(dir, name string, raw json.RawMessage, clientName string) (str
 	if cwd == "" {
 		cwd = howCwd()
 	}
+	pol := policy.Load()
 	if explicitCWD != "" {
 		cwdScope, _ := resolveQueryScope(QueryScopeInput{
 			CWD:        explicitCWD,
-			Project:    a.Project,
 			Activation: policy.ActivationMCP,
 		})
-		if p := cwdScope.Name(); p != "" && !policy.Load().AllowsClientProject(clientName, p) {
-			if err := checkMCPAccessAs(dir, clientName, "read", p); err != nil {
+		p := cwdScope.Name()
+		if !clientAllowsProjectStrict(pol, clientName, p) {
+			targetProj := p
+			if targetProj == "" {
+				targetProj = explicitCWD
+			}
+			if err := checkMCPAccessAs(dir, clientName, "read", targetProj); err != nil {
 				return "", 0, err
 			}
-			return "", 0, fmt.Errorf("client not permitted to read project %q", p)
+			return "", 0, fmt.Errorf("client not permitted to read project %q", targetProj)
 		}
 	}
-	sid := strings.TrimSpace(a.SessionID)
-	if sid == "" {
+	explicitSID := strings.TrimSpace(a.SessionID)
+	sid := explicitSID
+	if explicitSID != "" {
+		if ok, proj := orientSessionAllowedForClient(dir, pol, policy.ActivationMCP, clientName, explicitSID); !ok {
+			if proj != "" {
+				if err := checkMCPAccessAs(dir, clientName, "read", proj); err != nil {
+					return "", 0, err
+				}
+				return "", 0, fmt.Errorf("client not permitted to read project %q", proj)
+			}
+			if !pol.AllowsClientProject(clientName, "*") {
+				return "", 0, fmt.Errorf("client %q not permitted to access session %q outside allowed project scope", clientName, explicitSID)
+			}
+			sid = ""
+		}
+	} else if pol.AllowsClientProject(clientName, "*") {
 		sid = os.Getenv("DEJA_SESSION_ID")
 		if sid == "" {
 			sid = os.Getenv("SESSION_ID")
 		}
 	}
 	return computeOrientForClient(dir, cwd, a.Project, sid, limit, policy.ActivationMCP, clientName, true, mcpProgress())
+}
+
+func orientSessionAllowedForClient(dir string, pol policy.Policy, activation, clientName, sid string) (bool, string) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return true, ""
+	}
+	s, ok, _ := index.FindByID(dir, sid)
+	if !ok {
+		s, ok, _ = index.FindByPrefix(dir, sid)
+	}
+	if ok {
+		if sources.HarnessExcluded(s.Harness) || pol.Ignored(s.Path, s.Project) {
+			return false, s.Project
+		}
+		if !policyAllowsProjectForClient(pol, activation, clientName, s.Project) || !clientAllowsProjectStrict(pol, clientName, s.Project) {
+			return false, s.Project
+		}
+		return true, s.Project
+	}
+	return pol.AllowsClientProject(clientName, "*"), ""
 }
 
 func computeOrient(dir, cwd, project, sid string, limit int, activation string, framed bool, progress io.Writer) (string, int, error) {
@@ -161,19 +201,24 @@ func computeOrientForClient(dir, cwd, project, sid string, limit int, activation
 	} else if stale && !warmupRunning(dir) {
 		requestWarmup(dir)
 	}
+	pol := policy.Load()
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+			sid = ""
+		}
+	}
+	if sid != "" {
+		if ok, _ := orientSessionAllowedForClient(dir, pol, activation, clientName, sid); !ok {
+			sid = ""
+		}
+	}
 	resolvedScope, _ := resolveQueryScope(QueryScopeInput{
 		CWD:        cwd,
 		Project:    project,
 		Activation: activation,
 	})
-	pol := policy.Load()
-	if cwd != "" {
-		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
-		if p := implicitScope.Name(); p != "" && !pol.AllowsClientProject(clientName, p) {
-			cwd = ""
-			sid = ""
-		}
-	}
 	scope := resolvedScope.Projects
 	cmds, hidden, ignored, err := howEntriesForClient(dir, nil, scope, activation, clientName)
 	if err != nil {

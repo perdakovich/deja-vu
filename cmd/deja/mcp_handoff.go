@@ -10,24 +10,25 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/serve"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
-// mcpHandoff is `deja handoff` for an agent that cannot run a shell command.
-// A host reached through MCP alone, with no shell to run `deja handoff` in,
-// had the package that continues another session's work only if the person
-// copied it in by hand. Measured over a quarter of real
-// switches between harnesses, the person never ran the CLI: every handoff was an
-// agent calling it through a shell, or building its own export when it had none.
+// mcpHandoffFor is `deja handoff` (and `mode:"transmute"`) for an agent that
+// cannot run a shell command. When invoked as `mode:"transmute"`, it builds the
+// structured IR continuation seed via serve.BuildTransmuteSeed (compaction
+// state + dialogue spine + verbatim tail turns) matching CLI `deja transmute`.
 //
 // The subject is a session id-prefix, or a harness name for the newest session
 // of that harness in this project, or nothing for the newest session here that
 // is not being written right now.
-func mcpHandoff(dir, name string, raw json.RawMessage) (string, int, error) {
-	return mcpHandoffFor(dir, name, raw, mcpActiveClientName())
-}
-
 func mcpHandoffFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {
+	var modePeek struct {
+		Mode string `json:"mode"`
+	}
+	_ = json.Unmarshal(raw, &modePeek)
+	isTransmute := strings.EqualFold(strings.TrimSpace(modePeek.Mode), "transmute")
+
 	var a mcpHandoffArgs
 	if err := decodeToolArgs(name, raw, &a); err != nil {
 		return "", 0, err
@@ -57,6 +58,15 @@ func mcpHandoffFor(dir, name string, raw json.RawMessage, clientName string) (st
 			s = full
 		}
 	}
+	if isTransmute {
+		sCopy := s
+		sCopy.Path = "" // never expose raw server host paths over MCP
+		seed := serve.BuildTransmuteSeed(sCopy, serve.TransmuteOptions{
+			Target: "antigravity",
+			Budget: handoffBudget,
+		})
+		return frameRecall(strings.TrimRight(seed, "\n")), 1, nil
+	}
 	text := frameRecall(handoffPrompt(digest.Handoff(s, handoffBudget)))
 	return text, 1, nil
 }
@@ -83,8 +93,12 @@ func handoffTargetForAgentFor(dir, clientName, sel, harness string, projects ...
 		if err != nil || !ok {
 			return model.Session{}, fmt.Sprintf("no session matches %q", sel), nil
 		}
-		if s.Project != "" && !pol.AllowsClientProject(clientName, s.Project) {
-			if err := checkMCPAccessAs(dir, clientName, "read", s.Project); err != nil {
+		if !clientAllowsProjectStrict(pol, clientName, s.Project) {
+			targetProj := s.Project
+			if targetProj == "" {
+				targetProj = "*"
+			}
+			if err := checkMCPAccessAs(dir, clientName, "read", targetProj); err != nil {
 				return model.Session{}, "", err
 			}
 			return model.Session{}, "", fmt.Errorf("client not permitted to read project %q", s.Project)

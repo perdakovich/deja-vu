@@ -558,7 +558,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	var fixHead string
 	var fixCount int
 	if offset == 0 && !ops.Regex && ops.Role == "" {
-		fixHead, fixCount = recallErrorFixesBlock(dir, effectiveQ)
+		fixHead, fixCount = recallErrorFixesBlockFor(dir, effectiveQ, effectiveProject, clientName)
 	}
 	result, o, hits, policyHidden, cov := r.result, r.o, r.hits, r.policyHidden, r.cov
 	unread, about := r.unread, r.about
@@ -609,12 +609,26 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 // confirmed remedy on this machine, so agents that call `recall` instead of
 // `fix` on an error still receive the command or edit that resolved it.
 func recallErrorFixesBlock(dir, q string) (string, int) {
+	return recallErrorFixesBlockFor(dir, q, "", mcpActiveClientName())
+}
+
+func recallErrorFixesBlockFor(dir, q, effectiveProject, clientName string) (string, int) {
 	if _, ok := index.FrictionLine(q); !ok {
 		return "", 0
 	}
 	pol := policy.Load()
+	wantProj := strings.TrimSpace(effectiveProject)
+	if search.IsGlobalProject(wantProj) {
+		wantProj = ""
+	}
 	pairs := index.FixesFor(dir, q, 2, func(project string) bool {
-		return pol.Allows(policy.ActivationMCP, project)
+		if !policyAllowsProjectForClient(pol, policy.ActivationMCP, clientName, project) || !clientAllowsProjectStrict(pol, clientName, project) {
+			return false
+		}
+		if wantProj != "" && !inspectMatchesRequestedProject(project, wantProj) {
+			return false
+		}
+		return true
 	})
 	if len(pairs) == 0 {
 		return "", 0
@@ -674,6 +688,13 @@ func rankRecallInCWD(dir, cwd, q, harness, project string, window int) (rankedRe
 }
 
 func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window int) (rankedRecall, error) {
+	return rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, policy.ActivationMCP, window)
+}
+
+func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, activation string, window int) (rankedRecall, error) {
+	if activation == "" {
+		activation = policy.ActivationMCP
+	}
 	ops := search.ParseQueryOps(q, search.Options{}.Clock())
 	effectiveQ := q
 	if ops.HasOps {
@@ -705,7 +726,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		RecallWorn:    usage.WornSessionsForRanking(dir),
 		RecallUtility: usage.ACTRUtility(dir, time.Now()),
 		Window:        window,
-		Activation:    policy.ActivationMCP,
+		Activation:    activation,
 		LoneWord:      true,
 	}
 	cov, err := index.EnsureForSearchCoverage(dir, o, mcpProgress())
@@ -727,7 +748,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 	var pathScope []string
 	if p := strings.TrimSpace(effectiveProject); p != "" && !search.IsGlobalProject(p) && filepath.IsAbs(p) {
 		if st, statErr := os.Stat(p); statErr == nil && st.IsDir() {
-			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: p, Activation: policy.ActivationMCP})
+			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: p, Activation: activation})
 			pathScope = dirScope.Projects
 		}
 	}
@@ -740,7 +761,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 			IndexDir:           dir,
 			AllProjects:        true,
 			IncludeLiveLineage: true,
-			Activation:         policy.ActivationMCP,
+			Activation:         activation,
 		})
 		globalScope.ApplyToSearch(&o)
 		live = globalScope.ExcludeIDs
@@ -748,7 +769,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		baseScope, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
 			IncludeLiveLineage: true,
-			Activation:         policy.ActivationMCP,
+			Activation:         activation,
 		})
 		baseScope.ApplyToSearch(&o)
 		live = baseScope.ExcludeIDs
@@ -760,7 +781,7 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 			IndexDir:           dir,
 			Project:            effectiveProject,
 			IncludeLiveLineage: true,
-			Activation:         policy.ActivationMCP,
+			Activation:         activation,
 		})
 		explicitScope.ApplyToSearch(&o)
 		live = explicitScope.ExcludeIDs
@@ -771,12 +792,20 @@ func rankRecallInFor(dir, cwd, q, harness, project, clientName string, window in
 		// stand with ~1800 real sessions behind one project, the session that
 		// answered sat at 20-39 for the queries agents sent, or outside the
 		// candidates altogether. The rest of the machine follows.
+		effCWD := cwd
+		if effCWD != "" && clientName != "" {
+			pol := policy.Load()
+			implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: effCWD, Activation: activation})
+			if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+				effCWD = ""
+			}
+		}
 		poolScope, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
-			CWD:                cwd,
+			CWD:                effCWD,
 			RespectGlobalEnv:   true,
 			IncludeLiveLineage: true,
-			Activation:         policy.ActivationMCP,
+			Activation:         activation,
 		})
 		live = poolScope.ExcludeIDs
 		o.ExcludeSessions, o.ExcludeUpTo = poolScope.ExcludeIDs, poolScope.ExcludeUpTo
@@ -874,7 +903,7 @@ func filterHitsForClient(hits []search.Hit, clientName string) ([]search.Hit, in
 	pol := policy.Load()
 	kept := make([]search.Hit, 0, len(hits))
 	for _, h := range hits {
-		if pol.AllowsClientProject(clientName, h.Session.Project) {
+		if clientAllowsProjectStrict(pol, clientName, h.Session.Project) {
 			kept = append(kept, h)
 		}
 	}

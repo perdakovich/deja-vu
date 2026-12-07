@@ -155,7 +155,7 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 				}
 			}
 		}
-		text, err := callMCPRecallBatchFor(dir, queries, mcpRecallArgs{
+		text, err := callRecallBatchInFor(dir, cwd, batchSurfaceCLI, policy.ActivationSearch, queries, mcpRecallArgs{
 			Harness: harness,
 			Project: project,
 			Limit:   mcpNumber(limit),

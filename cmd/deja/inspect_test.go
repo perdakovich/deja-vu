@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vshulcz/deja-vu/internal/index"
@@ -213,7 +216,7 @@ func TestCLIInspectSecurityProjectGateRedactionAndSymmetricParity(t *testing.T) 
 	// 4. #6071: restricted DEJA_CLIENT scoped to work/alpha must be denied on bare `deja inspect beta-insp-1`
 	// AND on `deja recall -q ... -q "proj:work/beta ..."`.
 	polFile := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"access":"read","projects":["work/alpha"]}}}`), 0o600); err != nil {
+	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"read":true,"projects":["work/alpha"]}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("DEJA_POLICY_FILE", polFile)
@@ -229,5 +232,122 @@ func TestCLIInspectSecurityProjectGateRedactionAndSymmetricParity(t *testing.T) 
 	}
 	if _, err := captureRun(t, "recall", "-q", "alpha shard", "-q", "Beta confidential proj:work/beta"); err == nil {
 		t.Fatalf("expected #6071 denial on CLI batch recall crossing into work/beta")
+	}
+}
+
+func TestInspectProjectMismatchCtxViewDaemonAndBatchCWD(t *testing.T) {
+	hermeticEnv(t)
+	workRoot := t.TempDir()
+	alphaRepo := filepath.Join(workRoot, "work", "alpha")
+	gammaRepo := filepath.Join(workRoot, "work", "gamma")
+	for _, r := range []string{alphaRepo, gammaRepo} {
+		if err := os.MkdirAll(filepath.Join(r, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alphaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-alpha")
+	gammaStore := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-gamma")
+	gemRoot := filepath.Join(workRoot, "gorge-gemini")
+	for _, d := range []string{alphaStore, gammaStore, gemRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEJA_GEMINI_WEB_ROOT", gemRoot)
+	writeClaudeFixture(t, filepath.Join(alphaStore, "alpha-h12-1.jsonl"), "alpha-h12-1", []string{
+		`{"type":"user","sessionId":"alpha-h12-1","cwd":"` + filepath.ToSlash(alphaRepo) + `","timestamp":"2026-11-25T10:00:00Z","message":{"role":"user","content":"Check sharedbatchmarker flag -v handling"}}`,
+		`{"type":"assistant","sessionId":"alpha-h12-1","cwd":"` + filepath.ToSlash(alphaRepo) + `","timestamp":"2026-11-25T10:01:00Z","message":{"role":"assistant","content":"Alpha handled -v and --view in filter cleanly."}}`,
+	})
+	writeClaudeFixture(t, filepath.Join(gammaStore, "gamma-h12-1.jsonl"), "gamma-h12-1", []string{
+		`{"type":"user","sessionId":"gamma-h12-1","cwd":"` + filepath.ToSlash(gammaRepo) + `","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"Check sharedbatchmarker in gamma"}}`,
+		`{"type":"assistant","sessionId":"gamma-h12-1","cwd":"` + filepath.ToSlash(gammaRepo) + `","timestamp":"2026-11-26T10:01:00Z","message":{"role":"assistant","content":"Gamma newer session for sharedbatchmarker."}}`,
+	})
+	crvBody := "---yaml\n" +
+		"id: \"gemini:unprojh1\"\n" +
+		"chat_id: \"unprojh1\"\n" +
+		"title: \"Unprojected Web Chat\"\n" +
+		"created_at: \"2026-11-25T11:00:00Z\"\n" +
+		"---\n" +
+		"{#turn-1 date=\"2026-11-25T11:00:00Z\"}\n" +
+		"::: turn\n::: user\nUnprojected standalone question\n:::\n::: model\nNo project recorded.\n:::\n:::\n"
+	if err := os.WriteFile(filepath.Join(gemRoot, "2026-11-25-unproj.crv"), []byte(crvBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// H1: non-global --project must reject both mismatched project AND empty Target.Project.
+	var buf bytes.Buffer
+	if err := runInspect(dir, []string{"alpha-h12-1", "--project", "work/gamma"}, &buf); err == nil {
+		t.Fatalf("expected CLI inspect --project mismatch error, got:\n%s", buf.String())
+	}
+	if s, ok, _ := index.FindByID(dir, "unprojh1"); !ok || s.Project != "" {
+		t.Fatalf("expected unprojh1 to have empty project, ok=%v proj=%q", ok, s.Project)
+	}
+	buf.Reset()
+	if err := runInspect(dir, []string{"unprojh1", "--project", "work/alpha"}, &buf); err == nil {
+		t.Fatalf("expected CLI inspect --project work/alpha to reject empty-project session, got:\n%s", buf.String())
+	}
+	if _, err := callMCPTool(dir, "deja", json.RawMessage(`{"mode":"inspect","q":"unprojh1","project":"work/alpha"}`)); err == nil {
+		t.Fatalf("expected MCP inspect project=work/alpha to reject empty-project session")
+	}
+
+	// H2a: `ctx <id> --filter -v` and `ctx <id> --filter --view` must NOT misroute to inspect!
+	var outBuf, errBuf bytes.Buffer
+	if err := runCtxIO(dir, alphaRepo, []string{"alpha-h12-1", "--filter", "-v"}, &outBuf, &errBuf); err != nil {
+		t.Fatalf("ctx --filter -v misrouted or failed: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "verbatim turns") || !strings.Contains(outBuf.String(), `filter="-v"`) {
+		t.Errorf("ctx --filter -v did not run verbatim filter:\n%s", outBuf.String())
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if err := runCtxIO(dir, alphaRepo, []string{"alpha-h12-1", "--filter", "--view"}, &outBuf, &errBuf); err != nil {
+		t.Fatalf("ctx --filter --view misrouted or failed: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), `filter="--view"`) {
+		t.Errorf("ctx --filter --view did not run verbatim filter:\n%s", outBuf.String())
+	}
+
+	// H2a: Warm daemon `/cli` `ctx <id> --view spine` must execute in 1 HTTP hit without self-POST re-entrancy!
+	var cliHits atomic.Int32
+	base := newMCPHTTPHandler(dir, false, "")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cli" {
+			cliHits.Add(1)
+		}
+		base.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	t.Setenv(envDejaNoDaemon, "")
+	t.Setenv(envDejaDaemonAddr, strings.TrimPrefix(ts.URL, "http://"))
+
+	ctxSpineOut, err := captureRun(t, "ctx", "alpha-h12-1", "--view", "spine")
+	if err != nil {
+		t.Fatalf("warm daemon ctx --view spine failed: %v", err)
+	}
+	if !strings.Contains(ctxSpineOut, "Dialogue Spine") {
+		t.Errorf("warm daemon ctx --view spine missing spine output:\n%s", ctxSpineOut)
+	}
+	if got := cliHits.Load(); got != 1 {
+		t.Fatalf("warm daemon ctx --view spine triggered %d /cli hits (re-entrant self-POST!), want 1", got)
+	}
+
+	// H2b: Batch recall `runRecallIO` uses caller `cwd` (not server process `howCwd()`) and omits MCP environmentOnce!
+	t.Chdir(gammaRepo) // Server process CWD is gammaRepo, while caller passes alphaRepo!
+	outBuf.Reset()
+	errBuf.Reset()
+	if err := runRecallIO(dir, alphaRepo, []string{"-q", "sharedbatchmarker", "-q", "filter"}, &outBuf, &errBuf); err != nil {
+		t.Fatalf("runRecallIO batch failed: %v", err)
+	}
+	batchText := outBuf.String()
+	alphaIdx := strings.Index(batchText, "alpha-h12-1")
+	gammaIdx := strings.Index(batchText, "gamma-h12-1")
+	if alphaIdx < 0 || (gammaIdx >= 0 && alphaIdx > gammaIdx) {
+		t.Errorf("CLI batch recall ignored caller cwd=%s (server cwd=%s) — alpha should rank first:\n%s", alphaRepo, gammaRepo, batchText)
 	}
 }
