@@ -61,9 +61,12 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	s, err := resolveHandoverSession(dir, p, "transmute")
+	s, err := resolveHandoverSession(dir, p, "transmute", "transmute")
 	if err != nil {
 		return err
+	}
+	if s.IsPromotedNote() || strings.EqualFold(s.Harness, model.NotesHarness) {
+		return errors.New("transmute: promoted notes cannot be transmuted as sessions")
 	}
 
 	age := "unknown age"
@@ -95,7 +98,7 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 			toFlag = " --to " + p.target
 		}
 		if p.pasteOnly {
-			fmt.Fprint(os.Stderr, pasteOnlyFooter(selArg))
+			fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", selArg))
 		} else {
 			argv, _ := handoffCommand(p.target, "")
 			head := make([]string, 0, len(argv))
@@ -137,6 +140,9 @@ func transmuteWorkDir(s model.Session) string {
 		if dir := existingDir(s.Path); dir != "" {
 			return dir
 		}
+	}
+	if wd := serve.ResolveSessionWorkDir(s.Path, s.Project); wd != "" {
+		return wd
 	}
 	return ""
 }

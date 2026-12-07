@@ -132,7 +132,9 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		fmt.Fprintf(&hdr, "Project: %s\n", clipRunes(proj, 100))
 	}
 	if IsSafeHTTPURL(webURL) {
-		fmt.Fprintf(&hdr, "Source URL: %s\n", webURL)
+		if safeURL := clipUTF8Bytes(cleanHeaderPath(webURL), 512); safeURL != "" {
+			fmt.Fprintf(&hdr, "Source URL: %s\n", safeURL)
+		}
 	}
 	if safePath := cleanHeaderPath(transcriptPath); safePath != "" {
 		fmt.Fprintf(&hdr, "Transcript file: %s\n", safePath)
@@ -155,14 +157,14 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		footer = "\nContinue from the unanswered user prompt above.\n"
 	}
 
-	frameOverhead := hdr.Len() + len("\n"+transmuteQuoteOpen+"\n\n"+transmuteQuoteClose+"\n") + len(footer) + 8
-	innerBudget := max(256, budget-frameOverhead)
+	frameOverhead := hdr.Len() + len("\n"+transmuteQuoteOpen+"\n\n"+transmuteQuoteClose) + len(footer) + 8
+	innerBudget := max(0, budget-frameOverhead)
 
 	var inner strings.Builder
-	if len(s.Touched) > 0 {
+	if len(s.Touched) > 0 && innerBudget >= 120 {
 		files := make([]string, 0, min(6, len(s.Touched)))
 		for _, p := range s.Touched {
-			cp := cleanSingleLine(p)
+			cp := clipRunes(cleanSingleLine(p), 80)
 			if cp != "" {
 				files = append(files, cp)
 			}
@@ -175,39 +177,55 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 			if len(s.Touched) > len(files) {
 				line += fmt.Sprintf(" (+%d more)", len(s.Touched)-len(files))
 			}
-			inner.WriteString(digest.NeutralizeHandoffMarkers(line) + "\n\n")
+			safeTouched := clipUTF8Bytes(digest.NeutralizeHandoffMarkers(line), min(240, innerBudget/3))
+			if safeTouched != "" && inner.Len()+len(safeTouched)+2 <= innerBudget {
+				inner.WriteString(safeTouched)
+				inner.WriteString("\n\n")
+			}
 		}
 	}
 
 	if state != nil && len(state.Compactions) > 0 {
-		latestComp := cleanTransmuteText(state.Compactions[len(state.Compactions)-1].SummaryText)
-		if latestComp != "" {
-			compBudget := min(700, innerBudget/4)
-			inner.WriteString("## Compacted State\n\n")
-			inner.WriteString(clipUTF8Bytes(latestComp, compBudget))
-			inner.WriteString("\n\n")
+		const compHdr = "## Compacted State\n\n"
+		rem := innerBudget - inner.Len()
+		if rem >= len(compHdr)+64 {
+			latestComp := cleanTransmuteText(state.Compactions[len(state.Compactions)-1].SummaryText)
+			if latestComp != "" {
+				compBudget := min(700, (rem-len(compHdr)-2)/3)
+				if compBudget >= 32 {
+					inner.WriteString(compHdr)
+					inner.WriteString(clipUTF8Bytes(latestComp, compBudget))
+					inner.WriteString("\n\n")
+				}
+			}
 		}
 	}
 
 	if tailStart > 0 {
 		earlier := sampleEarlierSpineTurns(spine.Turns[:tailStart], 10)
-		if len(earlier) > 0 && inner.Len() < innerBudget/2 {
-			spineBudget := max(256, innerBudget/3)
+		rem := innerBudget - inner.Len()
+		spineBudget := min(rem/2, innerBudget/3)
+		if len(earlier) > 0 && inner.Len() < innerBudget/2 && spineBudget >= 96 {
 			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("## Earlier Spine (turns 1..%d of %d)\n", tailStart, totalTurns))
-			for _, t := range earlier {
-				line := formatSpineTurnOneLine(t)
-				if line == "" {
-					continue
+			hdrLine := fmt.Sprintf("## Earlier Spine (turns 1..%d of %d)\n", tailStart, totalTurns)
+			if len(hdrLine)+16 <= spineBudget {
+				sb.WriteString(hdrLine)
+				for _, t := range earlier {
+					line := formatSpineTurnOneLine(t)
+					if line == "" {
+						continue
+					}
+					if sb.Len()+len(line)+2 > spineBudget {
+						break
+					}
+					sb.WriteString(line)
+					sb.WriteByte('\n')
 				}
-				if sb.Len()+len(line)+1 > spineBudget {
-					break
-				}
-				sb.WriteString(line)
 				sb.WriteByte('\n')
+				if inner.Len()+sb.Len() <= innerBudget {
+					inner.WriteString(sb.String())
+				}
 			}
-			sb.WriteByte('\n')
-			inner.WriteString(sb.String())
 		}
 	}
 
@@ -217,7 +235,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		if inner.Len()+len(recentHdr)+32 <= innerBudget {
 			inner.WriteString(recentHdr)
 			remBudget := innerBudget - inner.Len()
-			perTurnBudget := max(120, remBudget/max(1, len(tailSlice)))
+			perTurnBudget := max(32, remBudget/max(1, len(tailSlice)))
 			for i, t := range tailSlice {
 				avail := innerBudget - inner.Len()
 				if avail <= 24 {
@@ -244,18 +262,30 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 			}
 		}
 	} else if len(s.Messages) > 0 {
-		inner.WriteString("## Recent Turns\n\n")
-		for idx := max(0, len(s.Messages)-tailTurns*2); idx < len(s.Messages); idx++ {
-			m := s.Messages[idx]
-			txt := cleanTransmuteText(m.Text)
-			if txt == "" {
-				continue
+		const recentHdr = "## Recent Turns\n\n"
+		if inner.Len()+len(recentHdr)+24 <= innerBudget {
+			inner.WriteString(recentHdr)
+			for idx := max(0, len(s.Messages)-tailTurns*2); idx < len(s.Messages); idx++ {
+				avail := innerBudget - inner.Len()
+				if avail <= 16 {
+					break
+				}
+				m := s.Messages[idx]
+				txt := cleanTransmuteText(m.Text)
+				if txt == "" {
+					continue
+				}
+				roleTag := "[" + cleanSingleLine(m.Role) + "] "
+				bodyCap := min(600, avail-len(roleTag)-2)
+				if bodyCap <= 8 {
+					break
+				}
+				entry := roleTag + clipUTF8Bytes(txt, bodyCap) + "\n\n"
+				if inner.Len()+len(entry) > innerBudget {
+					break
+				}
+				inner.WriteString(entry)
 			}
-			entry := fmt.Sprintf("[%s] %s\n\n", cleanSingleLine(m.Role), clipUTF8Bytes(txt, 600))
-			if inner.Len()+len(entry) > innerBudget {
-				break
-			}
-			inner.WriteString(entry)
 		}
 	}
 
@@ -273,6 +303,21 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	res := strings.TrimSpace(out.String()) + "\n"
 	if strings.HasPrefix(res, "-") {
 		res = " " + res
+	}
+	if len(res) > budget && budget >= 16 {
+		prefix := ""
+		body := strings.TrimSuffix(res, "\n")
+		if strings.HasPrefix(body, " -") {
+			prefix = " "
+			body = body[1:]
+		}
+		clipped := clipUTF8Bytes(body, budget-len(prefix)-1)
+		if strings.HasPrefix(clipped, "-") && prefix == "" {
+			clipped = " " + clipUTF8Bytes(body, budget-2)
+		} else {
+			clipped = prefix + clipped
+		}
+		res = clipped + "\n"
 	}
 	return res
 }
@@ -347,8 +392,8 @@ func transmuteSelector(harness, id string) string {
 		return ""
 	}
 	short := idTok
-	if len(short) > 16 && !strings.Contains(short, "…") {
-		short = short[:12]
+	if runes := []rune(short); len(runes) > 16 && !strings.ContainsRune(short, '…') {
+		short = string(runes[:12])
 	}
 	h := strings.TrimSpace(harness)
 	if h != "" && safeIDPattern.MatchString(h) && safeIDPattern.MatchString(short) {

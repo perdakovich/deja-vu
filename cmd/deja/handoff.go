@@ -70,10 +70,14 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return handoverArgs{}, fmt.Errorf("%s: --harness needs a source name", cmdName)
 			}
-			out.harness = args[i+1]
-			if err := checkHarness(&out.harness); err != nil {
+			candH := args[i+1]
+			if err := checkHarness(&candH); err != nil {
 				return handoverArgs{}, err
 			}
+			if out.harness != "" && !strings.EqualFold(out.harness, candH) {
+				return handoverArgs{}, fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, candH, out.rawSelector)
+			}
+			out.harness = candH
 			i++
 		case "--exec":
 			out.doExec = true
@@ -99,9 +103,12 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 				return handoverArgs{}, fmt.Errorf("%s takes one id-prefix — got %q and %q", cmdName, out.rawSelector, args[i])
 			}
 			out.rawSelector = sel.Clean
-			if splitHarnesses && sel.Harness != "" && out.harness == "" {
+			if splitHarnesses && sel.Harness != "" {
 				candH := sel.Harness
 				if checkHarness(&candH) == nil {
+					if out.harness != "" && !strings.EqualFold(out.harness, candH) {
+						return handoverArgs{}, fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, out.harness, args[i])
+					}
 					out.harness = candH
 					out.prefix = sel.ID
 					continue
@@ -133,8 +140,8 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 	return out, nil
 }
 
-func resolveHandoverSession(dir string, p handoverArgs, verb string) (model.Session, error) {
-	s, err := handoffSourceFiltered(dir, p.prefix, p.project, p.harness)
+func resolveHandoverSession(dir string, p handoverArgs, cmdName, verb string) (model.Session, error) {
+	s, err := handoffSourceFilteredForCmd(dir, p.prefix, p.project, p.harness, cmdName)
 	if err != nil {
 		return model.Session{}, err
 	}
@@ -162,7 +169,7 @@ func runHandoff(dir string, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	s, err := resolveHandoverSession(dir, p, "hand it off")
+	s, err := resolveHandoverSession(dir, p, "handoff", "hand it off")
 	if err != nil {
 		return err
 	}
@@ -276,11 +283,25 @@ func prefixArg(prefix string) string {
 	return " " + prefix
 }
 
+func handoverGerund(cmdName string) string {
+	if cmdName == "transmute" {
+		return "transmuting"
+	}
+	return "handing off"
+}
+
 // handoffSourceFiltered resolves the handed-off session, narrowing prefix or
 // latest-session lookup by optional --project and --harness filters.
 func handoffSourceFiltered(dir, prefix, project, harness string) (model.Session, error) {
+	return handoffSourceFilteredForCmd(dir, prefix, project, harness, "handoff")
+}
+
+func handoffSourceFilteredForCmd(dir, prefix, project, harness, cmdName string) (model.Session, error) {
+	if cmdName == "" {
+		cmdName = "handoff"
+	}
 	if project == "" && harness == "" {
-		return handoffSource(dir, prefix)
+		return handoffSourceForCmd(dir, prefix, cmdName)
 	}
 	picked := pickedOnScreen != nil && prefix == pickedOnScreen.ID
 	if !picked {
@@ -298,7 +319,7 @@ func handoffSourceFiltered(dir, prefix, project, harness string) (model.Session,
 	if prefix != "" {
 		s, ok, err := index.FindByPrefixIn(dir, prefix, harness)
 		if !picked && harness == "" {
-			noteAmbiguousPrefix(dir, prefix, "handing off")
+			noteAmbiguousPrefix(dir, prefix, handoverGerund(cmdName))
 		}
 		if err != nil {
 			return model.Session{}, err
@@ -307,7 +328,7 @@ func handoffSourceFiltered(dir, prefix, project, harness string) (model.Session,
 			return model.Session{}, noSessionMatches(dir, prefix)
 		}
 		if explicitProject && !handoffMatchesScope(s.Project, scope, true) {
-			return model.Session{}, fmt.Errorf("handoff: session %s is in project %q, not %q", s.ID, s.Project, project)
+			return model.Session{}, fmt.Errorf("%s: session %s is in project %q, not %q", cmdName, s.ID, s.Project, project)
 		}
 		return s, nil
 	}
@@ -315,22 +336,56 @@ func handoffSourceFiltered(dir, prefix, project, harness string) (model.Session,
 	if err != nil {
 		return model.Session{}, err
 	}
-	var newest index.SessionMeta
+	pol := policy.Load()
+	hidden := map[string]bool{}
+	var hiddenNewest time.Time
+	var eligible []index.SessionMeta
 	for _, m := range metas {
+		if !isHandoverMeta(m) {
+			continue
+		}
+		if sources.HarnessExcluded(m.Harness) || pol.Ignored(m.Path, m.Project) {
+			continue
+		}
+		if !explicitProject && m.IsImported() {
+			continue
+		}
 		if harness != "" && m.Harness != harness {
 			continue
 		}
 		if !handoffMatchesScope(m.Project, scope, explicitProject) {
 			continue
 		}
-		if newest.ID == "" || m.Updated.After(newest.Updated) || (m.Updated.Equal(newest.Updated) && m.ID > newest.ID) {
-			newest = m
+		if !pol.Allows(policy.ActivationSearch, m.Project) {
+			hidden[m.Key()] = true
+			if m.Updated.After(hiddenNewest) {
+				hiddenNewest = m.Updated
+			}
+			continue
 		}
+		eligible = append(eligible, m)
 	}
-	if newest.ID != "" {
-		if s, ok, err := index.FindByIdentity(dir, newest.Harness, newest.ID); err == nil && ok {
+	for len(eligible) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(eligible); i++ {
+			m := eligible[i]
+			b := eligible[bestIdx]
+			if m.Updated.After(b.Updated) || (m.Updated.Equal(b.Updated) && m.ID > b.ID) {
+				bestIdx = i
+			}
+		}
+		cand := eligible[bestIdx]
+		eligible = append(eligible[:bestIdx], eligible[bestIdx+1:]...)
+		if s, ok, ferr := index.FindByIdentity(dir, cand.Harness, cand.ID); ferr == nil && ok && isHandoverSession(s) {
+			if hiddenNewest.After(s.Updated) {
+				fmt.Fprintf(os.Stderr, "deja: newer work in this project is withheld by the trust policy (%s: %s) — this is the newest session it allows\n",
+					policy.ActivationSearch, pol.Describe(policy.ActivationSearch))
+			}
 			return s, nil
 		}
+	}
+	if len(hidden) > 0 {
+		return model.Session{}, errors.New(strings.TrimPrefix(policyHiddenNote(policy.ActivationSearch, len(hidden)), "deja: "))
 	}
 	if explicitProject && harness != "" {
 		return model.Session{}, fmt.Errorf("no %s session indexed for project %q — run `deja last --harness %s` to pick by id", harness, project, harness)
@@ -356,6 +411,13 @@ func handoffMatchesScope(sessProject string, scope []string, explicitProject boo
 // handoffSource resolves the session being handed off: an explicit id-prefix,
 // or the newest indexed session for the project in the current directory.
 func handoffSource(dir, prefix string) (model.Session, error) {
+	return handoffSourceForCmd(dir, prefix, "handoff")
+}
+
+func handoffSourceForCmd(dir, prefix, cmdName string) (model.Session, error) {
+	if cmdName == "" {
+		cmdName = "handoff"
+	}
 	picked := pickedOnScreen != nil && prefix == pickedOnScreen.ID
 	if !picked {
 		if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
@@ -365,7 +427,7 @@ func handoffSource(dir, prefix string) (model.Session, error) {
 	if prefix != "" {
 		s, ok, err := findByPrefix(dir, prefix)
 		if !picked {
-			noteAmbiguousPrefix(dir, prefix, "handing off")
+			noteAmbiguousPrefix(dir, prefix, handoverGerund(cmdName))
 		}
 		if err != nil {
 			return model.Session{}, err
@@ -442,7 +504,7 @@ func handoffSource(dir, prefix string) (model.Session, error) {
 		if len(hidden) > 0 {
 			return model.Session{}, errors.New(strings.TrimPrefix(policyHiddenNote(policy.ActivationSearch, len(hidden)), "deja: "))
 		}
-		return model.Session{}, idPrefixNeeded(dir, "handoff needs a session to package", "no indexed sessions for this project — pass a session id-prefix (see `deja last`)")
+		return model.Session{}, idPrefixNeeded(dir, cmdName+" needs a session to package", "no indexed sessions for this project — pass a session id-prefix (see `deja last`)")
 	}
 	// The pick is deja's, and a rule that removed newer work from the choice
 	// changes what the pick means: handing over a month-old session while
@@ -618,6 +680,13 @@ var handoffPasteOnly = map[string]bool{"codearts": true, "doubao": true, "roo": 
 // handoffTargets inline, a four-line wall at 80 columns; the agents a reader
 // can actually open here are the ones whose command is on PATH.
 func pasteOnlyFooter(prefix string) string {
+	return pasteOnlyFooterForCmd("handoff", prefix)
+}
+
+func pasteOnlyFooterForCmd(cmdName, prefix string) string {
+	if cmdName == "" {
+		cmdName = "handoff"
+	}
 	var found []string
 	for _, t := range handoffTargets() {
 		if handoffPasteOnly[t] {
@@ -632,7 +701,7 @@ func pasteOnlyFooter(prefix string) string {
 		}
 	}
 	if len(found) == 0 {
-		return "\npaste this into a new chat — `deja handoff --help` names the agents it can open directly\n"
+		return fmt.Sprintf("\npaste this into a new chat — `deja %s --help` names the agents it can open directly\n", cmdName)
 	}
 	const shown = 3
 	var b strings.Builder
@@ -649,7 +718,7 @@ func pasteOnlyFooter(prefix string) string {
 			}
 			break
 		}
-		fmt.Fprintf(&b, "  deja handoff --to %s%s --exec\n", t, prefixArg(prefix))
+		fmt.Fprintf(&b, "  deja %s --to %s%s --exec\n", cmdName, t, prefixArg(prefix))
 	}
 	return b.String()
 }

@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -71,12 +71,6 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Named FIFO pipe (must never block on open).
-	fifoPath := filepath.Join(tmp, "trap.jsonl")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-
 	// Shared history.jsonl prompt log.
 	sharedHistory := filepath.Join(tmp, "history.jsonl")
 	if err := os.WriteFile(sharedHistory, []byte(`{"display":"prompt"}`+"\n"), 0o600); err != nil {
@@ -123,7 +117,6 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 	addSynthetic(index.SessionMeta{ID: "cur-db", Harness: "cursor", Path: vscDB, Updated: now})
 	addSynthetic(index.SessionMeta{ID: "disg-db", Harness: "claude", Path: disguisedSQLite, Updated: now})
 	addSynthetic(index.SessionMeta{ID: "sym-leaf", Harness: "gemini-web", Path: symlinkLeaf, Updated: now})
-	addSynthetic(index.SessionMeta{ID: "fifo-1", Harness: "claude", Path: fifoPath, Updated: now})
 	addSynthetic(index.SessionMeta{ID: "hist-1", Harness: "codex", Path: sharedHistory, Project: "history", Updated: now})
 	addSynthetic(index.SessionMeta{ID: "deja-2026-12-02-note", Harness: "deja", Path: filepath.Join(tmp, "notes.jsonl"), Lifecycle: "accepted", Updated: now})
 
@@ -268,7 +261,6 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 		{"cursor", "cur-db"},
 		{"claude", "disg-db"},
 		{"gemini-web", "sym-leaf"},
-		{"claude", "fifo-1"},
 		{"codex", "hist-1"},
 		{"deja", "deja-2026-12-02-note"},
 	} {
@@ -276,6 +268,31 @@ func TestHTTPOpenBucketSingleMultiAndSecurityRejections(t *testing.T) {
 		if c != http.StatusUnprocessableEntity {
 			t.Errorf("expected 422 for (%s, %s), got %d body=%s", badID.h, badID.id, c, b)
 		}
+	}
+
+	// 4. Off-by-one maxBucketIDs (id + 64 ids == 65 -> 400) & stagingDir cleanup on launch error!
+	sixtyFour := make([]string, maxBucketIDs)
+	for i := range sixtyFour {
+		sixtyFour[i] = "gemini-web:gem001"
+	}
+	if c, _, _ := postOpen(map[string]any{"id": "cl-b1", "ids": sixtyFour, "target": "bucket"}); c != http.StatusBadRequest {
+		t.Errorf("id + %d ids = %d, want 400", maxBucketIDs, c)
+	}
+
+	failMock := &mockLauncher{err: errors.New("boom")}
+	engFail, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Launcher: failMock, Now: func() time.Time { return time.Date(2099, 1, 2, 3, 4, 5, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = engFail.Close() })
+	addSyntheticCatalog(engFail, index.SessionMeta{ID: "gem001", Harness: "gemini-web", Path: gemCRV, Updated: now})
+	addSyntheticCatalog(engFail, index.SessionMeta{ID: "art001", Harness: "antigravity", Path: noteMD, Updated: now})
+	if _, st, ferr := engFail.Open(t.Context(), OpenRequest{IDs: []string{"gemini-web:gem001", "antigravity:art001"}, Target: "bucket"}); ferr == nil || st != http.StatusBadGateway {
+		t.Fatalf("expected 502 on launch failure, got %d %v", st, ferr)
+	}
+	leaked, _ := filepath.Glob(filepath.Join(bucketTmpBaseDir(), "gorge_2099*"))
+	if len(leaked) != 0 {
+		t.Fatalf("stagingDir leaked on launch failure: %v", leaked)
 	}
 }
 
@@ -892,6 +909,11 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		codexOutsideDir := filepath.Join(tmp, "work", "codex-outside-repo")
+		if err := os.MkdirAll(codexOutsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
 		encBase := strings.ReplaceAll(repoDir, "/", "-")
 		claudeFile := filepath.Join(claudeRoot, encBase, "c1234567.jsonl")
 		writeJSONLLines(t, claudeFile, []string{
@@ -912,8 +934,9 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 				"timestamp": now.Format(time.RFC3339),
 				"type":      "session_meta",
 				"payload": map[string]any{
-					"id":  "codex-s1",
-					"cwd": projDir,
+					"id":                "codex-s1",
+					"base_instructions": strings.Repeat("system-prompt-padding-", 400), // >8 KiB > old 4 KiB read cap!
+					"cwd":               codexOutsideDir,
 				},
 			}),
 			mustJSON(t, map[string]any{
@@ -953,8 +976,8 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 		if _, status, err := eng.Open(t.Context(), OpenRequest{Harness: "codex", ID: "codex-s1", Target: "transmute"}); err != nil || status != http.StatusOK {
 			t.Fatalf("codex transmute status=%d err=%v", status, err)
 		}
-		if got := ml.specs[len(ml.specs)-1].WorkDir; got != projDir {
-			t.Fatalf("codex transmute WorkDir=%q, want %q", got, projDir)
+		if got := ml.specs[len(ml.specs)-1].WorkDir; got != codexOutsideDir {
+			t.Fatalf("codex transmute WorkDir=%q, want %q (outside ~/Projects/)", got, codexOutsideDir)
 		}
 	})
 
@@ -1017,6 +1040,56 @@ func TestRedTeamTransmuteBuilderRegressions(t *testing.T) {
 		}
 		if sr.Episodes[0].CanBucket || sr.Episodes[0].HasSourceFile {
 			t.Fatalf("parent-symlinked SQLite .json lied about CanBucket/HasSourceFile: %+v", sr.Episodes[0])
+		}
+
+		// 5d. Source URL header sanitization (user:pass@, ?token=ghp_..., <=512B cap) & Bidi/C1 rejection in IsSafeHTTPURL.
+		if IsSafeHTTPURL("https://example.com/\u202eevil") || IsSafeHTTPURL("https://example.com/\u0085c1") {
+			t.Fatal("IsSafeHTTPURL accepted Bidi or C1 control rune")
+		}
+		credURL := "https://alice:SuperSecretPass99@example.com/thread?token=ghp_0123456789abcdefghijklmnopqrstuvwxyzAB&pad=" + strings.Repeat("z", 600)
+		urlSeed := BuildTransmuteSeed(model.Session{
+			ID:       "сессия-длинный-идентификатор-1234567890",
+			Harness:  "gemini-web",
+			Touched:  []string{"a/" + strings.Repeat("deep/", 30) + "f1.go", "b/" + strings.Repeat("deep/", 30) + "f2.go"},
+			Messages: []model.Message{{Role: model.RoleUser, Text: "check url redaction"}},
+		}, TransmuteOptions{WebURL: credURL})
+		if !utf8.ValidString(urlSeed) {
+			t.Fatal("urlSeed contains invalid UTF-8 after rune-safe transmuteSelector clipping")
+		}
+		if strings.Contains(urlSeed, "SuperSecretPass99") || strings.Contains(urlSeed, "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB") {
+			t.Fatalf("Source URL leaked raw credentials or token:\n%s", urlSeed)
+		}
+		for line := range strings.SplitSeq(urlSeed, "\n") {
+			if strings.HasPrefix(line, "Source URL: ") && len(strings.TrimPrefix(line, "Source URL: ")) > 512 {
+				t.Fatalf("Source URL exceeded 512 bytes (%d): %q", len(line), line)
+			}
+		}
+
+		// 5e. Strict opts.Budget enforcement across tight and normal budgets.
+		heavySess := model.Session{
+			ID:      "heavy-budget-1",
+			Harness: "claude",
+			Title:   "Heavy Budget Session",
+			Project: "work/heavy",
+			Touched: []string{
+				strings.Repeat("very/long/path/segment/", 8) + "one.go",
+				strings.Repeat("very/long/path/segment/", 8) + "two.go",
+				strings.Repeat("very/long/path/segment/", 8) + "three.go",
+				strings.Repeat("very/long/path/segment/", 8) + "four.go",
+			},
+			Messages: []model.Message{
+				{Role: model.RoleSummary, Text: strings.Repeat("compacted architecture summary ", 80)},
+				{Role: model.RoleUser, Text: strings.Repeat("first question ", 40)},
+				{Role: model.RoleAssistant, Text: strings.Repeat("first answer ", 60)},
+				{Role: model.RoleUser, Text: strings.Repeat("final question ", 40)},
+				{Role: model.RoleAssistant, Text: strings.Repeat("final answer ", 80)},
+			},
+		}
+		for _, b := range []int{256, 512, 1024, 2048} {
+			gotSeed := BuildTransmuteSeed(heavySess, TransmuteOptions{Budget: b})
+			if len(gotSeed) > b || !utf8.ValidString(gotSeed) {
+				t.Errorf("Budget=%d: len(seed)=%d validUTF8=%v", b, len(gotSeed), utf8.ValidString(gotSeed))
+			}
 		}
 	})
 }

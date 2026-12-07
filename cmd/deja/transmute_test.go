@@ -156,4 +156,62 @@ func TestTransmuteCLICarveAndCrossHarness(t *testing.T) {
 	if dispatcherModes["transmute"] != "handoff" {
 		t.Fatalf("dispatcherModes[\"transmute\"] = %q, want \"handoff\"", dispatcherModes["transmute"])
 	}
+
+	// 6. `--harness <h> <h>:<id>` works cleanly (and conflicting `--harness` fails without "handoff:" strings).
+	if got, herr := captureRun(t, "transmute", "--harness", "gemini-web", "gemini-web:gemcli01"); herr != nil || !strings.Contains(got, "Zero-Copy Gorge Bucket") {
+		t.Fatalf("transmute --harness gemini-web gemini-web:gemcli01 = (%q, %v)", got, herr)
+	}
+	var conflictBuf bytes.Buffer
+	if cerr := runTransmute(dir, []string{"--harness", "claude", "gemini-web:gemcli01"}, &conflictBuf); cerr == nil || strings.Contains(cerr.Error(), "handoff") {
+		t.Fatalf("conflicting --harness err = %v, want transmute-prefixed error", cerr)
+	}
+	var wrongProjBuf bytes.Buffer
+	if perr := runTransmute(dir, []string{"--project", "unrelated-proj", "clcli01"}, &wrongProjBuf); perr == nil || !strings.HasPrefix(perr.Error(), "transmute:") {
+		t.Fatalf("project mismatch err = %v, want transmute: prefix", perr)
+	}
+	if footer := pasteOnlyFooterForCmd("transmute", "gemcli01"); strings.Contains(footer, "deja handoff") {
+		t.Fatalf("transmute pasteOnlyFooter leaked 'deja handoff': %q", footer)
+	}
+
+	// 7. Codex WorkDir outside ~/Projects/ (>4 KiB session_meta) + note/policy skipping in handoffSourceFiltered.
+	codexOutside := filepath.Join(tmp, "external", "codex-work")
+	codexSessionsDir := filepath.Join(tmp, "codex-store", "sessions", "2026", "12", "03")
+	for _, d := range []string{codexOutside, codexSessionsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEJA_CODEX_ROOT", filepath.Join(tmp, "codex-store"))
+	codexRollout := filepath.Join(codexSessionsDir, "rollout-2026-12-03T12-00-00-cxwork99.jsonl")
+	cxMeta := `{"timestamp":"` + now.Add(3*time.Minute).Format(time.RFC3339) + `","type":"session_meta","payload":{"id":"cxwork99","base_instructions":"` + strings.Repeat("pad-", 1500) + `","cwd":"` + codexOutside + `"}}`
+	cxUser := `{"timestamp":"` + now.Add(3*time.Minute+time.Second).Format(time.RFC3339) + `","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue codex outside projects"}]}}`
+	if err := os.WriteFile(codexRollout, []byte(cxMeta+"\n"+cxUser+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Add a newer promoted note in the same project to verify handoffSourceFiltered skips notes!
+	if _, rerr := captureRun(t, "remember", "--project", "codex-work", "newer note must not hijack transmute"); rerr != nil {
+		t.Fatalf("remember failed: %v", rerr)
+	}
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	captured = nil
+	if _, err := captureRun(t, "transmute", "--project", "codex-work", "--exec"); err != nil {
+		t.Fatalf("transmute --project codex-work --exec failed: %v", err)
+	}
+	if len(captured) != 1 || captured[0].WorkDir != codexOutside {
+		t.Fatalf("codex --project transmute spec = %+v, want WorkDir=%q", captured, codexOutside)
+	}
+
+	// Policy-ignored path skipped in handoffSourceFiltered:
+	polFile := filepath.Join(tmp, "pol-ignore-codex.json")
+	if err := os.WriteFile(polFile, []byte(`{"ignore":["cxwork99"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	var polBuf bytes.Buffer
+	if perr := runTransmute(dir, []string{"--project", "codex-work"}, &polBuf); perr == nil {
+		t.Fatal("expected policy-ignored codex session to be skipped by handoffSourceFiltered")
+	}
 }
