@@ -33,9 +33,9 @@ const (
 var (
 	urlRE              = regexp.MustCompile(`https?://[^\s\)\]>\"'` + "`" + `]+`)
 	xmlThoughtRE       = regexp.MustCompile(`(?is)<(?:thinking|thought)>.*?</(?:thinking|thought)>`)
-	carveBoldHeadingRE = regexp.MustCompile(`^\*\*[^*\n]{2,100}\*\*$`)
+	carveBoldHeadingRE = regexp.MustCompile(`^\*\*[^*\n]{1,99}[^*:\s\n]\*\*$`)
 	carveStructuralRE  = regexp.MustCompile(`^(?:[-*+]\s|\d+\.\s|#|` + "```" + `|~~~|\||:::)`)
-	carveFirstPersonRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Now\b|Let(?:'s|\s+me)\b|The\s+user\b|This\b|First\b|Next\b|Finally\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|We\b)`)
+	carveFirstPersonRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Let(?:'s|\s+me)\b|The\s+user\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|Now\s+(?:I(?:'m|'ve|'ll|'d|\b)|let(?:'s|\s+me)\b|my\b|the\s+user\b|looking\b|focusing\b|considering\b|shifting\b|building\b|checking\b|evaluating\b|exploring\b|crafting\b|refining\b|translating\b|aiming\b))`)
 )
 
 // Run executes a read-only hierarchical inspection against any indexed session.
@@ -93,11 +93,12 @@ func Run(indexDir string, options Options) (Response, error) {
 	if activation == "" {
 		activation = policy.ActivationInspect
 	}
-	if pol := policy.Load(); blocked(pol, activation, s.Path, s.Project) {
+	pol := policy.Load()
+	if blocked(pol, activation, options.ClientName, s.Path, s.Project) {
 		return withheldResponse(target, view), nil
 	}
 
-	return projectSession(indexDir, s, target, view, normalizeOptions(options), policy.Load(), activation), nil
+	return projectSession(indexDir, s, target, view, normalizeOptions(options), pol, activation), nil
 }
 
 func resolveSession(dir string, target *TargetInfo) (model.Session, bool, error) {
@@ -156,7 +157,7 @@ func BuildSessionProjection(s model.Session, target TargetInfo, options Options)
 	if view == "" {
 		view = "session"
 	}
-	return projectSession("", s, target, view, options, policy.Policy{}, policy.ActivationMCP)
+	return projectSession("", s, target, view, normalizeOptions(options), policy.Policy{}, policy.ActivationMCP)
 }
 
 func canonicalView(raw string) string {
@@ -333,26 +334,25 @@ func effectiveParent(id, harness, parent, origID, kind, from, project string) st
 // containers, and <thinking>/<thought> XML blocks from dialogue excerpts so
 // spine/state/timeline views surface the actual answer instead of raw reasoning.
 func StripThinkingNoise(text string) string {
-	s := strings.TrimSpace(text)
+	s := trimSpaceAndUnsafeControls(text)
 	if s == "" {
 		return ""
 	}
 	// Strip Carve-style fenced `::: thoughts ... :::` blocks and `::: model` markers.
 	if strings.Contains(s, ":::") {
-		s = stripFencedThoughts(s)
+		s = trimSpaceAndUnsafeControls(stripFencedThoughts(s))
 	}
 	// Strip XML-style <thinking>...</thinking> and <thought>...</thought>.
 	if strings.Contains(strings.ToLower(s), "<think") || strings.Contains(strings.ToLower(s), "<thought") {
-		s = xmlThoughtRE.ReplaceAllString(s, "")
+		s = trimSpaceAndUnsafeControls(xmlThoughtRE.ReplaceAllString(s, ""))
 	}
 	// Strip leading `[Thinking]\n...` block emitted by Carve and thought-preserving parsers,
 	// including multi-paragraph `**Heading**\n\n<thought>` sections before answer prose.
-	s = strings.TrimSpace(s)
 	for strings.HasPrefix(s, "[Thinking]\n") || strings.HasPrefix(s, "[Thinking]\r\n") || s == "[Thinking]" {
 		if s == "[Thinking]" {
 			return ""
 		}
-		s = stripLeadingCarveThinking(s)
+		s = trimSpaceAndUnsafeControls(stripLeadingCarveThinking(s))
 	}
 	return strings.TrimSpace(s)
 }
@@ -378,16 +378,20 @@ func stripLeadingCarveThinking(raw string) string {
 	}
 	firstSep += contentStart
 	thoughtsEnd := firstSep
-	firstHeading := strings.TrimSpace(body[contentStart:firstSep])
+	firstHeading := trimSpaceAndUnsafeControls(body[contentStart:firstSep])
 	if carveBoldHeadingRE.MatchString(firstHeading) {
 		cursor := contentStart
+		thoughtParasSeen := 0
 		for cursor < len(body) {
 			relHEnd := strings.Index(body[cursor:], "\n\n")
 			if relHEnd < 0 {
+				if thoughtParasSeen == 0 && carveBoldHeadingRE.MatchString(trimSpaceAndUnsafeControls(body[cursor:])) {
+					thoughtsEnd = len(body)
+				}
 				break
 			}
 			hEnd := cursor + relHEnd
-			hLine := strings.TrimSpace(body[cursor:hEnd])
+			hLine := trimSpaceAndUnsafeControls(body[cursor:hEnd])
 			if !carveBoldHeadingRE.MatchString(hLine) {
 				break
 			}
@@ -401,20 +405,26 @@ func stripLeadingCarveThinking(raw string) string {
 			if relPEnd >= 0 {
 				paraEnd = pStart + relPEnd
 			}
-			para := strings.TrimSpace(body[pStart:paraEnd])
+			para := trimSpaceAndUnsafeControls(body[pStart:paraEnd])
+			if carveBoldHeadingRE.MatchString(para) {
+				if thoughtParasSeen == 0 {
+					thoughtsEnd = hEnd
+				}
+				cursor = pStart
+				continue
+			}
 			if para == "" || carveStructuralRE.MatchString(para) {
 				break
 			}
-			nextCursor := skipCarveNewlines(body, paraEnd)
-			hasMore := nextCursor < len(body)
-			if cursor > contentStart && !carveFirstPersonRE.MatchString(para) {
+			if thoughtParasSeen > 0 && !carveFirstPersonRE.MatchString(para) {
 				break
 			}
 			thoughtsEnd = paraEnd
-			if !hasMore {
+			thoughtParasSeen++
+			if relPEnd < 0 {
 				break
 			}
-			cursor = nextCursor
+			cursor = skipCarveNewlines(body, paraEnd)
 		}
 	}
 	proseStart := skipCarveNewlines(body, thoughtsEnd)
@@ -465,10 +475,6 @@ func stripFencedThoughts(s string) string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
-}
-
-func buildCompactions(s model.Session, filter string) *CompactionsView {
-	return buildCompactionsTerms(s, splitPlainFilterTerms(filter))
 }
 
 func buildCompactionsTerms(s model.Session, terms []string) *CompactionsView {
@@ -586,10 +592,6 @@ func matchSpineTurnTerms(t SpineTurn, terms []string, roleLow string) bool {
 
 func buildSpine(s model.Session, filter string) *SpineView {
 	return buildSpineRoleTerms(s, splitPlainFilterTerms(filter), "")
-}
-
-func buildSpineRole(s model.Session, filter, role string) *SpineView {
-	return buildSpineRoleTerms(s, splitPlainFilterTerms(filter), role)
 }
 
 func buildSpineRoleTerms(s model.Session, terms []string, role string) *SpineView {
@@ -714,15 +716,12 @@ func buildTimeline(s model.Session, options Options) (*TimelineView, string, str
 	return &TimelineView{Items: items, TotalCount: len(s.Messages)}, next, comp
 }
 
-func buildResources(s model.Session, fields, filter string) *ResourcesView {
-	return buildResourcesTerms(s, fields, splitPlainFilterTerms(filter))
-}
-
 func buildResourcesTerms(s model.Session, fields string, terms []string) *ResourcesView {
 	toolCounts := map[string]int{}
 	for name, cnt := range s.ToolCalls {
-		if cnt > 0 && strings.TrimSpace(name) != "" {
-			toolCounts[strings.TrimSpace(name)] += cnt
+		cleanName := strings.TrimSpace(scrubLine(name))
+		if cnt > 0 && cleanName != "" {
+			toolCounts[cleanName] += cnt
 		}
 	}
 	useRecordedTools := len(toolCounts) > 0
@@ -920,24 +919,30 @@ func buildLineagePaged(indexDir string, s model.Session, options Options, pol po
 			if m.ID == s.ID && m.Harness == s.Harness {
 				continue
 			}
-			if sources.HarnessExcluded(m.Harness) || blocked(pol, activation, m.Path, m.Project) {
+			if sources.HarnessExcluded(m.Harness) || blocked(pol, activation, options.ClientName, m.Path, m.Project) {
 				continue
 			}
 			childParent := effectiveParent(m.ID, m.Harness, m.Parent, m.OrigID, m.Kind, m.From, m.Project)
 			if childParent != s.ID {
 				continue
 			}
-			if !matchesFilterTerms(terms, m.Title, m.Agent, m.Kind, m.ID) {
+			cleanID := scrubLine(m.ID)
+			cleanHarness := scrubLine(m.Harness)
+			cleanProject := scrubLine(m.Project)
+			cleanTitle := scrubLine(m.Title)
+			cleanKind := scrubLine(m.Kind)
+			cleanAgent := scrubLine(m.Agent)
+			if !matchesFilterTerms(terms, cleanTitle, cleanAgent, cleanKind, cleanID) {
 				continue
 			}
 			children = append(children, ChildSession{
-				ID:      m.ID,
-				Harness: m.Harness,
-				Project: m.Project,
-				Title:   sanitize(scrubLine(m.Title), 200),
+				ID:      cleanID,
+				Harness: cleanHarness,
+				Project: cleanProject,
+				Title:   sanitize(cleanTitle, 200),
 				Updated: m.Updated,
-				Kind:    m.Kind,
-				Agent:   scrubLine(m.Agent),
+				Kind:    cleanKind,
+				Agent:   cleanAgent,
 			})
 		}
 		sort.Slice(children, func(i, j int) bool {
@@ -1210,38 +1215,56 @@ func stampedTurnTime(t time.Time) *time.Time {
 	return &t
 }
 
-var ansiEscapeRE = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])`)
+func isUnsafeControlRune(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t':
+		return false
+	case r == '\r':
+		return true
+	case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+		return true
+	case r == '\u200e' || r == '\u200f' || r == '\u061c' ||
+		(r >= '\u202a' && r <= '\u202e') ||
+		(r >= '\u2066' && r <= '\u2069'):
+		return true
+	case r == '\u00ad' || r == '\u200b' || r == '\u2060' || r == '\ufeff' ||
+		(r >= '\U000e0000' && r <= '\U000e007f'):
+		return true
+	default:
+		return false
+	}
+}
+
+func trimSpaceAndUnsafeControls(s string) string {
+	s = redact.StripEscapes(s)
+	return strings.TrimFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || isUnsafeControlRune(r)
+	})
+}
+
+func stripUnsafeControls(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "")
+	s = redact.StripEscapes(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isUnsafeControlRune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 func scrubText(s string) string {
 	if s == "" {
 		return ""
 	}
-	redacted, _ := redact.Text(s)
-	if strings.ContainsRune(redacted, '\x1b') {
-		redacted = ansiEscapeRE.ReplaceAllString(redacted, "")
-	}
-	var b strings.Builder
-	b.Grow(len(redacted))
-	for _, r := range redacted {
-		switch {
-		case r == '\n' || r == '\t':
-			b.WriteRune(r)
-		case r == '\r':
-			// Normalize CRLF/CR control noise.
-		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
-			// Strip C0/DEL/C1 terminal control characters.
-		case r == '\u200e' || r == '\u200f' || r == '\u061c' ||
-			(r >= '\u202a' && r <= '\u202e') ||
-			(r >= '\u2066' && r <= '\u2069'):
-			// Strip Unicode bidi marks, embeddings, overrides, and isolates (Trojan Source).
-		case r == '\u00ad' || r == '\u200b' || r == '\u2060' || r == '\ufeff' ||
-			(r >= '\U000e0000' && r <= '\U000e007f'):
-			// Strip zero-width/invisible controls and Unicode tag characters.
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	cleaned := stripUnsafeControls(s)
+	redacted, _ := redact.Text(cleaned)
+	return redacted
 }
 
 func scrubLine(s string) string {
@@ -1255,6 +1278,16 @@ func scrubSession(s *model.Session) {
 	s.Parent = scrubLine(s.Parent)
 	s.OrigID = scrubLine(s.OrigID)
 	s.Kind = scrubLine(s.Kind)
+	if len(s.ToolCalls) > 0 {
+		cleanTools := make(map[string]int, len(s.ToolCalls))
+		for name, cnt := range s.ToolCalls {
+			cleanName := strings.TrimSpace(scrubLine(name))
+			if cleanName != "" && cnt > 0 {
+				cleanTools[cleanName] += cnt
+			}
+		}
+		s.ToolCalls = cleanTools
+	}
 	if len(s.Touched) > 0 {
 		clean := make([]string, len(s.Touched))
 		for i, p := range s.Touched {
@@ -1291,7 +1324,10 @@ func withheldResponse(target TargetInfo, view string) Response {
 	}
 }
 
-func blocked(pol policy.Policy, activation, path, project string) bool {
+func blocked(pol policy.Policy, activation, clientName, path, project string) bool {
+	if strings.TrimSpace(clientName) != "" && !pol.AllowsClientProject(clientName, project) {
+		return true
+	}
 	act := activation
 	if act == policy.ActivationInspect {
 		// Fall back to search rules when inspect is not configured separately.
