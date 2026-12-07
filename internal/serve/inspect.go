@@ -1,9 +1,11 @@
 package serve
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,10 +20,12 @@ import (
 
 const (
 	maxTurnWireBytes        = 4 << 20   // 4 MiB ceiling on GET /api/turn
-	maxDialogueTurnBytes    = 32 << 10  // 32 KiB inline dialogue turn cap on GET /api/session
-	maxWorkTurnBytes        = 16000     // 16 KB inline work/tool turn cap on GET /api/session
-	maxSessionWireTurnBytes = 512 << 10 // 512 KiB total messages wire budget on GET /api/session
+	maxDialogueTurnBytes    = 32 << 10  // 32 KiB inline dialogue turn cap on GET /api/session & /api/inspect
+	maxWorkTurnBytes        = 16000     // 16 KB inline work/tool turn cap on GET /api/session & /api/inspect
+	maxSessionWireTurnBytes = 512 << 10 // 512 KiB total wire text budget on GET /api/session & /api/inspect
 	minBudgetTurnPreview    = 2048      // 2 KiB minimum preview when 512 KiB budget is exhausted
+	defaultInspectLimit     = 100       // default page size on GET /api/inspect
+	maxInspectLimit         = 500       // hard ceiling on GET /api/inspect limit
 )
 
 // InspectRequest holds query parameters for Engine.Inspect (GET /api/inspect).
@@ -38,22 +42,103 @@ type InspectRequest struct {
 	Fields  string
 }
 
-func isLivePolicyBlocked(ent *catalogEntry) bool {
+func clampInspectLimit(limit int) int {
+	if limit <= 0 {
+		return defaultInspectLimit
+	}
+	return min(limit, maxInspectLimit)
+}
+
+// livePolicyGate memoizes live policy evaluation and directory symlink resolution
+// across all candidate peers and children evaluated within a single HTTP request.
+type livePolicyGate struct {
+	pol          policy.Policy
+	activation   string
+	blockedByKey map[string]bool
+	realDirCache map[string]string
+}
+
+func newLivePolicyGate(pol policy.Policy, activation string) *livePolicyGate {
+	if activation == "" {
+		activation = policy.ActivationSearch
+	}
+	return &livePolicyGate{
+		pol:          pol,
+		activation:   activation,
+		blockedByKey: make(map[string]bool, 16),
+		realDirCache: make(map[string]string, 8),
+	}
+}
+
+func (g *livePolicyGate) blocked(ent *catalogEntry) bool {
+	if ent == nil {
+		return true
+	}
+	if g == nil {
+		return isEntryBlocked(policy.Load(), ent, policy.ActivationSearch)
+	}
+	if v, ok := g.blockedByKey[ent.key]; ok {
+		return v
+	}
+	v := isEntryBlockedCached(g.pol, ent, g.activation, g.realDirCache)
+	g.blockedByKey[ent.key] = v
+	return v
+}
+
+func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
+	if p == "" {
+		return ""
+	}
+	if dirCache == nil {
+		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
+			return rp
+		}
+		return p
+	}
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	realDir, ok := dirCache[dir]
+	if !ok {
+		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
+			realDir = rd
+		} else {
+			realDir = dir
+		}
+		dirCache[dir] = realDir
+	}
+	cand := filepath.Join(realDir, base)
+	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
+			return rp
+		}
+	}
+	return cand
+}
+
+func isEntryBlocked(pol policy.Policy, ent *catalogEntry, activation string) bool {
+	return isEntryBlockedCached(pol, ent, activation, nil)
+}
+
+func isEntryBlockedCached(pol policy.Policy, ent *catalogEntry, activation string, dirCache map[string]string) bool {
 	if ent == nil {
 		return true
 	}
 	if sources.HarnessExcluded(ent.meta.Harness) {
 		return true
 	}
-	pol := policy.Load()
 	if !pol.Allows(policy.ActivationSearch, ent.meta.Project) {
 		return true
+	}
+	if activation != "" && activation != policy.ActivationSearch {
+		if _, explicit := pol.Activations[activation]; explicit && !pol.Allows(activation, ent.meta.Project) {
+			return true
+		}
 	}
 	if pol.Ignored(ent.meta.Path, ent.meta.Project) {
 		return true
 	}
 	if p := strings.TrimSpace(ent.meta.Path); p != "" {
-		if realPath, err := filepath.EvalSymlinks(p); err == nil && realPath != "" && realPath != p {
+		if realPath := resolveSymlinkPathCached(p, dirCache); realPath != "" && realPath != p {
 			if pol.Ignored(realPath, ent.meta.Project) {
 				return true
 			}
@@ -62,17 +147,39 @@ func isLivePolicyBlocked(ent *catalogEntry) bool {
 	return false
 }
 
-func isLiveInspectBlocked(ent *catalogEntry) bool {
-	if isLivePolicyBlocked(ent) {
-		return true
+func filterAllowedEntries(entries []*catalogEntry, gate *livePolicyGate) []*catalogEntry {
+	if len(entries) == 0 {
+		return nil
 	}
-	pol := policy.Load()
-	if _, explicit := pol.Activations[policy.ActivationInspect]; explicit {
-		if !pol.Allows(policy.ActivationInspect, ent.meta.Project) {
-			return true
+	out := make([]*catalogEntry, 0, len(entries))
+	for _, ent := range entries {
+		if ent != nil && !gate.blocked(ent) {
+			out = append(out, ent)
 		}
 	}
-	return false
+	return out
+}
+
+func countAllowedPeers(peers []*catalogEntry, selfKey string, gate *livePolicyGate) int {
+	if len(peers) == 0 {
+		return 0
+	}
+	seen := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		if p == nil || p.key == selfKey || seen[p.key] || gate.blocked(p) {
+			continue
+		}
+		seen[p.key] = true
+	}
+	return len(seen)
+}
+
+func isLivePolicyBlocked(ent *catalogEntry) bool {
+	return isEntryBlocked(policy.Load(), ent, policy.ActivationSearch)
+}
+
+func isLiveInspectBlocked(ent *catalogEntry) bool {
+	return isEntryBlocked(policy.Load(), ent, policy.ActivationInspect)
 }
 
 // Turn returns a single unclipped (<= 4 MiB ceiling), redacted turn without
@@ -90,7 +197,8 @@ func (e *Engine) TurnWithQuery(harness, id string, turnIndex int, q string) (Tur
 	snap := e.snapshot()
 	gs := e.getGlueSnapshot(snap)
 	ent := findCatalogEntryWithShort(snap, gs.byShortID, harness, id)
-	if ent == nil || isLivePolicyBlocked(ent) {
+	gate := newLivePolicyGate(policy.Load(), policy.ActivationSearch)
+	if ent == nil || gate.blocked(ent) {
 		return TurnResponse{}, false, nil
 	}
 	full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path)
@@ -183,7 +291,7 @@ func resolveInspectTarget(snap *catalogSnapshot, gs *glueSnapshot, targetRaw, ha
 
 // Inspect projects structured session lenses (session, spine, state, effects,
 // resources, lineage/trails, timeline, compactions) from warm memory with
-// scrubbed host paths, secret redaction, and O(1) Memex/Glue trails.
+// scrubbed host paths, secret redaction, bounded wire budgets, and O(1) Memex/Glue trails.
 func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 	view, okView := normalizeInspectView(req.View)
 	if !okView {
@@ -195,7 +303,8 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 	if !hasTarget {
 		return InspectAPIResponse{}, http.StatusBadRequest, errors.New("missing target parameter")
 	}
-	if ent == nil || isLiveInspectBlocked(ent) {
+	gate := newLivePolicyGate(policy.Load(), policy.ActivationInspect)
+	if ent == nil || gate.blocked(ent) {
 		return InspectAPIResponse{}, http.StatusNotFound, errors.New("session not found")
 	}
 
@@ -214,9 +323,20 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 			redactedMsgs[i] = model.Message{Time: m.Time}
 			continue
 		}
+		isWork := model.IsWorkRole(m.Role) || isSelfRecallOrEcho(m.Role, m.Text)
+		perTurnCap := maxDialogueTurnBytes
+		if isWork {
+			perTurnCap = maxWorkTurnBytes
+		}
+		rawSafe := safeText(m.Text)
+		if m.Role == model.RoleAssistant && len(rawSafe) > perTurnCap {
+			if stripped := inspect.StripThinkingNoise(rawSafe); stripped != "" {
+				rawSafe = stripped
+			}
+		}
 		redactedMsgs[i] = model.Message{
 			Role: m.Role,
-			Text: safeText(m.Text),
+			Text: clipMessageBodyForHarness(ent.meta.Harness, rawSafe, perTurnCap),
 			Time: m.Time,
 		}
 	}
@@ -247,7 +367,7 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 	opts := inspect.Options{
 		View:   view,
 		Cursor: strings.TrimSpace(req.Cursor),
-		Limit:  req.Limit,
+		Limit:  clampInspectLimit(req.Limit),
 		Filter: strings.TrimSpace(req.Filter),
 		Role:   strings.TrimSpace(req.Role),
 		Tool:   strings.TrimSpace(req.Tool),
@@ -262,7 +382,7 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 
 	var base inspect.Response
 	if view == "lineage" {
-		lv, next, comp := buildCatalogLineageView(snap, ent, opts)
+		lv, next, comp := buildCatalogLineageView(snap, ent, opts, gate)
 		base = inspect.Response{
 			SchemaVersion: 2,
 			Target:        targetInfo,
@@ -291,27 +411,181 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 		enrichEffectsWithExitCodes(base.Effects, ent.factCmds)
 		resProj := inspect.BuildSessionProjection(sanitized, targetInfo, inspect.Options{
 			View:   "resources",
+			Filter: opts.Filter,
+			Role:   opts.Role,
+			Tool:   opts.Tool,
 			Fields: opts.Fields,
 		})
 		base.Resources = resProj.Resources
 	}
 
+	enforceInspectWireBudget(&base, maxSessionWireTurnBytes)
+
 	out := InspectAPIResponse{
 		Response:   base,
 		SharedFrom: ent.sharedFrom,
 	}
-	if view == "lineage" || view == "session" {
+	switch view {
+	case "lineage":
 		now := e.now()
-		related, cites, reused, citedBy := e.buildSessionGlue(snap, gs, ent, rawMsgs, now)
+		related, cites, reused, citedBy := e.buildSessionGlue(snap, gs, ent, rawMsgs, now, gate)
 		out.ReusedCount = reused
 		out.CitedByCount = citedBy
-		if view == "lineage" {
-			out.RelatedEpisodes = related
-			out.Glue = related
-			out.Citations = cites
-		}
+		out.RelatedEpisodes = related
+		out.Glue = related
+		out.Citations = cites
+	case "session":
+		citedBy := countAllowedPeers(gs.citedBy[ent.key], ent.key, gate)
+		out.CitedByCount = citedBy
+		out.ReusedCount = max(gs.wornCount(ent), citedBy)
 	}
 	return out, http.StatusOK, nil
+}
+
+func enforceInspectWireBudget(resp *inspect.Response, totalBudget int) {
+	if resp == nil || totalBudget <= 0 {
+		return
+	}
+	if resp.Session != nil && len(resp.Session.Touched) > 256 {
+		resp.Session.Touched = resp.Session.Touched[:256]
+	}
+	if resp.Spine != nil {
+		ptrs := make([]*string, 0, len(resp.Spine.Turns)*2)
+		for i := range resp.Spine.Turns {
+			ptrs = append(ptrs, &resp.Spine.Turns[i].UserPrompt, &resp.Spine.Turns[i].AssistantAnswer)
+		}
+		if capStringPtrsToBudget(ptrs, totalBudget) {
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+	}
+	if resp.State != nil {
+		if len(resp.State.Compactions) > maxInspectLimit {
+			resp.State.Compactions = resp.State.Compactions[len(resp.State.Compactions)-maxInspectLimit:]
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+		if len(resp.State.LiveTail) > maxInspectLimit {
+			resp.State.LiveTail = resp.State.LiveTail[len(resp.State.LiveTail)-maxInspectLimit:]
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+		ptrs := make([]*string, 0, len(resp.State.Compactions)+len(resp.State.LiveTail)*2)
+		for i := range resp.State.Compactions {
+			ptrs = append(ptrs, &resp.State.Compactions[i].SummaryText)
+		}
+		for i := range resp.State.LiveTail {
+			ptrs = append(ptrs, &resp.State.LiveTail[i].UserPrompt, &resp.State.LiveTail[i].AssistantAnswer)
+		}
+		if capStringPtrsToBudget(ptrs, totalBudget) {
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+	}
+	if resp.Compactions != nil {
+		if len(resp.Compactions.Compactions) > maxInspectLimit {
+			resp.Compactions.Compactions = resp.Compactions.Compactions[:maxInspectLimit]
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+		ptrs := make([]*string, 0, len(resp.Compactions.Compactions))
+		for i := range resp.Compactions.Compactions {
+			ptrs = append(ptrs, &resp.Compactions.Compactions[i].SummaryText)
+		}
+		if capStringPtrsToBudget(ptrs, totalBudget) {
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+	}
+	if resp.Timeline != nil {
+		ptrs := make([]*string, 0, len(resp.Timeline.Items))
+		for i := range resp.Timeline.Items {
+			ptrs = append(ptrs, &resp.Timeline.Items[i].Summary)
+		}
+		if capStringPtrsToBudget(ptrs, totalBudget) {
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+	}
+	if resp.Resources != nil {
+		if len(resp.Resources.Commands) > 200 {
+			resp.Resources.Commands = resp.Resources.Commands[:200]
+		}
+		if len(resp.Resources.Files) > 300 {
+			resp.Resources.Files = resp.Resources.Files[:300]
+		}
+		if len(resp.Resources.URLs) > 200 {
+			resp.Resources.URLs = resp.Resources.URLs[:200]
+		}
+		if len(resp.Resources.Tools) > 100 {
+			resp.Resources.Tools = resp.Resources.Tools[:100]
+		}
+		if len(resp.Resources.Errors) > 50 {
+			resp.Resources.Errors = resp.Resources.Errors[:50]
+		}
+	}
+	if resp.Effects != nil || resp.Resources != nil {
+		var ptrs []*string
+		if resp.Effects != nil {
+			for i := range resp.Effects.Items {
+				ptrs = append(ptrs, &resp.Effects.Items[i].Target, &resp.Effects.Items[i].Details)
+			}
+		}
+		if resp.Resources != nil {
+			for i := range resp.Resources.Commands {
+				ptrs = append(ptrs, &resp.Resources.Commands[i])
+			}
+			for i := range resp.Resources.Files {
+				ptrs = append(ptrs, &resp.Resources.Files[i])
+			}
+			for i := range resp.Resources.URLs {
+				ptrs = append(ptrs, &resp.Resources.URLs[i])
+			}
+			for i := range resp.Resources.Errors {
+				ptrs = append(ptrs, &resp.Resources.Errors[i].Message)
+			}
+		}
+		if capStringPtrsToBudget(ptrs, totalBudget) {
+			resp.Completeness = inspect.CompletenessTruncated
+		}
+	}
+}
+
+func capStringPtrsToBudget(ptrs []*string, budget int) bool {
+	if len(ptrs) == 0 || budget <= 0 {
+		return false
+	}
+	total := 0
+	nonEmpty := make([]*string, 0, len(ptrs))
+	for _, p := range ptrs {
+		if p != nil && len(*p) > 0 {
+			total += len(*p)
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	if total <= budget {
+		return false
+	}
+	order := make([]int, len(nonEmpty))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := cmp.Compare(len(*nonEmpty[a]), len(*nonEmpty[b])); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	const truncSuffix = "\n… [truncated]"
+	remaining := budget
+	clippedAny := false
+	for k, idx := range order {
+		remCount := len(order) - k
+		fair := max(96, remaining/max(1, remCount))
+		cur := *nonEmpty[idx]
+		if len(cur) <= fair {
+			remaining -= len(cur)
+			continue
+		}
+		inner := max(64, fair-len(truncSuffix))
+		*nonEmpty[idx] = clipUTF8Prefix(cur, inner) + truncSuffix
+		remaining -= len(*nonEmpty[idx])
+		clippedAny = true
+	}
+	return clippedAny
 }
 
 func enrichEffectsWithExitCodes(eff *inspect.EffectsView, factCmds []index.SessionCommand) {
@@ -358,24 +632,75 @@ func enrichEffectsWithExitCodes(eff *inspect.EffectsView, factCmds []index.Sessi
 	}
 }
 
-func buildCatalogLineageView(snap *catalogSnapshot, ent *catalogEntry, opts inspect.Options) (*inspect.LineageView, string, string) {
+func splitLineageFilterTerms(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	toks := scanQueryTokens(raw)
+	terms := make([]string, 0, len(toks))
+	for _, tok := range toks {
+		v := strings.ToLower(strings.TrimSpace(tok.value))
+		if v == "" {
+			continue
+		}
+		if !tok.quoted {
+			if k, rest, ok := strings.Cut(v, ":"); ok {
+				switch k {
+				case "role", "tool", "fields", "field":
+					if rest != "" {
+						continue
+					}
+				case "agent", "kind", "id", "project":
+					v = strings.TrimSpace(rest)
+				}
+			}
+		}
+		if v != "" {
+			terms = append(terms, v)
+		}
+	}
+	return terms
+}
+
+func childMatchesLineageTerms(ch *catalogEntry, terms []string) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	agentLow := strings.ToLower(ch.meta.Agent)
+	kindLow := strings.ToLower(ch.meta.Kind)
+	idLow := strings.ToLower(ch.meta.ID)
+	shortLow := strings.ToLower(ch.shortID)
+	for _, term := range terms {
+		if !strings.Contains(ch.titleLow, term) &&
+			!strings.Contains(agentLow, term) &&
+			!strings.Contains(kindLow, term) &&
+			!strings.Contains(idLow, term) &&
+			!strings.Contains(shortLow, term) &&
+			!strings.Contains(ch.projectLow, term) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildCatalogLineageView(snap *catalogSnapshot, ent *catalogEntry, opts inspect.Options, gate *livePolicyGate) (*inspect.LineageView, string, string) {
+	if gate == nil {
+		gate = newLivePolicyGate(policy.Load(), policy.ActivationInspect)
+	}
 	parentID := ""
 	if ent.parentKey != "" {
-		if p := snap.byKey[ent.parentKey]; p != nil && !isLiveInspectBlocked(p) {
+		if p := snap.byKey[ent.parentKey]; p != nil && !gate.blocked(p) {
 			parentID = safeSessionID(p.meta.ID)
 		}
 	}
-	filterLow := strings.ToLower(strings.TrimSpace(opts.Filter))
+	terms := splitLineageFilterTerms(opts.Filter)
 	children := make([]inspect.ChildSession, 0, len(ent.childEntries))
 	for _, ch := range ent.childEntries {
-		if ch == nil || isLiveInspectBlocked(ch) {
+		if ch == nil || gate.blocked(ch) {
 			continue
 		}
-		if filterLow != "" &&
-			!strings.Contains(ch.titleLow, filterLow) &&
-			!strings.Contains(strings.ToLower(ch.meta.Agent), filterLow) &&
-			!strings.Contains(strings.ToLower(ch.meta.Kind), filterLow) &&
-			!strings.Contains(strings.ToLower(ch.meta.ID), filterLow) {
+		if !childMatchesLineageTerms(ch, terms) {
 			continue
 		}
 		children = append(children, inspect.ChildSession{
@@ -403,12 +728,13 @@ func buildCatalogLineageView(snap *catalogSnapshot, ent *catalogEntry, opts insp
 			children = children[startOff:]
 		}
 	}
+	limit := clampInspectLimit(opts.Limit)
 	next := ""
 	comp := inspect.CompletenessComplete
-	if opts.Limit > 0 && len(children) > opts.Limit {
-		next = fmt.Sprintf("offset=%d", startOff+opts.Limit)
+	if len(children) > limit {
+		next = fmt.Sprintf("offset=%d", startOff+limit)
 		comp = inspect.CompletenessTruncated
-		children = children[:opts.Limit]
+		children = children[:limit]
 	}
 	return &inspect.LineageView{
 		SessionID:     safeSessionID(ent.meta.ID),

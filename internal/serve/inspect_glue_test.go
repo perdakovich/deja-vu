@@ -194,7 +194,23 @@ func TestTurnUnclippedCopyUTF16SurrogateHighlightsAndSessionBudget(t *testing.T)
 		assertValidUTF16Highlights(t, ep+".turn1", tr.Text, tr.Highlights, "targetword")
 	}
 
-	// Error status checks on /api/turn.
+	// Error status checks on /api/turn (including RoleWrote turn index -> 404).
+	wroteIdx := -1
+	if snap := eng.snapshot(); snap != nil {
+		if ent := findCatalogEntry(snap, "claude", "big-turn"); ent != nil {
+			if full, ok, err := eng.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
+				for idx, m := range full.Messages {
+					if m.Role == model.RoleWrote {
+						wroteIdx = idx
+						break
+					}
+				}
+			}
+		}
+	}
+	if wroteIdx < 0 {
+		t.Fatal("expected big-turn fixture to contain a RoleWrote message")
+	}
 	for _, tc := range []struct {
 		query      string
 		wantStatus int
@@ -205,14 +221,19 @@ func TestTurnUnclippedCopyUTF16SurrogateHighlightsAndSessionBudget(t *testing.T)
 		{"?id=big-turn&turn=abc", http.StatusBadRequest},
 		{"?id=big-turn&turn=99", http.StatusNotFound},
 		{"?id=nonexistent&turn=0", http.StatusNotFound},
+		{fmt.Sprintf("?harness=claude&id=big-turn&turn=%d", wroteIdx), http.StatusNotFound},
 	} {
 		r, err := http.Get(ts.URL + "/api/turn" + tc.query)
 		if err != nil {
 			t.Fatal(err)
 		}
+		b, _ := io.ReadAll(r.Body)
 		_ = r.Body.Close()
 		if r.StatusCode != tc.wantStatus {
-			t.Fatalf("GET /api/turn%s status = %d, want %d", tc.query, r.StatusCode, tc.wantStatus)
+			t.Fatalf("GET /api/turn%s status = %d, want %d (body=%s)", tc.query, r.StatusCode, tc.wantStatus, string(b))
+		}
+		if strings.Contains(string(b), "RAW_WROTE_CONTENT_NEVER_SERVE") {
+			t.Fatalf("GET /api/turn%s leaked RoleWrote body", tc.query)
 		}
 	}
 
@@ -252,13 +273,24 @@ func TestTurnUnclippedCopyUTF16SurrogateHighlightsAndSessionBudget(t *testing.T)
 }
 
 func TestInspectEndpointViewsRedactionAndLivePolicyGate(t *testing.T) {
-	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+	tmp, indexDir, _ := hermeticServeEnv(t)
+	realParentDir := filepath.Join(tmp, "real-claude-parent")
+	symlinkParentDir := filepath.Join(tmp, "symlink-claude-parent")
+	if err := os.MkdirAll(realParentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realParentDir, symlinkParentDir); err != nil {
+		t.Fatal(err)
+	}
+	claudeRoot := filepath.Join(symlinkParentDir, "claude")
+	t.Setenv("DEJA_CLAUDE_ROOT", claudeRoot)
 	agRoot := filepath.Join(tmp, "antigravity")
 	t.Setenv("DEJA_ANTIGRAVITY_ROOT", agRoot)
 	t.Setenv("DEJA_STORES", "claude,antigravity")
 	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
 	rootPath := filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "insp-root.jsonl")
+	realRootDir := filepath.Join(realParentDir, "claude", "-home-dev-Projects-apinet")
 	writeJSONLLines(t, rootPath, []string{
 		mustJSON(t, map[string]any{
 			"type": "user", "sessionId": "insp-root", "cwd": "/home/dev/Projects/apinet",
@@ -341,8 +373,8 @@ func TestInspectEndpointViewsRedactionAndLivePolicyGate(t *testing.T) {
 	// Spawned child subagent linked to insp-root.
 	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "insp-child.jsonl"), []string{
 		mustJSON(t, map[string]any{
-			"type": "user", "sessionId": "insp-child", "parentUuid": "insp-root",
-			"isSidechain": true, "agentId": "verifier", "cwd": "/home/dev/Projects/apinet",
+			"type": "user", "sessionId": "insp-root",
+			"isSidechain": true, "agentId": "insp-child", "attributionAgent": "verifier", "cwd": "/home/dev/Projects/apinet",
 			"timestamp": now.Add(-14 * time.Minute).Format(time.RFC3339),
 			"message":   map[string]any{"role": "user", "content": "Verify race freedom on cache.go"},
 		}),
@@ -400,7 +432,7 @@ func TestInspectEndpointViewsRedactionAndLivePolicyGate(t *testing.T) {
 		}
 		rawStr := string(rawBytes)
 		// Zero host filesystem path, secret, CoT, or RLO leak across ALL views!
-		for _, forbidden := range []string{rootPath, claudeRoot, "sk-secret-token-123456", "\u202e"} {
+		for _, forbidden := range []string{rootPath, claudeRoot, realParentDir, "sk-secret-token-123456", "\u202e"} {
 			if forbidden != "" && strings.Contains(rawStr, forbidden) {
 				t.Fatalf("view=%s leaked forbidden substring %q in %s", view, forbidden, rawStr)
 			}
@@ -465,8 +497,28 @@ func TestInspectEndpointViewsRedactionAndLivePolicyGate(t *testing.T) {
 		}
 	}
 
-	// Live Policy TOCTOU gate: deny insp-root via symlink parent dir in policy.json WITHOUT ReloadIfStale!
-	writePolicy(fmt.Sprintf(`{"ignore":[%q]}`, rootPath))
+	// Verify multi-term filter in lineage view (H3) and filter forwarding into bundled effects Resources (H3).
+	linMatch, status, err := eng.Inspect(InspectRequest{Target: "claude:insp-root", View: "lineage", Filter: "verifier cache"})
+	if err != nil || status != http.StatusOK || linMatch.Lineage == nil || len(linMatch.Lineage.Children) != 1 {
+		t.Fatalf("multi-term lineage filter 'verifier cache' children = %+v (status=%d err=%v), want 1", linMatch.Lineage, status, err)
+	}
+	linMiss, status, err := eng.Inspect(InspectRequest{Target: "claude:insp-root", View: "lineage", Filter: "verifier nonexistent"})
+	if err != nil || status != http.StatusOK || linMiss.Lineage == nil || len(linMiss.Lineage.Children) != 0 {
+		t.Fatalf("multi-term lineage filter 'verifier nonexistent' children = %+v, want 0", linMiss.Lineage)
+	}
+	effFiltered, status, err := eng.Inspect(InspectRequest{Target: "claude:insp-root", View: "effects", Filter: "unmatched_filter_xyz"})
+	if err != nil || status != http.StatusOK || effFiltered.Resources == nil {
+		t.Fatalf("effects with filter failed: status=%d err=%v", status, err)
+	}
+	if len(effFiltered.Resources.Files) != 0 || len(effFiltered.Resources.Commands) != 0 {
+		t.Fatalf("expected bundled effects Resources filtered to 0 items, got files=%v cmds=%v", effFiltered.Resources.Files, effFiltered.Resources.Commands)
+	}
+
+	// Live Policy TOCTOU gate: deny insp-root via REAL target path behind symlink parent dir in policy.json WITHOUT ReloadIfStale!
+	if strings.Contains(rootPath, realRootDir) {
+		t.Fatalf("expected indexed path %q to traverse symlink %q rather than real dir %q", rootPath, symlinkParentDir, realRootDir)
+	}
+	writePolicy(fmt.Sprintf(`{"ignore":[%q]}`, filepath.Join(realRootDir, "**")))
 	for _, checkURL := range []string{
 		ts.URL + "/api/inspect?target=claude:insp-root&view=spine",
 		ts.URL + "/api/turn?harness=claude&id=insp-root&turn=0",
@@ -478,7 +530,7 @@ func TestInspectEndpointViewsRedactionAndLivePolicyGate(t *testing.T) {
 		}
 		_ = r.Body.Close()
 		if r.StatusCode != http.StatusNotFound {
-			t.Fatalf("live policy TOCTOU check %s returned %d, want 404", checkURL, r.StatusCode)
+			t.Fatalf("live policy symlink TOCTOU check %s returned %d, want 404", checkURL, r.StatusCode)
 		}
 	}
 }
@@ -676,5 +728,398 @@ func TestMemexGlueTrailsCitationsCoOpenAndImportedOrigIDGuard(t *testing.T) {
 	}
 	if !slices.ContainsFunc(gEdges, func(e GraphEdge) bool { return e.Kind == "glue" }) {
 		t.Fatalf("missing glue twin edge in %+v", gEdges)
+	}
+}
+
+func TestInspectMarathonSpineWireCapAndLimitClamping(t *testing.T) {
+	_, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude")
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	// 520 user+assistant pairs (1040 messages), ~1.3 KB per pair (~680 KB total > 512 KiB budget, and > 500 maxInspectLimit).
+	pad650 := strings.Repeat("🚀 marathon spine payload padding line for 512KiB wire cap. ", 11)
+	lines := make([]string, 0, 1040)
+	for i := range 520 {
+		tsUser := now.Add(time.Duration(i*2-1100) * time.Minute).Format(time.RFC3339)
+		tsAsst := now.Add(time.Duration(i*2-1099) * time.Minute).Format(time.RFC3339)
+		lines = append(lines,
+			mustJSON(t, map[string]any{
+				"type": "user", "sessionId": "marathon-spine", "cwd": "/home/dev/Projects/apinet",
+				"timestamp": tsUser,
+				"message":   map[string]any{"role": "user", "content": fmt.Sprintf("Prompt #%d %s", i, pad650)},
+			}),
+			mustJSON(t, map[string]any{
+				"type": "assistant", "sessionId": "marathon-spine", "cwd": "/home/dev/Projects/apinet",
+				"timestamp": tsAsst,
+				"message":   map[string]any{"role": "assistant", "content": fmt.Sprintf("Answer #%d %s", i, pad650)},
+			}),
+		)
+	}
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "marathon-spine.jsonl"), lines)
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	ts := httptest.NewServer(NewHandler(eng, ""))
+	defer ts.Close()
+
+	// 1. Default GET /api/inspect?view=spine (no limit) paginates to defaultInspectLimit and caps wire text <= 512 KiB.
+	r1, err := http.Get(ts.URL + "/api/inspect?target=claude:marathon-spine&view=spine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("default spine status = %d", r1.StatusCode)
+	}
+	var ir1 InspectAPIResponse
+	if err := json.Unmarshal(b1, &ir1); err != nil {
+		t.Fatal(err)
+	}
+	if ir1.Spine == nil || len(ir1.Spine.Turns) != defaultInspectLimit {
+		t.Fatalf("default spine turns = %d, want %d", len(ir1.Spine.Turns), defaultInspectLimit)
+	}
+	if ir1.Completeness != "truncated" || ir1.NextCursor == "" {
+		t.Fatalf("expected truncated completeness and next_cursor, got comp=%q next=%q", ir1.Completeness, ir1.NextCursor)
+	}
+	sumBytes1 := 0
+	for _, turn := range ir1.Spine.Turns {
+		sumBytes1 += len(turn.UserPrompt) + len(turn.AssistantAnswer)
+	}
+	if sumBytes1 > maxSessionWireTurnBytes+4096 {
+		t.Fatalf("default spine text bytes = %d, exceeded 512 KiB (%d)", sumBytes1, maxSessionWireTurnBytes)
+	}
+
+	// 2. Oversized limit=99999 clamps to <= maxInspectLimit AND still enforces <= 512 KiB wire budget.
+	r2, err := http.Get(ts.URL + "/api/inspect?target=claude:marathon-spine&view=spine&limit=99999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("clamped spine status = %d", r2.StatusCode)
+	}
+	var ir2 InspectAPIResponse
+	if err := json.Unmarshal(b2, &ir2); err != nil {
+		t.Fatal(err)
+	}
+	if ir2.Spine == nil || len(ir2.Spine.Turns) != maxInspectLimit {
+		t.Fatalf("clamped spine turns = %d, want maxInspectLimit (%d)", len(ir2.Spine.Turns), maxInspectLimit)
+	}
+	sumBytes2 := 0
+	for _, turn := range ir2.Spine.Turns {
+		sumBytes2 += len(turn.UserPrompt) + len(turn.AssistantAnswer)
+	}
+	if sumBytes2 > maxSessionWireTurnBytes+4096 {
+		t.Fatalf("clamped spine text bytes = %d, exceeded 512 KiB (%d)", sumBytes2, maxSessionWireTurnBytes)
+	}
+	if len(b2) > maxSessionWireTurnBytes+(96<<10) {
+		t.Fatalf("total JSON HTTP payload = %d bytes, expected bounded ~512 KiB", len(b2))
+	}
+}
+
+func TestInspectActivationInspectPeerDenialAndLiveSessionChildren(t *testing.T) {
+	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude")
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	mainID := "loc-main-11223344"
+	mainShort := digest.Short(mainID)
+	rawPeerSessionID := "peer-sess-99887766"
+
+	// Local root session + two spawned children (one in a subdir we will deny live).
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", mainID+".jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": mainID, "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Coordinate apinet policy audit"},
+		}),
+	})
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "child-allowed.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": mainID,
+			"isSidechain": true, "agentId": "child-allowed", "attributionAgent": "worker-ok", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-110 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Allowed child task"},
+		}),
+	})
+	secretSubDir := filepath.Join(claudeRoot, "-home-dev-Projects-apinet-secret")
+	writeJSONLLines(t, filepath.Join(secretSubDir, "child-blocked.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": mainID,
+			"isSidechain": true, "agentId": "child-blocked", "attributionAgent": "worker-secret", "cwd": "/home/dev/Projects/apinet-secret",
+			"timestamp": now.Add(-109 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Secret child task"},
+		}),
+	})
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	// Import a real synced session batch into indexDir citing mainShort!
+	syncDir := filepath.Join(tmp, "sync-in")
+	writeJSONLLines(t, filepath.Join(syncDir, "batch-001.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"harness":    "claude",
+			"session_id": rawPeerSessionID,
+			"project":    "Projects/apinet",
+			"role":       model.RoleUser,
+			"text":       "Follow up on deja:" + mainShort + " from peer machine",
+			"time":       now.Add(-85 * time.Minute).Format(time.RFC3339),
+			"origin":     "peerbox",
+		}),
+	})
+	if nImp, err := index.Import(indexDir, syncDir); err != nil || nImp == 0 {
+		t.Fatalf("index.Import = %d, %v", nImp, err)
+	}
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	impPeerID := ""
+	for _, ent := range eng.snapshot().entries {
+		if ent.meta.IsImported() {
+			impPeerID = ent.meta.ID
+			break
+		}
+	}
+	if impPeerID == "" {
+		t.Fatal("expected imported peer session in snapshot")
+	}
+
+	// Record co-open between mainID and impPeerID.
+	uEv := []string{
+		mustJSON(t, usage.Event{Time: now.Add(-15 * time.Minute), Kind: usage.KindInspect, Bytes: 200, Sessions: 1, SessionIDs: []string{mainID}, Into: "c1"}),
+		mustJSON(t, usage.Event{Time: now.Add(-14 * time.Minute), Kind: usage.KindInspect, Bytes: 200, Sessions: 1, SessionIDs: []string{impPeerID}, Into: "c1"}),
+	}
+	if err := os.WriteFile(usage.Path(indexDir), []byte(strings.Join(uEv, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tighten policy.json WITHOUT ReloadIfStale():
+	// - search allows imported, inspect denies imported!
+	// - ignore denies secretSubDir!
+	polPath := os.Getenv("DEJA_POLICY_FILE")
+	polJSON := fmt.Sprintf(`{
+		"activations": {
+			"search": {"local": true, "imported": true},
+			"inspect": {"local": true, "imported": false}
+		},
+		"ignore": [%q]
+	}`, filepath.Join(secretSubDir, "**"))
+	if err := os.WriteFile(polPath, []byte(polJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. /api/session filters live-blocked child-blocked, while still allowing imported peer under ActivationSearch.
+	sess, ok, err := eng.Session("claude", mainID, "")
+	if err != nil || !ok {
+		t.Fatalf("Session(mainID) = %v, %v", ok, err)
+	}
+	for _, ch := range sess.Children {
+		if ch.ID == "child-blocked" {
+			t.Fatalf("/api/session leaked live-policy-blocked child: %+v", sess.Children)
+		}
+	}
+	if !slices.ContainsFunc(sess.Children, func(ch ChildSummary) bool { return ch.ID == "child-allowed" }) {
+		t.Fatalf("/api/session missing allowed child: %+v", sess.Children)
+	}
+	if !slices.ContainsFunc(sess.RelatedEpisodes, func(r RelatedEpisode) bool { return r.ID == impPeerID }) {
+		t.Fatalf("expected ActivationSearch on /api/session to retain imported peer %s, got %+v", impPeerID, sess.RelatedEpisodes)
+	}
+
+	// 2. /api/inspect?view=lineage enforces ActivationInspect: MUST withhold impPeerID from RelatedEpisodes, Glue, and Citations, AND withhold child-blocked!
+	inspLin, status, err := eng.Inspect(InspectRequest{Target: "claude:" + mainID, View: "lineage"})
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("Inspect(mainID, lineage) status=%d err=%v", status, err)
+	}
+	for _, rel := range inspLin.RelatedEpisodes {
+		if rel.ID == impPeerID {
+			t.Fatalf("Inspect(lineage) leaked ActivationInspect-denied imported peer in RelatedEpisodes: %+v", rel)
+		}
+	}
+	for _, cit := range inspLin.Citations {
+		if cit.ID == impPeerID || strings.Contains(cit.Target, impPeerID) {
+			t.Fatalf("Inspect(lineage) leaked ActivationInspect-denied imported peer in Citations: %+v", cit)
+		}
+	}
+	if inspLin.Lineage == nil {
+		t.Fatal("missing Lineage view")
+	}
+	for _, ch := range inspLin.Lineage.Children {
+		if ch.ID == "child-blocked" {
+			t.Fatalf("Inspect(lineage) leaked live-blocked child: %+v", ch)
+		}
+	}
+
+	// 3. Direct inspect on impPeerID itself returns 404 under ActivationInspect.
+	if _, st, _ := eng.Inspect(InspectRequest{Target: "claude:" + impPeerID, View: "session"}); st != http.StatusNotFound {
+		t.Fatalf("Inspect(impPeerID) status = %d, want 404", st)
+	}
+
+	// 4. Verify getGlueSnapshot pointer-identity refresh across ReloadIfStale.
+	gsBefore := eng.getGlueSnapshot(eng.snapshot())
+	if err := eng.ReloadIfStale(); err != nil {
+		t.Fatalf("ReloadIfStale: %v", err)
+	}
+	snapAfter := eng.snapshot()
+	gsAfter := eng.getGlueSnapshot(snapAfter)
+	if gsAfter.snap != snapAfter || gsAfter == gsBefore {
+		t.Fatalf("expected fresh glueSnapshot bound to new catalogSnapshot pointer after ReloadIfStale")
+	}
+}
+
+func TestFacetFileAndGlueCrossWorktreeGraphAndShortIDLookup(t *testing.T) {
+	_, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude")
+	now := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
+
+	// 1. Main checkout touching internal/cache/cache.go.
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "s-cache.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "s-cache", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-6 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Optimize apinet cache eviction"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "s-cache", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-355 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu-c1", "name": "Edit", "input": map[string]any{
+						"file_path": "/home/dev/Projects/apinet/internal/cache/cache.go", "old_string": "a", "new_string": "b",
+					}},
+				},
+			},
+		}),
+	})
+
+	// 2. Sibling worktree (.apinet-wt/feat-branch) touching cache.go shallow path (`cmd/cache_cli.go` & `internal/cache/cache.go`).
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects--apinet-wt-feat-branch", "s-wt.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "s-wt", "cwd": "/home/dev/Projects/.apinet-wt/feat-branch",
+			"timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Follow-up worktree fix on cache"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "s-wt", "cwd": "/home/dev/Projects/.apinet-wt/feat-branch",
+			"timestamp": now.Add(-115 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu-c2", "name": "Edit", "input": map[string]any{
+						"file_path": "/home/dev/Projects/.apinet-wt/feat-branch/cmd/cache_cli.go", "old_string": "x", "new_string": "y",
+					}},
+					map[string]any{"type": "tool_use", "id": "tu-c3", "name": "Edit", "input": map[string]any{
+						"file_path": "/home/dev/Projects/.apinet-wt/feat-branch/internal/cache/cache.go", "old_string": "b", "new_string": "c",
+					}},
+				},
+			},
+		}),
+	})
+
+	// 3. Unrelated router file in same repo.
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "s-router.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "s-router", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-1 * time.Hour).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "Add router middleware"},
+		}),
+		mustJSON(t, map[string]any{
+			"type": "assistant", "sessionId": "s-router", "cwd": "/home/dev/Projects/apinet",
+			"timestamp": now.Add(-55 * time.Minute).Format(time.RFC3339),
+			"message": map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu-r1", "name": "Edit", "input": map[string]any{
+						"file_path": "/home/dev/Projects/apinet/internal/http/router.go", "old_string": "1", "new_string": "2",
+					}},
+				},
+			},
+		}),
+	})
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// C3: +file:<leaf>, file:<subpath>, and -file:<leaf> in Search!
+	hitIDs := func(q string) []string {
+		sr := eng.Search(SearchRequest{Query: q, Limit: 20})
+		out := make([]string, 0, len(sr.Episodes))
+		for _, ep := range sr.Episodes {
+			out = append(out, ep.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := hitIDs("+file:cache.go"); !slices.Equal(got, []string{"s-cache", "s-wt"}) {
+		t.Fatalf("Search('+file:cache.go') = %v, want [s-cache s-wt]", got)
+	}
+	if got := hitIDs("file:cache/cache.go"); !slices.Equal(got, []string{"s-cache", "s-wt"}) {
+		t.Fatalf("Search('file:cache/cache.go') = %v, want [s-cache s-wt]", got)
+	}
+	if got := hitIDs("repo:apinet -file:cache.go"); !slices.Equal(got, []string{"s-router"}) {
+		t.Fatalf("Search('repo:apinet -file:cache.go') = %v, want [s-router]", got)
+	}
+
+	// H2: Cross-worktree shareTouchedFile (including 2-segment repo-relative path cmd/cache_cli.go!) + graph continuation edge!
+	if !shareTouchedFile(
+		[]string{"/home/dev/projects/apinet/cmd/cache_cli.go"},
+		[]string{"/home/dev/projects/.apinet-wt/feat-branch/cmd/cache_cli.go"},
+	) {
+		t.Fatal("expected shareTouchedFile to match main checkout vs .apinet-wt/<branch> on cmd/cache_cli.go")
+	}
+	gr := eng.Graph(GraphRequest{Days: 30, MaxLanes: 10, MaxNodes: 50})
+	if !slices.ContainsFunc(gr.Edges, func(e GraphEdge) bool {
+		return e.Kind == "continuation" && e.FromID == "s-cache" && e.ToID == "s-wt"
+	}) {
+		t.Fatalf("expected cross-worktree 'continuation' graph edge s-cache -> s-wt, got %+v", gr.Edges)
+	}
+
+	// H2: canonicalGlueFileKey resolves ".." cleanly via path.Clean instead of dropping ".." and keeping parent dir!
+	gotClean := canonicalGlueFileKey("/home/dev/Projects/apinet/obsolete/../cmd/cache_cli.go")
+	wantClean := canonicalGlueFileKey("/home/dev/Projects/.apinet-wt/feat-branch/cmd/cache_cli.go")
+	if gotClean == "" || gotClean != wantClean || strings.Contains(gotClean, "obsolete") {
+		t.Fatalf("canonicalGlueFileKey('..') = %q, want %q (without 'obsolete')", gotClean, wantClean)
+	}
+
+	// H2: findCatalogEntryWithShort finds exact shortID match even after an earlier ambiguous prefix collision!
+	e1 := &catalogEntry{key: "claude:abcdef12-first", shortID: "11111111", meta: index.SessionMeta{Harness: "claude", ID: "abcdef12-first"}}
+	e2 := &catalogEntry{key: "claude:abcdef12-second", shortID: "22222222", meta: index.SessionMeta{Harness: "claude", ID: "abcdef12-second"}}
+	e3 := &catalogEntry{key: "claude:zzz-exact-short", shortID: "abcdef12", meta: index.SessionMeta{Harness: "claude", ID: "zzz-exact-short"}}
+	ambSnap := &catalogSnapshot{
+		entries: []*catalogEntry{e1, e2, e3},
+		byKey:   map[string]*catalogEntry{e1.key: e1, e2.key: e2, e3.key: e3},
+		byID:    map[string][]*catalogEntry{},
+	}
+	if resolved := findCatalogEntryWithShort(ambSnap, nil, "", "abcdef12"); resolved != e3 {
+		t.Fatalf("findCatalogEntryWithShort exact shortID after ambiguous prefix = %+v, want e3", resolved)
+	}
+	// Whereas when NO entry has exact shortID, ambiguous prefix still returns nil.
+	ambOnlySnap := &catalogSnapshot{
+		entries: []*catalogEntry{e1, e2},
+		byKey:   map[string]*catalogEntry{e1.key: e1, e2.key: e2},
+		byID:    map[string][]*catalogEntry{},
+	}
+	if resolved := findCatalogEntryWithShort(ambOnlySnap, nil, "", "abcdef12"); resolved != nil {
+		t.Fatalf("findCatalogEntryWithShort pure ambiguous prefix = %+v, want nil", resolved)
 	}
 }

@@ -1247,8 +1247,13 @@ func matchesFacetAndTimeFilters(ent *catalogEntry, pq ParsedQuery) bool {
 		}
 	}
 	for _, af := range pq.ActiveFacets {
-		tok := af.Namespace + ":" + af.Value
-		has := ent.facetSet[tok]
+		var has bool
+		if af.Namespace == "file" {
+			has = entryMatchesFileFacet(ent, af.Value)
+		} else {
+			tok := af.Namespace + ":" + af.Value
+			has = ent.facetSet[tok]
+		}
 		if af.Negated && has {
 			return false
 		}
@@ -1257,6 +1262,62 @@ func matchesFacetAndTimeFilters(ent *catalogEntry, pq ParsedQuery) bool {
 		}
 	}
 	return true
+}
+
+func entryMatchesFileFacet(ent *catalogEntry, rawVal string) bool {
+	if ent == nil {
+		return false
+	}
+	pat := strings.ToLower(strings.TrimSpace(rawVal))
+	pat = strings.ReplaceAll(pat, `\`, "/")
+	pat = strings.TrimPrefix(pat, "./")
+	pat = strings.Trim(pat, "/")
+	if pat == "" {
+		return false
+	}
+	if singleEntryMatchesFileFacet(ent, pat) {
+		return true
+	}
+	if !ent.isSpawned && len(ent.childEntries) > 0 {
+		for _, ch := range ent.childEntries {
+			if ch != nil && singleEntryMatchesFileFacet(ch, pat) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func singleEntryMatchesFileFacet(ent *catalogEntry, pat string) bool {
+	if ent.facetSet["file:"+pat] {
+		return true
+	}
+	isGlob := strings.ContainsAny(pat, "*?[")
+	hasSlash := strings.ContainsRune(pat, '/')
+	if !hasSlash {
+		for _, base := range ent.touchedBaseLow {
+			if base == pat {
+				return true
+			}
+			if isGlob {
+				if ok, err := path.Match(pat, base); err == nil && ok {
+					return true
+				}
+			}
+		}
+	}
+	for _, tp := range ent.touchedLow {
+		norm := strings.Trim(strings.ReplaceAll(tp, `\`, "/"), "/")
+		if norm == pat || strings.HasSuffix(norm, "/"+pat) {
+			return true
+		}
+		if isGlob {
+			if ok, err := path.Match(pat, norm); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // scoreEntry computes the Action-Authority relevance score for an episode:
@@ -3398,7 +3459,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		return SessionResponse{}, false, nil
 	}
 	ent := findCatalogEntryWithShort(snap, gs.byShortID, harness, id)
-	if ent == nil || isLivePolicyBlocked(ent) {
+	gate := newLivePolicyGate(policy.Load(), policy.ActivationSearch)
+	if ent == nil || gate.blocked(ent) {
 		// Never leak policy-withheld or nonexistent sessions.
 		return SessionResponse{}, false, nil
 	}
@@ -3536,7 +3598,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 
 	var parent *ParentSummary
 	if ent.parentKey != "" {
-		if p, exists := snap.byKey[ent.parentKey]; exists && !isLivePolicyBlocked(p) {
+		if p, exists := snap.byKey[ent.parentKey]; exists && !gate.blocked(p) {
 			parent = &ParentSummary{
 				ID:      safeSessionID(p.meta.ID),
 				ShortID: p.shortID,
@@ -3572,7 +3634,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 			sourceKind = ""
 		}
 	}
-	related, _, reusedCount, citedByCount := e.buildSessionGlue(snap, gs, ent, rawMsgs, now)
+	related, _, reusedCount, citedByCount := e.buildSessionGlue(snap, gs, ent, rawMsgs, now, gate)
+	allowedChildren := filterAllowedEntries(ent.childEntries, gate)
 
 	return SessionResponse{
 		ID:                   safeSessionID(ent.meta.ID),
@@ -3598,7 +3661,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		HasSourceFile:        canBucket,
 		SourceKind:           sourceKind,
 		Parent:               parent,
-		Children:             makeChildSummaries(ent.childEntries, 0),
+		Children:             makeChildSummaries(allowedChildren, 0),
 		MessagesTotal:        len(rawMsgs),
 		MessagesCapped:       capped,
 		BestMatchedTurn:      bestMatchedTurn,
