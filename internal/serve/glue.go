@@ -1,12 +1,16 @@
 package serve
 
 import (
+	"bufio"
 	"cmp"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -69,7 +73,11 @@ type coOpenPair struct {
 }
 
 type glueSnapshot struct {
+	snap         *catalogSnapshot
+	usageStamp   string
 	stamp        string
+	rawWornByID  map[string]int
+	rawCoOpen    []usage.CoOpenEdge
 	byShortID    map[string][]*catalogEntry
 	wornByID     map[string]int
 	cites        map[string][]*catalogEntry
@@ -85,7 +93,11 @@ func canonicalGlueFileKey(raw string) string {
 		return ""
 	}
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(sp), `\`, "/"))
-	norm = strings.TrimPrefix(norm, "./")
+	norm = path.Clean(norm)
+	norm = strings.TrimPrefix(norm, "/")
+	for strings.HasPrefix(norm, "../") {
+		norm = strings.TrimPrefix(norm, "../")
+	}
 	norm = strings.Trim(norm, "/")
 	if norm == "" || norm == "." || norm == ".." {
 		return ""
@@ -94,15 +106,35 @@ func canonicalGlueFileKey(raw string) string {
 		return ""
 	}
 	base := path.Base(norm)
-	if noisyGlueFiles[base] {
+	if base == "" || base == "." || base == ".." || noisyGlueFiles[base] {
 		return ""
 	}
 	parts := strings.Split(norm, "/")
 	cleaned := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p != "" && p != "." && p != ".." {
-			cleaned = append(cleaned, p)
+	for i := 0; i < len(parts); i++ {
+		seg := parts[i]
+		if seg == "" || seg == "." || seg == ".." {
+			continue
 		}
+		if i+1 < len(parts) {
+			if m := dotWorktreeRE.FindStringSubmatch(seg); len(m) == 2 {
+				if slug := canonicalRepoAlias(cleanSlug(m[1])); slug != "" && !genericDirs[slug] {
+					cleaned = append(cleaned, slug)
+					i++ // collapse .<repo>-wt/<branch> -> <repo>
+					continue
+				}
+			}
+			if seg == "wt" && podWorktreeRE.MatchString(parts[i+1]) {
+				cleaned = append(cleaned, "deja-vu")
+				i++
+				continue
+			}
+		}
+		if seg == "deja-vu-inspect" || seg == "logovo-deja" {
+			cleaned = append(cleaned, "deja-vu")
+			continue
+		}
+		cleaned = append(cleaned, seg)
 	}
 	if len(cleaned) == 0 {
 		return ""
@@ -235,6 +267,7 @@ func findCatalogEntryWithShort(snap *catalogSnapshot, byShortID map[string][]*ca
 		}
 	}
 	var matched *catalogEntry
+	ambiguousPrefix := false
 	for _, ent := range snap.entries {
 		if harness != "" && ent.meta.Harness != harness {
 			continue
@@ -242,14 +275,18 @@ func findCatalogEntryWithShort(snap *catalogSnapshot, byShortID map[string][]*ca
 		if strings.EqualFold(ent.shortID, id) {
 			return ent
 		}
-		if strings.HasPrefix(strings.ToLower(ent.meta.ID), low) {
+		if !ambiguousPrefix && strings.HasPrefix(strings.ToLower(ent.meta.ID), low) {
 			if matched == nil {
 				matched = ent
 			} else if matched.key != ent.key {
-				// Ambiguous arbitrary prefix -> refuse unless exact shortID matched above.
-				return nil
+				// Ambiguous arbitrary prefix -> keep scanning for a later exact shortID match.
+				ambiguousPrefix = true
+				matched = nil
 			}
 		}
+	}
+	if ambiguousPrefix {
+		return nil
 	}
 	return matched
 }
@@ -258,27 +295,68 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 	if snap == nil {
 		return &glueSnapshot{}
 	}
-	wantStamp := snap.stamp + "|" + snap.policyStamp + "|" + usageFileStamp(e.cfg.IndexDir)
+	uStamp := usageFileStamp(e.cfg.IndexDir)
+	wantStamp := snap.stamp + "|" + snap.policyStamp + "|" + uStamp
+
+	var prevWorn map[string]int
+	var prevCoOpen []usage.CoOpenEdge
+	hasPrevUsage := false
+
 	e.glueMu.Lock()
-	if e.glueState != nil && e.glueStamp == wantStamp {
-		gs := e.glueState
-		e.glueMu.Unlock()
-		return gs
+	if e.glueState != nil {
+		if e.glueState.snap == snap && e.glueState.usageStamp == uStamp {
+			gs := e.glueState
+			e.glueMu.Unlock()
+			return gs
+		}
+		if e.glueState.usageStamp == uStamp && uStamp != "" {
+			prevWorn = e.glueState.rawWornByID
+			prevCoOpen = e.glueState.rawCoOpen
+			hasPrevUsage = true
+		}
 	}
 	e.glueMu.Unlock()
 
-	built := buildGlueSnapshot(snap, e.cfg.IndexDir, e.now())
+	built := buildGlueSnapshotWithUsage(snap, e.cfg.IndexDir, uStamp, prevWorn, prevCoOpen, hasPrevUsage, e.now())
 	built.stamp = wantStamp
 
 	e.glueMu.Lock()
-	e.glueStamp = wantStamp
-	e.glueState = built
+	curSnap := e.snapshot()
+	if curSnap == snap {
+		if e.glueState != nil && e.glueState.snap == snap && e.glueState.usageStamp == uStamp {
+			gs := e.glueState
+			e.glueMu.Unlock()
+			return gs
+		}
+		latestUStamp := usageFileStamp(e.cfg.IndexDir)
+		if e.glueState == nil || e.glueState.snap != snap || latestUStamp == uStamp {
+			e.glueStamp = wantStamp
+			e.glueState = built
+		} else {
+			gs := e.glueState
+			e.glueMu.Unlock()
+			return gs
+		}
+	}
 	e.glueMu.Unlock()
 	return built
 }
 
 func buildGlueSnapshot(snap *catalogSnapshot, indexDir string, now time.Time) *glueSnapshot {
+	return buildGlueSnapshotWithUsage(snap, indexDir, usageFileStamp(indexDir), nil, nil, false, now)
+}
+
+func buildGlueSnapshotWithUsage(
+	snap *catalogSnapshot,
+	indexDir, uStamp string,
+	cachedWorn map[string]int,
+	cachedCoOpen []usage.CoOpenEdge,
+	hasCachedUsage bool,
+	now time.Time,
+) *glueSnapshot {
 	gs := &glueSnapshot{
+		snap:         snap,
+		usageStamp:   uStamp,
 		byShortID:    make(map[string][]*catalogEntry, len(snap.entries)),
 		wornByID:     make(map[string]int),
 		cites:        make(map[string][]*catalogEntry),
@@ -297,17 +375,22 @@ func buildGlueSnapshot(snap *catalogSnapshot, indexDir string, now time.Time) *g
 	}
 
 	if strings.TrimSpace(indexDir) != "" {
-		for id, n := range usage.WornSessions(indexDir) {
+		var worn map[string]int
+		var coOpen []usage.CoOpenEdge
+		if hasCachedUsage {
+			worn = cachedWorn
+			coOpen = cachedCoOpen
+		} else {
+			worn, coOpen = parseGlueUsageSinglePass(indexDir, now)
+		}
+		gs.rawWornByID = worn
+		gs.rawCoOpen = coOpen
+		for id, n := range worn {
 			if n > gs.wornByID[id] {
 				gs.wornByID[id] = n
 			}
 		}
-		for id, n := range usage.WornSessionsForRanking(indexDir) {
-			if n > gs.wornByID[id] {
-				gs.wornByID[id] = n
-			}
-		}
-		for _, ce := range usage.CoOpenEdges(indexDir, now) {
+		for _, ce := range coOpen {
 			aEnt := findCatalogEntryWithShort(snap, gs.byShortID, "", ce.A)
 			bEnt := findCatalogEntryWithShort(snap, gs.byShortID, "", ce.B)
 			if aEnt == nil || bEnt == nil || aEnt.key == bEnt.key {
@@ -348,6 +431,230 @@ func buildGlueSnapshot(snap *catalogSnapshot, indexDir string, now time.Time) *g
 	}
 
 	return gs
+}
+
+func isUsageExplicitOpen(e usage.Event) bool {
+	if e.Empty {
+		return false
+	}
+	switch e.Kind {
+	case usage.KindContext, usage.KindInspect, usage.KindShow, usage.KindContextShort, usage.KindResource:
+		return true
+	case usage.KindBlame:
+		return len(e.SessionIDs) == 1
+	}
+	return false
+}
+
+// parseGlueUsageSinglePass reads .usage.jsonl once to compute combined worn
+// counts (max of served recalls and 30-min deduplicated explicit opens) plus
+// ACT-R co-open edges, avoiding 3 separate full-file JSONL scans.
+func parseGlueUsageSinglePass(indexDir string, now time.Time) (map[string]int, []usage.CoOpenEdge) {
+	p := usage.Path(indexDir)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, nil
+	}
+	defer func() { _ = f.Close() }()
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	worn := make(map[string]int)
+	var opens []usage.Event
+
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 4096), 1<<20)
+	for s.Scan() {
+		var e usage.Event
+		if json.Unmarshal(s.Bytes(), &e) != nil || e.Time.IsZero() || e.Kind == "" {
+			continue
+		}
+		if e.Kind == usage.KindRecall || e.Kind == usage.KindContext || e.Kind == usage.KindInspect || e.Kind == usage.KindBlame {
+			for _, id := range e.SessionIDs {
+				worn[id]++
+			}
+		}
+		if isUsageExplicitOpen(e) && len(e.SessionIDs) > 0 {
+			opens = append(opens, e)
+		}
+	}
+	if len(opens) == 0 {
+		if len(worn) == 0 {
+			return nil, nil
+		}
+		return worn, nil
+	}
+
+	sort.SliceStable(opens, func(i, j int) bool {
+		return opens[i].Time.Before(opens[j].Time)
+	})
+
+	const (
+		epWindow            = 30 * time.Minute
+		coOpenMaxPerEpisode = 25
+		actrTauFloorHrs     = 0.25
+		actrDecayD          = 0.50
+	)
+
+	// 1. 30-minute deduplicated ranking opens.
+	type rankEpKey struct {
+		sessionID string
+		callerKey string
+	}
+	lastOpen := make(map[rankEpKey]time.Time, len(opens))
+	rankWorn := make(map[string]int)
+	for _, e := range opens {
+		ck := "anon:" + e.Kind
+		if e.Into != "" {
+			ck = "into:" + e.Into
+		}
+		seenInEvent := make(map[string]bool, len(e.SessionIDs))
+		for _, id := range e.SessionIDs {
+			if seenInEvent[id] {
+				continue
+			}
+			seenInEvent[id] = true
+			k := rankEpKey{sessionID: id, callerKey: ck}
+			if prev, ok := lastOpen[k]; ok && !e.Time.After(prev.Add(epWindow)) {
+				lastOpen[k] = e.Time
+				continue
+			}
+			lastOpen[k] = e.Time
+			rankWorn[id]++
+		}
+	}
+	for id, n := range rankWorn {
+		if n > worn[id] {
+			worn[id] = n
+		}
+	}
+
+	// 2. 30-minute ACT-R co-open episodes.
+	type epTrail struct {
+		lastTime time.Time
+		sessions []string
+		seen     map[string]bool
+	}
+	active := make(map[string]*epTrail)
+	var finished []epTrail
+	flush := func(ck string) {
+		if tr, ok := active[ck]; ok {
+			if len(tr.sessions) >= 2 {
+				finished = append(finished, *tr)
+			}
+			delete(active, ck)
+		}
+	}
+
+	maxValidTime := now.Add(5 * time.Second)
+	for _, e := range opens {
+		if e.Time.After(maxValidTime) {
+			continue
+		}
+		ck := "anon"
+		if e.Into != "" {
+			ck = "into:" + e.Into
+		}
+		tr, ok := active[ck]
+		if ok && e.Time.After(tr.lastTime.Add(epWindow)) {
+			flush(ck)
+			ok = false
+		}
+		if !ok {
+			tr = &epTrail{
+				lastTime: e.Time,
+				seen:     make(map[string]bool, 4),
+			}
+			active[ck] = tr
+		} else {
+			tr.lastTime = e.Time
+		}
+		for _, id := range e.SessionIDs {
+			if id == "" || tr.seen[id] {
+				continue
+			}
+			if len(tr.sessions) >= coOpenMaxPerEpisode {
+				break
+			}
+			tr.seen[id] = true
+			tr.sessions = append(tr.sessions, id)
+		}
+	}
+	for ck := range active {
+		flush(ck)
+	}
+	if len(finished) == 0 {
+		if len(worn) == 0 {
+			return nil, nil
+		}
+		return worn, nil
+	}
+
+	type pair struct{ a, b string }
+	rawWeight := make(map[pair]float64)
+	pairCount := make(map[pair]int)
+	for _, tr := range finished {
+		k := len(tr.sessions)
+		if k < 2 {
+			continue
+		}
+		tau := now.Sub(tr.lastTime).Hours()
+		if tau < actrTauFloorHrs {
+			tau = actrTauFloorHrs
+		}
+		wEp := math.Pow(tau, -actrDecayD) / float64(k-1)
+		for i := 0; i < k; i++ {
+			for j := i + 1; j < k; j++ {
+				a, b := tr.sessions[i], tr.sessions[j]
+				if a == b {
+					continue
+				}
+				if a > b {
+					a, b = b, a
+				}
+				pr := pair{a: a, b: b}
+				rawWeight[pr] += wEp
+				pairCount[pr]++
+			}
+		}
+	}
+	if len(rawWeight) == 0 {
+		return worn, nil
+	}
+
+	deg := make(map[string]int)
+	for pr := range rawWeight {
+		deg[pr.a]++
+		deg[pr.b]++
+	}
+	edges := make([]usage.CoOpenEdge, 0, len(rawWeight))
+	for pr, rw := range rawWeight {
+		damp := math.Sqrt(float64(deg[pr.a]) * float64(deg[pr.b]))
+		if damp < 1 {
+			damp = 1
+		}
+		edges = append(edges, usage.CoOpenEdge{
+			A:      pr.a,
+			B:      pr.b,
+			Weight: float32(rw / damp),
+			Count:  pairCount[pr],
+		})
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Weight != edges[j].Weight {
+			return edges[i].Weight > edges[j].Weight
+		}
+		if edges[i].Count != edges[j].Count {
+			return edges[i].Count > edges[j].Count
+		}
+		if edges[i].A != edges[j].A {
+			return edges[i].A < edges[j].A
+		}
+		return edges[i].B < edges[j].B
+	})
+	return worn, edges
 }
 
 func (gs *glueSnapshot) wornCount(ent *catalogEntry) int {
@@ -481,12 +788,15 @@ func makeRelatedEpisode(peer *catalogEntry, kind, reason, note string, now time.
 	}
 }
 
-func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *catalogEntry, rawMsgs []model.Message, now time.Time) ([]RelatedEpisode, []CitationItem, int, int) {
+func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *catalogEntry, rawMsgs []model.Message, now time.Time, gate *livePolicyGate) ([]RelatedEpisode, []CitationItem, int, int) {
 	if snap == nil || ent == nil {
 		return nil, nil, 0, 0
 	}
 	if gs == nil {
 		gs = e.getGlueSnapshot(snap)
+	}
+	if gate == nil {
+		gate = newLivePolicyGate(policy.Load(), policy.ActivationSearch)
 	}
 
 	related := make([]RelatedEpisode, 0, 12)
@@ -518,7 +828,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 				continue
 			}
 			seqCopy := idx
-			if dst != nil && !isLivePolicyBlocked(dst) {
+			if dst != nil && !gate.blocked(dst) {
 				targetToken := dst.meta.Harness + ":" + safeSessionID(dst.meta.ID)
 				addCitation(CitationItem{
 					Target:    targetToken,
@@ -556,7 +866,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 	for _, metaText := range []string{ent.meta.Settled, ent.meta.LifecycleNote} {
 		for _, ref := range extractCitationRefsFromText(safeText(metaText)) {
 			dst := resolveCitationTarget(snap, gs.byShortID, ref)
-			if dst == nil || dst.key == ent.key || isLivePolicyBlocked(dst) {
+			if dst == nil || dst.key == ent.key || gate.blocked(dst) {
 				continue
 			}
 			addCitation(CitationItem{
@@ -578,7 +888,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 	citedByPeers := make([]*catalogEntry, 0, len(gs.citedBy[ent.key])+4)
 	citedBySeen := map[string]bool{ent.key: true}
 	for _, src := range gs.citedBy[ent.key] {
-		if src != nil && !citedBySeen[src.key] && !isLivePolicyBlocked(src) {
+		if src != nil && !citedBySeen[src.key] && !gate.blocked(src) {
 			citedBySeen[src.key] = true
 			citedByPeers = append(citedByPeers, src)
 		}
@@ -591,6 +901,10 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 		if len(ent.meta.ID) >= 8 && !strings.EqualFold(ent.meta.ID, ent.shortID) {
 			tokens = append(tokens, ent.meta.ID)
 		}
+		effAct := gate.activation
+		if effAct == "" {
+			effAct = policy.ActivationSearch
+		}
 		for _, tok := range tokens {
 			if len(citedByPeers) >= 12 {
 				break
@@ -598,14 +912,14 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 			hits, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
 				Query:      tok,
 				Window:     12,
-				Activation: policy.ActivationSearch,
+				Activation: effAct,
 			})
 			if err != nil {
 				continue
 			}
 			for _, hs := range hits.Sessions {
 				src := snap.byKey[hs.Key()]
-				if src == nil || citedBySeen[src.key] || isLivePolicyBlocked(src) {
+				if src == nil || citedBySeen[src.key] || gate.blocked(src) {
 					continue
 				}
 				verified := false
@@ -647,7 +961,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 
 	// 3. Shared-from imported twins (strictly guarded by IsImported()).
 	for _, twin := range sharedTwinsForEntry(snap, ent) {
-		if seenPeer[twin.key] || isLivePolicyBlocked(twin) || len(related) >= 24 {
+		if seenPeer[twin.key] || gate.blocked(twin) || len(related) >= 24 {
 			continue
 		}
 		seenPeer[twin.key] = true
@@ -662,20 +976,20 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 
 	// 4. Fork / shared-opening peers.
 	if !ent.isSpawned && ent.parentKey != "" {
-		if p := snap.byKey[ent.parentKey]; p != nil && !seenPeer[p.key] && !isLivePolicyBlocked(p) && len(related) < 24 {
+		if p := snap.byKey[ent.parentKey]; p != nil && !seenPeer[p.key] && !gate.blocked(p) && len(related) < 24 {
 			seenPeer[p.key] = true
 			related = append(related, makeRelatedEpisode(p, "fork", "branched from", "", now))
 		}
 	}
 	for _, fc := range gs.forkChildren[ent.key] {
-		if !seenPeer[fc.key] && !isLivePolicyBlocked(fc) && len(related) < 24 {
+		if !seenPeer[fc.key] && !gate.blocked(fc) && len(related) < 24 {
 			seenPeer[fc.key] = true
 			related = append(related, makeRelatedEpisode(fc, "fork", "branched into", "", now))
 		}
 	}
 	if ent.meta.Opening != 0 {
 		for _, op := range snap.byOpening[ent.meta.Opening] {
-			if !seenPeer[op.key] && !isLivePolicyBlocked(op) && len(related) < 24 {
+			if !seenPeer[op.key] && !gate.blocked(op) && len(related) < 24 {
 				seenPeer[op.key] = true
 				related = append(related, makeRelatedEpisode(op, "fork", "shared opening", "", now))
 			}
@@ -684,7 +998,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 
 	// 5. Memex ACT-R co-opened associative trails.
 	for _, cp := range gs.coOpenByKey[ent.key] {
-		if cp.entry == nil || seenPeer[cp.entry.key] || isLivePolicyBlocked(cp.entry) || len(related) >= 24 {
+		if cp.entry == nil || seenPeer[cp.entry.key] || gate.blocked(cp.entry) || len(related) >= 24 {
 			continue
 		}
 		seenPeer[cp.entry.key] = true
@@ -714,7 +1028,7 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 		}
 		disp := path.Base(fk)
 		for _, p := range peers {
-			if seenPeer[p.key] || isLivePolicyBlocked(p) {
+			if seenPeer[p.key] || gate.blocked(p) {
 				continue
 			}
 			fc := fileCandsByKey[p.key]

@@ -498,10 +498,15 @@ func shareTouchedFile(a, b []string) bool {
 	}
 	set := make(map[string]bool, len(a))
 	for _, p := range a {
-		set[p] = true
+		if k := canonicalGlueFileKey(p); k != "" {
+			set[k] = true
+		}
+	}
+	if len(set) == 0 {
+		return false
 	}
 	for _, p := range b {
-		if set[p] {
+		if k := canonicalGlueFileKey(p); k != "" && set[k] {
 			return true
 		}
 	}

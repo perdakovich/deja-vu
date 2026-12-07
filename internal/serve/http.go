@@ -277,7 +277,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 				writeJSONError(w, http.StatusBadRequest, "invalid limit parameter", isHead)
 				return
 			}
-			limitVal = parsed
+			limitVal = min(parsed, maxInspectLimit)
 		}
 		req := InspectRequest{
 			Target:  q.Get("target"),
