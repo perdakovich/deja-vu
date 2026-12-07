@@ -1261,7 +1261,7 @@ func mcpFixFor(dir, name string, raw json.RawMessage, clientName string) (string
 	}
 	pol := policy.Load()
 	allowProj := func(project string) bool {
-		return pol.Allows(policy.ActivationMCP, project) && pol.AllowsClientProject(clientName, project)
+		return policyAllowsProjectForClient(pol, policy.ActivationMCP, clientName, project) && clientAllowsProjectStrict(pol, clientName, project)
 	}
 	pairs := index.FixesFor(dir, a.Error, int(a.Limit), allowProj)
 	if len(pairs) == 0 {
@@ -1354,10 +1354,6 @@ func mcpFixFor(dir, name string, raw json.RawMessage, clientName string) (string
 	// transcript, which recall_frame.go names as data an attacker may have
 	// influenced.
 	return frameRecall(strings.TrimRight(fb.String(), "\n")), len(pairs), nil
-}
-
-func mcpHow(dir, name string, raw json.RawMessage) (string, int, error) {
-	return mcpHowFor(dir, name, raw, mcpActiveClientName())
 }
 
 func mcpHowFor(dir, name string, raw json.RawMessage, clientName string) (string, int, error) {

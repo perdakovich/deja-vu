@@ -70,6 +70,13 @@ func contextByID(dir, q string, harness ...string) (string, idContext, bool) {
 }
 
 func contextByIDFor(dir, q, clientName string, harness ...string) (string, idContext, bool) {
+	return contextByIDWithActivationFor(dir, q, clientName, policy.ActivationMCP, harness...)
+}
+
+func contextByIDWithActivationFor(dir, q, clientName, activation string, harness ...string) (string, idContext, bool) {
+	if activation == "" {
+		activation = policy.ActivationMCP
+	}
 	if strings.ContainsAny(q, " \t\n") {
 		return "", idContext{}, false
 	}
@@ -86,20 +93,20 @@ func contextByIDFor(dir, q, clientName string, harness ...string) (string, idCon
 		return "", idContext{}, false
 	}
 	pol := policy.Load()
-	if pol.Ignored(s.Path, s.Project) || !pol.AllowsClientProject(clientName, s.Project) {
+	if pol.Ignored(s.Path, s.Project) || !clientAllowsProjectStrict(pol, clientName, s.Project) {
 		return "", idContext{}, false
 	}
-	kept, _ := policyFilterSessionsCounted(policy.ActivationMCP, []model.Session{s})
+	kept, _ := policyFilterSessionsCountedForClient(activation, clientName, []model.Session{s})
 	if len(kept) == 0 {
 		return "", idContext{}, false
 	}
 	whole := kept[0]
-	cwdScope, _ := resolveQueryScope(QueryScopeInput{CWD: howCwd(), Activation: policy.ActivationMCP})
+	cwdScope, _ := resolveQueryScope(QueryScopeInput{CWD: howCwd(), Activation: activation})
 	index.MarkUserRules(dir, &whole, cwdScope.Projects)
 	search.ScrubMessages(&whole)
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, "")
-	printed := withContextMapMeta(withChanges(b.String(), whole), dir, whole, policy.ActivationMCP)
+	printed := withContextMapMetaFor(withChanges(b.String(), whole), dir, whole, activation, clientName)
 	// The fact before the content, the way the CLI prints it: an agent handed
 	// the note promoted from a session it named has to be told the session was
 	// forgotten (#1624). It travels out of band — see idContext.note — because
@@ -274,7 +281,7 @@ func recallContextResultInFor(dir, q, harness, project, clientName string) (stri
 	var b bytes.Buffer
 	search.PrintContext(&b, whole, effectiveQ)
 	requireBind := hits[0].Tier != search.TierExact && !hits[0].Strict
-	text := withContextMapMeta(withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)), dir, whole, policy.ActivationMCP) +
+	text := withContextMapMetaFor(withChangesForSearch(b.String(), whole, effectiveQ, requireBind, result.TermIDF, result.SessionIDF, index.TopIDF(dir)), dir, whole, policy.ActivationMCP, clientName) +
 		contextOthersNote(len(hits)+unreadSessions(result), unreadEstimated(result))
 	if hits[0].Tier != search.TierExact {
 		tier := result.Tier

@@ -177,6 +177,10 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			}
 		case "/cli":
+			if !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
+				http.Error(w, "forbidden: /cli requires loopback client", http.StatusForbidden)
+				return
+			}
 			if !mcpHTTPAllowedRequest(w, r, token) {
 				return
 			}
@@ -194,6 +198,10 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 }
 
 func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir string) {
+	if !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
+		http.Error(w, "forbidden: /cli requires loopback client", http.StatusForbidden)
+		return
+	}
 	if hdrDir := strings.TrimSpace(r.Header.Get(headerDejaIndexDir)); hdrDir != "" && canonicalIndexDir(hdrDir) != canonDir {
 		http.Error(w, "index dir mismatch", http.StatusConflict)
 		return
@@ -211,6 +219,12 @@ func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir st
 	}
 	if canonicalIndexDir(req.IndexDir) != canonDir {
 		http.Error(w, "index dir mismatch", http.StatusConflict)
+		return
+	}
+	if err := checkCLIAccess(dir, "read", ""); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(daemonCLIResponse{Error: err.Error()}) //nolint:errchkjson // struct with string fields only
 		return
 	}
 

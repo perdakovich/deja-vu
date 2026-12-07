@@ -6,10 +6,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 func runMCPInspect(dir, clientName string, a mcpInspectArgs) (text, resolvedID, resolvedProject string, err error) {
@@ -50,15 +52,21 @@ func runMCPInspect(dir, clientName string, a mcpInspectArgs) (text, resolvedID, 
 		}
 	}
 
+	runCursor := cursor
+	runLimit := effLimit
+	if inspect.CanonicalView(a.View) == "lineage" {
+		runCursor = ""
+		runLimit = 0
+	}
 	resp, err := inspect.Run(dir, inspect.Options{
 		Target:     target,
 		View:       a.View,
-		Cursor:     cursor,
+		Cursor:     runCursor,
 		Filter:     a.Filter,
 		Role:       a.Role,
 		Tool:       a.Tool,
 		Fields:     a.Fields,
-		Limit:      effLimit,
+		Limit:      runLimit,
 		Activation: policy.ActivationMCP,
 	})
 	if err != nil {
@@ -71,12 +79,22 @@ func runMCPInspect(dir, clientName string, a mcpInspectArgs) (text, resolvedID, 
 	// #6071: enforce AllowsClientProject on the resolved session's project
 	// even when inspect was invoked by bare session ID without a project arg.
 	pol := policy.Load()
-	if resp.Target.Project != "" && !pol.AllowsClientProject(clientName, resp.Target.Project) {
-		if err := checkMCPAccessAs(dir, clientName, "read", resp.Target.Project); err != nil {
+	if !clientAllowsProjectStrict(pol, clientName, resp.Target.Project) {
+		targetProj := resp.Target.Project
+		if targetProj == "" {
+			targetProj = "*"
+		}
+		if err := checkMCPAccessAs(dir, clientName, "read", targetProj); err != nil {
 			return "", "", "", err
 		}
 		return "", "", "", fmt.Errorf("client not permitted to read project %q", resp.Target.Project)
 	}
+	if p := strings.TrimSpace(a.Project); p != "" && !search.IsGlobalProject(p) {
+		if !inspectMatchesRequestedProject(resp.Target.Project, p) {
+			return "", "", "", fmt.Errorf("no session matching %q in project %q", target, p)
+		}
+	}
+	filterInspectResponseForClient(dir, &resp, pol, policy.ActivationMCP, clientName, cursor, effLimit)
 
 	if a.JSON {
 		b, err := json.Marshal(resp)
@@ -89,12 +107,95 @@ func runMCPInspect(dir, clientName string, a mcpInspectArgs) (text, resolvedID, 
 	budget := contextMCPBudget - recallFrameOverhead
 	startOff := max(0, offset)
 	if startOff == 0 && cursor != "" {
-		c := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(cursor, "offset="), "offset:"), "seq:")
-		if n, cerr := strconv.Atoi(c); cerr == nil && n > 0 {
-			startOff = n
-		}
+		startOff = parseInspectOffsetCursor(cursor)
 	}
 	return formatMCPInspectResponse(resp, budget, startOff), resp.Target.ID, resp.Target.Project, nil
+}
+
+func inspectMatchesRequestedProject(targetProject, requested string) bool {
+	wp := strings.ToLower(strings.TrimSpace(requested))
+	if wp == "" || search.IsGlobalProject(wp) {
+		return true
+	}
+	rp := strings.ToLower(strings.TrimSpace(targetProject))
+	if rp == "" {
+		return false
+	}
+	return rp == wp || strings.HasSuffix(rp, "/"+wp) || index.ProjectInScopeStrict(targetProject, requested)
+}
+
+func parseInspectOffsetCursor(cursor string) int {
+	c := strings.TrimSpace(cursor)
+	if c == "" {
+		return 0
+	}
+	c = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(c, "offset="), "offset:"), "seq:")
+	if n, err := strconv.Atoi(strings.TrimSpace(c)); err == nil && n > 0 {
+		return n
+	}
+	return 0
+}
+
+func inspectParentAllowedForClient(dir string, pol policy.Policy, activation, clientName, parentID string) bool {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return true
+	}
+	s, ok, _ := index.FindByID(dir, parentID)
+	if !ok {
+		s, ok, _ = index.FindByPrefix(dir, parentID)
+	}
+	if ok {
+		return !sources.HarnessExcluded(s.Harness) &&
+			!pol.Ignored(s.Path, s.Project) &&
+			policyAllowsProjectForClient(pol, activation, clientName, s.Project) &&
+			clientAllowsProjectStrict(pol, clientName, s.Project)
+	}
+	return pol.AllowsClientProject(clientName, "*")
+}
+
+func filterInspectResponseForClient(dir string, resp *inspect.Response, pol policy.Policy, activation, clientName, cursor string, effLimit int) {
+	if resp == nil {
+		return
+	}
+	if resp.Session != nil && resp.Session.ParentSession != "" {
+		if !inspectParentAllowedForClient(dir, pol, activation, clientName, resp.Session.ParentSession) {
+			resp.Session.ParentSession = ""
+		}
+	}
+	if resp.Lineage == nil {
+		return
+	}
+	resp.Cursor = cursor
+	if resp.Lineage.ParentSession != "" && !inspectParentAllowedForClient(dir, pol, activation, clientName, resp.Lineage.ParentSession) {
+		resp.Lineage.ParentSession = ""
+	}
+	kept := make([]inspect.ChildSession, 0, len(resp.Lineage.Children))
+	for _, ch := range resp.Lineage.Children {
+		if policyAllowsProjectForClient(pol, activation, clientName, ch.Project) && clientAllowsProjectStrict(pol, clientName, ch.Project) {
+			kept = append(kept, ch)
+		}
+	}
+	total := len(kept)
+	startOff := parseInspectOffsetCursor(cursor)
+	if startOff > 0 {
+		if startOff >= len(kept) {
+			kept = nil
+		} else {
+			kept = kept[startOff:]
+		}
+	}
+	next := ""
+	comp := inspect.CompletenessComplete
+	if effLimit > 0 && len(kept) > effLimit {
+		next = fmt.Sprintf("offset=%d", startOff+effLimit)
+		comp = inspect.CompletenessTruncated
+		kept = kept[:effLimit]
+	}
+	resp.Lineage.TotalChildren = total
+	resp.Lineage.Children = kept
+	resp.NextCursor = next
+	resp.Completeness = comp
 }
 
 func formatMCPInspectResponse(resp inspect.Response, budget, startOff int) string {

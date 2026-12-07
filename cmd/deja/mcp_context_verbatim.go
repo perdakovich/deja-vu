@@ -28,9 +28,13 @@ const (
 // s when visible children or a parent exist, enforcing harness exclusion,
 // .dejaignore, activation trust policy, and #6071 client-project scope.
 func contextLineageLine(dir string, s model.Session, activation string) string {
+	return contextLineageLineFor(dir, s, activation, activeClientForPolicy())
+}
+
+func contextLineageLineFor(dir string, s model.Session, activation, clientName string) string {
 	pol := policy.Load()
 	var parts []string
-	if s.Parent != "" {
+	if s.Parent != "" && inspectParentAllowedForClient(dir, pol, activation, clientName, s.Parent) {
 		rel := "Parent session"
 		if s.Kind == "fork" {
 			rel = "Forked from"
@@ -40,7 +44,10 @@ func contextLineageLine(dir string, s model.Session, activation string) string {
 	if children, err := ChildrenOfSession(dir, s.ID); err == nil && len(children) > 0 {
 		var visible []model.Session
 		for _, c := range children {
-			if !sources.HarnessExcluded(c.Harness) && !pol.Ignored(c.Path, c.Project) && policyAllowsProject(pol, activation, c.Project) {
+			if !sources.HarnessExcluded(c.Harness) &&
+				!pol.Ignored(c.Path, c.Project) &&
+				policyAllowsProjectForClient(pol, activation, clientName, c.Project) &&
+				clientAllowsProjectStrict(pol, clientName, c.Project) {
 				visible = append(visible, c)
 			}
 		}
@@ -72,8 +79,12 @@ func contextLineageLine(dir string, s model.Session, activation string) string {
 // context:` header line so they survive digest tail-trimming and preserve
 // PrintContext's trailing cut marker (`[X of Y turns shown — ...]\n`).
 func withContextMapMeta(printed, dir string, s model.Session, activation string) string {
+	return withContextMapMetaFor(printed, dir, s, activation, activeClientForPolicy())
+}
+
+func withContextMapMetaFor(printed, dir string, s model.Session, activation, clientName string) string {
 	var meta strings.Builder
-	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
+	if lineage := contextLineageLineFor(dir, s, activation, clientName); lineage != "" {
 		meta.WriteString(lineage + "\n")
 	}
 	if n := len(s.Messages); n > 4 {
@@ -121,8 +132,12 @@ func callMCPContextVerbatimFor(dir string, a mcpContextArgs, served *int, client
 	// #6071: enforce AllowsClientProject explicitly on the resolved session's
 	// project before emitting verbatim turns (even when opened by bare session ID).
 	pol := policy.Load()
-	if !pol.AllowsClientProject(clientName, whole.Project) {
-		if err := checkMCPAccessAs(dir, clientName, "read", whole.Project); err != nil {
+	if !clientAllowsProjectStrict(pol, clientName, whole.Project) {
+		targetProj := whole.Project
+		if targetProj == "" {
+			targetProj = "*"
+		}
+		if err := checkMCPAccessAs(dir, clientName, "read", targetProj); err != nil {
 			return "", err
 		}
 		return "", fmt.Errorf("client not permitted to read project %q", whole.Project)
@@ -146,11 +161,11 @@ func callMCPContextVerbatimFor(dir string, a mcpContextArgs, served *int, client
 	}
 
 	bodyBudget := verbatimContextBudget - recallPlainFrameOverhead - len(lead)
-	body := renderVerbatimContextWindow(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP)
+	body := renderVerbatimContextWindowFor(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP, clientName)
 	framed := lead + frameRecall(body)
 	if recallFrameOverheadFor(body) > recallPlainFrameOverhead && len(framed) > verbatimContextBudget {
 		bodyBudget = verbatimContextBudget - recallFrameOverhead - len(lead)
-		body = renderVerbatimContextWindow(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP)
+		body = renderVerbatimContextWindowFor(dir, whole, offset, limit, a.Filter, bodyBudget, policy.ActivationMCP, clientName)
 		framed = lead + frameRecall(body)
 	}
 
@@ -332,6 +347,10 @@ func matchContextTurnFilter(m model.Message, filter string) bool {
 // entire window budget it trims strictly on a line boundary so Markdown tables
 // and tool outputs are never sliced mid-row.
 func renderVerbatimContextWindow(dir string, s model.Session, offset, limit int, filter string, budget int, activation string) string {
+	return renderVerbatimContextWindowFor(dir, s, offset, limit, filter, budget, activation, activeClientForPolicy())
+}
+
+func renderVerbatimContextWindowFor(dir string, s model.Session, offset, limit int, filter string, budget int, activation, clientName string) string {
 	total := len(s.Messages)
 	if budget < 256 {
 		budget = 256
@@ -364,7 +383,7 @@ func renderVerbatimContextWindow(dir string, s model.Session, offset, limit int,
 		fmt.Fprintf(&head, ", filter=%q", search.SafeLine(f))
 	}
 	head.WriteString(")\n")
-	if lineage := contextLineageLine(dir, s, activation); lineage != "" {
+	if lineage := contextLineageLineFor(dir, s, activation, clientName); lineage != "" {
 		head.WriteString(lineage + "\n")
 	}
 

@@ -19,7 +19,7 @@ save a settled decision).
 If the deja MCP tool is unavailable, fall back to the CLI:
 
 ```bash
-deja --framed search -- "$ARGUMENTS"
+deja recall -- "$ARGUMENTS"
 ```
 
 Answer with what actually happened in those sessions — when it was, which

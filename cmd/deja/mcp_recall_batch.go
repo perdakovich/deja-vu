@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -31,7 +32,27 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 	return callMCPRecallBatchFor(dir, queries, a, served, mcpActiveClientName(), mcpConnID())
 }
 
+const (
+	batchSurfaceMCP = "mcp"
+	batchSurfaceCLI = "cli"
+)
+
 func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served *int, clientName, connID string) (string, error) {
+	return callRecallBatchInFor(dir, howCwd(), batchSurfaceMCP, policy.ActivationMCP, queries, a, served, clientName, connID)
+}
+
+func callRecallBatchInFor(dir, cwd, surface, activation string, queries []string, a mcpRecallArgs, served *int, clientName, connID string) (string, error) {
+	isCLI := surface == batchSurfaceCLI
+	if activation == "" {
+		if isCLI {
+			activation = policy.ActivationSearch
+		} else {
+			activation = policy.ActivationMCP
+		}
+	}
+	if cwd == "" && !isCLI {
+		cwd = howCwd()
+	}
 	now := search.Options{}.Clock()
 	topHarness := strings.TrimSpace(a.Harness)
 	topProject := strings.TrimSpace(a.Project)
@@ -44,6 +65,9 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 			effHarness = ops.Harness
 		}
 		if err := checkHarness(&effHarness); err != nil {
+			if isCLI {
+				return "", err
+			}
 			return "", asArgError(err)
 		}
 		effProject := topProject
@@ -53,11 +77,19 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 			} else if ops.Project != "" {
 				effProject = ops.Project
 			}
+		} else if search.IsGlobalProject(effProject) {
+			effProject = "*"
 		}
 		// #6071: enforce client-project access for every sub-query's effective project.
-		if effProject != "" && effProject != topProject {
-			if err := checkMCPAccessAs(dir, clientName, "read", effProject); err != nil {
-				return "", err
+		if effProject != "" {
+			if isCLI {
+				if err := checkCLIAccess(dir, "read", effProject); err != nil {
+					return "", err
+				}
+			} else if effProject != topProject {
+				if err := checkMCPAccessAs(dir, clientName, "read", effProject); err != nil {
+					return "", err
+				}
 			}
 		}
 		effQ := rawQ
@@ -65,6 +97,9 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 			effQ = ops.Query
 		}
 		if ops.HasOps && strings.TrimSpace(effQ) == "" && ops.Session == "" {
+			if isCLI {
+				return "", errors.New("query required")
+			}
 			return "", argErrorf("query required")
 		}
 		subs = append(subs, batchSubQuery{
@@ -89,7 +124,7 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 	for i := range subs {
 		sub := &subs[i]
 		if sub.ops.HasOps && sub.ops.Session != "" && strings.TrimSpace(sub.effectiveQ) == "" {
-			if text, id, ok := contextByIDFor(dir, sub.ops.Session, clientName, sub.harness); ok {
+			if text, id, ok := contextByIDWithActivationFor(dir, sub.ops.Session, clientName, activation, sub.harness); ok {
 				sub.sessionID = id.session
 				sub.directText = text
 				sub.directSize = id.size
@@ -97,7 +132,7 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 			}
 			continue
 		}
-		r, err := rankRecallInFor(dir, howCwd(), sub.raw, sub.harness, sub.project, clientName, offset+perLimit)
+		r, err := rankRecallInWithActivationFor(dir, cwd, sub.raw, sub.harness, sub.project, clientName, activation, offset+perLimit)
 		if err != nil {
 			return "", err
 		}
@@ -107,7 +142,11 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 		sub.total = len(r.hits) + r.unread
 	}
 
-	env, deliverEnv := environmentOnce(dir)
+	var env string
+	deliverEnv := func() {}
+	if !isCLI {
+		env, deliverEnv = environmentOnce(dir)
+	}
 	dated := ""
 	if line := manualIndexLine(dir); line != "" {
 		dated = line + "\n\n"
@@ -177,7 +216,7 @@ func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served
 	if served != nil {
 		*served = totalServed
 	}
-	polDesc := policy.Load().Describe(policy.ActivationMCP)
+	polDesc := policy.Load().Describe(activation)
 	for _, rec := range records {
 		usage.RecordServedFromInto(dir, usage.KindRecall, rec.text, connID, rec.sessions, rec.rawBytes, rec.ids, rec.projects, polDesc)
 	}

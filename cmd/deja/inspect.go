@@ -152,11 +152,17 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	}
 
 	_ = ensureForCLIRead(dir)
+	runCursor := cursor
+	runLimit := effLimit
+	if inspect.CanonicalView(view) == "lineage" {
+		runCursor = ""
+		runLimit = 0
+	}
 	resp, err := inspect.Run(dir, inspect.Options{
 		Target:     target,
 		View:       view,
-		Cursor:     cursor,
-		Limit:      effLimit,
+		Cursor:     runCursor,
+		Limit:      runLimit,
 		Filter:     filter,
 		Role:       role,
 		Tool:       tool,
@@ -170,19 +176,23 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	// #6071: enforce AllowsClientProject on the resolved session's project even
 	// when inspect was invoked by bare session ID without --project.
 	pol := policy.Load()
-	if resp.Target.Project != "" && !pol.AllowsClientProject(cliClientName(), resp.Target.Project) {
-		if err := checkCLIAccess(dir, "read", resp.Target.Project); err != nil {
+	clientName := cliClientName()
+	if !clientAllowsProjectStrict(pol, clientName, resp.Target.Project) {
+		targetProj := resp.Target.Project
+		if targetProj == "" {
+			targetProj = "*"
+		}
+		if err := checkCLIAccess(dir, "read", targetProj); err != nil {
 			return err
 		}
 		return fmt.Errorf("client not permitted to read project %q", resp.Target.Project)
 	}
-	if p := strings.TrimSpace(project); p != "" && !search.IsGlobalProject(p) && resp.Target.Project != "" {
-		rp := strings.ToLower(resp.Target.Project)
-		wp := strings.ToLower(p)
-		if rp != wp && !strings.HasSuffix(rp, "/"+wp) {
+	if p := strings.TrimSpace(project); p != "" && !search.IsGlobalProject(p) {
+		if !inspectMatchesRequestedProject(resp.Target.Project, p) {
 			return fmt.Errorf("no session matching %q in project %q", target, p)
 		}
 	}
+	filterInspectResponseForClient(dir, &resp, pol, policy.ActivationInspect, clientName, cursor, effLimit)
 
 	var ids []string
 	if resp.Target.ID != "" {
@@ -210,10 +220,6 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	fmt.Fprint(stdout, out)
 	usage.RecordServedFromInto(dir, "inspect", out, "cli", 1, 0, ids, projects, policy.Load().Describe(policy.ActivationInspect))
 	return nil
-}
-
-func formatInspectText(w io.Writer, resp inspect.Response) {
-	formatInspectTextMode(w, resp, true)
 }
 
 func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
