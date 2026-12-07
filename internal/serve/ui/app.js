@@ -5,9 +5,10 @@
   const SPARKLINE_BINS = 44;
   const SEARCH_DEBOUNCE_MS = 90;
   const PAGE_LIMIT = 30;
-  const FACET_ORDER = ['repo', 'host', 'harness', 'lang', 'kind'];
+  const FACET_ORDER = ['repo', 'host', 'harness', 'lang', 'file', 'kind'];
   const FACET_TOP_DEFAULT = 7;
   const TOOL_CLIP_LINES = 12;
+  const INSPECT_CACHE_MAX = 32;
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -96,6 +97,7 @@
   const sparkMetaBySvg = new WeakMap();
   const workGroupControllers = new Map();
   const inFlightOpenKeys = new Set();
+  const inFlightInspectKeys = new Set();
 
   let searchTimer = null;
   let searchAbort = null;
@@ -106,6 +108,7 @@
   let notesAbort = null;
   let toastTimer = null;
   let readerOpenStatusTimer = null;
+  let pendingPointerBtn = null;
   let replaceUrlTimer = null;
   let readerPushedHistory = false;
   let searchSeq = 0;
@@ -802,6 +805,7 @@
             className: 'recall-id-link',
             title: `Read cited session ${citeCodeM[1]}`,
             onClick: (ev) => {
+              ev.preventDefault();
               ev.stopPropagation();
               openCitedTarget(citeCodeM[1]);
             },
@@ -819,6 +823,7 @@
           className: 'recall-id-link',
           title: `Read cited session ${tok.target}`,
           onClick: (ev) => {
+            ev.preventDefault();
             ev.stopPropagation();
             openCitedTarget(tok.target);
           },
@@ -1508,8 +1513,25 @@
   }
 
   function countActiveFilters() {
-    const facetCount = Array.isArray(state.activeFacets) ? state.activeFacets.length : 0;
-    return facetCount + (state.since ? 1 : 0);
+    const seen = new Set();
+    if (Array.isArray(state.activeFacets)) {
+      for (const af of state.activeFacets) {
+        const ns = String(af.namespace || '').toLowerCase();
+        const val = String(af.value || '').toLowerCase();
+        if (ns && val) seen.add(`${ns}:${val}:${af.negated ? '1' : '0'}`);
+      }
+    }
+    const parsed = tokenizeQuery(state.q);
+    let hasTokenSince = false;
+    for (const tok of parsed) {
+      if (!tok.isFacet) continue;
+      if (tok.ns === 'since') {
+        hasTokenSince = true;
+      } else if (tok.ns === 'file' && tok.val) {
+        seen.add(`file:${tok.val.toLowerCase()}:${tok.neg ? '1' : '0'}`);
+      }
+    }
+    return seen.size + (state.since || hasTokenSince ? 1 : 0);
   }
 
   /* ── Clipboard & Non-Layout-Shifting Status Pill ── */
@@ -1627,7 +1649,39 @@
     return ok;
   }
 
-  function armReaderOpenCopyFallback(text, labelHint) {
+  function disarmPointerCopyFallback(resetBtn) {
+    if (readerOpenStatusTimer) {
+      clearTimeout(readerOpenStatusTimer);
+      readerOpenStatusTimer = null;
+    }
+    state.pendingPointerCopy = '';
+    const slot = document.getElementById('reader-open-status');
+    if (slot && slot.dataset.armed === '1') {
+      delete slot.dataset.armed;
+      slot.textContent = '';
+      slot.removeAttribute('title');
+    }
+    if (resetBtn && pendingPointerBtn) {
+      delete pendingPointerBtn.dataset.pendingCopy;
+      delete pendingPointerBtn.dataset.state;
+      if (pendingPointerBtn.dataset.origLabel) {
+        pendingPointerBtn.textContent = pendingPointerBtn.dataset.origLabel;
+      }
+    }
+    if (resetBtn || !pendingPointerBtn || !pendingPointerBtn.dataset.pendingCopy) {
+      pendingPointerBtn = null;
+    }
+  }
+
+  function armReaderOpenCopyFallback(text, labelHint, sourceBtn) {
+    if (pendingPointerBtn && pendingPointerBtn !== sourceBtn) {
+      delete pendingPointerBtn.dataset.pendingCopy;
+      delete pendingPointerBtn.dataset.state;
+      if (pendingPointerBtn.dataset.origLabel) {
+        pendingPointerBtn.textContent = pendingPointerBtn.dataset.origLabel;
+      }
+    }
+    pendingPointerBtn = sourceBtn || null;
     state.pendingPointerCopy = text;
     const slot = document.getElementById('reader-open-status');
     if (!slot) return;
@@ -1637,11 +1691,7 @@
     slot.textContent = labelHint || 'Click to copy';
     slot.title = text;
     readerOpenStatusTimer = setTimeout(() => {
-      if (slot.dataset.armed === '1') {
-        delete slot.dataset.armed;
-        slot.textContent = '';
-        slot.removeAttribute('title');
-      }
+      disarmPointerCopyFallback(true);
     }, 15000);
   }
 
@@ -1654,11 +1704,8 @@
       delete btn.dataset.pendingCopy;
       delete btn.dataset.state;
       if (btn.dataset.origLabel) btn.textContent = btn.dataset.origLabel;
-      const slot = document.getElementById('reader-open-status');
-      if (slot && slot.dataset.armed === '1') {
-        delete slot.dataset.armed;
-        slot.textContent = '';
-      }
+      if (pendingPointerBtn === btn) pendingPointerBtn = null;
+      disarmPointerCopyFallback(false);
       return copyText(cached, btn, resolveMsg(cached), options);
     }
 
@@ -1669,20 +1716,32 @@
       btn.dataset.state = 'busy';
     }
 
-    const normalizeOut = (rawVal) =>
-      options.preserveIndent ? String(rawVal ?? '').replace(/\r?\n$/, '') : String(rawVal ?? '').trim();
+    const extractRawString = (val) => {
+      if (val && typeof val === 'object') {
+        return String(val.path ?? val.text ?? '');
+      }
+      return String(val ?? '');
+    };
+    const normalizeOut = (rawVal) => {
+      const s = extractRawString(rawVal);
+      return options.preserveIndent ? s.replace(/\r?\n$/, '') : s.trim();
+    };
 
     const textPromise = Promise.resolve().then(loaderFn);
     let itemWritePromise = null;
     if (
+      !options.deferClipboardWrite &&
       navigator.clipboard &&
       typeof navigator.clipboard.write === 'function' &&
       typeof ClipboardItem !== 'undefined' &&
       typeof Blob !== 'undefined'
     ) {
       try {
-        const blobPromise = textPromise.then((txt) => {
-          const clean = normalizeOut(txt);
+        const blobPromise = textPromise.then((resolved) => {
+          if (resolved && typeof resolved === 'object' && resolved.clipboardCopied) {
+            throw new Error('server_clipboard_copied');
+          }
+          const clean = normalizeOut(resolved);
           if (!clean || !clean.trim()) throw new Error('empty clipboard payload');
           return new Blob([clean], { type: 'text/plain' });
         });
@@ -1698,6 +1757,7 @@
 
     try {
       const rawResolved = await textPromise;
+      const serverCopied = Boolean(rawResolved && typeof rawResolved === 'object' && rawResolved.clipboardCopied);
       const str = normalizeOut(rawResolved);
       if (!str || !str.trim()) {
         if (btn) {
@@ -1707,8 +1767,8 @@
         return false;
       }
 
-      let ok = false;
-      if (itemWritePromise) {
+      let ok = serverCopied;
+      if (!ok && itemWritePromise) {
         try {
           await itemWritePromise;
           ok = true;
@@ -1722,6 +1782,8 @@
 
       if (btn) btn.disabled = false;
       if (ok) {
+        if (pendingPointerBtn === btn) pendingPointerBtn = null;
+        disarmPointerCopyFallback(false);
         flashCopyButton(btn, true, options.minWidth);
         const msg = resolveMsg(str);
         if (msg || !btn || options.alwaysToast) {
@@ -1741,7 +1803,9 @@
         btn.textContent = 'Click to copy';
       }
       if (options.armReaderSlot) {
-        armReaderOpenCopyFallback(str, options.armedSlotLabel || 'Click to copy');
+        armReaderOpenCopyFallback(str, options.armedSlotLabel || 'Click to copy', btn);
+      } else if (btn) {
+        pendingPointerBtn = btn;
       }
       showStatus('Loaded · click to copy', '');
       return false;
@@ -1895,7 +1959,10 @@
     if (!formatted) {
       throw new Error('empty pointer path');
     }
-    return formatted;
+    return {
+      path: formatted,
+      clipboardCopied: Boolean(payload && payload.clipboard_copied),
+    };
   }
 
   function triggerPointSession(item, btn) {
@@ -1908,6 +1975,7 @@
       'Copied pointer',
       {
         preserveIndent: true,
+        deferClipboardWrite: true,
         alwaysToast: true,
         tone: 'ok',
         minWidth: 44,
@@ -1931,6 +1999,7 @@
       `Staged ${fmtNum(n)}`,
       {
         preserveIndent: true,
+        deferClipboardWrite: true,
         alwaysToast: true,
         tone: 'ok',
         minWidth: 58,
@@ -1966,10 +2035,9 @@
   }
 
   function showReaderOpenStatus(msg, tone) {
+    disarmPointerCopyFallback(true);
     const slot = document.getElementById('reader-open-status');
     if (!slot) return;
-    delete slot.dataset.armed;
-    slot.removeAttribute('title');
     slot.textContent = msg || '';
     if (tone) {
       slot.dataset.tone = tone;
@@ -2220,6 +2288,10 @@
       clearTimeout(replaceUrlTimer);
       replaceUrlTimer = null;
     }
+    if (push) {
+      readerPushedHistory = false;
+    }
+    let didPush = false;
     const commit = () => {
       const next = buildAppURL();
       const current = `${window.location.pathname || '/'}${window.location.search || ''}`;
@@ -2235,6 +2307,7 @@
             '',
             next
           );
+          didPush = true;
         } else {
           window.history.replaceState(window.history.state || null, '', next);
         }
@@ -2244,9 +2317,10 @@
     };
     if (!push && debouncedReplace) {
       replaceUrlTimer = setTimeout(commit, 120);
-      return;
+      return false;
     }
     commit();
+    return didPush;
   }
 
   function syncTopbarStats() {
@@ -2614,6 +2688,7 @@
       host: 'Host',
       harness: 'Agent',
       lang: 'Lang',
+      file: 'File',
       kind: 'Kind',
     };
 
@@ -3361,7 +3436,10 @@
         openSessionReader(ep.harness, ep.id, hottestTurnForEpisode(ep), { pushHistory: true });
       },
     });
-    renderFormattedHighlighted(titleLink, headlineText, ep.title_highlights, state.terms, { isCarve: epIsCarve });
+    renderFormattedHighlighted(titleLink, headlineText, ep.title_highlights, state.terms, {
+      isCarve: epIsCarve,
+      inLink: true,
+    });
 
     const sparkSvg = buildSparklineSVG(ep);
     const quietTurns = !sparkSvg && ep.total_turns > 0
@@ -4024,10 +4102,18 @@
     if (!isSameSession) {
       state.reader.session = null;
       state.reader.lastCopiedTurnIndex = null;
+      const lensPanel = document.getElementById('reader-lens-panel');
+      if (lensPanel) {
+        clear(lensPanel);
+        if (!options.forceTurnsLens && state.reader.lens !== 'turns') {
+          lensPanel.appendChild(el('div', { className: 'empty-state' }, 'Reading session…'));
+        }
+      }
     }
     if (options.forceTurnsLens) {
       state.reader.lens = 'turns';
     }
+    syncReaderLensTabs();
     state.facetsOverlay = false;
 
     syncShellLayout();
@@ -4035,8 +4121,8 @@
       renderTopicBanner();
     }
     if (options.pushHistory) {
-      syncURL(true);
-      readerPushedHistory = !wasOpen;
+      const didPush = syncURL(true);
+      readerPushedHistory = Boolean(!wasOpen && didPush);
     } else if (options.replaceHistory) {
       syncURL(false, true);
     }
@@ -4065,6 +4151,8 @@
     try {
       const sess = await fetchJSON(`/api/session?${params.toString()}`, readerAbort.signal);
       if (mySeq !== readerSeq) return;
+      if (sess && sess.id) state.reader.id = String(sess.id);
+      if (sess && sess.harness) state.reader.harness = String(sess.harness);
       if (sess && (sess.has_source_file === true || Boolean(sess.source_kind))) {
         state.hasSourceFileField = true;
       }
@@ -4139,6 +4227,10 @@
       renderSessionReader(jumpTurn);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      state.reader.lens = 'turns';
+      const lensPanel = document.getElementById('reader-lens-panel');
+      if (lensPanel) clear(lensPanel);
+      syncReaderLensTabs();
       if (turnsBox) {
         clear(turnsBox);
         turnsBox.appendChild(
@@ -4177,6 +4269,11 @@
     const options = opts || {};
     if (readerAbort) readerAbort.abort();
     if (inspectAbort) inspectAbort.abort();
+    if (replaceUrlTimer) {
+      clearTimeout(replaceUrlTimer);
+      replaceUrlTimer = null;
+    }
+    disarmPointerCopyFallback(true);
     const wasOpen = state.reader.open;
     state.reader.open = false;
     state.reader.harness = '';
@@ -4187,12 +4284,19 @@
     state.facetsOverlay = false;
     workGroupControllers.clear();
 
+    const lensPanel = document.getElementById('reader-lens-panel');
+    if (lensPanel) clear(lensPanel);
+    syncReaderLensTabs();
+
     const aside = document.getElementById('turn-reader');
     if (aside) aside.hidden = true;
 
     syncShellLayout();
     if (wasOpen) {
       renderTopicBanner();
+    }
+    if (state.view === 'graph' && state.graphData) {
+      updateSelectedGraphNode();
     }
     if (options.pushHistory !== false) {
       if (wasOpen && readerPushedHistory) {
@@ -4204,9 +4308,6 @@
       syncURL(true);
     } else {
       readerPushedHistory = false;
-    }
-    if (state.view === 'graph' && state.graphData) {
-      updateSelectedGraphNode();
     }
   }
 
@@ -4573,10 +4674,11 @@
 
       let thFold = null;
       let thSpans = [];
+      let thOpenByDefault = false;
       if (carveParts.thoughts) {
         thSpans = sliceSpans(fullSpans, carveParts.thoughts.start, carveParts.thoughts.end);
         const exclusiveThHit = thSpans.length > 0 && hasExclusiveTermHit(carveParts.thoughts.text, proseText, effectiveTerms);
-        const openByDefault =
+        thOpenByDefault =
           !state.reader.foldWork ||
           (isMatch && (exclusiveThHit || (!proseHasHit && tIdx === jumpTurnIndex && thSpans.length > 0)));
         thFold = buildInlineFoldNode(
@@ -4584,7 +4686,7 @@
           summarizeThoughtsFold(carveParts.thoughts.text),
           carveParts.thoughts.text,
           thSpans,
-          openByDefault,
+          thOpenByDefault,
           sessHarness
         );
         contentChildren.push(thFold.node);
@@ -4602,10 +4704,11 @@
 
       let srcFold = null;
       let srcSpans = [];
+      let srcOpenByDefault = false;
       if (carveParts.sources) {
         srcSpans = sliceSpans(fullSpans, carveParts.sources.start, carveParts.sources.end);
         const exclusiveSrcHit = srcSpans.length > 0 && hasExclusiveTermHit(carveParts.sources.text, proseText, effectiveTerms);
-        const openByDefault =
+        srcOpenByDefault =
           !state.reader.foldWork ||
           (isMatch && (exclusiveSrcHit || (!proseHasHit && tIdx === jumpTurnIndex && srcSpans.length > 0)));
         srcFold = buildInlineFoldNode(
@@ -4613,7 +4716,7 @@
           summarizeSourcesFold(carveParts.sources.text),
           carveParts.sources.text,
           srcSpans,
-          openByDefault,
+          srcOpenByDefault,
           sessHarness
         );
         contentChildren.push(srcFold.node);
@@ -4656,9 +4759,9 @@
           }
         }
         if (thFold && thSpans.length > 0) {
-          const rendered = collectSpanSet(thFold.bodyWrap);
+          const rendered = thOpenByDefault ? collectSpanSet(thFold.bodyWrap) : null;
           for (let sIdx = 0; sIdx < thSpans.length; sIdx++) {
-            if (!rendered.has(sIdx)) continue;
+            if (rendered && !rendered.has(sIdx)) continue;
             pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
@@ -4672,9 +4775,9 @@
           }
         }
         if (srcFold && srcSpans.length > 0) {
-          const rendered = collectSpanSet(srcFold.bodyWrap);
+          const rendered = srcOpenByDefault ? collectSpanSet(srcFold.bodyWrap) : null;
           for (let sIdx = 0; sIdx < srcSpans.length; sIdx++) {
-            if (!rendered.has(sIdx)) continue;
+            if (rendered && !rendered.has(sIdx)) continue;
             pushedAny = true;
             hitSink.push({
               turnIndex: tIdx,
@@ -5357,17 +5460,31 @@
     }
   }
 
+  function putInspectCache(key, value) {
+    if (!value) return;
+    if (state.reader.inspectCache.has(key)) {
+      state.reader.inspectCache.delete(key);
+    }
+    state.reader.inspectCache.set(key, value);
+    while (state.reader.inspectCache.size > INSPECT_CACHE_MAX) {
+      const oldest = state.reader.inspectCache.keys().next().value;
+      if (oldest === undefined) break;
+      state.reader.inspectCache.delete(oldest);
+    }
+  }
+
   async function loadReaderInspect(sess, lens) {
     if (!sess || !sess.id || lens === 'turns') return;
     const viewParam = inspectViewParamForLens(lens);
     if (!viewParam) return;
     const target = sess.harness ? `${sess.harness}:${sess.id}` : String(sess.id);
     const cacheKey = `${target}\u0000${viewParam}`;
-    if (state.reader.inspectCache.has(cacheKey)) return;
+    if (state.reader.inspectCache.has(cacheKey) || inFlightInspectKeys.has(cacheKey)) return;
 
     if (inspectAbort) inspectAbort.abort();
     inspectAbort = new AbortController();
     const mySeq = ++inspectSeq;
+    inFlightInspectKeys.add(cacheKey);
 
     const params = new URLSearchParams({
       target,
@@ -5377,13 +5494,16 @@
     try {
       const resp = await fetchJSON(`/api/inspect?${params.toString()}`, inspectAbort.signal);
       if (mySeq !== inspectSeq) return;
-      state.reader.inspectCache.set(cacheKey, resp || null);
+      if (resp) {
+        putInspectCache(cacheKey, resp);
+      }
       if (state.reader.open && state.reader.session === sess && state.reader.lens === lens) {
         renderReaderLensPanel();
       }
-    } catch (err) {
-      if (err && err.name === 'AbortError') return;
-      state.reader.inspectCache.set(cacheKey, null);
+    } catch (_err) {
+      // Do not permanently negative-cache transient /api/inspect failures.
+    } finally {
+      inFlightInspectKeys.delete(cacheKey);
     }
   }
 
@@ -5546,14 +5666,29 @@
           if (f && !fileSeqMap.has(f)) fileSeqMap.set(f, null);
         }
       }
-      const cmdList = localEff.commands.slice();
-      const seenCmds = new Set(cmdList.map((c) => c.cmd));
+      const cmdList = localEff.commands.map((c) => ({ ...c }));
+      const cmdByText = new Map(cmdList.map((c) => [c.cmd, c]));
       for (const it of srvItems) {
         if ((it.tool === 'bash' || it.tool === 'command') && it.details) {
           const cmd = String(it.details).split('\n')[0].trim().replace(/^\$\s+/, '');
-          if (cmd && !seenCmds.has(cmd) && cmdList.length < 48) {
-            seenCmds.add(cmd);
-            cmdList.push({ cmd, seq: typeof it.seq === 'number' ? it.seq : null });
+          const stage = String(it.stage || '').trim();
+          const hasStageBadge = stage && stage !== 'requested' && stage !== 'reported';
+          if (cmd) {
+            const existing = cmdByText.get(cmd);
+            if (existing) {
+              if (hasStageBadge && !existing.stage) existing.stage = stage;
+              if ((existing.seq === null || existing.seq === undefined) && typeof it.seq === 'number') {
+                existing.seq = it.seq;
+              }
+            } else if (cmdList.length < 48) {
+              const entry = {
+                cmd,
+                seq: typeof it.seq === 'number' ? it.seq : null,
+                stage: hasStageBadge ? stage : '',
+              };
+              cmdList.push(entry);
+              cmdByText.set(cmd, entry);
+            }
           }
         } else if ((it.tool === 'edit' || it.tool === 'files') && (it.target || it.details)) {
           const fp = String(it.target || it.details).split(/\s+/)[0].trim();
@@ -5628,6 +5763,25 @@
         cmdSec.appendChild(el('div', { className: 'reader-meta' }, 'No shell commands recorded'));
       } else {
         for (const item of cmdList) {
+          const rawStage = String(item.stage || '').trim();
+          const showStage = rawStage && rawStage !== 'requested' && rawStage !== 'reported';
+          const stageTone = !showStage
+            ? ''
+            : /(?:^exit[:=\s]*0$|^0$|^ok$|^success$)/i.test(rawStage)
+            ? 'ok'
+            : /(?:exit[:=\s]*[1-9]|fail|err|signal|timeout|denied)/i.test(rawStage)
+            ? 'error'
+            : '';
+          const stageNode = showStage
+            ? el(
+                'span',
+                {
+                  className: 'lens-stage-badge',
+                  dataset: stageTone ? { tone: stageTone } : {},
+                },
+                rawStage
+              )
+            : null;
           if (item.seq !== null && item.seq !== undefined) {
             cmdSec.appendChild(
               el(
@@ -5639,11 +5793,19 @@
                   onClick: () => jumpFromLensToTurn(item.seq, true),
                 },
                 el('span', { className: 'lens-seq' }, `#${item.seq}`),
-                el('span', { className: 'lens-cmd' }, `$ ${item.cmd}`)
+                el('span', { className: 'lens-cmd' }, `$ ${item.cmd}`),
+                stageNode
               )
             );
           } else {
-            cmdSec.appendChild(el('div', { className: 'lens-cmd' }, `$ ${item.cmd}`));
+            cmdSec.appendChild(
+              el(
+                'div',
+                { className: 'lens-effect-row' },
+                el('span', { className: 'lens-cmd' }, `$ ${item.cmd}`),
+                stageNode
+              )
+            );
           }
         }
       }
@@ -7461,51 +7623,30 @@
   }
 
   function activeEpisodeForCopy() {
-    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
-      const sel = state.episodes[state.selectedIndex];
-      if (
-        state.reader.open &&
-        state.reader.session &&
-        state.reader.session.id === sel.id &&
-        String(state.reader.session.harness || '') === String(sel.harness || '')
-      ) {
-        return state.reader.session;
-      }
-      return sel;
-    }
     if (state.reader.open && state.reader.session) {
       return state.reader.session;
     }
     if (state.view !== 'episodes') {
       return null;
     }
+    if (state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
+      return state.episodes[state.selectedIndex];
+    }
     return state.episodes[0] || null;
   }
 
   function activeEpisodeForOpen() {
-    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
-      const sel = state.episodes[state.selectedIndex];
-      if (
-        state.reader.open &&
-        state.reader.session &&
-        state.reader.session.id === sel.id &&
-        String(state.reader.session.harness || '') === String(sel.harness || '')
-      ) {
-        return {
-          item: state.reader.session,
-          btn: document.getElementById('reader-open-btn'),
-        };
-      }
-      const rowBtn = document.querySelector(`.ep-row[data-index="${state.selectedIndex}"] .row-act-open`);
-      return {
-        item: sel,
-        btn: rowBtn || (state.reader.open ? document.getElementById('reader-open-btn') : null),
-      };
-    }
     if (state.reader.open && state.reader.session) {
       return {
         item: state.reader.session,
         btn: document.getElementById('reader-open-btn'),
+      };
+    }
+    if (state.view === 'episodes' && state.selectedIndex >= 0 && state.selectedIndex < state.episodes.length) {
+      const rowBtn = document.querySelector(`.ep-row[data-index="${state.selectedIndex}"] .row-act-open`);
+      return {
+        item: state.episodes[state.selectedIndex],
+        btn: rowBtn || (state.reader.open ? document.getElementById('reader-open-btn') : null),
       };
     }
     return null;
@@ -7538,6 +7679,11 @@
   }
 
   function handlePopState(ev) {
+    readerPushedHistory = false;
+    if (replaceUrlTimer) {
+      clearTimeout(replaceUrlTimer);
+      replaceUrlTimer = null;
+    }
     const histState = (ev && ev.state) || {};
     const prevQ = state.q;
     const prevSort = state.sort;
@@ -7818,11 +7964,13 @@
       openStatusSlot.addEventListener('click', () => {
         if (openStatusSlot.dataset.armed === '1' && state.pendingPointerCopy) {
           const cached = state.pendingPointerCopy;
-          state.pendingPointerCopy = '';
-          delete openStatusSlot.dataset.armed;
-          openStatusSlot.textContent = '';
-          openStatusSlot.removeAttribute('title');
-          copyText(cached, null, 'Copied pointer', { preserveIndent: true, alwaysToast: true });
+          const targetBtn = pendingPointerBtn;
+          disarmPointerCopyFallback(true);
+          copyText(cached, targetBtn, 'Copied pointer', {
+            preserveIndent: true,
+            alwaysToast: true,
+            tone: 'ok',
+          });
         }
       });
     }
@@ -7979,7 +8127,9 @@
 
       if ((ev.key === 'x' || ev.code === 'KeyX') && !ev.shiftKey) {
         let epTarget = null;
-        if (state.view === 'episodes') {
+        if (state.reader.open && state.reader.session) {
+          epTarget = state.reader.session;
+        } else if (state.view === 'episodes') {
           if (state.selectedIndex < 0 && state.episodes.length > 0) {
             const firstIdx = window.scrollY > 80 ? firstVisibleRowIndex('.ep-row') : 0;
             selectEpisode(firstIdx, false);
@@ -7987,8 +8137,6 @@
           if (state.selectedIndex >= 0 && state.episodes[state.selectedIndex]) {
             epTarget = state.episodes[state.selectedIndex];
           }
-        } else if (state.reader.open && state.reader.session) {
-          epTarget = state.reader.session;
         }
         if (epTarget && canPointSession(epTarget)) {
           ev.preventDefault();
