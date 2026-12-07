@@ -46,6 +46,11 @@ const (
 	LifecycleStale      = "stale"
 )
 
+// Canonical work-completion statuses of a session.
+const (
+	StatusDone = "done"
+)
+
 // Canonical session lineage kinds recorded by harnesses.
 const (
 	KindSubagent     = "subagent"
@@ -286,6 +291,10 @@ type Session struct {
 	Lifecycle     string `json:"lifecycle,omitempty"`
 	LifecycleNote string `json:"lifecycle_note,omitempty"`
 	LifecycleAt   string `json:"lifecycle_at,omitempty"`
+	// Status marks work-completion state recorded outside the derived index
+	// ("done" when marked finished via `deja done`), while keeping the session
+	// searchable in the index.
+	Status string `json:"status,omitempty"`
 	// Kind, Parent and Agent describe a session an agent spawned rather than a
 	// person: the harness's own word for it ("subagent", "subagent_fork"), the
 	// session it was forked from when the harness records one, and the name of

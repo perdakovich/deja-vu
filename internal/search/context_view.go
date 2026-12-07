@@ -51,11 +51,15 @@ func PrintSessionStyled(w io.Writer, s model.Session, color bool, width int) {
 	// lines of what reads as deja's own output. PrintContext below has said
 	// this since #1090; this header was missed by it.
 	harness := s.Harness
+	status := ""
+	if s.Status != "" {
+		status = " [" + SafeLine(s.Status) + "]"
+	}
 	if color {
 		harness = harnesscolor.Paint(s.Harness, s.Harness, true) + cBold
-		fmt.Fprintf(w, "%s# %s · %s · %s%s\n", cBold, harness, SafeLine(s.Project), SafeLine(short(s.ID)), cReset)
+		fmt.Fprintf(w, "%s# %s · %s · %s%s%s\n", cBold, harness, SafeLine(s.Project), SafeLine(short(s.ID)), status, cReset)
 	} else {
-		fmt.Fprintf(w, "# %s · %s · %s\n", harness, SafeLine(s.Project), SafeLine(short(s.ID)))
+		fmt.Fprintf(w, "# %s · %s · %s%s\n", harness, SafeLine(s.Project), SafeLine(short(s.ID)), status)
 	}
 	repeated := repeatedStamps(s.Messages)
 	now := time.Now()

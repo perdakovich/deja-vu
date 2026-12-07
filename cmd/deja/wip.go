@@ -153,10 +153,11 @@ func wipSession(dir string) (model.Session, digest.Resume, bool, error) {
 		return model.Session{}, digest.Resume{}, false, err
 	}
 	pol := policy.Load()
+	done := policy.LoadDone()
 	var fallback model.Session
 	var fallbackResume digest.Resume
 	for _, s := range ss {
-		if !isHandoverSession(s) || len(s.Messages) == 0 || !pol.Allows(policy.ActivationSearch, s.Project) {
+		if !isHandoverSession(s) || len(s.Messages) == 0 || isSessionDone(done, s) || !pol.Allows(policy.ActivationSearch, s.Project) {
 			continue
 		}
 		r := digest.ResumeFrom(s, index.LooksLikeError)

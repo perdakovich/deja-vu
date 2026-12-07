@@ -116,6 +116,15 @@ var commandSpecs = []CommandSpec{
 			{Name: "--all"},
 		},
 	},
+	{
+		Name: "done",
+		Flags: []FlagSpec{
+			{Name: "--undo", TakesValue: true},
+			{Name: "--list"},
+			{Name: "--json"},
+			{Name: "--harness", TakesValue: true},
+		},
+	},
 	{Name: "embed"},
 	{
 		Name: "files",
@@ -605,6 +614,7 @@ var primaryFlagOwners = map[string]string{
 	"--unsettle":         "friction",
 	"--state":            "promote",
 	"--note":             "promote",
+	"--undo":             "done",
 	"--html":             "stats",
 	"--redaction":        "stats",
 	"--impact":           "stats",

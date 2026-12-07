@@ -85,6 +85,7 @@ func cmdShow(dir string, rest []string, sourceInstance string) error {
 	if err := denyPolicyHidden(o.id, s, os.Stderr); err != nil {
 		return err
 	}
+	attachSessionStatus(&s)
 	if o.json {
 		limit := o.limit
 		if !o.sliced {
