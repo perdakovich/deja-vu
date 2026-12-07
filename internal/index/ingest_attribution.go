@@ -134,6 +134,18 @@ func attributeSession(held SessionMeta, s model.Session) (owns, collided bool) {
 			return !newIsSnap, false
 		}
 	}
+	// The 5.x CodeBuddy IDE converts a 4.x conversation into a CodeBuddy
+	// Code transcript under the same id. Only the transcript the converter's
+	// marker names for this 4.x index is that conversation's newer copy; an
+	// unrelated CLI session that happens to share the id is an ordinary
+	// clash, and both conversations keep their turns (#4432 is the same
+	// handover for a ZCode snapshot restored into the database).
+	if s.Harness == "codebuddy" {
+		if legacy, jsonl, ok := codeBuddyIDE4ConversionPair(held.Path, s.Path, sources.CodeBuddyIDE4Roots()); ok &&
+			sources.CodeBuddyIDE4ConvertedTranscript(legacy) == jsonl {
+			return s.Path == jsonl, false
+		}
+	}
 	return s.Path < held.Path, true
 }
 
@@ -340,6 +352,25 @@ func isZCodeSnapshot(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".json")
 }
 
+// codeBuddyIDE4ConversionPair names the 4.x index and the CodeBuddy Code
+// transcript of a pair that may be one converted conversation. Either file
+// can arrive first, so the paths are returned in their roles rather than in
+// the order they were read. The 4.x index is told by its path
+// (sources.CodeBuddyIDE4IndexPath): a row an earlier pass held may name a
+// file that is gone.
+func codeBuddyIDE4ConversionPair(a, b string, roots []string) (legacy, jsonl string, ok bool) {
+	aIs4, bIs4 := sources.CodeBuddyIDE4IndexPath(a, roots), sources.CodeBuddyIDE4IndexPath(b, roots)
+	switch {
+	case aIs4 && !bIs4:
+		legacy, jsonl = a, b
+	case bIs4 && !aIs4:
+		legacy, jsonl = b, a
+	default:
+		return "", "", false
+	}
+	return legacy, jsonl, filepath.Ext(jsonl) == ".jsonl"
+}
+
 // isOpencodeDiff reports whether a path is one of opencode's per-session diff
 // files rather than its database. Named, not compared against
 // sources.OpencodeDiffDir(), for the reason isGooseStore gives: the row deja
@@ -396,14 +427,49 @@ func recordsForKeyTail(path string, t *recordTables, key string, tail int) ([]Re
 }
 
 func recordsForKeyInRolesTail(path string, t *recordTables, key string, roles map[string]bool, tail int) ([]Record, error) {
+	return recordsForKeyInRolesHeadTail(path, t, key, roles, 0, tail)
+}
+
+func recordsForKeyInRolesHeadTail(path string, t *recordTables, key string, roles map[string]bool, head, tail int) ([]Record, error) {
 	var out []Record
-	err := eachRecordForKeysInRolesWindowedTail(path, t, map[string]bool{key: true}, roles, nil, tail, func(r Record) {
+	err := eachRecordForKeysInRolesWindowedHeadTail(path, t, map[string]bool{key: true}, roles, nil, head, tail, func(r Record) {
 		out = append(out, r)
 	})
-	if tail > 0 && len(out) > tail {
-		out = out[len(out)-tail:]
+	return sliceHeadTail(out, head, tail), err
+}
+
+// sliceHeadTail returns the first head and last tail elements of items when
+// head > 0 or tail > 0, keeping short slices whole without overlapping head and
+// tail.
+func sliceHeadTail[T any](items []T, head, tail int) []T {
+	if head < 0 {
+		head = 0
 	}
-	return out, err
+	if tail < 0 {
+		tail = 0
+	}
+	switch {
+	case head > 0 && tail > 0:
+		if len(items) <= head+tail {
+			return items
+		}
+		out := make([]T, 0, head+tail)
+		out = append(out, items[:head]...)
+		out = append(out, items[len(items)-tail:]...)
+		return out
+	case head > 0:
+		if len(items) > head {
+			return items[:head]
+		}
+		return items
+	case tail > 0:
+		if len(items) > tail {
+			return items[len(items)-tail:]
+		}
+		return items
+	default:
+		return items
+	}
 }
 
 func carryRedactions(m *Manifest, old Manifest, skip map[string]bool) {

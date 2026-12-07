@@ -348,6 +348,106 @@ func TestDoctorScreenAllKeepsEveryRow(t *testing.T) {
 	}
 }
 
+func doctorSectionText(report, heading string) string {
+	_, after, ok := strings.Cut(report, heading+"\n")
+	if !ok {
+		return ""
+	}
+	body, _, _ := strings.Cut(after, "\n\n")
+	return body
+}
+
+func TestDoctorAutoRecallDoesNotReportRooWiredFromSharedSkillOnly(t *testing.T) {
+	hermeticEnv(t)
+	skill := sharedSkillPath()
+	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skill, []byte("# deja-history\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	doctorAutoRecall(&buf)
+	row := harnessRow(t, buf.String(), "roo")
+	if !strings.Contains(row, "missing") || !strings.Contains(row, "guidance") {
+		t.Fatalf("roo row without MCP wiring = %q, want missing + guidance", row)
+	}
+	if strings.Contains(row, "wired") {
+		t.Fatalf("roo falsely reported wired from shared skill alone: %q", row)
+	}
+
+	var out bytes.Buffer
+	if err := runDoctor(&out, []string{"--offline"}, stubLookup("1.0.0", true), index.DefaultDir()); err != nil {
+		t.Fatal(err)
+	}
+	if hooks := doctorSectionText(out.String(), "Hooks:"); strings.Contains(hooks, "  roo ") {
+		t.Errorf("absent roo leaked into piped Hooks section:\n%s", hooks)
+	}
+
+	t.Setenv("DEJA_ROO_ROOTS", filepath.Join(t.TempDir(), "roo"))
+	mcpPath := rooDoctorMCPPath()
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpPath, []byte(`{"mcpServers":{"deja":{"command":"/bin/deja","args":["mcp"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	doctorAutoRecall(&buf)
+	if row := harnessRow(t, buf.String(), "roo"); !strings.Contains(row, "wired") {
+		t.Fatalf("roo row with MCP wired = %q, want wired", row)
+	}
+}
+
+func TestDoctorPipedFoldsAbsentHarnessesUnlessAll(t *testing.T) {
+	hermeticEnv(t)
+	dir := index.DefaultDir()
+	skill := sharedSkillPath()
+	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skill, []byte("# deja-history\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var piped bytes.Buffer
+	if err := runDoctor(&piped, []string{"--offline"}, stubLookup("1.0.0", true), dir); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(piped.String(), "Harness stores:\n") {
+		t.Errorf("piped output should start with Harness stores:, got:\n%s", piped.String())
+	}
+	for _, heading := range []string{"MCP wiring:", "Commands:", "Hooks:"} {
+		sec := doctorSectionText(piped.String(), heading)
+		if !strings.Contains(sec, "not on this machine — `deja doctor --all` lists them") {
+			t.Errorf("%s did not fold absent harnesses in piped output:\n%s", heading, sec)
+		}
+		for _, absent := range []string{"  gemini ", "  roo "} {
+			if strings.Contains(sec, absent) {
+				t.Errorf("%s kept absent row %q in piped output:\n%s", heading, absent, sec)
+			}
+		}
+	}
+	if hooks := doctorSectionText(piped.String(), "Hooks:"); strings.Contains(hooks, "  codex-hook ") {
+		t.Errorf("Hooks kept absent codex-hook in piped output:\n%s", hooks)
+	}
+
+	var all bytes.Buffer
+	if err := runDoctor(&all, []string{"--offline", "--all"}, stubLookup("1.0.0", true), dir); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(all.String(), "not on this machine — `deja doctor --all` lists them") {
+		t.Errorf("--all folded a wiring section:\n%s", all.String())
+	}
+	for _, heading := range []string{"MCP wiring:", "Hooks:"} {
+		sec := doctorSectionText(all.String(), heading)
+		if !strings.Contains(sec, "  gemini ") || !strings.Contains(sec, "  roo ") {
+			t.Errorf("--all missing unfolded rows in %s:\n%s", heading, sec)
+		}
+	}
+}
+
 func TestDoctorScreenShowsMcodeGuidanceAfterInstall(t *testing.T) {
 	hermeticEnv(t)
 	exe := filepath.Join(t.TempDir(), "deja")
@@ -1621,7 +1721,7 @@ func TestDoctorFullReport(t *testing.T) {
 	defer func() { version = old }()
 
 	var out bytes.Buffer
-	if err := runDoctor(&out, nil, stubLookup("9.9.9", true), index.DefaultDir()); err != nil {
+	if err := runDoctor(&out, []string{"--all"}, stubLookup("9.9.9", true), index.DefaultDir()); err != nil {
 		t.Fatalf("runDoctor: %v", err)
 	}
 	got := out.String()
@@ -1771,8 +1871,8 @@ func TestDoctorJSONGolden(t *testing.T) {
 	// VS Code's User folder: ~/Library/Application Support/Code on macOS and
 	// %APPDATA%/Code on Windows both normalise to the posix ~/.config/Code the
 	// golden stores.
-	got = strings.ReplaceAll(got, "<tmp>/home/Library/Application Support/Code", "<tmp>/home/.config/Code")
-	got = strings.ReplaceAll(got, "<tmp>/home/AppData/Roaming/Code", "<tmp>/home/.config/Code")
+	got = strings.ReplaceAll(got, "<tmp>/home/Library/Application Support/Code/", "<tmp>/home/.config/Code/")
+	got = strings.ReplaceAll(got, "<tmp>/home/AppData/Roaming/Code/", "<tmp>/home/.config/Code/")
 	// Cherry Studio's app data, the same three homes.
 	got = strings.ReplaceAll(got, "<tmp>/home/Library/Application Support/CherryStudio", "<tmp>/home/.config/CherryStudio")
 	got = strings.ReplaceAll(got, "<tmp>/home/AppData/Roaming/CherryStudio", "<tmp>/home/.config/CherryStudio")
@@ -1793,6 +1893,15 @@ func TestDoctorJSONGolden(t *testing.T) {
 	// Doubao Desktop's user data directory normalises across macOS and Windows to ~/.config/Doubao.
 	got = strings.ReplaceAll(got, "<tmp>/home/Library/Application Support/Doubao", "<tmp>/home/.config/Doubao")
 	got = strings.ReplaceAll(got, "<tmp>/home/AppData/Local/Doubao/User Data", "<tmp>/home/.config/Doubao")
+	// The 4.x store's platform-specific data directory is normalised to the
+	// Linux spelling the golden keeps. On Windows Roaming is a second root.
+	for _, platform := range []string{
+		"<tmp>/home/Library/Application Support/CodeBuddyExtension/Data",
+		"<tmp>/home/AppData/Local/CodeBuddyExtension/Data",
+		"<tmp>/home/AppData/Roaming/CodeBuddyExtension/Data",
+	} {
+		got = strings.ReplaceAll(got, platform, "<tmp>/home/.local/share/CodeBuddyExtension/Data")
+	}
 	wantRaw, err := os.ReadFile(filepath.Join("testdata", "doctor.json"))
 	if err != nil {
 		t.Fatal(err)

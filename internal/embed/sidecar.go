@@ -2,6 +2,7 @@ package embed
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +20,74 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
+
+func init() {
+	vault.RegisterMigrator("embed", migrateVectorSidecar)
+}
+
+func hasPlainSidecarHeader(raw []byte) bool {
+	if len(raw) < 6 {
+		return false
+	}
+	h := [4]byte(raw[:4])
+	if h != magic && h != magicDJV2 && h != magicDJV3 {
+		return false
+	}
+	ver := binary.LittleEndian.Uint16(raw[4:6])
+	return ver >= 1 && ver <= sidecarVersion
+}
+
+func migrateVectorSidecar(indexDir string, dek []byte) error {
+	if len(dek) == 0 {
+		return nil
+	}
+	path := Path(indexDir)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if sr, sErr := vault.NewStreamReader(bytes.NewReader(raw), dek, vault.DomainEmbed); sErr == nil {
+		if _, cpErr := io.Copy(io.Discard, sr); cpErr == nil {
+			return nil
+		}
+	}
+	if !hasPlainSidecarHeader(raw) {
+		return nil
+	}
+	walPath := WALPath(indexDir)
+	hasWAL := false
+	if _, wErr := os.Stat(walPath); wErr == nil {
+		hasWAL = true
+		if car, cErr := readPlainFileWithWAL(indexDir, raw); cErr == nil {
+			var folded bytes.Buffer
+			if fErr := writeDJV3Stream(&folded, car); fErr == nil {
+				raw = folded.Bytes()
+			}
+		}
+	}
+	if wErr := atomicfile.WriteStream(path, 0o600, func(w io.Writer) error {
+		sw, swErr := vault.NewStreamWriter(w, dek, vault.DomainEmbed)
+		if swErr != nil {
+			return swErr
+		}
+		if _, wrErr := sw.Write(raw); wrErr != nil {
+			return wrErr
+		}
+		return sw.Close()
+	}); wErr != nil {
+		return wErr
+	}
+	if hasWAL {
+		_ = os.Remove(walPath)
+	}
+	invalidateReadMemo()
+	return nil
+}
 
 // sidecarVersion 2 adds each vector's Ident; 3 drops the record's time from
 // it. A version 1 file is still read, and its vectors are rekeyed on the next
@@ -335,7 +404,7 @@ func collectEmbedMetas(snap *index.RecordSnapshot, keep func(index.Record) bool,
 	return metas, nil
 }
 
-func probeSnapshotRecordCanary(snap *index.RecordSnapshot, client *Client, offset int64, ident uint64, ref []float32, dim int) (tested, match bool, fresh []float32, err error) {
+func probeSnapshotRecordCanary(ctx context.Context, snap *index.RecordSnapshot, client *Client, offset int64, ident uint64, ref []float32, dim int) (tested, match bool, fresh []float32, err error) {
 	if len(ref) != dim || vecNormSq(ref) == 0 {
 		return false, false, nil, nil
 	}
@@ -350,7 +419,7 @@ func probeSnapshotRecordCanary(snap *index.RecordSnapshot, client *Client, offse
 	if !ok {
 		return false, false, nil, nil
 	}
-	cVecs, eerr := client.Embed(context.Background(), []string{client.PassagePrefix + cTxt})
+	cVecs, eerr := client.Embed(ctx, []string{client.PassagePrefix + cTxt})
 	if eerr != nil {
 		return false, false, nil, eerr
 	}
@@ -360,7 +429,7 @@ func probeSnapshotRecordCanary(snap *index.RecordSnapshot, client *Client, offse
 	return true, Cosine(cVecs[0], ref) >= canaryMinCosine, cVecs[0], nil
 }
 
-func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, storedModel string, client *Client, keep func(index.Record) bool, metasCache *[]embedRecMeta, wantSidecar bool) (Sidecar, bool, error) {
+func tryEmbedIncrementalDJV3(ctx context.Context, dir string, snap *index.RecordSnapshot, gen, storedModel string, client *Client, keep func(index.Record) bool, metasCache *[]embedRecMeta, wantSidecar bool) (Sidecar, bool, error) {
 	const maxWALBytes = 16 << 20
 	if client.VerifyCanary {
 		return Sidecar{}, false, nil
@@ -598,7 +667,7 @@ func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, stored
 			}
 		}
 		if storedCanary != nil {
-			tested, match, _, perr := probeSnapshotRecordCanary(snap, client, canaryOff, canaryIdent, storedCanary, r.dim)
+			tested, match, _, perr := probeSnapshotRecordCanary(ctx, snap, client, canaryOff, canaryIdent, storedCanary, r.dim)
 			if perr != nil {
 				return Sidecar{}, true, perr
 			}
@@ -612,7 +681,7 @@ func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, stored
 				if altID != 0 && altID != canaryIdent && int(r.baseVidAt(altIdx)) < r.uniqueVecs {
 					altVec := make([]float32, r.dim)
 					r.dequantizeUnique(int(r.baseVidAt(altIdx)), altVec)
-					aTested, aMatch, _, aerr := probeSnapshotRecordCanary(snap, client, r.baseOffsetAt(altIdx), altID, altVec, r.dim)
+					aTested, aMatch, _, aerr := probeSnapshotRecordCanary(ctx, snap, client, r.baseOffsetAt(altIdx), altID, altVec, r.dim)
 					if aerr != nil {
 						return Sidecar{}, true, aerr
 					}
@@ -677,7 +746,7 @@ func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, stored
 			}
 			texts[i] = client.PassagePrefix + txt
 		}
-		vectors, eerr := client.Embed(context.Background(), texts)
+		vectors, eerr := client.Embed(ctx, texts)
 		if eerr != nil {
 			if len(deltaForWAL) > 0 {
 				_ = flushWAL(totalExisting + len(addedVecs))
@@ -731,6 +800,24 @@ func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, stored
 	}, true, nil
 }
 
+// ErrIndexBusy is returned when another process is actively updating the vector sidecar.
+var ErrIndexBusy = errors.New("embedding sidecar is already being updated by another process")
+
+func acquireEmbedLock(dir string) (func(), error) {
+	lockPath := Path(dir) + ".lock"
+	if err := atomicfile.MkdirSharedAll(filepath.Dir(lockPath)); err != nil {
+		return nil, err
+	}
+	release, ok, busy := atomicfile.TakeAdvisoryLock(lockPath, false)
+	if !ok {
+		if busy {
+			return nil, ErrIndexBusy
+		}
+		return nil, fmt.Errorf("lock embed sidecar %s", lockPath)
+	}
+	return release, nil
+}
+
 // EmbedIndex embeds the index's records through client and writes the sidecar.
 // keep decides which records are sent: it is how the caller keeps content the
 // trust policy withholds off the wire to an external endpoint. A nil keep
@@ -739,20 +826,43 @@ func tryEmbedIncrementalDJV3(dir string, snap *index.RecordSnapshot, gen, stored
 // Records are streamed via index.RecordSnapshot (os.OpenRoot + pinned records.bin
 // descriptor) so concurrent index swaps cannot shift batch offsets mid-run.
 func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) { //nolint:revive // the name is used from cmd/deja
-	return embedIndex(dir, client, keep, true)
+	return IndexContext(context.Background(), dir, client, keep)
 }
 
 // EmbedIndexOnly embeds the index's records and updates the sidecar on disk
 // without materializing unpacked float32 vectors in memory on incremental runs.
 func EmbedIndexOnly(dir string, client *Client, keep func(index.Record) bool) error { //nolint:revive // paired with EmbedIndex
-	_, err := embedIndex(dir, client, keep, false)
+	if client.AsyncBatch() {
+		_, err := IndexContext(context.Background(), dir, client, keep)
+		return err
+	}
+	_, err := embedIndex(context.Background(), dir, client, keep, false)
 	return err
 }
 
-func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSidecar bool) (Sidecar, error) {
-	if releaseLock, locked, _ := atomicfile.TakeAdvisoryLock(Path(dir)+".lock", true); locked {
-		defer releaseLock()
+func embedIndexSync(ctx context.Context, dir string, client *Client, keep func(index.Record) bool) (Sidecar, error) {
+	return embedIndex(ctx, dir, client, keep, true)
+}
+
+func embedIndex(ctx context.Context, dir string, client *Client, keep func(index.Record) bool, wantSidecar bool) (Sidecar, error) {
+	if err := ctx.Err(); err != nil {
+		return Sidecar{}, err
 	}
+	releaseLock, err := acquireEmbedLock(dir)
+	if err != nil {
+		return Sidecar{}, err
+	}
+	defer releaseLock()
+
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		return Sidecar{}, err
+	}
+	vaultEncrypted := len(dek) > 0
+	if vaultEncrypted {
+		clear(dek)
+	}
+
 	snap, err := index.OpenRecordSnapshot(dir)
 	if err != nil {
 		return Sidecar{}, fmt.Errorf("read index records: %w", err)
@@ -762,11 +872,16 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 	gen := snap.Generation()
 	storedModel := client.storedModel()
 	var metas []embedRecMeta
-	if out, handled, ierr := tryEmbedIncrementalDJV3(dir, snap, gen, storedModel, client, keep, &metas, wantSidecar); handled {
-		return out, ierr
+	if !vaultEncrypted {
+		if out, handled, ierr := tryEmbedIncrementalDJV3(ctx, dir, snap, gen, storedModel, client, keep, &metas, wantSidecar); handled {
+			return out, ierr
+		}
 	}
 
 	old, baseErr := readFile(Path(dir))
+	if errors.Is(baseErr, vault.ErrLocked) || errors.Is(baseErr, vault.ErrKeyUnavailable) {
+		return Sidecar{}, baseErr
+	}
 	baseCount := len(old.Vectors)
 	baseGen := old.Generation
 	baseCovered := old.Covered
@@ -774,7 +889,7 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 	baseVer := old.Version
 	baseModel := old.Model
 	baseDim := old.Dim
-	if baseErr == nil {
+	if !vaultEncrypted && baseErr == nil {
 		if walGen, walCov, walVecs, walCount := readWAL(WALPath(dir), old.Model, old.Dim); walCount > 0 || walGen != "" {
 			if walGen != "" {
 				old.Generation = walGen
@@ -875,7 +990,8 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 	byOffset = nil
 	byIdent = nil
 
-	canAppendWAL := baseErr == nil &&
+	canAppendWAL := !vaultEncrypted &&
+		baseErr == nil &&
 		baseDJV3 &&
 		baseVer == sidecarVersion &&
 		baseModel == storedModel &&
@@ -900,7 +1016,7 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 	// vectors in-memory immediately unless DEJA_EMBED_VERIFY_LEGACY=1 or VerifyCanary.
 	if len(kept) > 0 && (client.VerifyCanary || (old.Dim >= 128 && ((baseDJV3 && len(uniqueGroups) > 0) || (upgradingLegacy && verifyLegacy)))) {
 		probeKeptAt := func(kv Vector, ref []float32) (tested bool, match bool, fresh []float32, perr error) {
-			return probeSnapshotRecordCanary(snap, client, kv.Offset, kv.Ident, ref, old.Dim)
+			return probeSnapshotRecordCanary(ctx, snap, client, kv.Offset, kv.Ident, ref, old.Dim)
 		}
 
 		var canaryRec Vector
@@ -1135,6 +1251,14 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 		if len(deltaForWAL) == 0 {
 			return nil
 		}
+		if vaultEncrypted {
+			old.Model, old.Generation, old.Covered = storedModel, gen, cov
+			if err := write(dir, old); err != nil {
+				return err
+			}
+			deltaForWAL = deltaForWAL[:0]
+			return nil
+		}
 		if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes {
 			old.Model, old.Generation, old.Covered = storedModel, gen, cov
 			if err := write(dir, old); err != nil {
@@ -1156,8 +1280,10 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 		return nil
 	}
 
-	if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes && old.Dim > 0 {
-		_ = ensureBaseStub()
+	if !vaultEncrypted {
+		if wst, werr := os.Stat(WALPath(dir)); werr == nil && wst.Size() >= maxWALBytes && old.Dim > 0 {
+			_ = ensureBaseStub()
+		}
 	}
 
 	batches := 0
@@ -1197,7 +1323,7 @@ func embedIndex(dir string, client *Client, keep func(index.Record) bool, wantSi
 			}
 			texts[i] = client.PassagePrefix + txt
 		}
-		vectors, err := client.Embed(context.Background(), texts)
+		vectors, err := client.Embed(ctx, texts)
 		if err != nil {
 			// Keep what this run embedded since the last checkpoint (#4975).
 			if len(old.Vectors) > 0 {
@@ -1305,6 +1431,68 @@ func planPendingMetaByTextHash(
 		})
 	}
 	return reused, groups
+}
+
+func prepareSidecar(dir string, client *Client, keep func(index.Record) bool) ([]index.OffsetRecord, string, Sidecar, map[uint64]bool, error) {
+	recs, err := index.ReadRecords(dir)
+	if err != nil {
+		return nil, "", Sidecar{}, nil, fmt.Errorf("read index records: %w", err)
+	}
+	if keep != nil {
+		kept := recs[:0:0]
+		for _, r := range recs {
+			if keep(r.Record) {
+				kept = append(kept, r)
+			}
+		}
+		recs = kept
+	}
+	gen, err := index.Generation(dir)
+	if err != nil {
+		return nil, "", Sidecar{}, nil, err
+	}
+	old, err := readFileWithWAL(dir)
+	if errors.Is(err, vault.ErrLocked) || errors.Is(err, vault.ErrKeyUnavailable) {
+		return nil, "", Sidecar{}, nil, err
+	}
+	if err != nil || old.Model != client.storedModel() || old.Dim == 0 {
+		old = Sidecar{}
+	}
+	// A vector is carried to the record it was made from, found by identity
+	// and given that record's offset now. Only the records the caller allows
+	// are looked in, so vectors the caller no longer allows go rather than
+	// being carried forward: a policy that tightens has to reach the sidecar
+	// too, since SemanticSearch reads this file directly and kept vectors bring
+	// the withheld sessions back as answers (#1311). A version 1 vector has no
+	// identity and is carried only while the layout it was made for holds; a
+	// version 2 one is found by the identity it was written with.
+	lookup := newRecordLookup(recs, sameLayout(old.Generation, gen), identOf(old.Version))
+	covered := make(map[uint64]bool, len(old.Vectors))
+	kept := old.Vectors[:0:0]
+	var zeroHash [16]byte
+	for _, v := range old.Vectors {
+		r, ok := lookup.find(v)
+		if !ok {
+			continue
+		}
+		id := RecordIdent(r.Record)
+		if covered[id] {
+			continue
+		}
+		covered[id] = true
+		th := v.textHash
+		if th == zeroHash {
+			if prepared, nonEmpty := prepareEmbedText(r.Record.Text); nonEmpty {
+				th = textHash128(prepared)
+			}
+		}
+		kept = append(kept, Vector{Offset: r.Offset, Ident: id, Key: v.Key, Values: v.Values, textHash: th})
+	}
+	old.Version = sidecarVersion
+	old.djv2 = true
+	old.djv3 = true
+	old.Vectors = kept
+	return recs, gen, old, covered, nil
 }
 
 // toEmbed is the records still to embed: not embedded yet, and with text to
@@ -1462,6 +1650,27 @@ func isEmbeddableText(s string) bool {
 	return true
 }
 
+type sidecarLoadKey struct {
+	path       string
+	size       int64
+	modSec     int64
+	modNSec    int32
+	walExists  bool
+	walSize    int64
+	walModSec  int64
+	walModNSec int32
+	enc        bool
+	writeGen   uint64
+}
+
+type sidecarLoad struct {
+	done chan struct{}
+	car  Sidecar
+	err  error
+}
+
+var readFileHook = readFile
+
 // readMemo keeps the last sidecar parsed by this process. One search reads the
 // file for the rerank and again for the semantic tier, and parsing a few hundred
 // megabytes twice is seconds the second time buys nothing for. It is valid for
@@ -1474,36 +1683,68 @@ var readMemo struct {
 	walExists bool
 	walSize   int64
 	walMod    time.Time
+	enc       bool
 	car       Sidecar
 	timer     *time.Timer
+	gen       uint64
+	writeGen  uint64
+	loading   map[sidecarLoadKey]*sidecarLoad
 }
 
 var memoIdle = 30 * time.Minute
 
 func invalidateReadMemo() {
 	readMemo.Lock()
-	readMemo.path = ""
+	readMemo.writeGen++
+	clearMemoLocked()
 	readMemo.Unlock()
 	invalidateMmapMemo()
 }
 
+// clearMemoLocked invalidates any cached sidecar and neutralizes pending idle
+// timers; readMemo must be locked.
+func clearMemoLocked() {
+	readMemo.gen++
+	if readMemo.timer != nil {
+		readMemo.timer.Stop()
+		readMemo.timer = nil
+	}
+	readMemo.path, readMemo.car, readMemo.enc = "", Sidecar{}, false
+	readMemo.walExists, readMemo.walSize, readMemo.walMod = false, 0, time.Time{}
+}
+
 // touchMemo restarts the idle clock; readMemo must be locked.
 func touchMemo() {
+	readMemo.gen++
+	gen := readMemo.gen
 	if readMemo.timer != nil {
 		readMemo.timer.Stop()
 	}
 	readMemo.timer = time.AfterFunc(memoIdle, func() {
 		readMemo.Lock()
-		readMemo.path, readMemo.car = "", Sidecar{}
+		if readMemo.gen == gen {
+			readMemo.path, readMemo.car, readMemo.enc, readMemo.timer = "", Sidecar{}, false, nil
+			readMemo.walExists, readMemo.walSize, readMemo.walMod = false, 0, time.Time{}
+		}
 		readMemo.Unlock()
 	})
 }
 
-var readLoadMu sync.Mutex
-
 // Read parses the sidecar of dir (including any incremental .vectors.wal delta).
 // The result is shared between callers of one process and must not be modified.
 func Read(dir string) (Sidecar, error) {
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		readMemo.Lock()
+		clearMemoLocked()
+		readMemo.Unlock()
+		invalidateMmapMemo()
+		return Sidecar{}, err
+	}
+	wantEnc := len(dek) > 0
+	if wantEnc {
+		clear(dek)
+	}
 	path := Path(dir)
 	st, err := os.Stat(path)
 	if err != nil {
@@ -1512,57 +1753,328 @@ func Read(dir string) (Sidecar, error) {
 	var walExists bool
 	var walSize int64
 	var walMod time.Time
-	if wst, werr := os.Stat(WALPath(dir)); werr == nil {
-		walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
-	}
-
-	checkMemo := func() (Sidecar, bool) {
-		readMemo.Lock()
-		defer readMemo.Unlock()
-		if readMemo.path == path &&
-			readMemo.size == st.Size() &&
-			readMemo.mod.Equal(st.ModTime()) &&
-			readMemo.walExists == walExists &&
-			readMemo.walSize == walSize &&
-			readMemo.walMod.Equal(walMod) &&
-			readMemo.car.Vectors != nil {
-			car := readMemo.car
-			touchMemo()
-			return car, true
+	if !wantEnc {
+		if wst, werr := os.Stat(WALPath(dir)); werr == nil {
+			walExists, walSize, walMod = true, wst.Size(), wst.ModTime()
 		}
-		return Sidecar{}, false
 	}
 
-	if car, ok := checkMemo(); ok {
+	readMemo.Lock()
+	if readMemo.path == path &&
+		readMemo.enc == wantEnc &&
+		readMemo.size == st.Size() &&
+		readMemo.mod.Equal(st.ModTime()) &&
+		readMemo.walExists == walExists &&
+		readMemo.walSize == walSize &&
+		readMemo.walMod.Equal(walMod) &&
+		readMemo.car.Vectors != nil {
+		car := readMemo.car
+		touchMemo()
+		readMemo.Unlock()
 		return car, nil
 	}
-
-	// Serialize cache-miss loads so concurrent HTTP MCP queries after a WAL
-	// append or rebuild never stampede N parallel multi-hundred-MB unpacks.
-	readLoadMu.Lock()
-	defer readLoadMu.Unlock()
-
-	if car, ok := checkMemo(); ok {
-		return car, nil
+	var walModSec int64
+	var walModNSec int32
+	if walExists {
+		walModSec = walMod.Unix()
+		walModNSec = int32(walMod.Nanosecond()) //nolint:gosec // Nanosecond is always in [0, 999999999]
 	}
+	key := sidecarLoadKey{
+		path:       path,
+		size:       st.Size(),
+		modSec:     st.ModTime().Unix(),
+		modNSec:    int32(st.ModTime().Nanosecond()), //nolint:gosec // Nanosecond is always in [0, 999999999]
+		walExists:  walExists,
+		walSize:    walSize,
+		walModSec:  walModSec,
+		walModNSec: walModNSec,
+		enc:        wantEnc,
+		writeGen:   readMemo.writeGen,
+	}
+	if load, ok := readMemo.loading[key]; ok {
+		readMemo.Unlock()
+		<-load.done
+		return load.car, load.err
+	}
+	load := &sidecarLoad{done: make(chan struct{})}
+	if readMemo.loading == nil {
+		readMemo.loading = make(map[sidecarLoadKey]*sidecarLoad)
+	}
+	readMemo.loading[key] = load
+	startWriteGen := readMemo.writeGen
+	readMemo.Unlock()
 
-	car, err := readFileWithWAL(dir)
+	defer func() {
+		readMemo.Lock()
+		if readMemo.loading[key] == load {
+			delete(readMemo.loading, key)
+		}
+		readMemo.Unlock()
+		close(load.done)
+	}()
+
+	car, err := readFileHook(path)
+	if err == nil && !wantEnc && walExists {
+		car = applyWALToSidecar(dir, car)
+	}
+	load.car, load.err = car, err
 	if err != nil {
 		return car, err
 	}
 	readMemo.Lock()
-	readMemo.path, readMemo.size, readMemo.mod = path, st.Size(), st.ModTime()
-	readMemo.walExists, readMemo.walSize, readMemo.walMod = walExists, walSize, walMod
-	readMemo.car = car
-	touchMemo()
+	if readMemo.writeGen == startWriteGen {
+		readMemo.path, readMemo.size, readMemo.mod, readMemo.enc = path, st.Size(), st.ModTime(), wantEnc
+		readMemo.walExists, readMemo.walSize, readMemo.walMod = walExists, walSize, walMod
+		readMemo.car = car
+		touchMemo()
+	}
 	readMemo.Unlock()
 	return car, nil
 }
 
+func applyWALToSidecar(dir string, car Sidecar) Sidecar {
+	walGen, walCov, walVecs, walCount := readWAL(WALPath(dir), car.Model, car.Dim)
+	if walCount == 0 && walGen == "" {
+		return car
+	}
+	if walGen != "" {
+		car.Generation = walGen
+	}
+	if walCov > 0 {
+		car.Covered = walCov
+	}
+	if len(walVecs) == 0 {
+		return car
+	}
+	if len(car.Vectors) == 0 {
+		car.Vectors = walVecs
+	} else {
+		car.Vectors = mergeBaseAndWALVectors(car.Vectors, walVecs)
+	}
+	if car.djv2 && car.corpusSigma <= 0 && len(car.Vectors) >= 2 && car.Dim >= 2 {
+		uniq := make([][]float32, 0, min(len(car.Vectors), 128))
+		for _, v := range car.Vectors {
+			uniq = append(uniq, v.Values)
+			if len(uniq) >= 128 {
+				break
+			}
+		}
+		car.corpusSigma = computeCorpusSigma(uniq)
+	}
+	return car
+}
+
+func readPlainFileWithWAL(dir string, plain []byte) (Sidecar, error) {
+	car, err := decodeSidecarBytes(plain, false)
+	if err != nil {
+		return Sidecar{}, err
+	}
+	return applyWALToSidecar(dir, car), nil
+}
+
+func djv3ExpectedBytes(p djv3Parsed) int {
+	if p.uniqueVecs > 0 && p.dim > 0 {
+		return p.lvqCodesOffset + len(p.lvqCodesB)
+	}
+	n := 26 + (4 + len(p.model)) + (4 + len(p.gen)) + 32
+	if p.dim > 0 {
+		n += p.dim * 4
+		if p.abttPCs > 0 {
+			n += p.abttPCs * p.dim * 4
+		}
+		if p.hasCanary {
+			n += 24 + p.dim*4
+		}
+	}
+	keyArenaLen := 0
+	for _, k := range p.keys {
+		keyArenaLen += len(k)
+	}
+	n += len(p.keys)*2 + keyArenaLen + len(p.keys)*4 + p.count*40
+	return n
+}
+
+func djv2ExpectedBytes(p djv2Parsed) int {
+	keyArenaLen := 0
+	for _, k := range p.keys {
+		keyArenaLen += len(k)
+	}
+	pos := 14 + (4 + len(p.model)) + (4 + len(p.gen)) + 32 + len(p.keys)*2 + keyArenaLen + p.count*40
+	if rem := pos % djv2Align; rem != 0 {
+		pos += djv2Align - rem
+	}
+	if p.uniqueVecs > 0 && p.dim > 0 {
+		pos += p.uniqueVecs*8 + p.uniqueVecs*p.dim
+	}
+	return pos
+}
+
+func decodeSidecarBytes(plain []byte, strictEOF bool) (Sidecar, error) {
+	if len(plain) < 4 {
+		return Sidecar{}, errors.New("invalid vector sidecar")
+	}
+	switch [4]byte(plain[:4]) {
+	case magicDJV3:
+		p, err := parseDJV3Bytes(plain)
+		if err != nil {
+			return Sidecar{}, err
+		}
+		if strictEOF && djv3ExpectedBytes(p) != len(plain) {
+			return Sidecar{}, errors.New("unexpected trailing data in encrypted vector sidecar")
+		}
+		out := Sidecar{
+			Model:       p.model,
+			Generation:  p.gen,
+			Dim:         p.dim,
+			Covered:     p.covered,
+			Version:     p.version,
+			Vectors:     make([]Vector, p.count),
+			djv2:        true,
+			djv3:        true,
+			corpusSigma: p.corpusSigma,
+			canaryIdent: p.canaryIdent,
+			canaryHash:  p.canaryHash,
+			canaryVec:   p.canaryVec,
+		}
+		if p.count == 0 {
+			return out, nil
+		}
+		var floatArena []float32
+		if p.uniqueVecs > 0 && p.dim > 0 {
+			floatArena = make([]float32, p.uniqueVecs*p.dim)
+			for u := range p.uniqueVecs {
+				pOff := u * 12
+				mn := math.Float32frombits(binary.LittleEndian.Uint32(p.lvqParamsB[pOff : pOff+4]))
+				mx := math.Float32frombits(binary.LittleEndian.Uint32(p.lvqParamsB[pOff+4 : pOff+8]))
+				dequantizeCenteredLVQ8(
+					p.muGlobal,
+					p.lvqCodesB[u*p.dim:(u+1)*p.dim],
+					mn, mx,
+					floatArena[u*p.dim:(u+1)*p.dim],
+				)
+			}
+		}
+		for i := range p.count {
+			kid := binary.LittleEndian.Uint32(p.keyIDsB[i*4 : i*4+4])
+			vid := binary.LittleEndian.Uint32(p.vecIDsB[i*4 : i*4+4])
+			var vals []float32
+			if p.dim > 0 && p.uniqueVecs > 0 {
+				base := int(vid) * p.dim
+				vals = floatArena[base : base+p.dim : base+p.dim]
+			}
+			var th [16]byte
+			copy(th[:], p.hashesB[i*16:(i+1)*16])
+			id := binary.LittleEndian.Uint64(p.identsB[i*8 : i*8+8])
+			if p.version < 2 {
+				id = 0
+			}
+			out.Vectors[i] = Vector{
+				Offset:   int64(binary.LittleEndian.Uint64(p.offsetsB[i*8 : i*8+8])), //nolint:gosec // stored int64
+				Ident:    id,
+				Key:      p.keys[kid],
+				Values:   vals,
+				textHash: th,
+			}
+		}
+		return out, nil
+	case magicDJV2:
+		p, err := parseDJV2Bytes(plain)
+		if err != nil {
+			return Sidecar{}, err
+		}
+		if strictEOF && djv2ExpectedBytes(p) != len(plain) {
+			return Sidecar{}, errors.New("unexpected trailing data in encrypted vector sidecar")
+		}
+		out := Sidecar{
+			Model:       p.model,
+			Generation:  p.gen,
+			Dim:         p.dim,
+			Covered:     p.covered,
+			Version:     p.version,
+			Vectors:     make([]Vector, p.count),
+			djv2:        true,
+			corpusSigma: p.corpusSigma,
+		}
+		if p.count == 0 {
+			return out, nil
+		}
+		var floatArena []float32
+		if p.uniqueVecs > 0 && p.dim > 0 {
+			floatArena = make([]float32, p.uniqueVecs*p.dim)
+			for u := range p.uniqueVecs {
+				mn := math.Float32frombits(binary.LittleEndian.Uint32(p.minMaxB[u*8 : u*8+4]))
+				mx := math.Float32frombits(binary.LittleEndian.Uint32(p.minMaxB[u*8+4 : u*8+8]))
+				dequantizeAsymUINT8(
+					p.codesB[u*p.dim:(u+1)*p.dim],
+					mn, mx,
+					floatArena[u*p.dim:(u+1)*p.dim],
+				)
+			}
+		}
+		for i := range p.count {
+			kid := binary.LittleEndian.Uint32(p.keyIDsB[i*4 : i*4+4])
+			vid := binary.LittleEndian.Uint32(p.vecIDsB[i*4 : i*4+4])
+			var vals []float32
+			if p.dim > 0 && p.uniqueVecs > 0 {
+				base := int(vid) * p.dim
+				vals = floatArena[base : base+p.dim : base+p.dim]
+			}
+			var th [16]byte
+			copy(th[:], p.hashesB[i*16:(i+1)*16])
+			id := binary.LittleEndian.Uint64(p.identsB[i*8 : i*8+8])
+			if p.version < 2 {
+				id = 0
+			}
+			out.Vectors[i] = Vector{
+				Offset:   int64(binary.LittleEndian.Uint64(p.offsetsB[i*8 : i*8+8])), //nolint:gosec // stored int64
+				Ident:    id,
+				Key:      p.keys[kid],
+				Values:   vals,
+				textHash: th,
+			}
+		}
+		return out, nil
+	case magic:
+		br := bytes.NewReader(plain[4:])
+		out, err := readDJV1Body(br)
+		if err != nil {
+			return Sidecar{}, err
+		}
+		if strictEOF && br.Len() > 0 {
+			return Sidecar{}, errors.New("unexpected trailing data in encrypted vector sidecar")
+		}
+		return out, nil
+	default:
+		return Sidecar{}, errors.New("invalid vector sidecar")
+	}
+}
+
 func readFile(path string) (Sidecar, error) {
+	indexDir := strings.TrimSuffix(path, ".vectors.bin")
+	dek, err := vault.CheckUnlocked(indexDir)
+	if err != nil {
+		return Sidecar{}, err
+	}
+	if len(dek) > 0 {
+		defer clear(dek)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Sidecar{}, err
+	}
+	if len(dek) > 0 {
+		defer func() { _ = f.Close() }()
+		sr, sErr := vault.NewStreamReader(f, dek, vault.DomainEmbed)
+		if sErr != nil {
+			return Sidecar{}, sErr
+		}
+		plain, pErr := io.ReadAll(sr)
+		if pErr != nil {
+			clear(plain)
+			return Sidecar{}, pErr
+		}
+		defer clear(plain)
+		return decodeSidecarBytes(plain, true)
 	}
 	var got [4]byte
 	_, rerr := io.ReadFull(f, got[:])
@@ -1644,11 +2156,34 @@ func readDJV1Body(r io.Reader) (Sidecar, error) {
 // write publishes the compacted DJV3 sidecar in one atomic step and retires any
 // superseded .vectors.wal once the new base file is durable.
 func write(dir string, s Sidecar) error {
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		return err
+	}
+	if len(dek) > 0 {
+		defer clear(dek)
+	}
 	invalidateReadMemo()
 	s.djv2 = true
 	s.djv3 = true
 	if err := atomicfile.WriteStream(Path(dir), 0o600, func(w io.Writer) error {
-		return writeDJV3Stream(w, s)
+		dst := w
+		var sw io.WriteCloser
+		if len(dek) > 0 {
+			var sErr error
+			sw, sErr = vault.NewStreamWriter(w, dek, vault.DomainEmbed)
+			if sErr != nil {
+				return sErr
+			}
+			dst = sw
+		}
+		if wErr := writeDJV3Stream(dst, s); wErr != nil {
+			return wErr
+		}
+		if sw != nil {
+			return sw.Close()
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

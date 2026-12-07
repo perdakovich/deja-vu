@@ -18,10 +18,12 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/userconfig"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 // doctorVersionLookup fetches the latest released version. It is injected so
@@ -111,19 +113,21 @@ func runDoctor(w io.Writer, args []string, lookup doctorVersionLookup, dir strin
 		}
 		return deepDriftErr(deepReport)
 	}
-	// A terminal gets the screen laid out for reading: a verdict first, agents
-	// that are not on this machine folded into one line, columns aligned and
-	// wrapped to the width. A pipe keeps every row as it always printed.
+	// A terminal gets the full laid-out screen (verdict, folded wiring, aligned
+	// keys, wrapping and colour). A pipe still folds absent agents unless --all
+	// is set, without wrapping, colour, or the terminal verdict header.
+	var buf bytes.Buffer
+	printDoctorText(&buf, report, deepReport, dir, all, offline)
 	if f, ok := w.(*os.File); ok && briefWanted(f) {
-		var buf bytes.Buffer
-		printDoctorText(&buf, report, deepReport, dir, all, offline)
 		_, err := io.WriteString(w, doctorScreen(buf.String(), report, all, statColorOK(w), briefWidth()))
 		if err != nil {
 			return err
 		}
 		return deepDriftErr(deepReport)
 	}
-	printDoctorText(w, report, deepReport, dir, all, offline)
+	if _, err := io.WriteString(w, doctorFoldPiped(buf.String(), report, all)); err != nil {
+		return err
+	}
 	return deepDriftErr(deepReport)
 }
 
@@ -144,6 +148,8 @@ func printDoctorText(w io.Writer, report doctorReport, deepReport *index.DeepRep
 	doctorConfig(w)
 	fmt.Fprintln(w)
 	doctorPolicy(w, dir)
+	fmt.Fprintln(w)
+	doctorVault(w, dir)
 	fmt.Fprintln(w)
 	doctorMCP(w)
 	fmt.Fprintln(w)
@@ -857,9 +863,11 @@ func doctorIndex(w io.Writer, idx doctorIndexReport, dir string) {
 	} else if n := sources.ProjectAliasCount(); n > 0 {
 		fmt.Fprintf(w, "  projects %d tree%s named in %s\n", n, pluralS(n), reportPath(sources.ProjectAliasPath()))
 	}
-	// A precise non-claim: users deciding what to trust deserve to read the
-	// boundary in the tool itself, not only in the security docs.
-	fmt.Fprintln(w, "  security plaintext on disk — protected by file permissions only, no encryption or access control")
+	if vault.Enabled() {
+		fmt.Fprintln(w, "  security vault encryption enabled — see Vault section above")
+	} else {
+		fmt.Fprintln(w, "  security vault off (local index; run `deja init --encrypted` to encrypt)")
+	}
 	if n := index.UnsharedFiles(loc); n > 0 {
 		fmt.Fprintf(w, "  permissions %d file%s in shared index not group-writable — `chmod -R g+rwX %s`\n", n, pluralS(n), reportPath(loc))
 	}
@@ -1169,7 +1177,7 @@ func freshHomePath(p string) bool {
 	if underHome(a) != a {
 		return true
 	}
-	if xdg := os.Getenv("XDG_CACHE_HOME"); filepath.IsAbs(xdg) && filepath.Clean(a) == filepath.Clean(xdg) {
+	if xdg := ospaths.XDGCacheHome(); xdg != "" && filepath.Clean(a) == filepath.Clean(xdg) {
 		return true
 	}
 	entries, err := os.ReadDir(a)
@@ -1274,6 +1282,36 @@ func noPolicyFileLine() string {
 		return "no file at " + reportPath(p)
 	}
 	return "no policy file — deja cannot find a home directory to look in"
+}
+
+func doctorVault(w io.Writer, dir string) {
+	st := vault.Status(dir)
+	fmt.Fprintln(w, "Vault")
+	if !st.Enabled {
+		fmt.Fprintln(w, "  enabled          false (plaintext store)")
+		fmt.Fprintf(w, "  keyring          available=%t\n", st.KeyringAvailable)
+		if st.Error != "" {
+			fmt.Fprintf(w, "  error            %s\n", st.Error)
+		}
+		return
+	}
+	state := "unlocked"
+	if st.Locked {
+		state = "locked"
+	}
+	fmt.Fprintf(w, "  enabled          true (%s)\n", state)
+	if st.KeyBackend != "" {
+		fmt.Fprintf(w, "  key_backend      %s (keyring_available=%t)\n", st.KeyBackend, st.KeyringAvailable)
+	} else {
+		fmt.Fprintf(w, "  keyring          available=%t\n", st.KeyringAvailable)
+	}
+	fmt.Fprintf(w, "  encrypted_store  %t\n", st.EncryptedStore)
+	if st.AutoLockSeconds > 0 {
+		fmt.Fprintf(w, "  auto_lock        %ds\n", st.AutoLockSeconds)
+	}
+	if st.Error != "" {
+		fmt.Fprintf(w, "  error            %s\n", st.Error)
+	}
 }
 
 // notBuiltLine is doctor's line for an index not built yet. With automatic

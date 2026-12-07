@@ -711,7 +711,7 @@ func TestMemexGlueTrailsCitationsCoOpenAndImportedOrigIDGuard(t *testing.T) {
 	}
 	// Also verify graph "citation" edge when metadata cites another plotted session.
 	citingEnt := buildCatalogEntry(index.SessionMeta{
-		Harness: "claude", ID: "citer-meta", Settled: "Solved using deja:coord-uuid-1111", Updated: now,
+		Harness: "claude", ID: "citer-meta", SessionDerived: index.SessionDerived{Settled: "Solved using deja:coord-uuid-1111"}, Updated: now,
 	}, index.SessionFact{})
 	mockSnap.entries = append(mockSnap.entries, citingEnt)
 	mockSnap.byKey[citingEnt.key] = citingEnt

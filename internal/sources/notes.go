@@ -11,11 +11,13 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 	"github.com/vshulcz/deja-vu/internal/redact"
 )
 
@@ -49,7 +51,7 @@ func NotesFile() string {
 	// value is ignored, as the spec says and as this repository already does
 	// for XDG_CONFIG_HOME: followed, it puts the notes in whatever directory
 	// the command ran in (#2790).
-	if dir := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(dir) {
+	if dir := ospaths.XDGDataHome(); dir != "" {
 		return filepath.Join(dir, "deja", "notes.jsonl")
 	}
 	if runtime.GOOS == "windows" {
@@ -112,6 +114,22 @@ func allowImplicitRepoCwd(cwd string) bool {
 	return true
 }
 
+var evalTempDirCache sync.Map
+
+func evalTempDir(tmp string) string {
+	if v, ok := evalTempDirCache.Load(tmp); ok {
+		if resolved, okStr := v.(string); okStr {
+			return resolved
+		}
+	}
+	resolved := ""
+	if evalTmp, err := filepath.EvalSymlinks(tmp); err == nil {
+		resolved = evalTmp
+	}
+	evalTempDirCache.Store(tmp, resolved)
+	return resolved
+}
+
 func inTempDir(p string) bool {
 	if p == "" {
 		return false
@@ -123,14 +141,15 @@ func inTempDir(p string) bool {
 	if hasPathPrefix(p, tmp) {
 		return true
 	}
-	if evalTmp, err := filepath.EvalSymlinks(tmp); err == nil && hasPathPrefix(p, evalTmp) {
+	evalTmp := evalTempDir(tmp)
+	if evalTmp != "" && hasPathPrefix(p, evalTmp) {
 		return true
 	}
 	if evalP, err := filepath.EvalSymlinks(p); err == nil {
 		if hasPathPrefix(evalP, tmp) {
 			return true
 		}
-		if evalTmp, err := filepath.EvalSymlinks(tmp); err == nil && hasPathPrefix(evalP, evalTmp) {
+		if evalTmp != "" && hasPathPrefix(evalP, evalTmp) {
 			return true
 		}
 	}

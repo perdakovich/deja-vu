@@ -3,7 +3,6 @@ package index
 import (
 	"bufio"
 	"bytes"
-	"compress/flate"
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 // recordLogScans counts keyed passes over the record log. The offset table
@@ -34,7 +34,7 @@ var recordLogScans int64
 // RecordLogScans reports how many times this process walked the record log.
 func RecordLogScans() int64 { return atomic.LoadInt64(&recordLogScans) }
 
-// ReadRecords reads every record in the log with its offset.
+// ReadRecords reads every visible record in the log with its offset.
 func ReadRecords(dir string) ([]OffsetRecord, error) {
 	var out []OffsetRecord
 	err := WalkRecords(dir, func(rec OffsetRecord) error {
@@ -55,6 +55,22 @@ func WalkRecords(dir string, fn func(OffsetRecord) error) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	vis, err := readVisibleManifest(dir)
+	if err != nil {
+		return err
+	}
+	var filterByVisible bool
+	var dead map[string]bool
+	switch {
+	case len(vis.Sessions) > 0:
+		filterByVisible = true
+	case len(IndexedSessionKeys(dir)) > 0:
+		// Every session in the manifest is tombstoned.
+		return nil
+	case hasTombstones(dir):
+		// Synthetic manifest with an empty Sessions map: still drop directly tombstoned keys.
+		dead = readTombstonesAt(dir)
+	}
 	atomic.AddInt64(&recordLogScans, 1)
 	w := newLogWalk(f, t, 0)
 	for {
@@ -69,9 +85,14 @@ func WalkRecords(dir string, fn func(OffsetRecord) error) error {
 		if err != nil {
 			return err
 		}
-		// A key the table does not name is a record a pass is still writing:
-		// not in this snapshot, and not to be embedded or sent anywhere.
 		if r.Key == "" {
+			continue
+		}
+		if filterByVisible {
+			if _, ok := vis.Sessions[r.Key]; !ok {
+				continue
+			}
+		} else if dead[r.Key] {
 			continue
 		}
 		if err := fn(OffsetRecord{Offset: off, Record: r}); err != nil {
@@ -118,13 +139,17 @@ func openRecordLog(dir string) (*os.File, *recordTables, error) {
 // and holds records.bin open across WalkRecords and ReadRecordsAt on POSIX so a
 // concurrent swapIndexDir + clearParked cycle cannot shift offsets mid-run.
 type RecordSnapshot struct {
-	mu     sync.RWMutex
-	dir    string
-	gen    string
-	size   int64
-	tables *recordTables
-	f      *os.File // pinned open on !windows; closed between calls on windows
-	closed bool
+	mu              sync.RWMutex
+	dir             string
+	gen             string
+	size            int64
+	tables          *recordTables
+	f               *os.File // pinned open on !windows; closed between calls on windows
+	filterByVisible bool
+	allTombstoned   bool
+	visibleSessions map[string]SessionMeta
+	deadKeys        map[string]bool
+	closed          bool
 }
 
 func openIndexRoot(dir string) (*os.Root, error) {
@@ -151,6 +176,13 @@ func openIndexRoot(dir string) (*os.Root, error) {
 func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return nil, err
+	}
+	dek, err := indexDEKForDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(dek) > 0 {
+		defer clear(dek)
 	}
 	var lastErr error
 	for attempt := range 3 {
@@ -183,11 +215,32 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 			}
 			return nil, err
 		}
-		manifestDecodes.Add(1)
-		var core manifestCore
-		decErr := gob.NewDecoder(bufio.NewReader(mf)).Decode(&core) //nolint:gosec,nolintlint // decodes the index's own manifest
+		mRaw, mReadErr := io.ReadAll(mf)
 		_ = mf.Close()
 		_ = root.Close()
+		if mReadErr != nil {
+			_ = rf.Close()
+			return nil, fmt.Errorf("read manifest.gob: %w", mReadErr)
+		}
+		mPlain := mRaw
+		if vault.IsSealedBytes(mRaw) {
+			if len(dek) == 0 {
+				_ = rf.Close()
+				return nil, vault.ErrKeyUnavailable
+			}
+			var openErr error
+			mPlain, openErr = vault.OpenBytes(dek, vault.DomainIndexFile, mRaw)
+			if openErr != nil {
+				_ = rf.Close()
+				return nil, fmt.Errorf("read manifest.gob: %w", openErr)
+			}
+		} else if len(dek) > 0 {
+			_ = rf.Close()
+			return nil, errors.New("vault: unsealed index file manifest.gob")
+		}
+		manifestDecodes.Add(1)
+		var core manifestCore
+		decErr := gob.NewDecoder(bytes.NewReader(mPlain)).Decode(&core) //nolint:gosec,nolintlint // decodes the index's own manifest
 		if decErr != nil {
 			_ = rf.Close()
 			return nil, fmt.Errorf("read manifest.gob: %w", decErr)
@@ -216,17 +269,45 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 		gen = gen + "+" + strconv.FormatInt(core.RecordsSize, 10)
 		tables := tablesFromStrings(core.RecordStrings)
 		tables.dead = core.DeadRecords
+		tables.dir = canonicalVaultDir(dir)
+		if cErr := tables.ensureCipher(dir); cErr != nil {
+			_ = rf.Close()
+			return nil, cErr
+		}
+
+		var filterByVisible, allTombstoned bool
+		var visibleSessions map[string]SessionMeta
+		var deadKeys map[string]bool
+		if hasTombstones(dir) {
+			if vis, vErr := readVisibleManifest(dir); vErr == nil {
+				switch {
+				case len(vis.Sessions) > 0:
+					filterByVisible = true
+					visibleSessions = vis.Sessions
+				case len(IndexedSessionKeys(dir)) > 0:
+					allTombstoned = true
+				default:
+					deadKeys = readTombstonesAt(dir)
+				}
+			} else {
+				deadKeys = readTombstonesAt(dir)
+			}
+		}
 
 		if runtime.GOOS == "windows" {
 			_ = rf.Close()
 			rf = nil
 		}
 		return &RecordSnapshot{
-			dir:    dir,
-			gen:    gen,
-			size:   core.RecordsSize,
-			tables: tables,
-			f:      rf,
+			dir:             dir,
+			gen:             gen,
+			size:            core.RecordsSize,
+			tables:          tables,
+			f:               rf,
+			filterByVisible: filterByVisible,
+			allTombstoned:   allTombstoned,
+			visibleSessions: visibleSessions,
+			deadKeys:        deadKeys,
 		}, nil
 	}
 	return nil, lastErr
@@ -288,6 +369,9 @@ func (s *RecordSnapshot) WalkRecords(fn func(OffsetRecord) error) error {
 	if s.closed {
 		return errors.New("record snapshot closed")
 	}
+	if s.allTombstoned {
+		return nil
+	}
 	f, release, err := s.openFileLocked()
 	if err != nil {
 		return err
@@ -314,6 +398,13 @@ func (s *RecordSnapshot) WalkRecords(fn func(OffsetRecord) error) error {
 		if r.Key == "" {
 			continue
 		}
+		if s.filterByVisible {
+			if _, ok := s.visibleSessions[r.Key]; !ok {
+				continue
+			}
+		} else if s.deadKeys[r.Key] {
+			continue
+		}
 		if err := fn(OffsetRecord{Offset: off, Record: r}); err != nil {
 			return err
 		}
@@ -330,7 +421,7 @@ func (s *RecordSnapshot) ReadRecordsAt(offsets []int64) ([]OffsetRecord, error) 
 	if s.closed {
 		return nil, errors.New("record snapshot closed")
 	}
-	if len(offsets) == 0 {
+	if len(offsets) == 0 || s.allTombstoned {
 		return nil, nil
 	}
 	f, release, err := s.openFileLocked()
@@ -343,9 +434,17 @@ func (s *RecordSnapshot) ReadRecordsAt(offsets []int64) ([]OffsetRecord, error) 
 	sorted = slices.Compact(sorted)
 	out := make([]OffsetRecord, 0, len(sorted))
 	err = eachOffsetRecordAtInRoles(f, sorted, s.tables, nil, func(off int64, r Record) {
-		if r.Key != "" {
-			out = append(out, OffsetRecord{Offset: off, Record: r})
+		if r.Key == "" {
+			return
 		}
+		if s.filterByVisible {
+			if _, ok := s.visibleSessions[r.Key]; !ok {
+				return
+			}
+		} else if s.deadKeys[r.Key] {
+			return
+		}
+		out = append(out, OffsetRecord{Offset: off, Record: r})
 	})
 	return out, err
 }
@@ -358,10 +457,17 @@ type logWalk struct {
 	off  int64
 	dead deadCursor
 	buf  []byte
+	err  error
 }
 
 func newLogWalk(r io.Reader, t *recordTables, from int64) *logWalk {
-	return &logWalk{r: bufio.NewReaderSize(r, 1024*1024), off: from, dead: t.deadFrom(from)}
+	w := &logWalk{r: bufio.NewReaderSize(r, 1024*1024), off: from, dead: t.deadFrom(from)}
+	if named, ok := r.(interface{ Name() string }); ok {
+		w.err = t.ensureCipherForFile(named.Name())
+	} else if _, dir, checked := t.cipherState(); dir != "" && !checked {
+		w.err = t.ensureCipher(dir)
+	}
+	return w
 }
 
 // next is the next live record. A clean or torn end of the log is io.EOF or
@@ -371,6 +477,9 @@ func (w *logWalk) next() (int64, []byte, error) {
 }
 
 func (w *logWalk) nextInRoles(t *recordTables, want map[string]bool, keepKey func(string) bool) (int64, []byte, error) {
+	if w.err != nil {
+		return 0, nil, w.err
+	}
 	var hdr [4]byte
 	for {
 		if _, err := io.ReadFull(w.r, hdr[:]); err != nil {
@@ -437,6 +546,9 @@ func Generation(dir string) (string, error) {
 }
 
 func newRecordWriter(f *os.File, t *recordTables) (*recordWriter, error) {
+	if err := t.ensureCipherForFile(f.Name()); err != nil {
+		return nil, err
+	}
 	off, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
@@ -445,7 +557,10 @@ func newRecordWriter(f *os.File, t *recordTables) (*recordWriter, error) {
 }
 
 func (rw *recordWriter) write(r Record) (int64, error) {
-	b := encodeRecord(r, rw.tables)
+	b, err := encodeRecordChecked(r, rw.tables)
+	if err != nil {
+		return 0, err
+	}
 	if len(b) > 1<<31 {
 		return 0, errors.New("record too large")
 	}
@@ -489,6 +604,9 @@ func (rw *recordWriter) Close() error {
 // is a few hundred bytes. A larger record costs a second read, which is the
 // same work the old path did anyway.
 func readRecordAt(f *os.File, off int64, t *recordTables) (Record, error) {
+	if err := t.ensureCipherForFile(f.Name()); err != nil {
+		return Record{}, err
+	}
 	buf := readAheadPool.Get().(*[]byte) //nolint:forcetypeassert // the pool holds only *[]byte
 	defer readAheadPool.Put(buf)
 	b := *buf
@@ -537,7 +655,7 @@ var readAheadPool = sync.Pool{New: func() any { b := make([]byte, readAheadSize)
 // enough, which is how an existence question avoids reading a log it has already
 // answered.
 func eachRecordUntil(path string, t *recordTables, fn func(Record) bool) error {
-	f, err := openIndexFile(path)
+	f, err := openRecordFile(path, t)
 	if err != nil {
 		return err
 	}
@@ -561,119 +679,6 @@ func eachRecordUntil(path string, t *recordTables, fn func(Record) bool) error {
 	}
 }
 
-// recordRoleIn reads only what a record's prefix says: whose session it is and
-// what kind of record it is. Nothing is inflated, which is the point.
-func recordRoleIn(b []byte, t *recordTables) (key, role string, ok bool) {
-	kid, n := binary.Uvarint(b)
-	if n <= 0 {
-		return "", "", false
-	}
-	b = b[n:]
-	_, n = binary.Uvarint(b)
-	if n <= 0 {
-		return "", "", false
-	}
-	b = b[n:]
-	rid, n := binary.Uvarint(b)
-	if n <= 0 {
-		return "", "", false
-	}
-	return t.lookup(kid), t.lookup(rid), true
-}
-
-// RoleStubOthers instructs role-filtered session loaders to emit a zero-text
-// stub Record{Key, Role} for records whose role is not wanted, preserving
-// exact message slice indices without inflating unwanted record payloads.
-const RoleStubOthers = "\x00stub"
-
-// RoleStubToolOutput instructs record scans and loaders to decode only the
-// header and 8-byte timestamp of tool-output records without inflating or
-// allocating the message text.
-const RoleStubToolOutput = "\x00stub-tool-output"
-
-func roleWanted(roles map[string]bool, role string) bool {
-	if roles == nil || role == "" {
-		return true
-	}
-	if v, ok := roles[role]; ok {
-		return v
-	}
-	return roles["*"]
-}
-
-func decodeRecordHeader(b []byte, t *recordTables) (Record, byte, []byte, error) {
-	var rec Record
-	kid, n := binary.Uvarint(b)
-	if n <= 0 {
-		return rec, 0, nil, errShortRecord
-	}
-	b = b[n:]
-	pid, n := binary.Uvarint(b)
-	if n <= 0 {
-		return rec, 0, nil, errShortRecord
-	}
-	b = b[n:]
-	rid, n := binary.Uvarint(b)
-	if n <= 0 {
-		return rec, 0, nil, errShortRecord
-	}
-	b = b[n:]
-	rec.Key = t.lookup(kid)
-	rec.SourcePath = t.lookup(pid)
-	rec.Role = t.lookup(rid)
-	if len(b) < 1 {
-		return rec, 0, nil, errShortRecord
-	}
-	return rec, b[0], b[1:], nil
-}
-
-const stubDeflatePrefix = 384
-
-func inflateRecordTimestamp(b []byte, ts *[8]byte) error {
-	zr := inflateReaders.Get().(io.ReadCloser)                                 //nolint:forcetypeassert // the pool holds only flate readers
-	if err := zr.(flate.Resetter).Reset(bytes.NewReader(b), nil); err != nil { //nolint:forcetypeassert // a flate reader is a Resetter
-		inflateReaders.Put(zr)
-		return err
-	}
-	_, err := io.ReadFull(zr, ts[:])
-	inflateReaders.Put(zr)
-	return err
-}
-
-// decodeRecordStubRole decodes a record's key, source path, role, and 8-byte
-// timestamp without reading or allocating its text body.
-func decodeRecordStubRole(b []byte, t *recordTables) (Record, error) {
-	rec, flag, b, err := decodeRecordHeader(b, t)
-	if err != nil {
-		return rec, err
-	}
-	var ts [8]byte
-	switch flag {
-	case recordDeflated:
-		if err := inflateRecordTimestamp(b[:min(len(b), stubDeflatePrefix)], &ts); err != nil {
-			if len(b) <= stubDeflatePrefix {
-				return rec, err
-			}
-			if err := inflateRecordTimestamp(b, &ts); err != nil {
-				return rec, err
-			}
-		}
-	case recordRaw:
-		if len(b) < 8 {
-			return rec, errShortRecord
-		}
-		copy(ts[:], b[:8])
-	default:
-		return rec, fmt.Errorf("%w: unknown record encoding %d", errCorruptIndex, flag)
-	}
-	if n := int64(binary.LittleEndian.Uint64(ts[:])); n == zeroTimeUnixNano { //nolint:gosec // a signed time's bits, written as uint64
-		rec.Time = time.Time{}
-	} else {
-		rec.Time = time.Unix(0, n)
-	}
-	return rec, nil
-}
-
 // eachRecordInRoles streams the records whose role is wanted, reading the
 // prefix of every record and the body of only those. Same order and same
 // records as filtering after a full decode, at a fraction of the work.
@@ -682,7 +687,7 @@ func eachRecordInRoles(path string, t *recordTables, want map[string]bool, fn fu
 }
 
 func eachRecordInRolesWhere(path string, t *recordTables, want map[string]bool, keepKey func(string) bool, fn func(Record)) error {
-	f, err := openIndexFile(path)
+	f, err := openRecordFile(path, t)
 	if err != nil {
 		return err
 	}
@@ -730,13 +735,17 @@ func eachRecordForKeysInRolesWindowed(path string, t *recordTables, want, roles 
 }
 
 func eachRecordForKeysInRolesWindowedTail(path string, t *recordTables, want, roles map[string]bool, matchedByKey map[string][]int64, tail int, fn func(Record)) error {
+	return eachRecordForKeysInRolesWindowedHeadTail(path, t, want, roles, matchedByKey, 0, tail, fn)
+}
+
+func eachRecordForKeysInRolesWindowedHeadTail(path string, t *recordTables, want, roles map[string]bool, matchedByKey map[string][]int64, head, tail int, fn func(Record)) error {
 	atomic.AddInt64(&recordLogScans, 1)
-	f, err := openIndexFile(path)
+	f, err := openRecordFile(path, t)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	if ok, err := eachRecordForKeysByOffsetsWindowedTail(f, filepath.Dir(path), t, want, roles, matchedByKey, tail, fn); ok || err != nil {
+	if ok, err := eachRecordForKeysByOffsetsHeadTail(f, filepath.Dir(path), t, want, roles, matchedByKey, head, tail, fn); ok || err != nil {
 		return err
 	}
 	return walkRecordsForKeys(bufio.NewReaderSize(f, 1024*1024), 0, t, want, roles, fn)
@@ -837,48 +846,16 @@ func walkRecordsForKeys(r *bufio.Reader, from int64, t *recordTables, want, role
 	}
 }
 
-// zeroTimeUnixNano is what the zero time serializes to; records.bin has
-// always stored it, so it stays the on-disk marker for "never stamped".
-var zeroTimeUnixNano = time.Time{}.UnixNano()
-
-// UnixNano is only defined for 1678-2262: outside that window the nanosecond
-// count wraps, and what comes back is a plausible date rather than an obvious
-// one. A transcript stamped 2999 read back out of records.bin as 1829, so
-// `deja stats` reported a store that began 200 years before its oldest
-// session. Clamping keeps a nonsense stamp at the edge of the range instead of
-// moving it to the other end of history.
-var (
-	minRecordTime = time.Unix(0, math.MinInt64)
-	maxRecordTime = time.Unix(0, math.MaxInt64)
-)
-
-func recordNanos(t time.Time) int64 {
-	switch {
-	case t.IsZero():
-		return zeroTimeUnixNano
-	case t.Before(minRecordTime):
-		return math.MinInt64
-	case t.After(maxRecordTime):
-		return math.MaxInt64
+func openRecordFile(path string, t *recordTables) (*os.File, error) {
+	f, err := openIndexFile(path)
+	if err != nil {
+		return nil, err
 	}
-	return t.UnixNano()
-}
-
-// recordTables interns the two fields every record used to repeat verbatim.
-// A corpus of 57k messages held only 90 distinct source paths and 1073
-// distinct keys, so writing them per record cost 7.3 MB — 15% of the record
-// log — to store 1163 strings.
-//
-// The table is its own thing, deliberately not the session Ord: reusing Ord
-// would make a record's identity depend on the manifest's Ord bookkeeping
-// being right, turning an Ord bug from "postings merged" into "this message
-// belongs to a different session". The table is written by the same pass that
-// writes the records and swapped with them.
-type recordTables struct {
-	strs []string
-	id   map[string]uint64
-	// dead is the manifest's DeadRecords: records a walk of the log skips.
-	dead []int64
+	if cErr := t.ensureCipherForFile(path); cErr != nil {
+		_ = f.Close()
+		return nil, cErr
+	}
+	return f, nil
 }
 
 // isDead reports whether the record at off was replaced by a later pass.
@@ -900,203 +877,6 @@ func (t *recordTables) deadFrom(off int64) deadCursor {
 	return deadCursor{d: t.dead[i:]}
 }
 
-type deadCursor struct{ d []int64 }
-
-// at reports whether the record at off is dead. Offsets must be asked in
-// ascending order.
-func (c *deadCursor) at(off int64) bool {
-	for len(c.d) > 0 && c.d[0] < off {
-		c.d = c.d[1:]
-	}
-	return len(c.d) > 0 && c.d[0] == off
-}
-
-func newRecordTables() *recordTables {
-	return &recordTables{id: map[string]uint64{}}
-}
-
-// tablesFromStrings is the read path: resolving an id is a slice index, so
-// the string->id map is left nil and built lazily only if something interns.
-// Building it eagerly here cost a map of every string in the corpus on every
-// search.
-func tablesFromStrings(strs []string) *recordTables {
-	return &recordTables{strs: strs}
-}
-
-func tablesFromManifest(m Manifest) *recordTables {
-	t := tablesFromStrings(m.RecordStrings)
-	t.dead = m.DeadRecords
-	return t
-}
-
-func loadRecordTables(dir string) (*recordTables, error) {
-	// Cached: this sits on the search path, and re-decoding the whole
-	// manifest per query is what the interning was meant to avoid paying for.
-	m, err := readManifestCached(dir)
-	if err != nil {
-		return nil, err
-	}
-	return tablesFromManifest(m), nil
-}
-
-// fresh gives s an id of its own from here on, past every id the table had.
-// Records written under it resolve to nothing in a table from before, which
-// is how a reader of the previous manifest skips a tail appended for it.
-func (t *recordTables) fresh(s string) {
-	if before := len(t.strs); t.intern(s) >= uint64(before) {
-		return // new to the table: its id is past every old one already
-	}
-	id := uint64(len(t.strs))
-	t.strs = append(t.strs, s)
-	t.id[s] = id
-}
-
-// intern returns the id for s, appending it on first sight. Ids are stable:
-// the table only ever grows, so an appended record log keeps resolving.
-func (t *recordTables) intern(s string) uint64 {
-	if t.id == nil {
-		// A zero-value table is usable; callers that build a writer by hand
-		// should not have to know about the map.
-		t.id = make(map[string]uint64, len(t.strs)+8)
-		for i, v := range t.strs {
-			if _, ok := t.id[v]; !ok {
-				t.id[v] = uint64(i)
-			}
-		}
-	}
-	if id, ok := t.id[s]; ok {
-		return id
-	}
-	id := uint64(len(t.strs))
-	t.strs = append(t.strs, s)
-	t.id[s] = id
-	return id
-}
-
-func (t *recordTables) lookup(id uint64) string {
-	if id < uint64(len(t.strs)) {
-		return t.strs[id]
-	}
-	return ""
-}
-
-// compressFloor used to be 8 KB, from a run that compressed every message at
-// the default level: the record log halved, but index builds doubled and a
-// query that materializes many records tripled. That left 99.9% of records
-// stored as plain text and records.bin bigger than the transcripts. At the
-// fastest level and a 256-byte floor the day-zero pile's index went from 277
-// to 194 MB for 3-5% more build CPU and no measurable query cost. Below 256
-// bytes deflate rarely wins anything. Readers go by the per-record flag, so
-// an index mixing both encodings needs no version bump.
-const compressFloor = 256
-
-const (
-	recordRaw      = 0
-	recordDeflated = 1
-)
-
-var deflateWriters = sync.Pool{New: func() any { w, _ := flate.NewWriter(nil, flate.BestSpeed); return w }}
-var inflateReaders = sync.Pool{New: func() any { return flate.NewReader(nil) }}
-
-// A record is [keyID][pathID][flag][payload]. The ids stay outside the
-// payload so a walk can peek the key and skip the record without inflating
-// anything — that path never touches a compressed byte.
-func encodeRecord(r Record, t *recordTables) []byte {
-	body := make([]byte, 0, len(r.Text)+24)
-	body = binary.LittleEndian.AppendUint64(body, uint64(recordNanos(r.Time))) //nolint:gosec // a signed time's bits, read back as int64
-	body = appendField(body, r.Text)
-
-	b := make([]byte, 0, len(body)+16)
-	b = binary.AppendUvarint(b, t.intern(r.Key))
-	b = binary.AppendUvarint(b, t.intern(r.SourcePath))
-	// The role sits outside the compressed body so a scan for one kind of
-	// record can skip the rest without inflating them. It used to be the first
-	// field inside the body, which made "every command in the store" — what
-	// `deja how` asks — decompress all 280,000 records to read 20,000 of them:
-	// 53% of that command's time was flate.
-	b = binary.AppendUvarint(b, t.intern(r.Role))
-	if len(body) < compressFloor {
-		return append(append(b, recordRaw), body...)
-	}
-	var buf bytes.Buffer
-	w := deflateWriters.Get().(*flate.Writer) //nolint:forcetypeassert // the pool holds only *flate.Writer
-	w.Reset(&buf)
-	if _, err := w.Write(body); err != nil {
-		deflateWriters.Put(w)
-		return append(append(b, recordRaw), body...)
-	}
-	err := w.Close()
-	deflateWriters.Put(w)
-	// Incompressible payloads (already-compressed blobs, random ids) are
-	// stored as they are rather than grown.
-	if err != nil || buf.Len() >= len(body) {
-		return append(append(b, recordRaw), body...)
-	}
-	return append(append(b, recordDeflated), buf.Bytes()...)
-}
-
-func appendField(b []byte, s string) []byte {
-	b = binary.AppendUvarint(b, uint64(len(s)))
-	return append(b, s...)
-}
-
-// errShortRecord is a framed record whose payload does not hold what every
-// record holds. The frame was read whole, so this is not a torn tail: it is a
-// hole in the log, such as a frame a crash left zeroed, and it is corruption.
-// It used to be io.ErrUnexpectedEOF, which every walker reads as the end of
-// the file, so a hole mid-log silently ended the walk there.
-var errShortRecord = fmt.Errorf("%w: a record ends before its fields do", errCorruptIndex)
-
-func decodeRecord(b []byte, t *recordTables) (Record, error) {
-	rec, flag, b, err := decodeRecordHeader(b, t)
-	if err != nil {
-		return rec, err
-	}
-	var ok bool
-	if flag == recordDeflated {
-		zr := inflateReaders.Get().(io.ReadCloser)                                 //nolint:forcetypeassert // the pool holds only flate readers
-		if err := zr.(flate.Resetter).Reset(bytes.NewReader(b), nil); err != nil { //nolint:forcetypeassert // a flate reader is a Resetter
-			inflateReaders.Put(zr)
-			return rec, err
-		}
-		body, err := io.ReadAll(zr)
-		inflateReaders.Put(zr)
-		if err != nil {
-			return rec, err
-		}
-		b = body
-	} else if flag != recordRaw {
-		return rec, fmt.Errorf("%w: unknown record encoding %d", errCorruptIndex, flag)
-	}
-	if len(b) < 8 {
-		return rec, errShortRecord
-	}
-	// time.Time{}.UnixNano() is a large negative number that time.Unix turns
-	// into the year 1754, so an unstamped message never satisfied IsZero()
-	// again. Sync then read it as older than any watermark and skipped it on
-	// every push — the message could never reach another machine, silently.
-	if n := int64(binary.LittleEndian.Uint64(b[:8])); n == zeroTimeUnixNano { //nolint:gosec // a signed time's bits, written as uint64
-		rec.Time = time.Time{}
-	} else {
-		rec.Time = time.Unix(0, n)
-	}
-	b = b[8:]
-	if rec.Text, ok = consumeField(b); !ok {
-		return rec, errShortRecord
-	}
-	return rec, nil
-}
-
-func consumeField(b []byte) (string, bool) {
-	n, used := binary.Uvarint(b)
-	if used <= 0 || uint64(len(b)-used) < n { //nolint:gosec // used <= len(b)
-		return "", false
-	}
-	start := used
-	end := start + int(n) //nolint:gosec // n is checked against len(b) above
-	return string(b[start:end]), true
-}
-
 // swapIndexDir replaces dir with tmp without a destructive window: the old
 // dir is parked as dir.old until the new one is in place, so a crash between
 func eachRecordAt(f *os.File, offsets []int64, t *recordTables, fn func(Record)) error {
@@ -1110,6 +890,9 @@ func eachRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, roles map
 }
 
 func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, roles map[string]bool, fn func(int64, Record)) error {
+	if err := t.ensureCipherForFile(f.Name()); err != nil {
+		return err
+	}
 	type offSpan struct{ i, j int }
 	var spans []offSpan
 	for i := 0; i < len(offsets); {
@@ -1226,20 +1009,6 @@ func eachOffsetRecordAtInRoles(f *os.File, offsets []int64, t *recordTables, rol
 	return nil
 }
 
-// decodeRecordIn decodes the record at rel inside an already-read span, and
-// reports whether the span actually held all of it.
-func decodeRecordIn(b []byte, rel int, t *recordTables) (Record, bool) {
-	if rel < 0 || rel+4 > len(b) {
-		return Record{}, false
-	}
-	size := binary.LittleEndian.Uint32(b[rel : rel+4])
-	if size > maxRecordSize || rel+4+int(size) > len(b) {
-		return Record{}, false
-	}
-	r, err := decodeRecord(b[rel+4:rel+4+int(size)], t)
-	return r, err == nil
-}
-
 // EachToolOutput streams every tool-output record in the store together with
 // the session it came from.
 //
@@ -1262,7 +1031,7 @@ func HasRecordOfRole(dir, role string) bool {
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return true // unknown is not the same as absent; say nothing extra
 	}
@@ -1272,7 +1041,10 @@ func HasRecordOfRole(dir, role string) bool {
 	// prints nothing is the common one, and paying a full scan of a multi-gigabyte
 	// log to stay silent is not a cost an empty search should carry.
 	_ = eachRecordUntil(filepath.Join(dir, "records.bin"), tablesFromManifest(m), func(r Record) bool {
-		if r.Role == role {
+		if r.Role != role {
+			return true
+		}
+		if _, ok := m.Sessions[r.Key]; ok {
 			found = true
 		}
 		return !found
@@ -1326,7 +1098,7 @@ func manifestStamp(dir string) string {
 // the generation decides rather than the stamp: a full build stamps a new one,
 // an append keeps the old.
 func walkRecordsStable(dir string, walk func(m Manifest) error) error {
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return err
 	}
@@ -1443,7 +1215,7 @@ func SpanInventoryWhere(dir string, keep func(SessionMeta) bool) (spans, files i
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return 0, 0, err
 	}

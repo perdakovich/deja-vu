@@ -12,13 +12,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/nfcfold"
 	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 // resumeOffset is where an appended read of a known file starts: the end of
@@ -222,6 +223,7 @@ func appendPrepared(dir, harness, scope string, old Manifest, files, changed map
 		return filesTouched, messages, 0, err
 	}
 	m.bucketsLeaving = staleCount(stale)
+	carryDatabaseStoreCursors(m.Files, old.Files, changed)
 	setDatabaseStoreWatermarks(m.Files, m.Sessions)
 	m.RecordStrings = tbl.strs
 	// Read before writeManifest: the fold in there drains the counters, and the
@@ -267,6 +269,11 @@ func refreshAppendedSidecars(dir string, m Manifest, appended []model.Session, r
 		grew[s.Key()] = true
 	}
 	updateReceipts(dir, dir, m, grew)
+	expDirty := maps.Clone(grew)
+	for k := range rowMoved {
+		expDirty[k] = true
+	}
+	refreshExperienceSidecarLocked(dir, m, expDirty)
 	// The two command tables are mined from every record the index holds, which
 	// is a scan of records.bin — 2.9s of an 8.6s pass on a 191 MB store. Nothing
 	// this pass added can change them unless it added a command or the output of
@@ -687,11 +694,7 @@ func indexedText(text string) (string, redact.Counts, bool) {
 	if len(redacted) <= maxIndexedText {
 		return redacted, counts, false
 	}
-	cut := maxIndexedText
-	for cut > 0 && !utf8.RuneStart(redacted[cut]) {
-		cut--
-	}
-	return redacted[:cut], counts, true
+	return utf8cut.Bytes(redacted, maxIndexedText), counts, true
 }
 
 // preRedactSessions redacts every message concurrently before the write
@@ -760,6 +763,9 @@ func preRedactSessions(m *Manifest, ss []model.Session) {
 // cost does not depend on how long the session has been running.
 const prefixSampleWindow = 512 << 10
 
+// renamePrefixReads counts disk prefix-sample reads performed by detectRenamedFiles.
+var renamePrefixReads atomic.Int64
+
 // filePrefixSample fingerprints the first n bytes by reading at most two
 // windows of them: the head and the bytes ending at n. n is mixed in, so a
 // file that grew and one that was rewritten to the same content at a
@@ -773,20 +779,24 @@ func filePrefixSample(path string, n int64) uint64 {
 		return 0
 	}
 	defer func() { _ = f.Close() }()
+	return filePrefixSampleFrom(f, n)
+}
+
+func filePrefixSampleFrom(r io.ReaderAt, n int64) uint64 {
+	if r == nil || n <= 0 {
+		return 0
+	}
 	h := fnv.New64a()
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], uint64(n))
 	_, _ = h.Write(b[:])
 	head := min(n, prefixSampleWindow)
-	if _, err := io.Copy(h, io.LimitReader(f, head)); err != nil {
+	if _, err := io.Copy(h, io.NewSectionReader(r, 0, head)); err != nil {
 		return 0
 	}
 	if n > head {
 		start := max(head, n-prefixSampleWindow)
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return 0
-		}
-		if _, err := io.Copy(h, io.LimitReader(f, n-start)); err != nil {
+		if _, err := io.Copy(h, io.NewSectionReader(r, start, n-start)); err != nil {
 			return 0
 		}
 	}

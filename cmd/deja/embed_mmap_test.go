@@ -127,10 +127,10 @@ func asDJV2Sidecar(t *testing.T, dir string) {
 func TestEmbedMmapMaybeRerankAndSemanticZeroHeapAndFormatCompat(t *testing.T) {
 	hermeticEnv(t)
 	unsetTestEnv(t, "DEJA_EMBED", "DEJA_EMBED_OFF", "DEJA_EMBED_QUERY_PREFIX", "DEJA_EMBED_PASSAGE_PREFIX")
-	prevUnreadable, prevStale := saidSidecarUnreadable, saidSidecarStale
+	prevUnreadable, prevStale := saidSidecarUnreadable.Load(), saidSidecarStale.Load()
 	t.Cleanup(func() {
-		saidSidecarUnreadable = prevUnreadable
-		saidSidecarStale = prevStale
+		saidSidecarUnreadable.Store(prevUnreadable)
+		saidSidecarStale.Store(prevStale)
 	})
 
 	store := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-proj-mmap")
@@ -228,7 +228,8 @@ func TestEmbedMmapMaybeRerankAndSemanticZeroHeapAndFormatCompat(t *testing.T) {
 
 	// 1. Verify DJV3 maybeRerank & maybeSemantic correctness AND near-zero heap allocation
 	//    (no multi-MB floatArena unpack!).
-	saidSidecarUnreadable, saidSidecarStale = false, false
+	saidSidecarUnreadable.Store(false)
+	saidSidecarStale.Store(false)
 	ranked := maybeRerank(dir, append([]search.Hit(nil), hits...), search.Options{Query: "exhaustion query"}, noticeFile)
 	if len(ranked) < 2 || ranked[0].Session.ID != "target-gold" {
 		t.Fatalf("DJV3 maybeRerank top = %+v, want target-gold first", ranked)
@@ -286,7 +287,8 @@ func TestEmbedMmapMaybeRerankAndSemanticZeroHeapAndFormatCompat(t *testing.T) {
 				asVersion1Sidecar(t, subDir)
 			}
 
-			saidSidecarUnreadable, saidSidecarStale = false, false
+			saidSidecarUnreadable.Store(false)
+	saidSidecarStale.Store(false)
 			rOut := maybeRerank(subDir, append([]search.Hit(nil), hits...), search.Options{Query: "exhaustion query"}, noticeFile)
 			if len(rOut) < 2 || rOut[0].Session.ID != "target-gold" {
 				t.Fatalf("%s maybeRerank top = %+v, want target-gold", fmtName, rOut)

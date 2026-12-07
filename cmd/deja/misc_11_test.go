@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/vshulcz/deja-vu/internal/app"
+	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/jsonout"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -1335,6 +1337,59 @@ func TestRepoAutoSyncAndToggle(t *testing.T) {
 	}
 	if out, err := captureRun(t, "repo", "on"); err != nil || !strings.Contains(out, "are on") || sources.RepoAutoDisabled(root) {
 		t.Fatalf("repo on: %q, %v", out, err)
+	}
+}
+
+func TestAutoEvolveRepoMemoryLocksWithoutRepoDotLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture names a Claude project folder the unix way")
+	}
+	base := repoStandBase(t)
+	repoPerson(t, base, "grace")
+	root := filepath.Join(base, "grace", "orders-lock")
+	repoGit(t, base, "init", "-q", root)
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repoGit(t, root, "add", "main.go")
+	repoGit(t, root, "commit", "-qm", "init")
+
+	if _, err := sources.AddRepoEntries(root, []sources.RepoEntry{{Kind: "decision", Text: "Initial repo decision", From: "manual"}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := os.Getenv("DEJA_INDEX_DIR")
+	if err := index.Ensure(dir, "", true, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+
+	lockPath := filepath.Join(dir, "repo-evolve.lock")
+	release, ok, _ := atomicfile.TakeAdvisoryLock(lockPath, true)
+	if !ok {
+		t.Fatalf("failed to acquire repo-evolve lock at %s", lockPath)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		autoEvolveRepoMemory(dir, root)
+	}()
+
+	select {
+	case <-done:
+		release()
+		t.Fatal("autoEvolveRepoMemory proceeded while repo-evolve.lock was held")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	release()
+	<-done
+
+	matches, err := filepath.Glob(filepath.Join(root, ".deja", "*.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) > 0 {
+		t.Fatalf("found lock files inside git-tracked .deja directory: %v", matches)
 	}
 }
 
@@ -2925,6 +2980,9 @@ func TestHermesRetentionDueReadsAutoPrune(t *testing.T) {
 // Nothing due, nothing said: a line that reads "0 sessions" every run is
 // wallpaper.
 func TestRetentionDueSaysNothingWhenNothingIsDue(t *testing.T) {
+	hermeticEnv(t)
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
+	t.Setenv("DEJA_STORES", "")
 	claudeStand(t, "", 10, 3)
 	geminiStand(t, "", 2)
 	t.Setenv("DEJA_HERMES_DB", filepath.Join(t.TempDir(), "none.db"))
@@ -2937,6 +2995,9 @@ func TestRetentionDueSaysNothingWhenNothingIsDue(t *testing.T) {
 }
 
 func TestRetentionDueLine(t *testing.T) {
+	hermeticEnv(t)
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
+	t.Setenv("DEJA_STORES", "")
 	claudeStand(t, "", 25, 10)
 	t.Setenv("DEJA_GEMINI_ROOT", filepath.Join(t.TempDir(), "none"))
 	t.Setenv("GEMINI_CLI_HOME", t.TempDir())
@@ -2951,6 +3012,107 @@ func TestRetentionDueLine(t *testing.T) {
 	doctorRetentionDue(&b, retentionNow)
 	if !strings.HasPrefix(b.String(), "  expiring claude: 1 session") {
 		t.Fatalf("doctor row: %q", b.String())
+	}
+}
+
+// A harness this run does not read — excluded via `harness:<name>` in the
+// exclude file or DEJA_EXCLUDE_HARNESSES, or omitted from DEJA_STORES — must
+// not emit retention warnings on `deja index` or `deja doctor`, while a plain
+// project pattern of the same name still leaves the harness enabled.
+func TestRetentionDueSkipsUnreadHarnesses(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		excludeFile string
+		excludeEnv  string
+		storesEnv   string
+		wantClaude  bool
+		wantGemini  bool
+	}{
+		{"none excluded", "", "", "", true, true},
+		{"exclude file harness:claude", "harness:claude\n", "", "", false, true},
+		{"exclude file harness:gemini", "harness:gemini\n", "", "", true, false},
+		{"env DEJA_EXCLUDE_HARNESSES", "", "claude, gemini", "", false, false},
+		{"env DEJA_STORES narrows to claude", "", "", "claude", true, false},
+		{"env DEJA_STORES omits both", "", "", "codex", false, false},
+		{"project pattern does not exclude harness", "claude\n", "", "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hermeticEnv(t)
+			t.Setenv("DEJA_EXCLUDE_HARNESSES", tc.excludeEnv)
+			t.Setenv("DEJA_STORES", tc.storesEnv)
+			if tc.excludeFile != "" {
+				p := sources.ExcludePath()
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(tc.excludeFile), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			claudeStand(t, "", 25)
+			geminiStand(t, "", 25)
+			t.Setenv("DEJA_HERMES_DB", filepath.Join(t.TempDir(), "none.db"))
+
+			var idxOut, docOut bytes.Buffer
+			printRetentionDue(&idxOut, retentionNow)
+			doctorRetentionDue(&docOut, retentionNow)
+			for _, check := range []struct {
+				label string
+				got   string
+			}{
+				{"printRetentionDue", idxOut.String()},
+				{"doctorRetentionDue", docOut.String()},
+			} {
+				if has := strings.Contains(check.got, "claude:"); has != tc.wantClaude {
+					t.Errorf("%s claude present=%v, want %v:\n%s", check.label, has, tc.wantClaude, check.got)
+				}
+				if has := strings.Contains(check.got, "gemini:"); has != tc.wantGemini {
+					t.Errorf("%s gemini present=%v, want %v:\n%s", check.label, has, tc.wantGemini, check.got)
+				}
+			}
+		})
+	}
+}
+
+func TestRetentionDueSkipsUnreadHermes(t *testing.T) {
+	hermeticEnv(t)
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
+	t.Setenv("DEJA_STORES", "")
+	t.Setenv("DEJA_CLAUDE_ROOT", filepath.Join(t.TempDir(), "none-claude"))
+	t.Setenv("DEJA_GEMINI_ROOT", filepath.Join(t.TempDir(), "none-gemini"))
+	t.Setenv("GEMINI_CLI_HOME", t.TempDir())
+	hermesStand(t, "")
+
+	// Premise: hermes reports its expiring session before exclusion.
+	var b bytes.Buffer
+	printRetentionDue(&b, retentionNow)
+	if !strings.Contains(b.String(), "hermes:") {
+		t.Fatalf("premise failed: expected hermes retention line, got %q", b.String())
+	}
+
+	// DEJA_STORES omitting hermes silences it too.
+	t.Setenv("DEJA_STORES", "codex")
+	b.Reset()
+	printRetentionDue(&b, retentionNow)
+	doctorRetentionDue(&b, retentionNow)
+	if b.Len() != 0 {
+		t.Fatalf("hermes omitted from DEJA_STORES still warned:\n%s", b.String())
+	}
+
+	// Exclude file harness:hermes silences it with DEJA_STORES unset.
+	t.Setenv("DEJA_STORES", "")
+	p := sources.ExcludePath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("harness:hermes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	printRetentionDue(&b, retentionNow)
+	doctorRetentionDue(&b, retentionNow)
+	if b.Len() != 0 {
+		t.Fatalf("excluded hermes still warned:\n%s", b.String())
 	}
 }
 
@@ -3691,7 +3853,7 @@ func TestCheckRoleRejectsOnlyUnknownRoles(t *testing.T) {
 	if err := checkRole(""); err != nil {
 		t.Errorf("an empty role is the no-filter case, not an error: %v", err)
 	}
-	for _, r := range knownRoles {
+	for _, r := range app.KnownRoles() {
 		if err := checkRole(r); err != nil {
 			t.Errorf("known role %q rejected: %v", r, err)
 		}

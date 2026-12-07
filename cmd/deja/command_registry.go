@@ -105,6 +105,9 @@ var commandSpecs = []CommandSpec{
 		Flags: []FlagSpec{
 			{Name: "--dry-run"},
 			{Name: "--yes"},
+			{Name: "--sessions-from", TakesValue: true},
+			{Name: "--defer-rebuild"},
+			{Name: "--json"},
 		},
 	},
 	{
@@ -149,9 +152,12 @@ var commandSpecs = []CommandSpec{
 			{Name: "--dry-run"},
 			{Name: "--all-matches"},
 			{Name: "--session", TakesValue: true},
+			{Name: "--sessions-from", TakesValue: true},
 			{Name: "--project", TakesValue: true},
 			{Name: "--before", TakesValue: true},
 			{Name: "--unforget", TakesValue: true},
+			{Name: "--defer-rebuild"},
+			{Name: "--json"},
 		},
 	},
 	{
@@ -253,6 +259,7 @@ var commandSpecs = []CommandSpec{
 		Flags: []FlagSpec{
 			{Name: "--rebuild"},
 			{Name: "--quiet"},
+			{Name: "--allow-partial"},
 		},
 	},
 	{
@@ -320,6 +327,7 @@ var commandSpecs = []CommandSpec{
 		Flags: []FlagSpec{
 			{Name: "--context-search"},
 			{Name: "--http", TakesValue: true},
+			{Name: "--unix-socket", TakesValue: true},
 		},
 	},
 	{
@@ -508,6 +516,7 @@ var commandSpecs = []CommandSpec{
 		SubcommandFlags: []FlagSpec{
 			{Name: "--include-imported"},
 			{Name: "--peer", TakesValue: true},
+			{Name: "--defer-watermark"},
 			{Name: "--pull"},
 			{Name: "--both"},
 		},
@@ -556,6 +565,7 @@ var commandSpecs = []CommandSpec{
 		Name: "update",
 		Flags: []FlagSpec{
 			{Name: "--force"},
+			{Name: "--refresh-plugins"},
 		},
 	},
 	{Name: "version"},
@@ -592,6 +602,8 @@ var primaryFlagOwners = map[string]string{
 	"--list":             "forget",
 	"--unforget":         "forget",
 	"--before":           "forget",
+	"--sessions-from":    "forget",
+	"--defer-rebuild":    "forget",
 	"--to":               "handoff",
 	"--exec":             "resume",
 	"--write-back":       "resume",
@@ -603,6 +615,7 @@ var primaryFlagOwners = map[string]string{
 	"--full":             "sync export",
 	"--include-imported": "sync export",
 	"--peer":             "sync export",
+	"--defer-watermark":  "sync export",
 	"--pull":             "sync ssh",
 	"--both":             "sync ssh",
 	"--from":             "last",
@@ -630,6 +643,7 @@ var primaryFlagOwners = map[string]string{
 	"--quiet":            "index",
 	"--context-search":   "mcp",
 	"--http":             "mcp",
+	"--unix-socket":      "mcp",
 	"--secrets":          "audit",
 	"--fail-on-secrets":  "audit",
 	"--encrypted":        "init",
@@ -787,6 +801,25 @@ type mcpInspectArgs struct {
 	JSON    bool      `json:"json"`
 }
 
+type mcpWipArgs struct {
+	Project string `json:"project"`
+	Harness string `json:"harness"`
+}
+
+type mcpReviewArgs struct {
+	Rev     string    `json:"rev"`
+	Harness string    `json:"harness"`
+	Project string    `json:"project"`
+	Limit   mcpNumber `json:"limit"`
+}
+
+type mcpOriginArgs struct {
+	Rev     string    `json:"rev"`
+	Harness string    `json:"harness"`
+	Project string    `json:"project"`
+	Limit   mcpNumber `json:"limit"`
+}
+
 // mcpModeSpec is the single metadata record for each mode exposed on the MCP `deja` tool.
 type mcpModeSpec struct {
 	Mode           string
@@ -888,6 +921,34 @@ var mcpModeSpecs = []mcpModeSpec{
 		AcceptsLimit:   true,
 		ArgsType:       reflect.TypeFor[mcpInspectArgs](),
 	},
+	{
+		Mode:           "wip",
+		Target:         "wip",
+		Summary:        "resume active project work.",
+		AcceptsProject: true,
+		AcceptsHarness: true,
+		ArgsType:       reflect.TypeFor[mcpWipArgs](),
+	},
+	{
+		Mode:           "review",
+		Target:         "review",
+		Summary:        "notes/sessions for changed files (q: rev/range).",
+		QField:         "rev",
+		AcceptsProject: true,
+		AcceptsHarness: true,
+		AcceptsLimit:   true,
+		ArgsType:       reflect.TypeFor[mcpReviewArgs](),
+	},
+	{
+		Mode:           "origin",
+		Target:         "origin",
+		Summary:        "session that wrote a commit (q: rev/range).",
+		QField:         "rev",
+		AcceptsProject: true,
+		AcceptsHarness: true,
+		AcceptsLimit:   true,
+		ArgsType:       reflect.TypeFor[mcpOriginArgs](),
+	},
 }
 
 func declaredModeNames() []string {
@@ -918,6 +979,9 @@ func buildQField() map[string]string {
 }
 
 func isMCPReadTarget(name string) bool {
+	if name == "context_search" {
+		return true
+	}
 	for _, m := range mcpModeSpecs {
 		if m.Target == name {
 			return !m.IsWrite

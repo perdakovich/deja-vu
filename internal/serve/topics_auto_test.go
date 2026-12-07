@@ -19,15 +19,14 @@ import (
 
 func makeTopicTestEntry(id, harness, project, title, settled string, updated time.Time, touched, cmds []string, rules FacetRules) *catalogEntry {
 	meta := index.SessionMeta{
-		ID:      id,
-		Harness: harness,
-		Project: project,
-		Title:   title,
-		Settled: settled,
-		Started: updated.Add(-20 * time.Minute),
-		Updated: updated,
-		Touched: touched,
-		Words:   420,
+		ID:               id,
+		Harness:          harness,
+		Project:          project,
+		Title:            title,
+		Started:          updated.Add(-20 * time.Minute),
+		Updated:          updated,
+		SessionWatermark: index.SessionWatermark{Words: 420},
+		SessionDerived:   index.SessionDerived{Settled: settled, Touched: touched},
 	}
 	fact := index.SessionFact{}
 	for _, c := range cmds {

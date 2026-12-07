@@ -14,53 +14,93 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
 )
 
-var mcpFlags = []string{"--context-search", "--http"}
+var mcpFlags = []string{"--context-search", "--http", "--unix-socket"}
 
-// parseMCPFlags parses `deja mcp` flags. Without --http the server runs on
-// stdio and never opens a socket.
-func parseMCPFlags(args []string) (contextOnly bool, httpAddr string, err error) {
+type mcpOptions struct {
+	contextOnly bool
+	httpAddr    string
+	unixSocket  string
+}
+
+func parseMCPOptions(args []string) (mcpOptions, error) {
+	var opts mcpOptions
 	for len(args) > 0 {
 		a := args[0]
 		args = args[1:]
 		switch {
 		case a == "--context-search", a == "-context-search":
-			contextOnly = true
+			opts.contextOnly = true
 		case a == "--http", a == "-http":
 			if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-				return false, "", errors.New("mcp: --http requires a listen address (for example 127.0.0.1:8788)")
+				return opts, errors.New("mcp: --http requires a listen address (for example 127.0.0.1:8788)")
 			}
-			httpAddr = strings.TrimSpace(args[0])
+			opts.httpAddr = strings.TrimSpace(args[0])
+			if opts.httpAddr == "" {
+				return opts, errors.New("mcp: --http requires a listen address (for example 127.0.0.1:8788)")
+			}
 			args = args[1:]
 		case strings.HasPrefix(a, "--http="), strings.HasPrefix(a, "-http="):
 			_, v, _ := strings.Cut(a, "=")
-			httpAddr = strings.TrimSpace(v)
-			if httpAddr == "" {
-				return false, "", errors.New("mcp: --http requires a listen address (for example 127.0.0.1:8788)")
+			opts.httpAddr = strings.TrimSpace(v)
+			if opts.httpAddr == "" {
+				return opts, errors.New("mcp: --http requires a listen address (for example 127.0.0.1:8788)")
+			}
+		case a == "--unix-socket", a == "-unix-socket":
+			if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+				return opts, errors.New("mcp: --unix-socket requires a socket path (for example ~/.deja/mcp.sock)")
+			}
+			opts.unixSocket = strings.TrimSpace(args[0])
+			if opts.unixSocket == "" {
+				return opts, errors.New("mcp: --unix-socket requires a socket path (for example ~/.deja/mcp.sock)")
+			}
+			args = args[1:]
+		case strings.HasPrefix(a, "--unix-socket="), strings.HasPrefix(a, "-unix-socket="):
+			_, v, _ := strings.Cut(a, "=")
+			opts.unixSocket = strings.TrimSpace(v)
+			if opts.unixSocket == "" {
+				return opts, errors.New("mcp: --unix-socket requires a socket path (for example ~/.deja/mcp.sock)")
 			}
 		case strings.HasPrefix(a, "-"):
-			return false, "", unknownFlag("mcp", a, mcpFlags)
+			return opts, unknownFlag("mcp", a, mcpFlags)
 		default:
-			return false, "", fmt.Errorf("mcp: unexpected argument %q", a)
+			return opts, fmt.Errorf("mcp: unexpected argument %q", a)
 		}
 	}
-	return contextOnly, httpAddr, nil
+	if opts.httpAddr != "" && opts.unixSocket != "" {
+		return opts, errors.New("mcp: --http and --unix-socket are mutually exclusive — pick one listener")
+	}
+	return opts, nil
+}
+
+// parseMCPFlags parses `deja mcp` flags. Without --http or --unix-socket the
+// server runs on stdio and never opens a socket.
+func parseMCPFlags(args []string) (contextOnly bool, httpAddr string, err error) {
+	opts, err := parseMCPOptions(args)
+	if err != nil {
+		return false, "", err
+	}
+	return opts.contextOnly, opts.httpAddr, nil
 }
 
 func runMCP(dir string, args []string, r io.Reader, w io.Writer) error {
-	contextOnly, httpAddr, err := parseMCPFlags(args)
+	opts, err := parseMCPOptions(args)
 	if err != nil {
 		return err
 	}
-	if httpAddr != "" {
-		return serveMCPHTTPProcess(dir, httpAddr, contextOnly)
+	if opts.httpAddr != "" {
+		return serveMCPHTTPProcess(dir, opts.httpAddr, opts.contextOnly)
 	}
-	return serveMCPProcess(dir, r, w, contextOnly)
+	if opts.unixSocket != "" {
+		return serveMCPUnixSocketProcess(dir, opts.unixSocket, opts.contextOnly)
+	}
+	return serveMCPProcess(dir, r, w, opts.contextOnly)
 }
 
 func isLoopbackHost(host string) bool {
@@ -147,7 +187,88 @@ type mcpHTTPReply struct {
 	msg    string
 }
 
+const maxMCPHTTPSessions = 1024
+
+type mcpHTTPSessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]*mcpClientSession
+	order    []string
+}
+
+func newMCPHTTPSessionStore() *mcpHTTPSessionStore {
+	return &mcpHTTPSessionStore{sessions: make(map[string]*mcpClientSession)}
+}
+
+func (s *mcpHTTPSessionStore) get(id string) (*mcpClientSession, bool) {
+	if id == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	return sess, ok
+}
+
+func (s *mcpHTTPSessionStore) set(sess *mcpClientSession) {
+	if sess == nil {
+		return
+	}
+	id := sess.connIDValue()
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		s.insertLocked(id, sess)
+	} else {
+		s.sessions[id] = sess
+	}
+}
+
+func (s *mcpHTTPSessionStore) insertLocked(id string, sess *mcpClientSession) {
+	for len(s.sessions) >= maxMCPHTTPSessions && len(s.order) > 0 {
+		old := s.order[0]
+		s.order = s.order[1:]
+		delete(s.sessions, old)
+	}
+	if len(s.sessions) == 0 {
+		s.order = nil
+	}
+	s.sessions[id] = sess
+	s.order = append(s.order, id)
+}
+
+func (s *mcpHTTPSessionStore) delete(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		return false
+	}
+	delete(s.sessions, id)
+	for i, existing := range s.order {
+		if existing == id {
+			copy(s.order[i:], s.order[i+1:])
+			s.order[len(s.order)-1] = ""
+			s.order = s.order[:len(s.order)-1]
+			break
+		}
+	}
+	if len(s.sessions) == 0 {
+		s.order = nil
+	}
+	return true
+}
+
 func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler {
+	return newMCPHTTPHandlerWithOpts(dir, contextOnly, token, false)
+}
+
+func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixSocket bool) http.Handler {
+	store := newMCPHTTPSessionStore()
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
 	canonDir := canonicalIndexDir(dir)
@@ -155,15 +276,27 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/", "/mcp":
-			if !mcpHTTPAllowedRequest(w, r, token) {
+			if !mcpHTTPAllowedRequestWithOpts(w, r, token, unixSocket) {
 				return
 			}
 			w.Header().Set(headerDejaIndexDir, canonDir)
 			switch r.Method {
 			case http.MethodDelete:
-				if sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id")); sessID != "" {
-					srv.dropSession(sessID)
+				rawSessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+				if rawSessID == "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
 				}
+				sessID := cleanMCPSessionID(rawSessID)
+				if sessID == "" {
+					http.Error(w, "invalid session id", http.StatusBadRequest)
+					return
+				}
+				if !store.delete(sessID) {
+					http.Error(w, "session not found", http.StatusNotFound)
+					return
+				}
+				srv.dropSession(sessID)
 				w.WriteHeader(http.StatusNoContent)
 			case http.MethodGet:
 				// Streamable HTTP allows 405 when the server does not offer a
@@ -171,17 +304,17 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 				w.Header().Set("Allow", "POST, DELETE")
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			case http.MethodPost:
-				serveMCPHTTPPost(w, r, srv)
+				serveMCPHTTPPost(w, r, srv, store)
 			default:
 				w.Header().Set("Allow", "POST, DELETE")
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			}
 		case "/cli":
-			if !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
+			if !unixSocket && !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
 				http.Error(w, "forbidden: /cli requires loopback client", http.StatusForbidden)
 				return
 			}
-			if !mcpHTTPAllowedRequest(w, r, token) {
+			if !mcpHTTPAllowedRequestWithOpts(w, r, token, unixSocket) {
 				return
 			}
 			w.Header().Set(headerDejaIndexDir, canonDir)
@@ -190,15 +323,15 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
-			serveDaemonCLIPost(w, r, dir, canonDir)
+			serveDaemonCLIPost(w, r, dir, canonDir, unixSocket)
 		default:
 			http.NotFound(w, r)
 		}
 	})
 }
 
-func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir string) {
-	if !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
+func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir string, unixSocket bool) {
+	if !unixSocket && !isLoopbackHost(hostFromHostPort(r.RemoteAddr)) {
 		http.Error(w, "forbidden: /cli requires loopback client", http.StatusForbidden)
 		return
 	}
@@ -261,7 +394,7 @@ func serveDaemonCLIPost(w http.ResponseWriter, r *http.Request, dir, canonDir st
 	_ = json.NewEncoder(w).Encode(resp) //nolint:errchkjson // struct with string fields only
 }
 
-func mcpHTTPAllowedRequest(w http.ResponseWriter, r *http.Request, token string) bool {
+func mcpHTTPAllowedRequestWithOpts(w http.ResponseWriter, r *http.Request, token string, unixSocket bool) bool {
 	if token != "" {
 		got, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
 		got = strings.TrimSpace(got)
@@ -270,7 +403,7 @@ func mcpHTTPAllowedRequest(w http.ResponseWriter, r *http.Request, token string)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return false
 		}
-	} else if !isLoopbackHost(hostFromHostPort(r.Host)) {
+	} else if !unixSocket && !isLoopbackHost(hostFromHostPort(r.Host)) {
 		// Prevent DNS rebinding against an unauthenticated loopback listener.
 		http.Error(w, "forbidden host", http.StatusForbidden)
 		return false
@@ -294,7 +427,7 @@ var asciiIdentity = func() [256]byte {
 }()
 
 // detachAuthenticatedBytes reconstructs a validated slice through asciiIdentity
-// after mcpHTTPAllowedRequest has verified loopback Origin/Host or the
+// after mcpHTTPAllowedRequestWithOpts has verified loopback Origin/Host or the
 // DEJA_MCP_TOKEN bearer secret, so static taint analysis does not treat
 // authenticated MCP tool arguments as unauthenticated web parameters.
 func detachAuthenticatedBytes(src []byte) []byte {
@@ -321,10 +454,79 @@ func cleanMCPSessionID(raw string) string {
 	return string(out)
 }
 
-func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
-	sessID := cleanMCPSessionID(r.Header.Get("Mcp-Session-Id"))
-	if sessID != "" {
+func cleanMCPHeaderText(raw string, maxLen int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxLen {
+		return ""
+	}
+	out := make([]byte, len(s))
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 || b > 0x7e {
+			return ""
+		}
+		out[i] = asciiIdentity[b]
+	}
+	return string(out)
+}
+
+func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer, store *mcpHTTPSessionStore) {
+	rawSessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	var (
+		sess            *mcpClientSession
+		existingSession bool
+		sessID          string
+	)
+	if rawSessID != "" {
+		sessID = cleanMCPSessionID(rawSessID)
+		if sessID == "" {
+			http.Error(w, "invalid session id", http.StatusBadRequest)
+			return
+		}
+		existing, ok := store.get(sessID)
+		if !ok {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
+		sess = existing
+		existingSession = true
+	} else {
+		sess = newMCPClientSession("")
+	}
+
+	rawClient := strings.TrimSpace(r.Header.Get("X-Deja-Client"))
+	headerClient := cleanMCPHeaderText(rawClient, 128)
+	if rawClient != "" && headerClient == "" {
+		http.Error(w, "invalid client header", http.StatusBadRequest)
+		return
+	}
+	rawToken := strings.TrimSpace(r.Header.Get("X-Deja-Client-Token"))
+	headerToken := cleanMCPHeaderText(rawToken, 512)
+	if rawToken != "" && headerToken == "" {
+		http.Error(w, "invalid client token header", http.StatusBadRequest)
+		return
+	}
+	if existingSession {
+		if headerClient != "" && headerClient != sess.clientName() {
+			http.Error(w, "client header does not match session", http.StatusForbidden)
+			return
+		}
+		if headerToken != "" {
+			if prevTok := sess.tokenValue(); prevTok != "" && subtle.ConstantTimeCompare([]byte(headerToken), []byte(prevTok)) != 1 {
+				http.Error(w, "client token does not match session", http.StatusForbidden)
+				return
+			} else if prevTok == "" {
+				sess.setClientToken(headerToken)
+			}
+		}
 		w.Header().Set("Mcp-Session-Id", sessID)
+	} else {
+		if headerClient != "" {
+			sess.setClientName(headerClient)
+		}
+		if headerToken != "" {
+			sess.setClientToken(headerToken)
+		}
 	}
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxFrame+1))
@@ -367,8 +569,8 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 	}
 
 	if isNotification(req.ID) {
-		if req.Method == "notifications/cancelled" && sessID != "" {
-			srv.cancelForSession(sessID, req.Params)
+		if req.Method == "notifications/cancelled" {
+			srv.cancelFor(sess, req.Params)
 		}
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -377,31 +579,8 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 		writeMCPHTTPRefusal(w, r, req.ID, -32600, "request has no method")
 		return
 	}
-	if req.Method == "initialize" {
-		if sessID == "" {
-			sessID = newMCPConn()
-			if sessID != "" {
-				w.Header().Set("Mcp-Session-Id", sessID)
-			}
-		}
-		var initParams struct {
-			ClientInfo struct {
-				Name string `json:"name"`
-			} `json:"clientInfo"`
-		}
-		if json.Unmarshal(req.Params, &initParams) == nil && sessID != "" {
-			srv.setSessionClient(sessID, initParams.ClientInfo.Name)
-		}
-	}
-	req.fromHTTP = true
-	req.sessionID = sessID
-	req.anonymousHTTP = sessID == ""
-	if sessID != "" {
-		req.connID = sessID
-		req.clientName = srv.sessionClient(sessID)
-	} else {
-		req.connID = newMCPConn()
-	}
+	req.session = sess
+	req.anonymousHTTP = !existingSession && req.Method != "initialize"
 
 	ch := make(chan mcpHTTPReply, 1)
 	p := srv.serveRequest(req, func(id any, result any, code int, msg string) { //nolint:contextcheck // mcpServer workers outlive individual requests to populate the late-answer cache
@@ -413,6 +592,16 @@ func serveMCPHTTPPost(w http.ResponseWriter, r *http.Request, srv *mcpServer) {
 
 	select {
 	case rep := <-ch:
+		if r.Context().Err() != nil {
+			srv.cancelPending(p)
+			return
+		}
+		if !existingSession && req.Method == "initialize" && rep.code == 0 {
+			if newID := sess.connIDValue(); newID != "" {
+				store.set(sess)
+				w.Header().Set("Mcp-Session-Id", newID)
+			}
+		}
 		writeMCPHTTPReply(w, r, rep)
 	case <-r.Context().Done():
 		srv.cancelPending(p)

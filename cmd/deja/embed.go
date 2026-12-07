@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/embed"
@@ -16,6 +21,15 @@ import (
 var embedFlags = []string{"--no-index"}
 
 func runEmbed(dir string, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runEmbedContext(ctx, dir, args, os.Stderr)
+}
+
+func runEmbedContext(ctx context.Context, dir string, args []string, errOut io.Writer) error {
+	if errOut == nil {
+		errOut = io.Discard
+	}
 	noIndex := false
 	for _, a := range args {
 		if a == "--no-index" {
@@ -25,11 +39,11 @@ func runEmbed(dir string, args []string) error {
 		return unknownFlag("embed", a, embedFlags)
 	}
 	if !noIndex || !index.HasManifest(dir) {
-		if err := index.Ensure(dir, "", false, os.Stderr); err != nil {
+		if err := index.Ensure(dir, "", false, errOut); err != nil {
 			return err
 		}
 	}
-	client, err := embed.New()
+	client, err := embed.NewContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -37,11 +51,14 @@ func runEmbed(dir string, args []string) error {
 	if err != nil {
 		return err
 	}
-	err = embed.EmbedIndexOnly(dir, client, keep)
+	_, err = embed.IndexContext(ctx, dir, client, keep)
 	// Said out loud, because the alternative is a sidecar that quietly covers
 	// less than the index and semantic search that quietly answers from less.
 	if n := held(); n > 0 {
-		fmt.Fprintf(os.Stderr, "deja: %d record%s stayed here — the trust policy withholds them on at least one path, and embedding sends text off the machine (`deja doctor`)\n", n, pluralS(n))
+		fmt.Fprintf(errOut, "deja: %d record%s stayed here — the trust policy withholds them on at least one path, and embedding sends text off the machine (`deja doctor`)\n", n, pluralS(n))
+	}
+	if errors.Is(err, context.Canceled) && client.AsyncBatch() {
+		fmt.Fprintln(errOut, "deja: interrupted — async embed batch stays queued; run `deja embed` again to resume")
 	}
 	return err
 }
@@ -51,8 +68,8 @@ func runEmbed(dir string, args []string) error {
 // party, and no activation describes it, so it takes the agreement of all three
 // rather than borrowing `search` — which is usually the loosest of them, and
 // under which a machine shipped text it refused to show its own agent (#1311).
-// A record whose session is not in the manifest is kept: unknown origin should
-// not silently drop from search.
+// A record whose session is not in the visible manifest fails closed:
+// tombstoned or unknown origins never leave the machine.
 func embedPolicyKeep(dir string) (func(index.Record) bool, func() int, error) {
 	held := 0
 	metas, err := index.AllMeta(dir)
@@ -74,7 +91,8 @@ func embedPolicyKeep(dir string) (func(index.Record) bool, func() int, error) {
 			}
 			m, ok := byKey[r.Key]
 			if !ok {
-				return true
+				held++
+				return false
 			}
 			if metaVisible(pol, "", m) && pol.AllowsEgress(m.Project) {
 				return true
@@ -103,7 +121,7 @@ func isSemanticEmbedRole(role string) bool {
 // search runs the rerank and then the semantic tier, and one broken file is one
 // fact. Cleared when a read succeeds, so the MCP server — which lives for the
 // whole session — reports a file that breaks, is rebuilt and breaks again.
-var saidSidecarUnreadable bool
+var saidSidecarUnreadable atomic.Bool
 
 // unreadableSidecarNote names a sidecar that is on disk and will not parse.
 // Falling back to the lexical order is right — a recall must not fail over its
@@ -112,19 +130,21 @@ var saidSidecarUnreadable bool
 // printed a line (#2201). A sidecar that is simply not there is the ordinary
 // case and stays quiet.
 func unreadableSidecarNote(dir string, err error) string {
-	if saidSidecarUnreadable {
+	if saidSidecarUnreadable.Load() {
 		return ""
 	}
 	if _, statErr := os.Stat(embed.Path(dir)); statErr != nil {
 		return ""
 	}
-	saidSidecarUnreadable = true
+	if !saidSidecarUnreadable.CompareAndSwap(false, true) {
+		return ""
+	}
 	return fmt.Sprintf("deja: the vector sidecar will not parse (%v) — semantic search is off until `deja embed` writes it again\n", err)
 }
 
 // saidSidecarStale keeps the note below to once per retired file, on the same
 // terms as saidSidecarUnreadable, and is cleared when a usable sidecar turns up.
-var saidSidecarStale bool
+var saidSidecarStale atomic.Bool
 
 // staleSidecarNote names a sidecar built for an earlier index. Vectors address
 // records by offset, so a rebuild of records.bin retires them and search refuses
@@ -132,10 +152,9 @@ var saidSidecarStale bool
 // is the state a machine that embeds passes through routinely, and it used to
 // pass through it in silence (#2208).
 func staleSidecarNote() string {
-	if saidSidecarStale {
+	if !saidSidecarStale.CompareAndSwap(false, true) {
 		return ""
 	}
-	saidSidecarStale = true
 	return "deja: the vector sidecar was built for an earlier index — semantic search is off until `deja embed` runs again\n"
 }
 
@@ -169,12 +188,12 @@ func maybeRerank(dir string, hits []search.Hit, o search.Options, notice *os.Fil
 		return hits
 	}
 	defer func() { _ = m.Close() }()
-	saidSidecarUnreadable = false
+	saidSidecarUnreadable.Store(false)
 	if embed.StaleMmap(dir, m) {
 		fmt.Fprint(notice, staleSidecarNote())
 		return hits
 	}
-	saidSidecarStale = false
+	saidSidecarStale.Store(false)
 	client, err := embed.New()
 	if err != nil {
 		fmt.Fprintln(notice, "deja: semantic rerank unavailable; using lexical order")
@@ -218,12 +237,12 @@ func maybeSemantic(dir string, hits []search.Hit, o search.Options, notice *os.F
 		return hits, false
 	}
 	defer func() { _ = m.Close() }()
-	saidSidecarUnreadable = false
+	saidSidecarUnreadable.Store(false)
 	if embed.StaleMmap(dir, m) {
 		fmt.Fprint(notice, staleSidecarNote())
 		return hits, false
 	}
-	saidSidecarStale = false
+	saidSidecarStale.Store(false)
 	client, err := embed.New()
 	if err != nil {
 		return hits, false

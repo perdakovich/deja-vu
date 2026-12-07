@@ -1782,6 +1782,13 @@ func TestPrintInstallProofListsDistinctProjects(t *testing.T) {
 	if strings.Count(out, "[claude") > 2 {
 		t.Fatalf("projects not deduped: %q", out)
 	}
+	// Install runs before any session-start recall; the star line waits until value is delivered.
+	if strings.Contains(out, starText) || strings.Contains(out, "gh repo star") {
+		t.Fatalf("printInstallProof emitted star prompt prematurely: %q", out)
+	}
+	if _, err := os.Stat(index.DefaultDir() + ".starnote"); err == nil {
+		t.Fatalf("printInstallProof spent .starnote prematurely")
+	}
 }
 
 // TestInstallCodexHooksHonoursCodexHome pins #850: install must write to
@@ -4191,14 +4198,16 @@ func TestInstallAntigravityPluginRulesAndPreservesUserEdits(t *testing.T) {
 		t.Fatalf("installed rules/AGENTS.md mismatch:\ngot:\n%s\nwant:\n%s", got, antigravityPluginRules)
 	}
 
-	if err := os.WriteFile(rulesPath, []byte(retiredAntigravityPluginRules[0]), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installAntigravityPlugin("/usr/local/bin/deja", false); err != nil {
-		t.Fatal(err)
-	}
-	if upgraded, rerr := os.ReadFile(rulesPath); rerr != nil || string(upgraded) != antigravityPluginRules {
-		t.Fatalf("retired rules were not upgraded: err=%v, got=%q", rerr, upgraded)
+	for i, old := range retiredAntigravityPluginRules {
+		if err := os.WriteFile(rulesPath, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installAntigravityPlugin("/usr/local/bin/deja", false); err != nil {
+			t.Fatal(err)
+		}
+		if upgraded, rerr := os.ReadFile(rulesPath); rerr != nil || string(upgraded) != antigravityPluginRules {
+			t.Fatalf("retired rules[%d] were not upgraded: err=%v, got=%q", i, rerr, upgraded)
+		}
 	}
 
 	custom := antigravityPluginRules + "\nCustom team rule.\n"

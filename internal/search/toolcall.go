@@ -12,7 +12,8 @@ var dejaCallNames = []string{
 	"deja_recall_context", "deja_recall", "deja_remember",
 	"deja_blame", "deja_fix", "deja_how",
 	"deja_session", "recall_context", "context_search",
-	"mcp__plugin_deja-vu_deja__deja", "mcp__deja__deja", "mcp_deja_deja",
+	"mcp__plugin_deja-vu_deja__deja", "mcp__plugin-deja_deja__deja", "mcp__plugin_deja_deja__deja",
+	"mcp__deja__deja", "mcp_deja_deja",
 }
 
 // withoutOwnCallLog removes the lines where a transcript recorded a call to
@@ -120,7 +121,8 @@ func dejaLineAnswerLine(l string) bool {
 	// front of it is the only part that is deja's, so it is what this keys on.
 	if strings.HasPrefix(l, "said just before this edit: ") ||
 		strings.HasPrefix(l, "user turn before edit: ") ||
-		(strings.HasPrefix(l, "user turn (") && strings.Contains(l, " before edit): ")) {
+		(strings.HasPrefix(l, "user turn (") && strings.Contains(l, " before edit): ")) ||
+		strings.HasPrefix(l, "session asked: ") {
 		return true
 	}
 	return dejaLineHeader.MatchString(l) || dejaGitNoteLine.MatchString(l)
@@ -152,7 +154,8 @@ func mayHoldOwnReport(text string) bool {
 		// (#3723).
 		strings.Contains(text, "said just before this edit") ||
 		strings.Contains(text, " before edit):") ||
-		strings.Contains(text, "user turn before edit:")
+		strings.Contains(text, "user turn before edit:") ||
+		strings.Contains(text, "session asked:")
 }
 
 // WithoutOwnReport is withoutOwnReport for a caller outside this package:

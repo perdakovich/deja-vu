@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
@@ -33,7 +34,7 @@ func runCompletion(args []string) error {
 	script = strings.ReplaceAll(script, "%HANDOFF_TARGETS%", strings.Join(handoffTargets(), " "))
 	// The last hand-written list: seven copies of "user assistant tool" while
 	// --role accepted four more (#1658).
-	script = strings.ReplaceAll(script, "%ROLES%", strings.Join(knownRoles, " "))
+	script = strings.ReplaceAll(script, "%ROLES%", strings.Join(app.KnownRoles(), " "))
 	// The promote states come from the map promote checks against, sorted
 	// because a map has no order of its own (#5066).
 	states := make([]string, 0, len(sources.NoteStates))
@@ -113,12 +114,12 @@ _deja_completion() {
             ;;
         bench)
             if (( COMP_CWORD == 2 )); then
-                COMPREPLY=( $(compgen -W "recall context prompt block ingest read live" -- "$cur") )
+                COMPREPLY=( $(compgen -W "recall context prompt block ingest read live experience blame how fix" -- "$cur") )
             elif [[ "$prev" == "--seed" ]]; then
                 COMPREPLY=()
             elif [[ "$action" == "live" ]]; then
                 COMPREPLY=( $(compgen -W "--delivery --json" -- "$cur") )
-            elif [[ "$action" == "recall" || "$action" == "context" || "$action" == "prompt"|| "$action" == "block" || "$action" == "ingest" || "$action" == "read" ]]; then
+            elif [[ "$action" == "recall" || "$action" == "context" || "$action" == "prompt"|| "$action" == "block" || "$action" == "ingest" || "$action" == "read" || "$action" == "experience" || "$action" == "blame" || "$action" == "how" || "$action" == "fix" ]]; then
                 COMPREPLY=( $(compgen -W "--json --seed" -- "$cur") )
             fi
             ;;
@@ -139,13 +140,17 @@ _deja_completion() {
             COMPREPLY=( $(compgen -W "--json --secrets --fail-on-secrets" -- "$cur") )
             ;;
         delete)
-            COMPREPLY=( $(compgen -W "--dry-run --yes" -- "$cur") )
-            ;;
-        forget)
-            if [[ "$prev" == "--session" || "$prev" == "--project" || "$prev" == "--before" || "$prev" == "--unforget" ]]; then
+            if [[ "$prev" == "--session" || "$prev" == "--sessions-from" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--list --dry-run --session --project --before --unforget --all-matches" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--dry-run --yes --session --sessions-from --defer-rebuild --json" -- "$cur") )
+            fi
+            ;;
+        forget)
+            if [[ "$prev" == "--session" || "$prev" == "--sessions-from" || "$prev" == "--project" || "$prev" == "--before" || "$prev" == "--unforget" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--list --dry-run --session --sessions-from --project --before --unforget --all-matches --defer-rebuild --json" -- "$cur") )
             fi
             ;;
         handoff|transmute)
@@ -189,7 +194,7 @@ _deja_completion() {
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         index)
-            COMPREPLY=( $(compgen -W "--rebuild -rebuild --quiet -quiet" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--rebuild -rebuild --quiet -quiet --allow-partial -allow-partial" -- "$cur") )
             ;;
         inspect)
             if [[ "$prev" == "--view" ]]; then
@@ -298,12 +303,12 @@ _deja_completion() {
             ;;
         sync)
             if (( COMP_CWORD == 2 )); then
-                COMPREPLY=( $(compgen -W "export import ssh forget --full" -- "$cur") )
+                COMPREPLY=( $(compgen -W "export ack import ssh forget --full" -- "$cur") )
             elif [[ "$action" == "export" ]]; then
                 if [[ "$prev" == "--peer" ]]; then
                     COMPREPLY=()
                 else
-                    COMPREPLY=( $(compgen -W "--full --include-imported --peer" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "--full --include-imported --peer --defer-watermark" -- "$cur") )
                 fi
             elif [[ "$action" == "ssh" ]]; then
                 COMPREPLY=( $(compgen -W "--pull --full --both" -- "$cur") )
@@ -323,7 +328,7 @@ _deja_completion() {
             fi
             ;;
         update)
-            COMPREPLY=( $(compgen -W "--force" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--force --refresh-plugins" -- "$cur") )
             ;;
         wip)
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
@@ -417,14 +422,14 @@ _deja_completion() {
             COMPREPLY=( $(compgen -W "--passphrase-stdin" -- "$cur") )
             ;;
         mcp)
-            if [[ "$prev" == "--http" ]]; then
+            if [[ "$prev" == "--http" || "$prev" == "--unix-socket" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--context-search --http" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--context-search --http --unix-socket" -- "$cur") )
             fi
             ;;
         help)
-            COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+            COMPREPLY=( $(compgen -W "$commands --all" -- "$cur") )
             ;;
         ctx)
             if [[ "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--filter" ]]; then
@@ -479,6 +484,7 @@ _deja() {
     'how:commands this machine actually ran for a thing'
     'delete:erase a session from its agent and from deja'
     'doctor:diagnose local stores and wiring'
+    'done:mark a session done so wip skips it'
     'audit:check local stores, retention risk, and wiring'
     'status:report whether hooks or MCP are wired for this workspace'
     'promote:distill a session into a curated note'
@@ -522,6 +528,7 @@ _deja() {
   install_targets=(%INSTALL_TARGETS% --all --auto)
 
   if (( CURRENT == 2 )); then
+    _arguments '--version[print the version]' '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--sort=[order of the results]:order:(relevance date)'
     _describe -t commands 'deja command' commands
     return
   fi
@@ -538,7 +545,7 @@ _deja() {
       ;;
     bench)
       if (( CURRENT == 3 )); then
-        _values 'benchmark' recall context prompt block ingest read live
+        _values 'benchmark' recall context prompt block ingest read live experience blame how fix
       elif [[ "$words[3]" == "live" ]]; then
         _arguments '--delivery[audit harness delivery wiring and push/pull efficiency]' '--json[print JSON]'
       else
@@ -558,10 +565,10 @@ _deja() {
       _arguments '--json[print JSON]' '--secrets[scan raw transcripts for unredacted credentials]' '--fail-on-secrets[exit non-zero when unredacted credentials are found]'
       ;;
     delete)
-      _arguments '--dry-run[list the files, remove nothing]' '--yes[do not ask]' '1:session ID prefix:'
+      _arguments '--dry-run[list the files, remove nothing]' '--yes[do not ask]' '*--session=[session ID prefix]:session:' '--sessions-from=[file or - for stdin]:file:_files' '--defer-rebuild[write tombstones and defer index rebuild]' '--json[JSON output]' '1:session ID prefix:'
       ;;
     forget)
-      _arguments '--list[list tombstones]' '--dry-run[show changes without applying]' '--session=[session ID prefix]:session:' '--project=[project substring]:project:' '--before=[duration or date]:time:' '--unforget=[tombstone ID]:ID:' '--all-matches[act on every match]'
+      _arguments '--list[list tombstones]' '--dry-run[show changes without applying]' '*--session=[session ID prefix]:session:' '--sessions-from=[file or - for stdin]:file:_files' '--project=[project substring]:project:' '--before=[duration or date]:time:' '--unforget=[tombstone ID]:ID:' '--all-matches[act on every match]' '--defer-rebuild[write tombstones and defer index rebuild]' '--json[JSON output]'
       ;;
     handoff|transmute)
       _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS%)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '1:session ID prefix:'
@@ -588,7 +595,7 @@ _deja() {
       _arguments '--json[print JSON]'
       ;;
     index)
-      _arguments '--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet[say nothing when it worked]' '-quiet[say nothing when it worked]'
+      _arguments '--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet[say nothing when it worked]' '-quiet[say nothing when it worked]' '--allow-partial[exit 0 after partial reads]' '-allow-partial[exit 0 after partial reads]'
       ;;
     inspect)
       _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--json[print JSON]' '1:session target:'
@@ -610,7 +617,7 @@ _deja() {
       ;;
     repo)
       if (( CURRENT == 3 )); then
-        _values 'repo action' candidates add rm init sync on off
+        _values 'repo action' candidates add rm init sync on off --json
       elif [[ "$words[3]" == "candidates" ]]; then
         _arguments '--json[print JSON]' '--limit=[maximum candidates]:count:' '--since=[filter by age]:duration:'
       elif [[ "$words[3]" == "init" || "$words[3]" == "sync" ]]; then
@@ -640,10 +647,10 @@ _deja() {
       ;;
     sync)
       if (( CURRENT == 3 )); then
-        _values 'sync action' export import ssh forget --full
+        _values 'sync action' export ack import ssh forget --full
       elif [[ "$words[3]" == "export" ]]; then
-        _arguments '--full[export all records]' '--include-imported[include records received from other machines]' '--peer=[destination peer name]:peer:' '1:directory:_files -/'
-      elif [[ "$words[3]" == "import" ]]; then
+        _arguments '--full[export all records]' '--include-imported[include records received from other machines]' '--peer=[destination peer name]:peer:' '--defer-watermark[defer advancing the export watermark until sync ack]' '1:directory:_files -/'
+      elif [[ "$words[3]" == "import" || "$words[3]" == "ack" ]]; then
         _arguments '1:directory:_files -/'
       elif [[ "$words[3]" == "forget" ]]; then
         _arguments '1:host:'
@@ -655,7 +662,7 @@ _deja() {
       _arguments '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '--offset=[skip leading messages]:count:' '--limit=[cap messages printed]:count:' '1:session ID prefix:'
       ;;
     update)
-      _arguments '--force[write over a binary a package manager owns]'
+      _arguments '--force[write over a binary a package manager owns]' '--refresh-plugins[re-apply agent plugins using the updated binary]'
       ;;
     wip)
       _arguments '--json[print JSON]'
@@ -704,10 +711,14 @@ _deja() {
       _arguments '--passphrase-stdin[read vault passphrase from stdin]'
       ;;
     mcp)
-      _arguments '--context-search[serve only context_search]' '--http=[listen on Streamable HTTP address]:address:'
+      _arguments '--context-search[serve only context_search]' '--http=[listen on Streamable HTTP address]:address:' '--unix-socket=[listen on Unix domain socket]:path:_files'
       ;;
     help)
-      _describe -t commands 'deja command' commands
+      if [[ "$words[CURRENT]" == -* ]]; then
+        _values 'help flag' '--all[show all commands and search flags]'
+      else
+        _describe -t commands 'deja command' commands
+      fi
       ;;
     ctx)
       _arguments '--offset=[start verbatim turn index]:count:' '--limit=[maximum verbatim turns]:count:' '--filter=[role or text filter]:filter:' '*:query:'
@@ -728,6 +739,7 @@ const fishCompletion = `function __deja_needs_command
 end
 
 complete -c deja -n '__deja_needs_command' -a '%COMMANDS%'
+complete -c deja -n '__deja_needs_command' -l version -d 'Print the version'
 complete -c deja -n '__deja_needs_command' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from search' -l json -d 'Print JSON'
 complete -c deja -n '__deja_needs_command' -l re -d 'Interpret query as a regular expression'
@@ -776,10 +788,10 @@ complete -c deja -n '__fish_seen_subcommand_from origin review' -l json
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l limit -r
-complete -c deja -n '__fish_seen_subcommand_from bench; and not __fish_seen_subcommand_from recall context prompt block ingest read live' -a 'recall context prompt block ingest read live'
-complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read live' -l json
+complete -c deja -n '__fish_seen_subcommand_from bench; and not __fish_seen_subcommand_from recall context prompt block ingest read live experience blame how fix' -a 'recall context prompt block ingest read live experience blame how fix'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read live experience blame how fix' -l json
 complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from live' -l delivery -d 'Audit harness delivery wiring and push/pull efficiency'
-complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read' -l seed -r
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read experience blame how fix' -l seed -r
 complete -c deja -n '__fish_seen_subcommand_from doctor' -l json
 complete -c deja -n '__fish_seen_subcommand_from doctor' -l offline
 complete -c deja -n '__fish_seen_subcommand_from doctor' -l deep
@@ -791,15 +803,23 @@ complete -c deja -n '__fish_seen_subcommand_from status' -l harness -r -a '%HARN
 complete -c deja -n '__fish_seen_subcommand_from status' -l json
 complete -c deja -n '__fish_seen_subcommand_from delete' -l dry-run -d 'List the files, remove nothing'
 complete -c deja -n '__fish_seen_subcommand_from delete' -l yes -d 'Do not ask'
+complete -c deja -n '__fish_seen_subcommand_from delete' -l session -r -d 'Session ID prefix'
+complete -c deja -n '__fish_seen_subcommand_from delete' -l sessions-from -r -d 'Read session IDs from file or -'
+complete -c deja -n '__fish_seen_subcommand_from delete' -l defer-rebuild -d 'Write tombstones and defer index rebuild'
+complete -c deja -n '__fish_seen_subcommand_from delete' -l json -d 'JSON output'
 complete -c deja -n '__fish_seen_subcommand_from mcp' -l context-search -d 'Serve only context_search'
 complete -c deja -n '__fish_seen_subcommand_from mcp' -l http -r -d 'Listen on Streamable HTTP address'
+complete -c deja -n '__fish_seen_subcommand_from mcp' -l unix-socket -r -d 'Listen on Unix domain socket path'
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l list
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l dry-run
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l session -r
+complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l sessions-from -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l before -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l unforget -r
 complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l all-matches
+complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l defer-rebuild
+complete -c deja -n '__fish_seen_subcommand_from forget; and not __fish_seen_subcommand_from sync' -l json
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l to -r -a '%HANDOFF_TARGETS%'
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l harness -r -a '%HARNESSES%'
@@ -828,8 +848,10 @@ complete -c deja -n '__fish_seen_subcommand_from hook-ext' -l host -x
 complete -c deja -n '__fish_seen_subcommand_from hook-ext' -l op -x
 complete -c deja -n '__fish_seen_subcommand_from hook-session-end' -l json
 complete -c deja -n '__fish_seen_subcommand_from help' -a '%COMMANDS%'
+complete -c deja -n '__fish_seen_subcommand_from help' -l all -d 'Show all commands and search flags'
 complete -c deja -n '__fish_seen_subcommand_from index' -l rebuild
 complete -c deja -n '__fish_seen_subcommand_from index' -l quiet -d 'Say nothing when it worked'
+complete -c deja -n '__fish_seen_subcommand_from index' -l allow-partial -d 'Exit 0 after partial reads'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l view -r -a 'session state spine compactions timeline lineage resources effects' -d 'Projection view'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l role -r -a '%ROLES%' -d 'Filter by role'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l filter -r -d 'Substring filter'
@@ -901,6 +923,7 @@ complete -c deja -n '__fish_seen_subcommand_from stats' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from stats' -l since -r
 complete -c deja -n '__fish_seen_subcommand_from stats' -l role -r -a '%ROLES%'
 complete -c deja -n '__fish_seen_subcommand_from update' -l force -d 'Write over a binary a package manager owns'
+complete -c deja -n '__fish_seen_subcommand_from update' -l refresh-plugins -d 'Re-apply agent plugins using the updated binary'
 complete -c deja -n '__fish_seen_subcommand_from wip' -l json
 complete -c deja -n '__fish_seen_subcommand_from log' -l last -d 'Print the most recent injected digest'
 complete -c deja -n '__fish_seen_subcommand_from log' -l json
@@ -939,12 +962,14 @@ complete -c deja -n '__fish_seen_subcommand_from done' -l undo -x -d 'Clear the 
 complete -c deja -n '__fish_seen_subcommand_from done' -l list -d 'List sessions marked done'
 complete -c deja -n '__fish_seen_subcommand_from done' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from done' -l harness -x -a '%HARNESSES%' -d 'Filter by harness'
-complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export import ssh forget' -a 'export import ssh forget'
-complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export import ssh forget' -l full
+complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -a 'export ack import ssh forget'
+complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -l full
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l include-imported
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l peer -r
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l full
+complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l defer-watermark
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -F
+complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from ack' -F
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from import' -F
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from ssh' -l pull
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from ssh' -l full
@@ -1005,7 +1030,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 else { @('--json', '--harness', '--project', '--limit') }
             }
             'bench' {
-                if ($argumentPosition -eq 1) { @('recall', 'context', 'prompt', 'block', 'ingest', 'read', 'live') }
+                if ($argumentPosition -eq 1) { @('recall', 'context', 'prompt', 'block', 'ingest', 'read', 'live', 'experience', 'blame', 'how', 'fix') }
                 elseif ($previous -eq '--seed') { @() }
                 elseif ($action -eq 'live') { @('--delivery', '--json') }
                 else { @('--json', '--seed') }
@@ -1017,10 +1042,13 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             }
             'doctor' { @('--json', '--offline', '--deep', '--all') }
             'audit' { @('--json', '--secrets', '--fail-on-secrets') }
-            'delete' { @('--dry-run', '--yes') }
+            'delete' {
+                if ($previous -in @('--session', '--sessions-from')) { @() }
+                else { @('--dry-run', '--yes', '--session', '--sessions-from', '--defer-rebuild', '--json') }
+            }
             'forget' {
-                if ($previous -in @('--session', '--project', '--before', '--unforget')) { @() }
-                else { @('--list', '--dry-run', '--session', '--project', '--before', '--unforget', '--all-matches') }
+                if ($previous -in @('--session', '--sessions-from', '--project', '--before', '--unforget')) { @() }
+                else { @('--list', '--dry-run', '--session', '--sessions-from', '--project', '--before', '--unforget', '--all-matches', '--defer-rebuild', '--json') }
             }
             { $_ -in @('handoff', 'transmute') } {
                 if ($previous -eq '--to') { $handoffTargets }
@@ -1041,7 +1069,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 else { @('--host', '--op') }
             }
             'hook-session-end' { @('--json') }
-            'index' { @('--rebuild', '-rebuild', '--quiet', '-quiet') }
+            'index' { @('--rebuild', '-rebuild', '--quiet', '-quiet', '--allow-partial', '-allow-partial') }
             'inspect' {
                 if ($previous -eq '--view') { @('session', 'state', 'spine', 'compactions', 'timeline', 'lineage', 'resources', 'effects') }
                 elseif ($previous -eq '--role') { $roles }
@@ -1097,8 +1125,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 else { @('--json', '--impact', '--year', '--html', '--redaction', '--card', '--no-index', '--harness', '--project', '--since', '--role') }
             }
             'sync' {
-                if ($argumentPosition -eq 1) { @('export', 'import', 'ssh', 'forget', '--full') }
-                elseif ($action -eq 'export' -and $previous -ne '--peer') { @('--full', '--include-imported', '--peer') }
+                if ($argumentPosition -eq 1) { @('export', 'ack', 'import', 'ssh', 'forget', '--full') }
+                elseif ($action -eq 'export' -and $previous -ne '--peer') { @('--full', '--include-imported', '--peer', '--defer-watermark') }
                 elseif ($action -eq 'ssh') { @('--pull', '--full', '--both') }
                 else { @() }
             }
@@ -1107,7 +1135,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 elseif ($previous -in @('--offset', '--limit')) { @() }
                 else { @('--json', '--harness', '--offset', '--limit') }
             }
-            'update' { @('--force') }
+            'update' { @('--force', '--refresh-plugins') }
             'wip' { @('--json') }
             'log' { @('--last', '--json', '--jsonl') }
             'view' {
@@ -1157,10 +1185,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 @('--passphrase-stdin')
             }
             'mcp' {
-                if ($previous -eq '--http') { @() }
-                else { @('--context-search', '--http') }
+                if ($previous -eq '--http' -or $previous -eq '--unix-socket') { @() }
+                else { @('--context-search', '--http', '--unix-socket') }
             }
-            'help' { $commands }
+            'help' { $commands + @('--all') }
             'ctx' {
                 if ($previous -in @('--offset', '--limit', '--filter')) { @() }
                 else { @('--offset', '--limit', '--filter') }

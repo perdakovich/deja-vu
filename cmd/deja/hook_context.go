@@ -27,6 +27,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/termwidth"
 	"github.com/vshulcz/deja-vu/internal/usage"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 const warmupRetryAfter = 10 * time.Minute
@@ -148,7 +149,7 @@ func runHookPrecompactWith(dir string, stdin io.Reader, harness string) {
 		hookengine.NewLedger(dir).ForgetSessions(input.SessionID, compactionFailureKey(input.SessionID))
 	}
 	captureCompaction(dir, input)
-	requestWarmup(dir)
+	requestWarmupIfIdle(dir)
 }
 
 // precompactHarnessArg is the value of --harness, or "". A hook never fails
@@ -889,7 +890,7 @@ func preparePostCompactionContext(seenTx *hookengine.SeenTx, dir, sessionID, tra
 		WorkspaceRoots: roots,
 		Harness:        "devin",
 	})
-	requestWarmup(dir)
+	requestWarmupIfIdle(dir)
 }
 
 func resolveContextSubagentBrief(dir, source, sessionID, parentSessionID, transcriptPath, parentTranscript, harness, ctxCWD string) string {
@@ -1502,5 +1503,7 @@ func dropHookCaches(dir string) {
 	// The marks for the sessions being written go with them: a forget that left
 	// them behind would keep hiding whatever they name for the rest of the
 	// window, and after a forget there is nothing left to hide.
-	_ = os.Remove(liveSessionsPath(dir))
+	if _, err := vault.CheckUnlocked(dir); err == nil {
+		_ = os.Remove(liveSessionsPath(dir))
+	}
 }

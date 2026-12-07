@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
@@ -26,6 +27,11 @@ type blameMode struct {
 	// AllProjects answers from the whole machine. A path names a file in this
 	// checkout, so by default sessions in other projects are left out.
 	AllProjects bool
+}
+
+var blameFlags = []string{
+	"--json", "--attribution", "--git-note", "--all", "--all-projects",
+	"--harness", "--project", "--since",
 }
 
 func parseBlame(args []string) (string, search.BlameOptions, blameMode, error) {
@@ -93,6 +99,9 @@ func parseBlame(args []string) (string, search.BlameOptions, blameMode, error) {
 					// blame widens with --all rather than a count (#3405).
 					return "", o, mode, fmt.Errorf("blame: unknown flag %q — it takes --all to show every session", a)
 				}
+				if nearestKnownFlag(a, blameFlags) != "" {
+					return "", o, mode, unknownFlag("blame", a, blameFlags)
+				}
 				return "", o, mode, fmt.Errorf("blame: unknown flag %q; a path or question that starts with a dash goes after `--`", a)
 			}
 			if strings.TrimSpace(a) == "" {
@@ -114,18 +123,6 @@ func parseBlame(args []string) (string, search.BlameOptions, blameMode, error) {
 
 var errBlameNeedsPath = errors.New("blame needs a path — `deja blame <file>` or `deja blame <file>:<line>`")
 
-func joinBlamePathCWD(cwd, raw string) string {
-	if cwd == "" || filepath.IsAbs(raw) {
-		return raw
-	}
-	head := candidatePathWithoutLine(raw)
-	if head == "" || filepath.IsAbs(head) {
-		return raw
-	}
-	suffix := raw[len(head):]
-	return filepath.Join(cwd, head) + suffix
-}
-
 func runBlame(dir string, args []string) error {
 	if handled, err := tryDaemonCLI(dir, howCwd(), "blame", args, "", os.Stdout, os.Stderr); handled {
 		return err
@@ -145,8 +142,19 @@ func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error 
 	if herr := checkHarness(&o.Harness); herr != nil {
 		return herr
 	}
-	resolvedArg := joinBlamePathCWD(cwd, path)
-	target, err := search.ResolveBlamePath(resolvedArg)
+	projDir := cwd
+	if projDir == "" {
+		projDir = howCwd()
+	}
+	if strings.TrimSpace(o.Project) != "" {
+		if ps, psErr := resolveQueryScope(QueryScopeInput{CWD: projDir, Project: o.Project, Activation: policy.ActivationSearch}); psErr == nil {
+			o.Projects = ps.Projects
+			if ps.ProjectDir != "" {
+				projDir = ps.ProjectDir
+			}
+		}
+	}
+	target, err := search.ResolveBlamePathIn(projDir, path)
 	if err != nil {
 		return err
 	}
@@ -172,7 +180,7 @@ func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error 
 	// A path names a file in this checkout. Other repos have their own
 	// internal/pool/pool.go, and their sessions are about that file, not this
 	// one; they were listed in among this project's.
-	scope := blameScope(cwd, target, o.Project, mode.AllProjects)
+	scope := blameScope(projDir, target, o.Project, mode.AllProjects)
 	wantAll := o.All
 	if len(scope) > 0 {
 		o.All = true
@@ -185,18 +193,10 @@ func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error 
 	}
 	elsewhere, onlyElsewhere := 0, false
 	if len(scope) > 0 {
-		var in []search.BlameHit
-		for _, h := range hits {
-			if howProjectMatches(h.Session.Project, scope) {
-				in = append(in, h)
-			}
-		}
-		elsewhere = len(hits) - len(in)
-		if len(in) > 0 {
-			hits = in
-		} else {
-			onlyElsewhere = len(hits) > 0
-		}
+		scoped := app.FilterBlameByScope(hits, scope)
+		hits = scoped.Filtered
+		elsewhere = scoped.Elsewhere
+		onlyElsewhere = scoped.OnlyElsewhere
 		total = len(hits)
 		o.All = wantAll
 		hits = search.CapBlame(hits, o)
@@ -278,17 +278,13 @@ func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error 
 // the working directory, --project and --all-projects all leave it to the
 // rest of the options.
 func blameScope(cwd string, target search.BlameTarget, project string, allProjects bool) []string {
-	if allProjects || strings.TrimSpace(project) != "" || cwd == "" {
-		return nil
-	}
-	rel, err := filepath.Rel(cwd, target.FullPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if allProjects || strings.TrimSpace(project) != "" || !app.TargetInsideCheckout(cwd, target.FullPath) {
 		return nil
 	}
 	return howScope(cwd, "", false)
 }
 
-func findBlameHits(dir string, target search.BlameTarget, o search.BlameOptions, activation string, progress io.Writer) ([]search.BlameHit, int, int, error) { //nolint:unparam // blame tests in blame_*_test.go pass it
+func findBlameHits(dir string, target search.BlameTarget, o search.BlameOptions, activation string, progress io.Writer) ([]search.BlameHit, int, int, error) {
 	hits, hidden, total, _, err := blameHits(dir, target, o, activation, progress, false)
 	return hits, hidden, total, err
 }
@@ -312,7 +308,7 @@ func blameHits(dir string, target search.BlameTarget, o search.BlameOptions, act
 }
 
 func blameHitsForClient(dir string, target search.BlameTarget, o search.BlameOptions, activation, clientName string, progress io.Writer, stale bool) ([]search.BlameHit, int, int, bool, error) {
-	query := search.Options{Query: target.Stem, Harness: o.Harness, Project: o.Project, Since: o.Since, All: true}
+	query := search.Options{Query: target.Stem, Harness: o.Harness, Project: o.Project, Projects: o.Projects, Since: o.Since, All: true}
 	refreshing := false
 	if stale {
 		var err error

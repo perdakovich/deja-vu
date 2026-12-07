@@ -3,6 +3,7 @@ package sources
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"time"
 )
@@ -41,6 +42,19 @@ func sqliteRows(cmd *sqliteRead) (*json.Decoder, error) {
 	return dec, nil
 }
 
+// sqliteRowError turns a JSON decode or token failure on sqliteRows stdout into
+// the underlying child error, captured stderr, or unexpected-output diagnostic.
+func sqliteRowError(cmd *sqliteRead, err error) error {
+	werr, killedLive := cmd.abortWait()
+	if werr != nil {
+		return werr
+	}
+	if killedLive {
+		return errors.New("unexpected non-JSON output on sqlite3 stdout")
+	}
+	return cmd.badJSONError(err)
+}
+
 // sqliteObjects decodes the same one-object-per-line answer from output small
 // enough to have been buffered — the side lookups a reader makes beside its
 // main pass.
@@ -50,7 +64,7 @@ func sqliteObjects[T any](b []byte) ([]T, error) {
 	dec.UseNumber()
 	for dec.More() {
 		var r T
-		if err := dec.Decode(&r); err != nil {
+		if err := sqliteDecodeRow(dec, &r); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

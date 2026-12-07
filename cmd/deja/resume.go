@@ -25,9 +25,16 @@ import (
 // tests never spawn real browser windows.
 var resumeLauncher serve.Launcher = serve.NewDesktopLauncher()
 
+// execInteractive hands the terminal over to a resumed or handed-off harness.
+// Overridden in tests so --exec cases never replace the test binary.
+var execInteractive = proc.ExecInteractive
+
+var resumeFlags = []string{"--exec", "--write-back", "--app"}
+
 // runResume turns a found session into the command that reopens it in its
-// native harness. Prints the command by default; --exec runs it with the
-// terminal attached (or focuses/opens the browser tab for web/Carve sessions).
+// native harness. Prints the command by default; --exec hands the terminal over
+// to it, replacing this process via execve on Unix (or focuses/opens the
+// browser tab for web/Carve sessions).
 func runResume(dir string, args []string, stdout io.Writer) error {
 	if len(args) < 1 {
 		return idPrefixNeeded(dir, "resume needs an id prefix", "resume needs an id prefix (see `deja last`)")
@@ -51,7 +58,7 @@ func runResume(dir string, args []string, stdout io.Writer) error {
 		// stray word, silently replaced the id and the refusal named it as the
 		// session that was missing (#2251).
 		if strings.HasPrefix(a, "-") && a != "-" {
-			return fmt.Errorf("resume: unknown flag %q — it takes an id-prefix, --write-back, --exec and --app", a)
+			return unknownFlag("resume", a, resumeFlags)
 		}
 		sel, serr := cliarg.ParseSelector(a)
 		if serr != nil {
@@ -145,12 +152,7 @@ func runResume(dir string, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c := proc.InteractiveCommandContext(context.Background(), parts[0], parts[1:]...)
-	if dir != "" {
-		c.Dir = dir
-	}
-	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return c.Run()
+	return execInteractive(dir, parts)
 }
 
 func openWebResumeSession(s model.Session) error {
@@ -374,6 +376,38 @@ var crushSessionID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA
 // their sub-agent runs on its own.
 var subagentNotReopened = map[string]bool{
 	"kimi": true, "qwen": true, "gigacode": true, "muse": true, "codebuddy": true, "devin": true, "gemini": true, "cursor": true,
+}
+
+// resumeCodeBuddySession reopens a CodeBuddy Code session. `codebuddy -r <id>`
+// looks the id up under the folder of the directory it runs in and answers
+// "No conversation found" from any other, like qwen (#4707).
+func resumeCodeBuddySession(s model.Session) (string, string, error) {
+	short := digest.Short(s.ID)
+	// The IDE before 5.x kept its history in its own store, which the CLI's
+	// -r cannot open. Opening a conversation in IDE 5.x converts it into a
+	// transcript under the same id; an index row that still names the 4.x
+	// index.json resumes from that transcript.
+	if sources.IsCodeBuddyIDE4Session(s.Path) {
+		converted := sources.CodeBuddyIDE4ConvertedTranscript(s.Path)
+		if converted == "" {
+			return "", "", fmt.Errorf("codebuddy session %s is a CodeBuddy IDE 4.x conversation, which `codebuddy -r` cannot open — opening it in CodeBuddy IDE 5.x converts it to a transcript deja reads, after which `deja resume` works — `deja show %s` has the conversation", short, short)
+		}
+		s.Path = converted
+	}
+	if sources.IsWorkBuddyTranscript(s.Path) {
+		return "", "", fmt.Errorf("session %s is WorkBuddy's, and deja knows no command that reopens one — `deja show %s` has the conversation", short, short)
+	}
+	dir := sources.CodeBuddySessionDir(s.Path)
+	if dir == "" {
+		return "", "", fmt.Errorf("codebuddy session %s records no directory, and `codebuddy -r` finds a session only from the one it ran in — `deja show %s` has the conversation", short, short)
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return "", "", fmt.Errorf("codebuddy session %s ran in %s, which is gone, and `codebuddy -r` finds a session only from there — `deja show %s` has the conversation", short, dir, short)
+	}
+	// -c too: CodeBuddy gives SessionStart context to the model on a resume
+	// only with `continue` set, and the -r id still picks the session.
+	// Without it the recall was logged and never arrived (#4718).
+	return dir, "codebuddy -c -r " + s.ID, nil
 }
 
 func resumeQwenFamilySession(s model.Session, bin string, sessionDir func(string) (string, bool)) (string, string, error) {
@@ -757,24 +791,7 @@ func resumeHarnessCommand(s model.Session) (string, string, error) {
 		}
 		return "", "reasonix --resume " + s.Path, nil
 	case "codebuddy":
-		// `codebuddy -r <id>` looks the id up under the folder of the
-		// directory it runs in and answers "No conversation found" from any
-		// other, like qwen (#4707).
-		short := digest.Short(s.ID)
-		if sources.IsWorkBuddyTranscript(s.Path) {
-			return "", "", fmt.Errorf("session %s is WorkBuddy's, and deja knows no command that reopens one — `deja show %s` has the conversation", short, short)
-		}
-		dir := sources.CodeBuddySessionDir(s.Path)
-		if dir == "" {
-			return "", "", fmt.Errorf("codebuddy session %s records no directory, and `codebuddy -r` finds a session only from the one it ran in — `deja show %s` has the conversation", short, short)
-		}
-		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-			return "", "", fmt.Errorf("codebuddy session %s ran in %s, which is gone, and `codebuddy -r` finds a session only from there — `deja show %s` has the conversation", short, dir, short)
-		}
-		// -c too: CodeBuddy gives SessionStart context to the model on a
-		// resume only with `continue` set, and the -r id still picks the
-		// session. Without it the recall was logged and never arrived (#4718).
-		return dir, "codebuddy -c -r " + s.ID, nil
+		return resumeCodeBuddySession(s)
 	case "qwen":
 		return resumeQwenFamilySession(s, "qwen", sources.QwenSessionDir)
 	case "gigacode":

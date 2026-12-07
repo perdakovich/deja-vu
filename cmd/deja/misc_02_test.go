@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -543,7 +544,7 @@ func TestHookPromptToolAfterSessionEndCompletion(t *testing.T) {
 }
 
 func TestSearchAndStatsRoleAndHarnessCompletion(t *testing.T) {
-	roles := strings.Join(knownRoles, " ")
+	roles := strings.Join(app.KnownRoles(), " ")
 	bash := emittedCompletion(t, "bash")
 	for _, cmd := range []string{"stats", "search"} {
 		block := shellCommandBlock("bash", bash, cmd)
@@ -2668,7 +2669,9 @@ func checkCompletionDispatch(t *testing.T, cases []completionDispatchCase) {
 						flags, body = []string{"--noprofile", "--norc"}, script+drive
 					case "zsh":
 						// Capture the dispatched specs without depending on an interactive ZLE.
-						stub := "compdef() { :; }; _arguments() { print -rl -- \"$@\"; }; _values() { shift; print -rl -- \"$@\"; };\n"
+						// _describe stands in for the command list the real function shows
+						// beside the flag specs; the cases below only assert on those.
+						stub := "compdef() { :; }; _arguments() { print -rl -- \"$@\"; }; _values() { shift; print -rl -- \"$@\"; }; _describe() { :; };\n"
 						drive := fmt.Sprintf("\nwords=(%s)\nCURRENT=%d\n_deja\n", strings.Join(quoted, " "), len(tc.words))
 						flags, body = []string{"-f"}, stub+script+drive
 					case "fish":
@@ -2709,15 +2712,49 @@ func checkCompletionDispatch(t *testing.T, cases []completionDispatchCase) {
 
 func TestBenchCompletionDispatch(t *testing.T) {
 	checkCompletionDispatch(t, []completionDispatchCase{
-		{[]string{"deja", "bench", ""}, []string{"recall", "context", "prompt", "block", "ingest", "read", "live"}, []string{}},
+		{[]string{"deja", "bench", ""}, []string{"recall", "context", "prompt", "block", "ingest", "read", "live", "experience", "blame", "how", "fix"}, []string{}},
 		{[]string{"deja", "bench", "context", "--"}, []string{"--json", "--seed"}, []string{}},
 		{[]string{"deja", "bench", "prompt", "--"}, []string{"--json", "--seed"}, []string{}},
 		{[]string{"deja", "bench", "block", "--"}, []string{"--json", "--seed"}, []string{}},
 		{[]string{"deja", "bench", "ingest", "--"}, []string{"--json", "--seed"}, []string{}},
 		{[]string{"deja", "bench", "read", "--"}, []string{"--json", "--seed"}, []string{}},
 		{[]string{"deja", "bench", "recall", "--"}, []string{"--json", "--seed"}, []string{"--delivery"}},
+		{[]string{"deja", "bench", "experience", "--"}, []string{"--json", "--seed"}, []string{"--delivery"}},
+		{[]string{"deja", "bench", "blame", "--"}, []string{"--json", "--seed"}, []string{"--delivery"}},
+		{[]string{"deja", "bench", "how", "--"}, []string{"--json", "--seed"}, []string{"--delivery"}},
+		{[]string{"deja", "bench", "fix", "--"}, []string{"--json", "--seed"}, []string{"--delivery"}},
 		{[]string{"deja", "bench", "live", "--"}, []string{"--delivery", "--json"}, []string{"--seed"}},
 	})
+}
+
+// The modes bench accepts are documented on its help page. `experience` was in
+// none of the four scripts, so `deja bench <Tab>` could not spell the mode the
+// help page prints, and the next mode to ship can drift the same way (#6314).
+func TestBenchCompletionOffersEveryDocumentedMode(t *testing.T) {
+	var modes []string
+	for _, entry := range helpEntries {
+		if entry.name != "bench" {
+			continue
+		}
+		for _, line := range entry.usage {
+			fields := strings.Fields(line)
+			if len(fields) < 3 || fields[0] != "deja" || fields[1] != "bench" {
+				continue
+			}
+			modes = append(modes, strings.Split(fields[2], "|")...)
+		}
+	}
+	if len(modes) == 0 {
+		t.Fatal("helpEntries has no bench usage line to read the modes from")
+	}
+	for _, shell := range completionTestShells {
+		block := shellCommandBlock(shell, emittedCompletion(t, shell), "bench")
+		for _, mode := range modes {
+			if !strings.Contains(block, mode) {
+				t.Errorf("%s bench block does not offer documented mode %q:\n%s", shell, mode, block)
+			}
+		}
+	}
 }
 
 func TestBlameCompletionDispatch(t *testing.T) {
@@ -2742,7 +2779,7 @@ func TestFilesHowCompletionDispatch(t *testing.T) {
 func TestIndexQuietCompletionDispatch(t *testing.T) {
 	checkCompletionDispatch(t, []completionDispatchCase{
 		{[]string{"deja", "search", "foo", "--"}, []string{"--limit"}, []string{"--quiet", "-quiet"}},
-		{[]string{"deja", "index", "--"}, []string{"--rebuild", "--quiet"}, []string{"--json", "--limit"}},
+		{[]string{"deja", "index", "--"}, []string{"--rebuild", "--quiet", "--allow-partial"}, []string{"--json", "--limit"}},
 	})
 }
 
@@ -2751,10 +2788,10 @@ func TestIndexQuietCompletionDispatch(t *testing.T) {
 // script names the flag exactly once, on its index line.
 func TestQuietIsOfferedOnlyByIndex(t *testing.T) {
 	for _, tc := range []struct{ shell, flag, line string }{
-		{"bash", "--quiet", `compgen -W "--rebuild -rebuild --quiet -quiet"`},
+		{"bash", "--quiet", `compgen -W "--rebuild -rebuild --quiet -quiet --allow-partial -allow-partial"`},
 		{"zsh", "'--quiet[", "'--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet["},
 		{"fish", "-l quiet", "__fish_seen_subcommand_from index' -l quiet"},
-		{"powershell", "'--quiet'", "'index' { @('--rebuild', '-rebuild', '--quiet', '-quiet') }"},
+		{"powershell", "'--quiet'", "'index' { @('--rebuild', '-rebuild', '--quiet', '-quiet', '--allow-partial', '-allow-partial') }"},
 	} {
 		script := emittedCompletion(t, tc.shell)
 		if n := strings.Count(script, tc.flag); n != 1 {
@@ -2764,6 +2801,16 @@ func TestQuietIsOfferedOnlyByIndex(t *testing.T) {
 			t.Errorf("%s completion does not offer %s to index", tc.shell, tc.flag)
 		}
 	}
+}
+
+// The first word listed the commands in all four shells, but only bash and
+// PowerShell also listed --version there. zsh and fish turned `deja --<Tab>`
+// into nothing, so the flag a fresh install reaches for first was the one the
+// completion would not spell out (#6315).
+func TestTopLevelVersionCompletionDispatch(t *testing.T) {
+	checkCompletionDispatch(t, []completionDispatchCase{
+		{[]string{"deja", "--"}, []string{"--version"}, []string{}},
+	})
 }
 
 func TestInstallCompletionDispatch(t *testing.T) {
@@ -2904,9 +2951,9 @@ func TestLastAndStatsCompletionValueDispatch(t *testing.T) {
 
 		// Known value lists and ordinary flag suggestions must still work.
 		{"deja last --harness <Tab>", sources.HarnessNames()},
-		{"deja last --role <Tab>", knownRoles},
+		{"deja last --role <Tab>", app.KnownRoles()},
 		{"deja stats --harness <Tab>", sources.HarnessNames()},
-		{"deja stats --role <Tab>", knownRoles},
+		{"deja stats --role <Tab>", app.KnownRoles()},
 		{"deja last <Tab>", lastFlags},
 		{"deja stats <Tab>", statsFlags},
 	}
@@ -3107,10 +3154,11 @@ func TestCompletionSubstitutesEveryPlaceholder(t *testing.T) {
 // PowerShell kept two copies of the old list after that, because this test
 // never looked at it. (#5017)
 func TestCompletionOffersEveryRole(t *testing.T) {
-	if len(knownRoles) < 5 {
-		t.Fatalf("knownRoles holds %d entries, so this test proves nothing", len(knownRoles))
+	roles := app.KnownRoles()
+	if len(roles) < 5 {
+		t.Fatalf("KnownRoles holds %d entries, so this test proves nothing", len(roles))
 	}
-	want := strings.Join(knownRoles, " ")
+	want := strings.Join(roles, " ")
 	for _, shell := range completionTestShells {
 		script := emittedCompletion(t, shell)
 		if !strings.Contains(script, want) {

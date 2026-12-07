@@ -276,11 +276,3 @@ func TestRareBridgeTwoHopAssociativeAndTypedChannels(t *testing.T) {
 		}
 	})
 }
-
-func hitIDs(hits []Hit) []string {
-	ids := make([]string, len(hits))
-	for i, h := range hits {
-		ids[i] = h.Session.ID
-	}
-	return ids
-}

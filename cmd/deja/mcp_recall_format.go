@@ -4,17 +4,19 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/search"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 // decorateRecallHits puts every line in its author's words, and the person's
@@ -112,7 +114,7 @@ func recallPageFooter(b *strings.Builder, hits []search.Hit, result index.Search
 		if pageFull {
 			page = " (page full)"
 		}
-		more = fmt.Sprintf("\n%s more %s%s — call recall again with offset=%d.\n", aboutCount(left, about), what, page, offset+served)
+		more = fmt.Sprintf("\n%s more %s%s — call recall again with offset=%d.\n", app.AboutCount(left, about), what, page, offset+served)
 	}
 	// The move the paging line cannot offer. A hit quotes at most three of its
 	// matches, so a session that matched hundreds of times arrives as a
@@ -184,7 +186,7 @@ func writeRecallLead(b *strings.Builder, result index.SearchResult, hits []searc
 	}
 	switch {
 	case result.Stemmed, result.Fuzzy:
-		writeFormsLine(b, result)
+		writeFormsLine(b, result, absent && !cover.aboutIt())
 	case result.Tier == search.TierError:
 		fmt.Fprintln(b, "No exact match; these sessions hit the same error (matched by signature).")
 	case result.Directory != "" && strictShown == 0:
@@ -251,13 +253,109 @@ func writeRecallLead(b *strings.Builder, result index.SearchResult, hits []searc
 	return namesTheAsked, saidNothing
 }
 
+const maxRecallFormsPerToken = 3
+
 // writeFormsLine names the word forms or close spellings the ladder used.
-func writeFormsLine(b *strings.Builder, result index.SearchResult) {
+func writeFormsLine(b *strings.Builder, result index.SearchResult, omitExpansions bool) {
+	items := recallFormsSummary(result.Variants, result.Stemmed, omitExpansions)
+	if len(items) == 0 {
+		return
+	}
 	how := "word forms"
 	if !result.Stemmed {
 		how = "close spellings"
 	}
-	fmt.Fprintf(b, "No exact match; using %s: %s\n", how, joinWordsCapped(fuzzySummary(result.Variants)))
+	fmt.Fprintf(b, "No exact match; using %s: %s\n", how, joinWordsCapped(items))
+}
+
+func recallFormsSummary(variants map[string][]string, stemmed, omitExpansions bool) []string {
+	if len(variants) == 0 {
+		return nil
+	}
+	tokens := make([]string, 0, len(variants))
+	for tok := range variants {
+		tokens = append(tokens, tok)
+	}
+	slices.Sort(tokens)
+	var out []string
+	for _, token := range tokens {
+		ignored := false
+		seen := make(map[string]bool)
+		var kept []string
+		for _, value := range variants[token] {
+			if value == "" {
+				ignored = true
+				continue
+			}
+			if omitExpansions || value == token || seen[value] {
+				continue
+			}
+			if stemmed && !isCleanStemVariant(token, value) {
+				continue
+			}
+			seen[value] = true
+			kept = append(kept, value)
+		}
+		if ignored {
+			out = append(out, token+" (ignored: no session matches it with the rest)")
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		slices.SortFunc(kept, func(a, b string) int {
+			if ca, cb := utf8.RuneCountInString(a), utf8.RuneCountInString(b); ca != cb {
+				return ca - cb
+			}
+			return strings.Compare(a, b)
+		})
+		if len(kept) > maxRecallFormsPerToken {
+			kept = kept[:maxRecallFormsPerToken]
+		}
+		if len(kept) == 1 {
+			out = append(out, token+" -> "+kept[0])
+		} else {
+			out = append(out, token+" -> "+strings.Join(kept, "/"))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func isCleanStemVariant(token, value string) bool {
+	hasNoise := func(s string, digits bool) bool {
+		for _, r := range s {
+			if digits && unicode.IsDigit(r) {
+				return true
+			}
+			if !digits && (r == '_' || r == '-' || r == '/' || r == '.') {
+				return true
+			}
+		}
+		return false
+	}
+	if (hasNoise(value, true) && !hasNoise(token, true)) || (hasNoise(value, false) && !hasNoise(token, false)) {
+		return false
+	}
+	tr := []rune(strings.ToLower(strings.TrimSpace(token)))
+	vr := []rune(strings.ToLower(strings.TrimSpace(value)))
+	if len(tr) < 3 || len(vr) < 3 {
+		return false
+	}
+	if len(vr) > len(tr)+5 || len(tr) > len(vr)+4 {
+		return false
+	}
+	lcp := commonPrefixRunes(tr, vr)
+	return lcp >= 3 && lcp >= (len(tr)+1)/2
+}
+
+func commonPrefixRunes(a, b []rune) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
 }
 
 // writeRecallHitProgressive renders a progressive 4 KB recall card:
@@ -927,16 +1025,7 @@ func markCut(s string) string {
 }
 
 func trimUTF8(s string, budget int) string {
-	if budget <= 0 {
-		return ""
-	}
-	if len(s) <= budget {
-		return s
-	}
-	for budget > 0 && !utf8.RuneStart(s[budget]) {
-		budget--
-	}
-	return s[:budget]
+	return utf8cut.Bytes(s, budget)
 }
 
 // recallRank runs one recall search and turns its sessions into ranked hits.
@@ -958,23 +1047,13 @@ var recallSearch = index.SearchWithRecoveryDetailed
 // recallRankFromWithLive is recallRankWithLive on a search already run.
 func recallRankFromWithLive(dir, q string, o search.Options, result index.SearchResult, live map[string]bool, liveKnown bool) (index.SearchResult, search.Options, []search.Hit, int, error) {
 	var err error
-	ss := withoutScoped(result)
+	ss := app.WithoutScopedSessions(result.Sessions, result.Unread)
 	if liveKnown {
 		ss = withoutExcludedSessions(ss, live)
 	} else {
 		ss = withoutLiveSessions(dir, ss)
 	}
-	o.Tier = result.Tier
-	o.Unread = result.Unread
-	if result.Stemmed {
-		o.Stemmed = true
-		o.FuzzyVariants = result.Variants
-	} else if result.Fuzzy {
-		o.FuzzyVariants = result.Variants
-	}
-	if o.Tier == search.TierClose && o.FuzzyVariants == nil {
-		o.FuzzyVariants = result.Variants
-	}
+	app.ApplySearchResult(&o, searchLadderInput(result))
 	var hits []search.Hit
 	if result.Tier == search.TierError {
 		hits = search.ErrorHits(ss, o.Query)
@@ -987,7 +1066,7 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 		return index.SearchResult{}, o, nil, 0, err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
-	policyHidden += unreadWithheld(result)
+	policyHidden += app.UnreadWithheld(result.Unread)
 	o.Activation = policy.ActivationMCP
 	if !embedOff() {
 		hits = maybeRerank(dir, hits, o, os.Stderr)
@@ -1006,52 +1085,6 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 		search.LiftNotesAboveTheirSource(hits)
 	}
 	return result, o, hits, policyHidden, nil
-}
-
-// withoutScoped is what a search read for its own ranking: the sessions
-// read only so a project's answer could be cut from it are left out.
-func withoutScoped(r index.SearchResult) []model.Session {
-	if r.Unread == nil || len(r.Unread.Scoped) == 0 {
-		return r.Sessions
-	}
-	out := make([]model.Session, 0, len(r.Sessions))
-	for _, s := range r.Sessions {
-		if !r.Unread.Scoped[s.Key()] {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// unreadWithheld is how many matching sessions the trust policy kept out of
-// the pool, which the filter after ranking never sees.
-func unreadWithheld(r index.SearchResult) int {
-	if r.Unread == nil {
-		return 0
-	}
-	return r.Unread.Withheld
-}
-
-// unreadEstimated says unreadSessions is an estimate: retrieval scaled it
-// from a sample rather than checking each unread session against the text.
-func unreadEstimated(r index.SearchResult) bool {
-	return r.Unread != nil && r.Unread.Estimated
-}
-
-// aboutCount is n, said as an estimate when about is set.
-func aboutCount(n int, about bool) string {
-	if about {
-		return fmt.Sprintf("about %d", n)
-	}
-	return strconv.Itoa(n)
-}
-
-// unreadSessions is how many matching sessions retrieval left unread.
-func unreadSessions(r index.SearchResult) int {
-	if r.Unread == nil {
-		return 0
-	}
-	return r.Unread.Sessions
 }
 
 // inProjectHits keeps the hits whose session belongs to one of names.

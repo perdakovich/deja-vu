@@ -15,11 +15,12 @@ const mcpLateMinRoom = 1024
 
 // withLateLocked puts the answers of other recalls from the SAME MCP session
 // that finished after their deadline note on top of a tools/call reply, each
-// once. On shared HTTP listeners, Mcp-Session-Id strictly isolates sessions so
-// one client never receives another client's late answers, and anonymous HTTP
-// requests without a session ID never piggyback or share late state.
-func (s *mcpServer) withLateLocked(p *mcpPending, result any) any {
-	if s.contextOnly || p == nil || p.anonymousHTTP || p.method != "tools/call" {
+// once. Only answers that came from sessions go out: a miss or a building note
+// told the agent nothing it needs to read twice. The reply as a whole stays
+// within the largest page a deja call returns.
+func (s *mcpServer) withLateLocked(key string, result any) any {
+	scope, rest, ok := mcpSplitCallKey(key)
+	if s.contextOnly || !ok || !strings.HasPrefix(rest, "tools/call\x00") {
 		return result
 	}
 	m, ok := result.(map[string]any)
@@ -31,8 +32,9 @@ func (s *mcpServer) withLateLocked(p *mcpPending, result any) any {
 		return result
 	}
 	var keys []string
+	wantPrefix := scope + "tools/call\x00"
 	for k, l := range s.late {
-		if k != p.key && l.sessionID == p.sessionID && l.served > 0 && l.code == 0 && time.Since(l.at) < mcpLateTTL {
+		if strings.HasPrefix(k, wantPrefix) && k != key && l.served > 0 && l.code == 0 && time.Since(l.at) < mcpLateTTL {
 			keys = append(keys, k)
 		}
 	}

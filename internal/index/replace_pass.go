@@ -55,6 +55,7 @@ type replacePass struct {
 	compactedKeys       map[string]bool
 	unreadMsgs          map[string][]model.Message
 	keptOwner, keptCopy map[string]string
+	reprojected         map[string]bool
 }
 
 // run reads the changed files and the copies beside them, then writes the index.
@@ -169,7 +170,7 @@ func (rp *replacePass) read(p string, f FileState) {
 	}
 	r, read := rp.readAhead[p]
 	if !read {
-		r.sessions, r.at, r.again, r.err = readSettled(p, f, func() ([]model.Session, error) { return parseChangedFile(rp.harness, p, rp.old.Files[p]) })
+		r.sessions, r.at, r.again, r.err = readSettledDelta(rp.harness, p, f, rp.old.Files[p])
 	}
 	ss, f, again, readErr := r.sessions, r.at, r.again, r.err
 	if readErr != nil {
@@ -910,6 +911,7 @@ func (rp *replacePass) commit() error {
 		}
 	}
 	settleCopies(&rp.m, rp.old.Sessions, rp.changed, rp.replacements)
+	carryDatabaseStoreCursors(rp.m.Files, rp.old.Files, rp.changed)
 	setDatabaseStoreWatermarks(rp.m.Files, rp.m.Sessions)
 	rp.m.RecordStrings = rp.tbl.strs
 	_ = rp.offsets.write(rp.tmp)
@@ -941,6 +943,9 @@ func (rp *replacePass) commit() error {
 	// as a full build would not write it (#4441).
 	fixSessions, fixKeys := fixSessionsForPass(rp.tmp, rp.old, rp.m, rp.replacements, rp.replaceKeys)
 	mergeFixes(rp.dir, rp.tmp, sessionKeys(rp.m), fixSessions, fixKeys)
+	if len(rp.reprojected) > 0 && !rp.m.SearchOnly {
+		reprojectFixes(rp.tmp, rp.m.Sessions, rp.reprojected)
+	}
 	// The sessions this pass changed, and those whose row moved to another
 	// copy; the rest are carried as they were.
 	changedKeys := maps.Clone(rp.dropped)
@@ -949,5 +954,6 @@ func (rp *replacePass) commit() error {
 	failRedo := maps.Clone(changedKeys)
 	buildCommandFailsFromIndex(rp.tmp, carriedCommandFailState(rp.dir, rp.old, rp.tmp, rp.m.Generation, failRedo), failRedo)
 	updateReceipts(rp.dir, rp.tmp, rp.m, changedKeys)
+	refreshExperienceSidecarLocked(rp.tmp, rp.m, changedKeys)
 	return rp.swap()
 }

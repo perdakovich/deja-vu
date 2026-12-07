@@ -179,15 +179,19 @@ func parseQwenScan(path string, scan func(func(map[string]any)) error) ([]model.
 }
 
 func parseQwenFamilyScan(harness, root, path string, scan func(func(map[string]any)) error) ([]model.Session, error) {
+	base := qwenFamilyProjectDirBase(root, path)
+	fromDir := false
 	project := cwdProjectName(qwenFamilyTranscriptCWD(root, path))
 	if project == "" {
 		project = claudeProjectName(projectDir(filepath.Join(root, "projects"), path))
+		fromDir = true
 	}
 	s := model.Session{
-		Harness: harness,
-		ID:      strings.TrimSuffix(filepath.Base(path), ".jsonl"),
-		Project: project,
-		Path:    path,
+		Harness:        harness,
+		ID:             strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+		Project:        project,
+		ProjectFromDir: fromDir,
+		Path:           path,
 	}
 	// A sub-agent's log sits under the session that spawned it, and its
 	// records may carry that session's id: it keeps an id of its own so it is
@@ -209,6 +213,14 @@ func parseQwenFamilyScan(harness, root, path string, scan func(func(map[string]a
 	// harness, so the branch's own recall can leave it out.
 	forkedFrom := ""
 	err := scan(func(m map[string]any) {
+		if s.ProjectFromDir {
+			if cwd, _ := m["cwd"].(string); cwd != "" && (base == "" || qwenFolderIs(cwd, base)) {
+				if name := cwdProjectName(cwd); name != "" {
+					s.Project = name
+					s.ProjectFromDir = false
+				}
+			}
+		}
 		typ, _ := m["type"].(string)
 		if ff, ok := m["forkedFrom"].(map[string]any); ok && forkedFrom == "" {
 			forkedFrom, _ = ff["sessionId"].(string)
@@ -522,6 +534,44 @@ func qwenText(v any) string {
 	return b.String()
 }
 
+// UnwrapMCPCommandHeader strips leading harness/MCP wrapper lines (pre-tool
+// argument notices, timestamps, and `[runner | exit=N]` brackets) from s so
+// failure signature matching sees the first line of the command's own output.
+func UnwrapMCPCommandHeader(s string) string {
+	lines := strings.Split(s, "\n")
+	i := 0
+	stripped := false
+	for i < len(lines) {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "A pre-tool hook changed ") ||
+			strings.HasPrefix(trimmed, "Created At:") ||
+			strings.HasPrefix(trimmed, "Completed At:") {
+			if trimmed != "" {
+				stripped = true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if closeIdx := strings.Index(trimmed, "]"); closeIdx > 0 && strings.Contains(trimmed[:closeIdx], "| exit=") {
+				stripped = true
+				rest := strings.TrimSpace(trimmed[closeIdx+1:])
+				if rest == "" {
+					i++
+					continue
+				}
+				lines[i] = rest
+			}
+		}
+		break
+	}
+	if !stripped {
+		return s
+	}
+	return strings.TrimSpace(strings.Join(lines[i:], "\n"))
+}
+
 // UnwrapShellReport strips the frame gemini and qwen put around a command's
 // output before handing it to the model. Gemini fences it in
 // <untrusted_context> with an "Output:" marker; qwen writes a labelled report —
@@ -532,6 +582,7 @@ func qwenText(v any) string {
 // index and the failure hook both read it through here, so the error a pair is
 // stored under is the one the hook looks up (#4256).
 func UnwrapShellReport(s string) string {
+	s = UnwrapMCPCommandHeader(s)
 	if !strings.Contains(s, "Output:") {
 		return s
 	}

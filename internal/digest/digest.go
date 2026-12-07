@@ -21,6 +21,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 // ShareBudget is the byte budget Share uses when given none.
@@ -502,16 +503,7 @@ func cutMarked(s string, n int) string {
 
 // UTF8SafeCut cuts s to at most n bytes without splitting a rune.
 func UTF8SafeCut(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	if n >= len(s) {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
+	return utf8cut.Bytes(s, n)
 }
 
 // ProjectNameCandidates is every name the sessions of the project at cwd may
@@ -829,6 +821,9 @@ func IsAgentArtifact(text string) bool {
 	if IsCompactionSummary(trimmed) || IsHookStatusLine(trimmed) || isReviewVerdict(trimmed) || harnessNotice(trimmed) {
 		return true
 	}
+	if rest, ok := StripAgentsBlock(trimmed); ok && strings.TrimSpace(rest) == "" {
+		return true
+	}
 	// Harness preambles injected as user turns: <environment_context>,
 	// <user_instructions> and similar XML-wrapped plumbing.
 	if strings.HasPrefix(trimmed, "<") && strings.Contains(trimmed, "</") {
@@ -848,7 +843,7 @@ func IsAgentArtifact(text string) bool {
 	// the first few hundred bytes — listings and tables sit far below prose.
 	if len(trimmed) > 400 {
 		letters, others := 0, 0
-		for _, r := range trimmed[:400] {
+		for _, r := range UTF8SafeCut(trimmed, 400) {
 			switch {
 			case r == ' ':
 			case unicode.IsLetter(r):

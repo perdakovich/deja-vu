@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 // `kiro-cli chat --no-interactive` writes nothing under ~/.kiro/sessions: the
@@ -38,7 +39,7 @@ func kiroDataDir() string {
 		}
 		return filepath.Join(app, "kiro-cli")
 	}
-	data := os.Getenv("XDG_DATA_HOME")
+	data := ospaths.XDGDataHome()
 	if data == "" {
 		data = filepath.Join(Home(), ".local", "share")
 	}
@@ -93,8 +94,7 @@ func parseKiroDBWhere(db, where string) ([]model.Session, error) {
 			Updated int64           `json:"updated"`
 		}
 		if err := dec.Decode(&r); err != nil {
-			_ = cmd.Wait()
-			return nil, fmt.Errorf("bad sqlite json: %w", err)
+			return nil, sqliteRowError(cmd, err)
 		}
 		rows++
 		if r.ID == "" {
@@ -117,8 +117,7 @@ func parseKiroDBWhere(db, where string) ([]model.Session, error) {
 		out = append(out, s)
 	}
 	if _, err := dec.Token(); err != nil && err != io.EOF {
-		_ = cmd.Wait()
-		return nil, err
+		return nil, sqliteRowError(cmd, err)
 	}
 	if err := cmd.Wait(); err != nil {
 		if rows == 0 {
@@ -247,6 +246,6 @@ func KiroDBSessionDir(db, id string) string {
 	if dec.More() && dec.Decode(&r) != nil {
 		r.Key = ""
 	}
-	_ = cmd.Wait()
+	_, _ = cmd.abortWait()
 	return r.Key
 }

@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,19 +76,17 @@ type mcpServer struct {
 	contextOnly bool
 	handler     func(string, rpcRequest) (any, int, string)
 
-	mu             sync.Mutex
-	werr           error
-	pending        map[string]*mcpPending // by session+request id
-	running        map[string]*mcpWork    // by call key
-	late           map[string]mcpLate     // by call key
-	sessionClients map[string]string      // by HTTP Mcp-Session-Id -> clientInfo.name
+	mu      sync.Mutex
+	werr    error
+	pending map[string]*mcpPending // by session+request id
+	running map[string]*mcpWork    // by call key
+	late    map[string]mcpLate     // by call key
 }
 
 type mcpPending struct {
 	id            any
+	pendingKey    string
 	key           string
-	method        string
-	sessionID     string
 	anonymousHTTP bool
 	answered      bool
 	cancelled     bool
@@ -98,11 +99,10 @@ type mcpWork struct {
 }
 
 type mcpLate struct {
-	result    any
-	code      int
-	msg       string
-	at        time.Time
-	sessionID string
+	result any
+	code   int
+	msg    string
+	at     time.Time
 	// served is how many sessions the answer came from; label names the
 	// call for an agent that has moved on to another.
 	served int
@@ -111,33 +111,14 @@ type mcpLate struct {
 
 func newMCPServer(dir string, enc *json.Encoder) *mcpServer {
 	return &mcpServer{
-		dir:            dir,
-		enc:            enc,
-		slots:          make(chan struct{}, mcpWorkers),
-		handler:        mcpHandler,
-		pending:        map[string]*mcpPending{},
-		running:        map[string]*mcpWork{},
-		late:           map[string]mcpLate{},
-		sessionClients: map[string]string{},
+		dir:     dir,
+		enc:     enc,
+		slots:   make(chan struct{}, mcpWorkers),
+		handler: mcpHandler,
+		pending: map[string]*mcpPending{},
+		running: map[string]*mcpWork{},
+		late:    map[string]mcpLate{},
 	}
-}
-
-func (s *mcpServer) setSessionClient(sessionID, clientName string) {
-	if sessionID == "" {
-		return
-	}
-	s.mu.Lock()
-	s.sessionClients[sessionID] = clientName
-	s.mu.Unlock()
-}
-
-func (s *mcpServer) sessionClient(sessionID string) string {
-	if sessionID == "" {
-		return ""
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sessionClients[sessionID]
 }
 
 // writeErr is the first failed write, which ends the session.
@@ -183,12 +164,12 @@ func (s *mcpServer) serveRequest(req rpcRequest, reply func(id any, result any, 
 		s.mu.Unlock()
 		return nil
 	}
+	pendingKey := mcpPendingKey(req.session, req.ID)
 	key := mcpCallKey(req)
 	p := &mcpPending{
 		id:            req.ID,
+		pendingKey:    pendingKey,
 		key:           key,
-		method:        req.Method,
-		sessionID:     req.sessionID,
 		anonymousHTTP: req.anonymousHTTP,
 		reply:         reply,
 	}
@@ -198,15 +179,13 @@ func (s *mcpServer) serveRequest(req rpcRequest, reply func(id any, result any, 
 		if l, ok := s.late[key]; ok {
 			delete(s.late, key)
 			if time.Since(l.at) < mcpLateTTL {
-				s.replyPendingLocked(p, s.withLateLocked(p, l.result), l.code, l.msg)
+				s.replyPendingLocked(p, s.withLateLocked(key, l.result), l.code, l.msg)
 				return nil
 			}
 		}
 	}
 	s.open.Add(1)
-	if !req.anonymousHTTP {
-		s.pending[mcpPendingKey(req.sessionID, req.ID)] = p
-	}
+	s.pending[pendingKey] = p
 	if d := s.deadline(); req.Method == "tools/call" && d > 0 {
 		p.timer = time.AfterFunc(d, func() { s.overdue(p) })
 	}
@@ -277,8 +256,8 @@ func (s *mcpServer) run(req rpcRequest, w *mcpWork) {
 		}
 		s.answerLocked(p)
 		out := result
-		if !delivered && code == 0 {
-			out = s.withLateLocked(p, result)
+		if !delivered && code == 0 && !p.anonymousHTTP {
+			out = s.withLateLocked(p.key, result)
 		}
 		s.replyPendingLocked(p, out, code, msg)
 		delivered = true
@@ -287,13 +266,12 @@ func (s *mcpServer) run(req rpcRequest, w *mcpWork) {
 		// Everyone who asked was told to come back. Keep the answer for this session only.
 		s.pruneLateLocked()
 		s.late[key] = mcpLate{
-			result:    result,
-			code:      code,
-			msg:       msg,
-			at:        time.Now(),
-			sessionID: req.sessionID,
-			served:    served,
-			label:     mcpLateLabel(req),
+			result: result,
+			code:   code,
+			msg:    msg,
+			at:     time.Now(),
+			served: served,
+			label:  mcpLateLabel(req),
 		}
 	}
 }
@@ -307,9 +285,7 @@ func (s *mcpServer) answerLocked(p *mcpPending) {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	if !p.anonymousHTTP {
-		delete(s.pending, mcpPendingKey(p.sessionID, p.id))
-	}
+	delete(s.pending, p.pendingKey)
 	s.open.Done()
 }
 
@@ -328,18 +304,30 @@ func (s *mcpServer) overdue(p *mcpPending) {
 		s.replyPendingLocked(p, contextSearchError(contextSearchSlow), 0, "")
 		return
 	}
-	s.replyPendingLocked(p, s.withLateLocked(p, toolText(mcpOverdueNote(mcpDeadline, building))), 0, "")
+	note := any(toolText(mcpOverdueNote(mcpDeadline, building)))
+	if !p.anonymousHTTP {
+		note = s.withLateLocked(p.key, note)
+	}
+	s.replyPendingLocked(p, note, 0, "")
 }
 
 // handle answers one request on whichever surface this server serves.
 func (s *mcpServer) handle(req rpcRequest) (any, int, string) {
-	if s.contextOnly {
-		return handleContextMCP(s.dir, req)
-	}
-	if s.handler != nil {
-		return s.handler(s.dir, req)
-	}
-	return mcpHandler(s.dir, req)
+	var res any
+	var code int
+	var msg string
+	withMCPClientSession(req.session, func() {
+		if s.contextOnly {
+			res, code, msg = handleContextMCP(s.dir, req)
+			return
+		}
+		if s.handler != nil {
+			res, code, msg = s.handler(s.dir, req)
+			return
+		}
+		res, code, msg = mcpHandler(s.dir, req)
+	})
+	return res, code, msg
 }
 
 // deadline is how long a tools/call may run before it is answered. The
@@ -352,14 +340,10 @@ func (s *mcpServer) deadline() time.Duration {
 	return mcpDeadline
 }
 
-// cancel handles notifications/cancelled on stdio (sessionID == "").
-func (s *mcpServer) cancel(params json.RawMessage) {
-	s.cancelForSession("", params)
-}
-
-// cancelForSession cancels a pending request strictly within sessionID so
-// concurrent HTTP clients with identical JSON-RPC IDs never cancel each other.
-func (s *mcpServer) cancelForSession(sessionID string, params json.RawMessage) {
+// cancelFor handles notifications/cancelled for a client session. A request the
+// client gave up on is owed no reply, and if nobody else is waiting on its
+// work, the work is not started.
+func (s *mcpServer) cancelFor(sess *mcpClientSession, params json.RawMessage) {
 	var c struct {
 		RequestID any `json:"requestId"`
 	}
@@ -368,7 +352,10 @@ func (s *mcpServer) cancelForSession(sessionID string, params json.RawMessage) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.pending[mcpPendingKey(sessionID, c.RequestID)]
+	p, ok := s.pending[mcpPendingKey(sess, c.RequestID)]
+	if !ok && sess == nil {
+		p, ok = s.pending[mcpIDKey(c.RequestID)]
+	}
 	if !ok {
 		return
 	}
@@ -376,16 +363,17 @@ func (s *mcpServer) cancelForSession(sessionID string, params json.RawMessage) {
 	s.answerLocked(p)
 }
 
-// dropSession purges cached late answers and client identity for an ended HTTP Mcp-Session-Id.
+// dropSession purges cached late answers for an ended HTTP Mcp-Session-Id.
 func (s *mcpServer) dropSession(sessionID string) {
-	if sessionID == "" {
+	prefix := sanitizeMCPKeyPart(sessionID)
+	if prefix == "" {
 		return
 	}
+	prefix += "\x00"
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.sessionClients, sessionID)
-	for k, l := range s.late {
-		if l.sessionID == sessionID {
+	for k := range s.late {
+		if strings.HasPrefix(k, prefix) {
 			delete(s.late, k)
 		}
 	}
@@ -436,24 +424,62 @@ func mcpIDKey(id any) string {
 	return string(b)
 }
 
-func mcpPendingKey(sessionID string, id any) string {
-	return sessionID + "\x00" + mcpIDKey(id)
+func mcpSessionConnKey(sess *mcpClientSession) string {
+	if sess != nil {
+		if id := sess.connIDValue(); id != "" {
+			return id
+		}
+	}
+	return mcpConnID()
 }
 
-// mcpCallKey names a call by its session scope and payload so identical calls
-// within one session coalesce while separate HTTP sessions stay isolated.
+func mcpPendingKey(sess *mcpClientSession, id any) string {
+	key := mcpIDKey(id)
+	if cid := mcpSessionConnKey(sess); cid != "" {
+		return cid + "\x00" + key
+	}
+	return key
+}
+
+func sanitizeMCPKeyPart(s string) string {
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+// mcpCallKey names a call by session/client scope and what it asks, so the
+// same question asked twice within one session is one piece of work while
+// distinct clients on a shared HTTP or Unix-socket server stay isolated.
 func mcpCallKey(req rpcRequest) string {
 	var b bytes.Buffer
-	if req.sessionID != "" {
-		b.WriteString(req.sessionID)
-		b.WriteByte(0)
+	b.WriteString(sanitizeMCPKeyPart(mcpSessionConnKey(req.session)))
+	b.WriteByte(0)
+	b.WriteString(sanitizeMCPKeyPart(mcpActiveClientNameFor(req.session)))
+	b.WriteByte(0)
+	if tok := mcpActiveClientTokenFor(req.session); tok != "" {
+		sum := sha256.Sum256([]byte(tok))
+		b.WriteString(hex.EncodeToString(sum[:]))
 	}
+	b.WriteByte(0)
 	b.WriteString(req.Method)
 	b.WriteByte(0)
 	if json.Compact(&b, req.Params) != nil {
 		b.Write(req.Params)
 	}
 	return b.String()
+}
+
+// mcpSplitCallKey splits a key built by mcpCallKey into its session/client
+// scope prefix (including the trailing NUL) and the method+params tail.
+func mcpSplitCallKey(key string) (scope, rest string, ok bool) {
+	n := 0
+	for i := range len(key) {
+		if key[i] == 0 {
+			n++
+			if n == 3 {
+				return key[:i+1], key[i+1:], true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // refuse writes an error reply from the read loop.

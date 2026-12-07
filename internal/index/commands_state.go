@@ -241,6 +241,9 @@ func buildCommandTables(dir, tmp string, m Manifest, priorDead int, redo map[str
 	}
 	size := fi.Size()
 	t := tablesFromManifest(m)
+	if err := t.ensureCipher(dir); err != nil {
+		return
+	}
 	st, facts := carriedCommandsState(dir, m, priorDead, size)
 	if st != nil {
 		redo = commandsTail(log, t, st.Size, size, redo)
@@ -269,20 +272,24 @@ func buildCommandTables(dir, tmp string, m Manifest, priorDead int, redo map[str
 		}
 		return nil
 	}
+	stateChanged := len(redo) > 0
 	if st != nil {
 		for key := range redo {
 			delete(st.Sessions, key)
 			delete(facts, key)
 		}
-		want := func(key string) bool { return redo[key] }
-		ok, err := eachStoredRecordOfKeys(tmp, size, t, redo, want, map[string]bool{roleCommand: true}, func(off int64, payload []byte) error {
-			return take(off, payload, want)
-		}, func(string, []int64) {})
-		if err != nil || !ok {
-			st = nil
+		if len(redo) > 0 {
+			want := func(key string) bool { return redo[key] }
+			ok, err := eachStoredRecordOfKeys(tmp, size, t, redo, want, map[string]bool{roleCommand: true}, func(off int64, payload []byte) error {
+				return take(off, payload, want)
+			}, func(string, []int64) {})
+			if err != nil || !ok {
+				st = nil
+			}
 		}
 	}
 	if st == nil {
+		stateChanged = true
 		st, facts, msgs = newCommandsState(), map[string]SessionFact{}, map[string][]model.Message{}
 		f, err := openIndexFile(log)
 		if err != nil {
@@ -297,9 +304,11 @@ func buildCommandTables(dir, tmp string, m Manifest, priorDead int, redo map[str
 			return
 		}
 	}
+	factsChanged := len(redo) > 0 || stateChanged
 	for key := range facts {
 		if _, ok := m.Sessions[key]; !ok {
 			delete(facts, key)
+			factsChanged = true
 		}
 	}
 	for key, ms := range msgs {
@@ -311,6 +320,13 @@ func buildCommandTables(dir, tmp string, m Manifest, priorDead int, redo map[str
 		sort.SliceStable(ms, func(i, j int) bool { return ms[i].Time.Before(ms[j].Time) })
 		if f, ok := sessionFactOf(ms); ok {
 			facts[key] = f
+			factsChanged = true
+		}
+	}
+	for key := range st.Sessions {
+		if _, ok := m.Sessions[key]; !ok {
+			delete(st.Sessions, key)
+			stateChanged = true
 		}
 	}
 	if out := st.table(m); len(out) == 0 {
@@ -320,12 +336,16 @@ func buildCommandTables(dir, tmp string, m Manifest, priorDead int, redo map[str
 	}
 	if len(facts) == 0 {
 		_ = os.Remove(sessionFactsPath(tmp))
-	} else {
+	} else if factsChanged || dir != tmp {
+		_ = writeGobAtomic(sessionFactsPath(tmp), facts)
+	} else if _, err := os.Stat(sessionFactsPath(tmp)); err != nil {
 		_ = writeGobAtomic(sessionFactsPath(tmp), facts)
 	}
-	st.Generation, st.Size, st.Dead = m.Generation, size, len(m.DeadRecords)
-	st.Facts = factsStamp(tmp)
-	_ = writeCommandsStateFile(tmp, st)
+	if stateChanged || factsChanged || len(facts) == 0 || dir != tmp || st.Generation != m.Generation || st.Size != size || st.Dead != len(m.DeadRecords) {
+		st.Generation, st.Size, st.Dead = m.Generation, size, len(m.DeadRecords)
+		st.Facts = factsStamp(tmp)
+		_ = writeCommandsStateFile(tmp, st)
+	}
 }
 
 // carriedCommandsState is the state and the session facts dir's index left,
@@ -369,7 +389,8 @@ func commandTablesBehind(dir string, m Manifest) bool {
 	if from > fi.Size() || fi.Size()-from > commandsTailWalkMax {
 		return true
 	}
-	f, err := openIndexFile(path)
+	t := tablesFromManifest(m)
+	f, err := openRecordFile(path, t)
 	if err != nil {
 		return false
 	}
@@ -377,7 +398,6 @@ func commandTablesBehind(dir string, m Manifest) bool {
 	if _, err = f.Seek(from, io.SeekStart); err != nil {
 		return false
 	}
-	t := tablesFromManifest(m)
 	errFound := errors.New("found")
 	err = walkStored(io.LimitReader(f, fi.Size()-from), t, from, func(_ int64, payload []byte) error {
 		_, _, rid, _, ok := recordPrefix(payload)
@@ -399,7 +419,7 @@ const commandsTailWalkMax = 4 << 20
 // commandsStateHead is the generation and log size the state in dir names,
 // read without the rest of it.
 func commandsStateHead(dir string) (gen string, size int64, ok bool) {
-	f, err := os.Open(commandsStatePath(dir))
+	f, err := openIndexBlobFile(commandsStatePath(dir))
 	if err != nil {
 		return "", 0, false
 	}
@@ -434,7 +454,7 @@ func commandsTail(path string, t *recordTables, from, to int64, redo map[string]
 	if from >= to {
 		return out
 	}
-	f, err := openIndexFile(path)
+	f, err := openRecordFile(path, t)
 	if err != nil {
 		return nil
 	}
@@ -527,7 +547,7 @@ func writeCommandsStateFile(dir string, st *commandsState) error {
 // readCommandsStateFile is the state in dir, false when there is none this
 // build can read.
 func readCommandsStateFile(dir string) (*commandsState, bool) {
-	b, err := os.ReadFile(commandsStatePath(dir))
+	b, err := readIndexBytes(commandsStatePath(dir))
 	if err != nil || len(b) < len(commandsStateMagic) || [8]byte(b[:8]) != commandsStateMagic {
 		return nil, false
 	}

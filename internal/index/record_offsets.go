@@ -239,10 +239,64 @@ func encodeRecordOffsets(covered, records int64, fp [sha256.Size]byte, byKey map
 
 var errNoRecordOffsets = errors.New("no record offsets")
 
+// recordOffsetsDataStart validates the table key count against b and returns
+// the key count, directory offset, and variable-length data offset.
+func recordOffsetsDataStart(b []byte) (nkeys, dirStart, dataStart int, ok bool) {
+	if len(b) < recordOffsetsHeaderSize {
+		return 0, 0, 0, false
+	}
+	dirStart = recordOffsetsHeaderSize
+	nkeysU := binary.LittleEndian.Uint32(b[24+sha256.Size:])
+	if uint64(nkeysU) > uint64(len(b)-dirStart)/16 { //nolint:gosec // checked len(b) >= dirStart above
+		return 0, 0, 0, false
+	}
+	nkeys = int(nkeysU)
+	dataStart = dirStart + 16*nkeys
+	return nkeys, dirStart, dataStart, true
+}
+
+// recordOffsetEntryAt reads entry i from the sorted directory and rejects any
+// offset that exceeds the remaining data payload.
+func recordOffsetEntryAt(b []byte, dirStart, dataStart, i int) (uint64, int) {
+	p := dirStart + 16*i
+	if i < 0 || p < dirStart || p+16 > dataStart || dataStart > len(b) {
+		return 0, -1
+	}
+	rawOff := binary.LittleEndian.Uint64(b[p+8:])
+	if rawOff > uint64(len(b)-dataStart) { //nolint:gosec // checked dataStart <= len(b) above
+		return binary.LittleEndian.Uint64(b[p:]), -1
+	}
+	return binary.LittleEndian.Uint64(b[p:]), int(rawOff) //nolint:gosec // bounded to remaining payload length above
+}
+
+// decodeRecordOffsetList decodes a count-prefixed delta-uvarint offset list at p.
+func decodeRecordOffsetList(b []byte, p int) ([]int64, bool) {
+	if p < 0 || p >= len(b) {
+		return nil, false
+	}
+	cnt, n := binary.Uvarint(b[p:])
+	if n <= 0 || cnt > uint64(len(b)-p-n) { //nolint:gosec // n bytes were read from b[p:]
+		return nil, false
+	}
+	p += n
+	offs := make([]int64, 0, cnt)
+	prev := int64(0)
+	for range cnt {
+		d, n := binary.Uvarint(b[p:])
+		if n <= 0 {
+			return nil, false
+		}
+		p += n
+		prev += int64(d) //nolint:gosec // deltas of ascending offsets
+		offs = append(offs, prev)
+	}
+	return offs, true
+}
+
 // recordOffsetsCover reads only the table's header and reports how much of
 // the open log f it covers, when it still fits f.
 func recordOffsetsCover(dir string, f *os.File) (int64, bool) {
-	tf, err := os.Open(filepath.Join(dir, recordOffsetsFile))
+	tf, err := openIndexBlobFile(filepath.Join(dir, recordOffsetsFile))
 	if err != nil {
 		return 0, false
 	}
@@ -306,6 +360,11 @@ func resetRecordOffsetsCache() {
 }
 
 func loadCachedRecordOffsets(dir string, f *os.File) (*cachedRecordOffsets, int64, error) {
+	if dek, dErr := indexDEKForDir(dir); dErr != nil {
+		return nil, 0, errNoRecordOffsets
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
 	offPath := filepath.Join(dir, recordOffsetsFile)
 	st, err := os.Stat(offPath)
 	if err != nil {
@@ -353,7 +412,7 @@ func loadCachedRecordOffsets(dir string, f *os.File) (*cachedRecordOffsets, int6
 		ent.mu.Unlock()
 	}
 
-	b, err := os.ReadFile(offPath)
+	b, err := readIndexBytes(offPath)
 	if err != nil || len(b) < recordOffsetsHeaderSize || !bytes.Equal(b[:8], recordOffsetsMagic[:]) {
 		return nil, 0, errNoRecordOffsets
 	}
@@ -412,7 +471,7 @@ func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordO
 		}
 		return recordOffsets{}, err
 	}
-	b, err := os.ReadFile(filepath.Join(dir, recordOffsetsFile))
+	b, err := readIndexBytes(filepath.Join(dir, recordOffsetsFile))
 	if err != nil {
 		return recordOffsets{}, errNoRecordOffsets
 	}
@@ -423,10 +482,8 @@ func readRecordOffsetsFor(dir string, f *os.File, keys map[string]bool) (recordO
 	records := int64(binary.LittleEndian.Uint64(b[16:])) //nolint:gosec // written from a non-negative count
 	var fp [sha256.Size]byte
 	copy(fp[:], b[24:24+sha256.Size])
-	nkeys := int(binary.LittleEndian.Uint32(b[24+sha256.Size:]))
-	dirStart := recordOffsetsHeaderSize
-	dataStart := dirStart + 16*nkeys
-	if nkeys < 0 || dataStart > len(b) {
+	nkeys, _, _, ok := recordOffsetsDataStart(b)
+	if !ok {
 		return recordOffsets{}, errNoRecordOffsets
 	}
 	fi, err := f.Stat()
@@ -444,8 +501,7 @@ func decodeRecordOffsetsSubset(b []byte, covered, logSize, records int64, nkeys 
 	dataStart := dirStart + 16*nkeys
 	out := recordOffsets{covered: covered, logSize: logSize, records: records, byKey: map[string][]int64{}}
 	entryAt := func(i int) (uint64, int) {
-		p := dirStart + 16*i
-		return binary.LittleEndian.Uint64(b[p:]), int(binary.LittleEndian.Uint64(b[p+8:])) //nolint:gosec // written from a non-negative offset
+		return recordOffsetEntryAt(b, dirStart, dataStart, i)
 	}
 	decode := func(at int, want string) bool {
 		p := dataStart + at
@@ -462,21 +518,9 @@ func decodeRecordOffsetsSubset(b []byte, covered, logSize, records int64, nkeys 
 		if want != "" && key != want {
 			return true
 		}
-		cnt, n := binary.Uvarint(b[p:])
-		if n <= 0 {
+		offs, ok := decodeRecordOffsetList(b, p)
+		if !ok {
 			return false
-		}
-		p += n
-		offs := make([]int64, 0, cnt)
-		prev := int64(0)
-		for range cnt {
-			d, n := binary.Uvarint(b[p:])
-			if n <= 0 {
-				return false
-			}
-			p += n
-			prev += int64(d) //nolint:gosec // deltas of ascending offsets
-			offs = append(offs, prev)
 		}
 		out.byKey[key] = offs
 		return true
@@ -568,26 +612,24 @@ const (
 	maxWindowedTailWalkBytes  = 16 << 20
 )
 
-// eachRecordForKeysByOffsetsWindowedTail is eachRecordForKeysInRoles answered from the
-// table: the wanted keys' records inside the covered span by offset, then a
-// walk of the tail past it. ok is false when the table cannot answer, before
-// fn has been called.
-func eachRecordForKeysByOffsetsWindowedTail(f *os.File, dir string, t *recordTables, want, roles map[string]bool, matchedByKey map[string][]int64, tail int, fn func(Record)) (bool, error) {
+// eachRecordForKeysByOffsetsHeadTail reads wanted keys' records using recoffsets.bin,
+// bounding non-note keys to head+tail offsets when configured. ok is false when
+// the table cannot answer, before fn has been called.
+func eachRecordForKeysByOffsetsHeadTail(f *os.File, dir string, t *recordTables, want, roles map[string]bool, matchedByKey map[string][]int64, head, tail int, fn func(Record)) (bool, error) {
 	ro, err := readRecordOffsetsFor(dir, f, want)
 	if err != nil {
 		return false, nil //nolint:nilerr // no table: the caller walks the log
 	}
 	extendOffsetsTail(dir, f, t, &ro, want)
+	limit := max(head, 0) + max(tail, 0)
 	var offs []int64
 	for k := range want {
 		keyOffs := ro.byKey[k]
 		if matchedByKey != nil {
 			keyOffs = windowedKeyOffsets(keyOffs, matchedByKey[k])
-		} else if tail > 0 && len(keyOffs) > tail && !strings.HasPrefix(k, "deja:") {
+		} else if limit > 0 && len(keyOffs) > limit && !strings.HasPrefix(k, "deja:") {
 			keyOffs = slices.DeleteFunc(slices.Clone(keyOffs), t.isDead)
-			if len(keyOffs) > tail {
-				keyOffs = keyOffs[len(keyOffs)-tail:]
-			}
+			keyOffs = sliceHeadTail(keyOffs, head, tail)
 		}
 		offs = append(offs, keyOffs...)
 	}
@@ -598,7 +640,7 @@ func eachRecordForKeysByOffsetsWindowedTail(f *os.File, dir string, t *recordTab
 	// When the caller has already windowed each session (or total offsets fit
 	// comfortably in maxAddressedOffsets), always use addressed reads rather
 	// than walking an 855 MiB log (#5901).
-	if matchedByKey == nil && tail <= 0 && len(want) > 1 && len(offs) > maxAddressedOffsets && ro.records > 0 && int64(len(offs)) > ro.records/offsetsWalkShare {
+	if matchedByKey == nil && head <= 0 && tail <= 0 && len(want) > 1 && len(offs) > maxAddressedOffsets && ro.records > 0 && int64(len(offs)) > ro.records/offsetsWalkShare {
 		return false, nil
 	}
 	atomic.AddInt64(&recordOffsetReads, 1)
@@ -756,6 +798,9 @@ func recordInSpan(b []byte, rel int, t *recordTables, want, roles map[string]boo
 // readRecordAtInRoles reads the record at off, checking it belongs to a wanted
 // key, and decodes it when its role is wanted.
 func readRecordAtInRoles(f *os.File, off int64, t *recordTables, want, roles map[string]bool) (Record, bool, error) {
+	if err := t.ensureCipherForFile(f.Name()); err != nil {
+		return Record{}, false, err
+	}
 	buf := readAheadPool.Get().(*[]byte) //nolint:forcetypeassert // the pool holds only *[]byte
 	defer readAheadPool.Put(buf)
 	b := *buf
@@ -814,16 +859,7 @@ func readRecordAtInRoles(f *os.File, off int64, t *recordTables, want, roles map
 // writeFileAtomic writes b beside p and renames it over p. No fsync: the
 // table is a cache checked against the log, and a torn one is refused.
 func writeFileAtomic(p string, b []byte) error {
-	tmp := p + ".tmp"
-	if err := writeIndexFile(tmp, b); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := renameWaiting(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeSealedFileAtomic(p, b)
 }
 
 // passOffsets is the offset table of a log a pass writes from scratch,

@@ -23,7 +23,7 @@ import (
 var mcpConn atomic.Value
 
 func newMCPConn() string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// A connection with no id records as an injection with no receiver,
 		// which is where this started — no reason to fail a recall over it.
@@ -35,6 +35,11 @@ func newMCPConn() string {
 // mcpConnID is the current connection's id, or "" before one is open — a tool
 // called outside serveMCP, which the tests do.
 func mcpConnID() string {
+	if sess := currentMCPClientSession(); sess != nil {
+		if id := sess.connIDValue(); id != "" {
+			return id
+		}
+	}
 	s, _ := mcpConn.Load().(string)
 	return s
 }

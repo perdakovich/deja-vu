@@ -24,8 +24,11 @@ When the MCP server is wired, expose one tool, `deja`, with a `mode` matched to 
 - `recall` — search with 1-3 specific terms, scoped to the current project first (`--project` / `--harness` equivalents in parameters).
 - `context` — full digest of the best-matching session with code changes once a hit looks relevant.
 - `remember` — save one settled, self-contained decision when corrected by the user or after uncovering a non-obvious gotcha.
-- `handoff` — save or pick up an active task snapshot when switching agents (`id` or harness name).
+- `handoff` — save or pick up an active task snapshot when switching agents (`id` or harness name; alias `transmute`).
 - `inspect` — structural views of one session (`session`, `state`, `spine`, `compactions`, `lineage`, `timeline`, `effects`, `resources`; inline `filter` ops `role:dialogue`, `tool:edit`, `fields:files`) — prefer over `context` for long marathons, compaction forks, subagent trees, and command/file audits.
+- `wip` — before starting or picking up work in a repo, the latest session's active goals, edits, and next steps.
+- `review` — before reviewing local changes or a git revision (`rev`), past sessions and `repo:` notes for the touched files.
+- `origin` — to trace provenance of current changes or a commit/branch (`rev`), which sessions introduced them.
 
 ## CLI fallback
 

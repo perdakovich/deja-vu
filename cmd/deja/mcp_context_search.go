@@ -58,18 +58,23 @@ func contextSearchTool() map[string]any {
 // declare a capability for are not found, as they would be on any server
 // without that capability.
 func handleContextMCP(dir string, req rpcRequest) (any, int, string) {
+	var res any
+	var code int
+	var msg string
+	withMCPClientSession(req.session, func() {
+		res, code, msg = handleContextMCPSession(dir, req)
+	})
+	return res, code, msg
+}
+
+func handleContextMCPSession(dir string, req rpcRequest) (any, int, string) {
 	switch req.Method {
 	case "initialize":
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
-			ClientInfo      struct {
-				Name string `json:"name"`
-			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		if !req.fromHTTP {
-			setMCPClient(p.ClientInfo.Name)
-		}
+		applyMCPInitializeClient(req.Params)
 		// structuredContent and outputSchema arrived in 2025-06-18; a client
 		// that speaks it or later gets it, an older one the version deja's
 		// own server speaks.
@@ -121,13 +126,13 @@ func contextSearchCallFor(dir string, raw json.RawMessage, clientName, connID st
 	if buildingNowForAgent(dir) != "" {
 		return contextSearchError(contextSearchIndexing)
 	}
-	items, hits, err := contextSearchItems(dir, query)
+	items, hits, err := contextSearchItemsFor(dir, query, clientName)
 	if err != nil {
 		return contextSearchError(contextSearchFailed)
 	}
 	text, structured := renderContextSearch(items)
 	rawBytes, ids, projects := recallServedFacts(hits, len(hits))
-	usage.RecordServedFromInto(dir, usage.KindRecall, text, connID, len(hits), rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
+	usage.RecordServedQueryFromInto(dir, usage.KindRecall, query, text, connID, len(hits), rawBytes, ids, projects, policy.Load().Describe(policy.ActivationMCP))
 	return map[string]any{
 		"content":           []map[string]string{{"type": "text", "text": text}},
 		"structuredContent": structured,
@@ -213,7 +218,11 @@ type contextItem struct {
 // contextSearchItems ranks the store the way recall does and turns the first
 // five sessions into items.
 func contextSearchItems(dir, query string) ([]contextItem, []search.Hit, error) {
-	r, err := rankRecall(dir, query, "", "", contextSearchMaxItems)
+	return contextSearchItemsFor(dir, query, mcpActiveClientName())
+}
+
+func contextSearchItemsFor(dir, query, clientName string) ([]contextItem, []search.Hit, error) {
+	r, err := rankRecallInFor(dir, howCwd(), query, "", "", clientName, contextSearchMaxItems)
 	if err != nil {
 		return nil, nil, err
 	}

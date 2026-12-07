@@ -511,14 +511,32 @@ func TestSyncExportRejectsUnknownFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, flag := range []string{"--ful", "--fully", "-full", "--json"} {
-		_, err := captureRun(t, "sync", "export", filepath.Join(tmp, "out-"+flag), flag)
-		if err == nil {
-			t.Errorf("%s was accepted", flag)
+	for _, tc := range []struct {
+		flag string
+		want string
+	}{
+		{"--ful", `sync export: unknown flag "--ful" — did you mean --full?`},
+		{"--fully", `sync export: unknown flag "--fully" — did you mean --full?`},
+		{"--include-import", `sync export: unknown flag "--include-import" — did you mean --include-imported?`},
+		{"--defer-watermarks", `sync export: unknown flag "--defer-watermarks" — did you mean --defer-watermark?`},
+		{"--per", `sync export: unknown flag "--per" — did you mean --peer?`},
+		{"--per=laptop", `sync export: unknown flag "--per=laptop" — did you mean --peer?`},
+		{"-full", "sync export: unknown flag \"-full\" — `deja sync --help` lists its flags"},
+		{"--json", "sync export: unknown flag \"--json\" — `deja sync --help` lists its flags"},
+	} {
+		_, runErr := captureRun(t, "sync", "export", filepath.Join(tmp, "out-"+tc.flag), tc.flag)
+		if runErr == nil {
+			t.Errorf("%s was accepted", tc.flag)
 			continue
 		}
-		if !strings.Contains(err.Error(), "unknown flag") {
-			t.Errorf("%s: %v", flag, err)
+		if !strings.Contains(runErr.Error(), "unknown flag") {
+			t.Errorf("%s: %v", tc.flag, runErr)
+		}
+		if runErr.Error() != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.flag, runErr.Error(), tc.want)
+		}
+		if !strings.Contains(tc.want, "did you mean") && strings.Contains(runErr.Error(), "did you mean") {
+			t.Errorf("%s: unexpected suggestion in %q", tc.flag, runErr.Error())
 		}
 	}
 
@@ -1505,21 +1523,36 @@ func TestAFailingSSHCaptureCannotWriteOnThisTerminal(t *testing.T) {
 	sshRunner = func(_ string, _ ...string) (string, error) {
 		return "mktemp: no space\x1b[31m\rHACKED " + strings.Repeat("padding ", 300), errors.New("exit status 1")
 	}
+	// Reject an escaped host up front without leaking raw escape sequences.
 	err := syncSSHHost(dir, "peer\x1b[31mX", true, false, false)
 	if err == nil {
-		t.Fatal("the fixture did not fail, so there is no error to inspect")
+		t.Fatal("expected invalid host error for escape sequence")
 	}
-	msg := err.Error()
-	if strings.ContainsAny(msg, "\x1b\r") {
-		t.Errorf("the error carries an escape or a rewind: %q", msg[:min(len(msg), 100)])
+	if strings.ContainsAny(err.Error(), "\x1b\r") {
+		t.Errorf("invalid host error carries an escape or a rewind: %q", err.Error()[:min(len(err.Error()), 100)])
 	}
-	if len(msg) > remoteEchoMax+200 {
-		t.Errorf("the error is %d bytes of remote output", len(msg))
+
+	checkCaptureErr := func(label string, captureErr error) {
+		t.Helper()
+		if captureErr == nil {
+			t.Fatalf("%s: the fixture did not fail, so there is no error to inspect", label)
+		}
+		msg := captureErr.Error()
+		if strings.ContainsAny(msg, "\x1b\r") {
+			t.Errorf("%s: the error carries an escape or a rewind: %q", label, msg[:min(len(msg), 100)])
+		}
+		if len(msg) > remoteEchoMax+200 {
+			t.Errorf("%s: the error is %d bytes of remote output", label, len(msg))
+		}
+		// The control: what the remote said is still in it.
+		if !strings.Contains(msg, "no space") {
+			t.Errorf("%s: the remote's own report is gone: %q", label, msg[:min(len(msg), 120)])
+		}
 	}
-	// The control: what the remote said is still in it.
-	if !strings.Contains(msg, "no space") {
-		t.Errorf("the remote's own report is gone: %q", msg[:min(len(msg), 120)])
-	}
+
+	checkCaptureErr("syncSSHHost", syncSSHHost(dir, "peer.example", true, false, false))
+	_, capErr := sshCapture("peer\x1b[31mX", "mktemp -d")
+	checkCaptureErr("sshCapture", capErr)
 }
 
 // ssh writes host-key notices and server banners to stderr — text the machine

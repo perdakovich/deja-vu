@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.4] - 2026-12-05
+
+Batch session deletion with `--defer-rebuild` and `--json`, multilingual
+session experience memory across English, Russian, and CJK transcripts,
+faster synchronous hooks via request-scoped repo tree caching, declarative
+`HarnessSpec` registration for the remaining MCP harnesses, and fixes across
+Cursor, Antigravity, Kimi, SQLite readers, `blame`, `recall`, and `doctor`.
+
+### Added
+
+- Batch session removal in `deja forget` and `deja delete` via repeatable `--session`, multiple positional IDs, and `--sessions-from <file|->`, with opt-in `--defer-rebuild` query-time tombstone filtering and `--json` per-session status output. Reported by @tiezbro, fixed by @gomitrah (#6253, #6256).
+- Multilingual session experience memory extracting abandoned attempts, domain concepts, adoptions, and belief revisions across EN, RU, and CJK sessions with structural gates and script prefilters (1.89 ms/op extraction, 3.60 ms median hook latency), surfacing cross-repo experience, cold-repo radar warnings, and pre-action file, plan, and spawn guards (#6289).
+- Russian documentation hub (`/ru/`) and seven localized guides, synced 12-language README comparison tables with `scripts/gendocs` parity checks, and a refreshed 128 KB `demo.gif` walkthrough (#6280, #6282, #6283, #6297).
+
+### Changed
+
+- Request-scoped `pathOrienter` and `hookRepoTree` reuse, cached `safeScanRoot` and `evalTempDir` lookups, skipped repeat-prompt localization, and short-circuited `fileReadGuardLine` checks cut local hook benchmark p50 latency from 3,229.5 ms to 597.9 ms on `hook-prompt-hit`, from 1,766.4 ms to 208.5 ms on `hook-plan`, and to 36.7 ms on unguarded `hook-tool-read` (#6301).
+- Registered the remaining 17 MCP harnesses on declarative `HarnessSpec` definitions and drove `doctorMCPConfigs` directly from the harness registry (#6264, #6281).
+
+### Fixed
+
+- Treated Cursor `state.vscdb` stores without `cursorDiskKV` (such as empty `workspaceStorage` databases) as empty in `LoadCursor` and skipped `ItemTable`-only stores in `deja doctor` while preserving corrupt-database errors. Reported by @isCopyman, fixed by @gomitrah (#6285, #6287).
+- Hydrated truncated Antigravity `content`, `thinking`, and `tool_calls` fields lazily from `transcript_full.jsonl` across full, incremental offset, and compaction parses. Reported by @audgh10-boop, fixed by @gomitrah (#6261, #6265).
+- Populated `deja blame <path>:<line> --attribution` (`user turn before edit:` and JSON `prompt` / `turn_gap`) from the nearest substantive user turn before the edit instead of the session's opening prompt. Reported by @audgh10-boop, fixed by @aloneangel45 (#6262, #6263).
+- Filtered trailing `sqlite3` `Progress` lines at EOF, passed setup dot-commands before `.sqliterc`, surfaced child crash stderr, and separated unexpected shell output from malformed row JSON in `bad sqlite json` errors. Reported by @j2h4u, fixed by @gomitrah (#6269, #6272).
+- Matched plugin-namespaced `mcp__plugin-deja_deja__deja` tool calls in Kimi `PreToolUse` hooks (`^mcp__(deja|plugin-deja_deja)__`) and cleaned up legacy unmarked entries during `deja install kimi-auto`. Reported by @fanhualuori, fixed by @gomitrah (#6270, #6274).
+- Narrowed standing-rule extraction to reject bare conversational refusals and require topic overlap, scoped MCP `blame` to the current project by default (`all_projects` override), and suppressed noisy stemmer expansions and snippetless rows on `recall` miss pages (#6299).
+- Checked actual Roo Code MCP config in `deja doctor`, folded absent harnesses in piped `doctor` output unless `--all` is passed, replaced the plaintext local-index warning with a vault-off hint, and compacted default `deja --help` to 10 core commands (`deja help --all` for full reference) (#6300).
+- Gated GitHub star prompts on earned non-empty memory deliveries (`usage.ValueCounts`), deduplicated CLI and hook state across `.starnote` and `star-tip-shown`, and fixed colon-delimited URL linking in `dsh` (#6286).
+- Ran `KeepFresh` `onStale` callbacks before publishing check completion (#6267), and ran `pinmanifests` before packing release bundles with archive version checks and Orca/CodeWhale manifest targets (#6278).
+
+## [0.25.3] - 2026-12-02
+
+Pre-execution plan checks against recorded project decisions, subject-scoped
+session reuse boosts, Kimi Desktop 1.6+ hook outputs, OpenCode `session_part`
+and `claude-mem` 17.x history compatibility, opt-in live rules gating, and
+Unix-socket MCP and query rendering fixes.
+
+### Added
+
+- Pre-execution plan checks (`deja check`, `hook-plan`, `hook-tool`, and `hook-antigravity`) now match prose plan steps against repo memory entries, project-scoped personal and promoted notes, and rejected or superseded session lifecycles (#6251).
+- Query-subject scoping on session reuse boosts prevents multi-topic sessions recalled on one subject from ranking higher on unrelated queries (#6215).
+- Always-on tier-1 rule files stay compacted under 1,200 bytes with shared quiet-recall triggers, stale `.bak` snapshots are dropped on uninstall, and the `mcode` skill is fixed (#6233).
+
+### Fixed
+
+- Kimi Desktop 1.6+ hook outputs are detected via host binary version inspection (Mach-O, ELF, and Windows PE resources) with `DEJA_KIMI_HOOK_OUTPUTS` override support. From @gomitrah (#6252).
+- Reader support for `claude-mem` 17.x `sdk_sessions` schemas (surfacing `sqlite3` stderr diagnostics on query errors) and OpenCode v2.4+ `session_part` tables when `session_message.content` is empty. From @gomitrah (#6223, #6225).
+- Stripped Codex directory-scoped `# AGENTS.md instructions for <dir>` preambles in digest and index paths (bumping index to v114), and gated `.deja/live_rules.jsonl` writes and reads on repo opt-in (`DEJA_LIVE_RULES` / `[hooks] live_rules`) while skipping subagent sessions. From @gomitrah (#6238, #6239).
+- Drained unread Unix-socket input before closing connections, synchronized `accept` WaitGroups during shutdown, normalized `mcp fix` git worktree edit paths via shared CLI/MCP render seams, guarded `digest_cache` hook warmup, and kept synchronous hooks off repo directory walks using mtime-valid checkout snapshots (#6217, #6236, #6247, #6250).
+
+## [0.25.2] - 2026-11-28
+
+GigaCode CLI and CodeBuddy IDE 4.x history readers (bringing `deja` to 53
+coding agents), persistent `config.toml` defaults with detached and OpenAI
+async-batch embeddings, AEAD-sealed live index sidecars and Unix-socket MCP,
+Kimi 2.9 native hook outputs, delta-proportional rename and SQLite cursor
+indexing, and faster `deja audit --secrets` scans.
+
+### Added
+
+- GigaCode CLI (`gigacode`, `~/.gigacode/projects` JSONL sessions with `gigacode` and `gigacode-auto` installer targets, bringing `deja` to 53 coding agents) and CodeBuddy IDE 4.x (`CodeBuddyExtension/Data` on macOS, Windows, and Linux under `codebuddy`, deduplicating workspaces and 5.x-converted conversations, preserving user answers and tool records, and honoring `DEJA_CODEBUDDY_LEGACY_ROOTS`, from @XYZliang) (#6192, #6195).
+- Persistent user configuration in `~/.config/deja/config.toml` (`DEJA_CONFIG_FILE`), detached periodic `deja hook-embed` sidecar refreshes stored beside `index.db`, and OpenAI-compatible asynchronous batch embedding mode (`[embed].async_batch`) via `/v1/files` and `/v1/batches` (#6191, #6210).
+- AEAD-sealed live index records and sidecars while a vault is unlocked, OS keyring unlock inside hooks, and isolated multi-client MCP serving over `0600` Unix domain sockets (#6194).
+- Kimi Code CLI 2.9+ native `SessionStart` and `PostToolUse` JSON `additionalContext` hook outputs alongside the plugin skill, with version gating that preserves stdout behavior on Kimi versions below 2.9 (#6209).
+- External MCP tool CWD and command-output header unwrapping in hooks, unified filesystem project-path scoping across CLI and MCP, sealed session-end fix and rule candidate persistence, Crush `/user:deja` argument-expansion docs (from @gomitrah), updated ClickHouse Loom guide citation (from @zlareb1), a Glama MCP directory footer link, and a one-click star line in the README (#6177, #6184, #6196, #6202, #6203).
+
+### Changed
+
+- Binary session catalog, unified SQLite watermarks and `FileState.DBCursor` rowid and timestamp cursors, and `O(G + A)` delta-proportional file and directory rename pairing cut incremental index work without disk prefix reads on same-size moves (#6183, #6201).
+- `deja audit --secrets` skips disabled rule passes and scans with pooled 512 KiB LPT workers, cutting a 12 GB store scan from over 35 s to 7.26 s and surfacing `--secrets` in bare `deja audit`, while harness installers, CLI and MCP command registries, subprocess execution, and `hookengine` stores consolidate behind shared specs (#6178, #6179, #6180, #6181, #6182, #6185, #6186, #6188, #6190, #6200).
+
+### Fixed
+
+- Vault lock cleanup preserves a valid `.vault` archive when interrupted, and index append recovery keeps `append.pending` intact when `records.bin` truncation fails (#6207, #6208).
+- Streaming offset parses in `codex`, `antigravity`, and `claude` seed pre-offset metadata and token state, cap edit spans on UTF-8 rune boundaries, and re-read preamble-only transcripts from byte zero on the first turn append so incremental updates match cold rebuilds (#6193).
+
 ## [0.25.1] - 2026-11-24
 
 Optional encrypted-at-rest memory (`deja init --encrypted`, `deja lock`,
@@ -2908,13 +2985,17 @@ See the release notes: Antigravity harness, share redaction hardening.
 - Stdio MCP memory server with `recall` and `recall_context` tools.
 - Idempotent installers for claude-code, codex, and opencode MCP config.
 
-[Unreleased]: https://github.com/vshulcz/deja-vu/compare/v0.25.1...HEAD
+[Unreleased]: https://github.com/vshulcz/deja-vu/compare/v0.25.4...HEAD
+[0.25.4]: https://github.com/vshulcz/deja-vu/compare/v0.25.3...v0.25.4
+[0.25.3]: https://github.com/vshulcz/deja-vu/compare/v0.25.2...v0.25.3
+[0.25.2]: https://github.com/vshulcz/deja-vu/compare/v0.25.1...v0.25.2
 [0.25.1]: https://github.com/vshulcz/deja-vu/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/vshulcz/deja-vu/compare/v0.24.3...v0.25.0
 [0.24.3]: https://github.com/vshulcz/deja-vu/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/vshulcz/deja-vu/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/vshulcz/deja-vu/compare/v0.24.0...v0.24.1
-[0.24.0]: https://github.com/vshulcz/deja-vu/compare/v0.23.4...v0.24.0
+[0.24.0]: https://github.com/vshulcz/deja-vu/compare/v0.23.5...v0.24.0
+[0.23.5]: https://github.com/vshulcz/deja-vu/compare/v0.23.4...v0.23.5
 [0.23.4]: https://github.com/vshulcz/deja-vu/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/vshulcz/deja-vu/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/vshulcz/deja-vu/compare/v0.23.1...v0.23.2
@@ -2922,7 +3003,8 @@ See the release notes: Antigravity harness, share redaction hardening.
 [0.23.0]: https://github.com/vshulcz/deja-vu/compare/v0.22.2...v0.23.0
 [0.22.2]: https://github.com/vshulcz/deja-vu/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/vshulcz/deja-vu/compare/v0.22.0...v0.22.1
-[0.22.0]: https://github.com/vshulcz/deja-vu/compare/v0.21.6...v0.22.0
+[0.22.0]: https://github.com/vshulcz/deja-vu/compare/v0.21.7...v0.22.0
+[0.21.7]: https://github.com/vshulcz/deja-vu/compare/v0.21.6...v0.21.7
 [0.21.6]: https://github.com/vshulcz/deja-vu/compare/v0.21.5...v0.21.6
 [0.21.5]: https://github.com/vshulcz/deja-vu/compare/v0.21.4...v0.21.5
 [0.21.4]: https://github.com/vshulcz/deja-vu/compare/v0.21.3...v0.21.4

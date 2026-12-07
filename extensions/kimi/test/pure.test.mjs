@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -39,6 +39,8 @@ test("a stale installer block does not count as wiring", () => {
   // hook-prompt call in *their* rule is not ours to stand down for.
   const followed = `${installerHookMarker}\n[[hooks]]\ncommand = "deja hook-prompt --plain"\n\n[[hooks]]\nevent = "Stop"\n`
   assert.equal(installerHookPresent(followed), true)
+  const multiBlock = `${installerHookMarker}\n[[hooks]]\nevent = "SessionStart"\ncommand = "deja hook-context --kimi"\n\n${installerHookMarker}\n[[hooks]]\nevent = "UserPromptSubmit"\ncommand = "deja hook-prompt --plain"\n`
+  assert.equal(installerHookPresent(multiBlock), true)
   const theirs = `${installerHookMarker}\n[[hooks]]\nevent = "SessionStart"\ncommand = "deja hook-context"\n\n[[hooks]]\ncommand = "deja hook-prompt --plain"\n`
   assert.equal(installerHookPresent(theirs), false)
 })
@@ -143,10 +145,16 @@ test("each manifest hook reaches deja as the subcommand it names", async () => {
       seen.push(hook.event + " " + out.trim())
     }
     assert.deepEqual(seen, [
+      "SessionStart ARGS hook-context --kimi",
       "UserPromptSubmit ARGS hook-context --plain --once",
       "UserPromptSubmit ARGS hook-prompt --plain",
       "PreCompact ARGS hook-precompact --harness kimi",
       "SessionEnd ARGS hook-session-end",
+      "Stop ARGS hook-session-end",
+      "PreToolUse ARGS hook-mcp-call",
+      "PostToolUse ARGS hook-tool-after --kimi",
+      "PostToolUseFailure ARGS hook-tool-after --kimi",
+      "PreToolUse ARGS hook-tool --defer",
     ])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -198,3 +206,29 @@ test("the MCP launcher stands down when the installer already declared the serve
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("kimi plugin manifests match plugin-namespaced and direct deja MCP tool names", () => {
+  const packedText = readFileSync(new URL("../kimi.plugin.json", import.meta.url), "utf8")
+  const rootText = readFileSync(new URL("../../../kimi.plugin.json", import.meta.url), "utf8")
+  const packed = JSON.parse(packedText)
+  const root = JSON.parse(rootText)
+  const normalizePaths = (text) => text.replaceAll('"./', '"./extensions/kimi/').replaceAll("node ./", "node ./extensions/kimi/")
+  assert.deepEqual(
+    JSON.parse(normalizePaths(packedText)),
+    root,
+    "extensions/kimi/kimi.plugin.json and root kimi.plugin.json must stay in sync",
+  )
+
+  for (const manifest of [packed, root]) {
+    const entry = manifest.hooks.find((h) => h.event === "PreToolUse" && String(h.command).includes("hook-mcp-call"))
+    assert.ok(entry, "PreToolUse hook-mcp-call entry must exist")
+    const re = new RegExp(entry.matcher)
+    for (const name of ["mcp__plugin-deja_deja__deja", "mcp__deja__deja"]) {
+      assert.equal(re.test(name), true, `matcher ${entry.matcher} should match ${name}`)
+    }
+    for (const name of ["mcp__other__deja", "mcp__plugin-other_other__deja", "Edit"]) {
+      assert.equal(re.test(name), false, `matcher ${entry.matcher} must not match ${name}`)
+    }
+  }
+})
+

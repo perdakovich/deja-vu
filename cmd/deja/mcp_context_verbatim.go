@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -294,7 +295,7 @@ func resolveContextSessionMCPFor(dir, q, harness, project, clientName string) (m
 		return model.Session{}, effectiveQ, "", 0, false, err
 	}
 	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
-	policyHidden += unreadWithheld(result)
+	policyHidden += app.UnreadWithheld(result.Unread)
 	var semantic bool
 	hits, semantic = maybeSemantic(dir, hits, o, os.Stderr)
 	if semantic {

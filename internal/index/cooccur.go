@@ -414,6 +414,9 @@ func dropCooccurCache(dir string) {
 }
 
 func readCooccur(dir string) map[string][]string {
+	if err := ensureVaultUnlocked(dir); err != nil {
+		return nil
+	}
 	p := cooccurPath(dir)
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -679,7 +682,7 @@ func cooccurSearchOver(dir string, m Manifest, o query.Options, terms []string, 
 	if !ok {
 		return SearchResult{}, nil
 	}
-	br := newBucketReader(dir)
+	br := newBucketReaderFor(dir, m.DeadRecords)
 	defer br.close()
 	inCatalog := map[string]bool{}
 	hasCatalogToken := func(tok string) (bool, error) {

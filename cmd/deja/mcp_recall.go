@@ -2,14 +2,13 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -585,7 +584,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 			if result.Tier == search.TierRelevance {
 				what = "sessions ranked by wording"
 			}
-			return fmt.Sprintf("No more %s for %q: %s total, offset %d.", what, clampEcho(effectiveQ), aboutCount(total, about), offset), 0, 0, nil, nil, nil
+			return fmt.Sprintf("No more %s for %q: %s total, offset %d.", what, clampEcho(effectiveQ), app.AboutCount(total, about), offset), 0, 0, nil, nil, nil
 		}
 		hits = hits[offset:]
 	}
@@ -677,6 +676,28 @@ type rankedRecall struct {
 	added string
 }
 
+// scopedRecallUtility preserves ACT-R Craswell cascade demotions (u <= 1.0)
+// globally while restricting positive reuse boosts (u > 1.0) to sessions whose
+// recorded query tags match q (#6215), so a multi-topic marathon session never
+// gets boosted on an unrelated topic.
+func scopedRecallUtility(dir string, worn map[string]int, now time.Time) map[string]float64 {
+	raw := usage.ACTRUtility(dir, now)
+	if len(raw) == 0 {
+		return nil
+	}
+	var out map[string]float64
+	for id, u := range raw {
+		if u > 1.0 && worn[id] <= 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]float64, len(raw))
+		}
+		out[id] = u
+	}
+	return out
+}
+
 // rankRecall runs the search recall serves from. context_search reads the
 // same ranking, so the two surfaces cannot disagree about what is relevant.
 func rankRecall(dir, q, harness, project string, window int) (rankedRecall, error) {
@@ -715,6 +736,7 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 			effectiveProject = ops.Project
 		}
 	}
+	worn := usage.WornSessionsForQuery(dir, effectiveQ)
 	o := search.Options{
 		Query:         nfcfold.Compose(effectiveQ),
 		Harness:       effectiveHarness,
@@ -723,8 +745,8 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		Regex:         ops.Regex,
 		Session:       ops.Session,
 		All:           true,
-		RecallWorn:    usage.WornSessionsForRanking(dir),
-		RecallUtility: usage.ACTRUtility(dir, time.Now()),
+		RecallWorn:    worn,
+		RecallUtility: scopedRecallUtility(dir, worn, time.Now()),
 		Window:        window,
 		Activation:    activation,
 		LoneWord:      true,
@@ -746,10 +768,25 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 	// machine scopes the way the cwd does: every worktree of the repo, matched
 	// by the rule the hooks use.
 	var pathScope []string
-	if p := strings.TrimSpace(effectiveProject); p != "" && !search.IsGlobalProject(p) && filepath.IsAbs(p) {
-		if st, statErr := os.Stat(p); statErr == nil && st.IsDir() {
-			dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: p, Activation: activation})
-			pathScope = dirScope.Projects
+	var explicitScope QueryScope
+	if p := strings.TrimSpace(effectiveProject); p != "" && !search.IsGlobalProject(p) {
+		effCWD := cwd
+		if effCWD != "" && clientName != "" {
+			pol := policy.Load()
+			implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: effCWD, Activation: activation})
+			if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+				effCWD = ""
+			}
+		}
+		explicitScope, _ = resolveQueryScope(QueryScopeInput{
+			IndexDir:           dir,
+			CWD:                effCWD,
+			Project:            p,
+			IncludeLiveLineage: true,
+			Activation:         activation,
+		})
+		if explicitScope.ProjectDir != "" {
+			pathScope = explicitScope.Projects
 		}
 	}
 	var live map[string]bool
@@ -766,23 +803,12 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		globalScope.ApplyToSearch(&o)
 		live = globalScope.ExcludeIDs
 	case len(pathScope) > 0:
-		baseScope, _ := resolveQueryScope(QueryScopeInput{
-			IndexDir:           dir,
-			IncludeLiveLineage: true,
-			Activation:         activation,
-		})
-		baseScope.ApplyToSearch(&o)
-		live = baseScope.ExcludeIDs
+		explicitScope.ApplyToSearch(&o)
+		live = explicitScope.ExcludeIDs
 		o.Projects = pathScope
 	case strings.TrimSpace(effectiveProject) != "":
 		// Named by the caller: a filter, the way the tool describes it. It was
 		// accepted and then ignored.
-		explicitScope, _ := resolveQueryScope(QueryScopeInput{
-			IndexDir:           dir,
-			Project:            effectiveProject,
-			IncludeLiveLineage: true,
-			Activation:         activation,
-		})
 		explicitScope.ApplyToSearch(&o)
 		live = explicitScope.ExcludeIDs
 	default:
@@ -818,7 +844,7 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 	}
 	// Matching sessions ranking never read count toward the total all the
 	// same (#5467).
-	unread, about := unreadSessions(result), unreadEstimated(result)
+	unread, about := app.UnreadSessions(result.Unread), app.UnreadEstimated(result.Unread)
 	if len(pathScope) > 0 {
 		hits = inProjectHits(hits, pathScope)
 	}
@@ -863,10 +889,10 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 			// What the two runs left unread: the machine's figure covers
 			// the project's sessions too, so the larger of the two.
 			if rest == nil {
-				unread, about = unreadSessions(pr), unreadEstimated(pr)
+				unread, about = app.UnreadSessions(pr.Unread), app.UnreadEstimated(pr.Unread)
 			} else {
-				unread = max(unreadSessions(pr), unread+len(hits)-len(ph)-len(rest))
-				about = about || unreadEstimated(pr)
+				unread = max(app.UnreadSessions(pr.Unread), unread+len(hits)-len(ph)-len(rest))
+				about = about || app.UnreadEstimated(pr.Unread)
 			}
 			result, o2, policyHidden = pr, po2, phidden
 			// The machine's best answer keeps a place, from the same tier only,
@@ -965,8 +991,16 @@ func recallPage(dir, q string, budget, offset, limit, total, demoted int, about 
 	if !nothing {
 		decorateRecallHits(dir, hits)
 	} else if len(hits) > 0 {
-		// The first lead keeps one excerpt, in its author's words.
-		markRecallHits(dir, hits[:1])
+		// The first lead keeps one excerpt, in its author's words. Scan
+		// forward only if the top hit carries no non-rule excerpt, then drop
+		// snippetless filler rows while preserving any cross-project rescue hit.
+		for i := range hits {
+			markRecallHits(dir, hits[i:i+1])
+			if hitHasLeadExcerpt(hits[i]) {
+				break
+			}
+		}
+		hits = filterNothingLeads(hits, cover.terms, added)
 	}
 	if note := demotedNote(hits, demoted); note != "" {
 		fmt.Fprintln(&b, note+" — read the order as the user's judgement, not as recency.")
@@ -1006,4 +1040,44 @@ func recallPage(dir, q string, budget, offset, limit, total, demoted int, about 
 	out := recallPageFooter(&b, hits, result, offset, served, total, budget, pageFull, about, nothing)
 	raw, ids, projects := recallServedFacts(hits, served)
 	return out, served, raw, ids, projects
+}
+
+func hitHasLeadExcerpt(h search.Hit) bool {
+	for _, sn := range h.Snippets {
+		if !strings.HasPrefix(sn, search.UserRuleLabel) && strings.TrimSpace(sn) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func filterNothingLeads(hits []search.Hit, terms []string, added string) []search.Hit {
+	if len(hits) == 0 {
+		return nil
+	}
+	leadIdx := 0
+	for i, h := range hits {
+		if hitHasLeadExcerpt(h) {
+			leadIdx = i
+			break
+		}
+	}
+	out := make([]search.Hit, 0, len(hits))
+	out = append(out, hits[leadIdx])
+	for i, h := range hits {
+		if i == leadIdx {
+			continue
+		}
+		if added != "" && hitKey(h) == added {
+			out = append(out, h)
+			continue
+		}
+		if len(terms) > 0 {
+			held := sessionHolds(h.Session, terms)
+			if len(held) >= 2 && 2*len(held) >= len(terms) {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
 }

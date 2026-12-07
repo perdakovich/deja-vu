@@ -53,7 +53,7 @@ func CheckUpToDate(dir string, harness string) (bool, int, *FreshCheck) {
 	if harness != "" {
 		scope = harness
 	}
-	if !manifestFresh(prior, want, scope) || !recordsIntact(dir, prior) {
+	if !manifestFresh(prior, want, scope) || !recordsIntact(dir, prior) || hasDeferredTombstones(dir, prior) {
 		c.files, c.prior = want, prior
 		return false, len(prior.Sessions), c
 	}
@@ -334,14 +334,14 @@ func ensureHeldFrom(dir string, harness string, force bool, progress io.Writer, 
 		scope = harness
 	}
 	m, err := prior, priorErr
-	if !force && err == nil && zoneDrifted(m) {
+	if !force && err == nil && (zoneDrifted(m) || hasDeferredTombstones(dir, m)) {
 		force = true
 	}
 	// A store skipped for a missing CLI has unchanged files, so the
 	// incremental pass has nothing to revisit and the store stays out of the
 	// index. Installing the tool is a change to what deja can read, not to the
 	// transcripts, and only a full pass acts on it (#1760).
-	if !force && err == nil && toolsChanged(m) {
+	if !force && err == nil && (toolsChanged(m) || hasDeferredTombstones(dir, m)) {
 		force = true
 	}
 	if !force && err == nil && manifestFresh(m, want, scope) && recordsIntact(dir, m) {
@@ -384,6 +384,41 @@ func EnsureUnlessBusy(dir string, progress io.Writer) (bool, error) {
 		}
 	}
 	return false, Ensure(dir, "", false, progress)
+}
+
+// EnsureNoWait is Ensure for a caller that must never wait for the index lock,
+// such as a detached hook refresh: one is started per prompt per project with
+// no terminal to close it, so a refresher that waited queued behind whatever
+// held the lock for as long as it held it. Unlike EnsureUnlessBusy it does not
+// fall back to waiting when there is no snapshot to answer from (a first build,
+// or a rebuild after a layout or redaction floor change): busy is busy, and
+// the caller tries again later. A lock file that cannot be created or opened
+// is an error, not a held lock.
+func EnsureNoWait(dir string, progress io.Writer) (bool, error) {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	if err := ensureVaultUnlocked(dir); err != nil {
+		return false, err
+	}
+	if autoUpdatesOff() {
+		return false, manualCheck(dir)
+	}
+	if err := checkIndexPath(dir); err != nil {
+		return false, err
+	}
+	chmodIndexDir(dir)
+	unlock, ok, err := tryLockWriteFile(dir + ".lock")
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return true, nil
+	}
+	defer unlock()
+	// Under the lock, as lockDir does: finish any swap interrupted mid-rename.
+	recoverIndexDir(dir)
+	return false, ensureHeld(dir, "", false, progress)
 }
 
 // EnsureForSearch is Ensure before a search: an index it cannot write is
@@ -476,7 +511,7 @@ func ensureLocked(dir string, o query.Options, force bool, progress io.Writer) e
 	want := currentFilesReusing("", priorFiles(prior, priorErr))
 	scope := ""
 	m, err := prior, priorErr
-	if !force && err == nil && zoneDrifted(m) {
+	if !force && err == nil && (zoneDrifted(m) || hasDeferredTombstones(dir, m)) {
 		force = true
 	}
 	if !force && err == nil && manifestFresh(m, want, scope) && recordsIntact(dir, m) {
@@ -552,7 +587,7 @@ func ensureForSearchStale(dir string, o query.Options, progress io.Writer) (bool
 			switch {
 			case newerIndex(m):
 				return false, 0, 0, nil
-			case m.Version != version || zoneDrifted(m) || miningChanged(m):
+			case m.Version != version || zoneDrifted(m) || miningChanged(m) || hasDeferredTombstones(dir, m):
 				return true, 0, 0, nil
 			}
 			stale, pending, found := k.verdict()
@@ -608,7 +643,7 @@ func staleLocked(dir string, o query.Options, progress io.Writer, mark func(stri
 			// tool (#3552).
 			return true, 0, 0, nil
 		}
-		if zoneDrifted(m) || miningChanged(m) {
+		if zoneDrifted(m) || miningChanged(m) || hasDeferredTombstones(dir, m) {
 			// Regrouping the day buckets or rereading aider headers in this zone
 			// is a full rebuild; hand it to the detached warmup and say the current answer is stale.
 			return true, 0, 0, nil

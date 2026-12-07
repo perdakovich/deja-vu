@@ -1460,11 +1460,11 @@ func TestTheFreedSlotIsFilled(t *testing.T) {
 
 // nothingCorpus writes sessions that each share one ordinary word with
 // "kestrel retention shard glacier" and none that is about it.
-func nothingCorpus(t *testing.T) (dir, here string) {
+func nothingCorpus(t *testing.T) string {
 	t.Helper()
 	root := os.Getenv("DEJA_CLAUDE_ROOT")
 	work := t.TempDir()
-	here = filepath.Join(work, "src", "ledgerd")
+	here := filepath.Join(work, "src", "ledgerd")
 	if err := os.MkdirAll(here, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1484,12 +1484,12 @@ func nothingCorpus(t *testing.T) (dir, here string) {
 			line(sid, "assistant", fmt.Sprintf("%s unlock %d is done, the full log of the run is attached above for the record", word, i)),
 		})
 	}
-	dir = index.DefaultDir()
+	dir := index.DefaultDir()
 	if err := index.Ensure(dir, "", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(here)
-	return dir, here
+	return dir
 }
 
 func recallPageText(t *testing.T, dir, q string) string {
@@ -1510,7 +1510,7 @@ func recallPageText(t *testing.T, dir, q string) string {
 // agents almost never followed them; the first lead keeps one.
 func TestANothingPageListsEachLeadOnOneLine(t *testing.T) {
 	hermeticEnv(t)
-	dir, _ := nothingCorpus(t)
+	dir := nothingCorpus(t)
 	text := recallPageText(t, dir, "kestrel retention shard glacier")
 	if !strings.Contains(text, nothingIsAboutThis) || !strings.Contains(text, "nearest sessions by wording below") {
 		t.Fatalf("the page is not one no session is about, so this measures nothing:\n%s", text)
@@ -1526,6 +1526,107 @@ func TestANothingPageListsEachLeadOnOneLine(t *testing.T) {
 		if strings.Contains(text, bad) {
 			t.Errorf("a lead on a page no session is about still carries %q:\n%s", bad, text)
 		}
+	}
+}
+
+func TestWriteFormsLineFiltersNoisyStemmerCascadesAndCaps(t *testing.T) {
+	// Case 1: miss page with ignored word + stemmer expansions preserves only the ignored word.
+	var b1 strings.Builder
+	writeFormsLine(&b1, index.SearchResult{
+		Stemmed: true,
+		Variants: map[string][]string{
+			"quasar": {""},
+			"plan":   {"planned", "planning", "plans", "planet", "plan_v2"},
+		},
+	}, true)
+	got1 := b1.String()
+	if !strings.Contains(got1, "quasar (ignored: no session matches it with the rest)") {
+		t.Fatalf("omitExpansions dropped ignored word: %q", got1)
+	}
+	if strings.Contains(got1, "plan ->") {
+		t.Fatalf("omitExpansions leaked stemmer cascade on miss page: %q", got1)
+	}
+
+	// Case 2: miss page with only stemmer expansions and no ignored word emits nothing.
+	var b2 strings.Builder
+	writeFormsLine(&b2, index.SearchResult{
+		Stemmed: true,
+		Variants: map[string][]string{
+			"plan": {"planned", "planning"},
+		},
+	}, true)
+	if got2 := b2.String(); got2 != "" {
+		t.Fatalf("omitExpansions with only stemmer expansions = %q, want empty", got2)
+	}
+
+	// Case 3: genuine stemmed match filters noisy variants and caps expansions to 3 per token.
+	var b3 strings.Builder
+	writeFormsLine(&b3, index.SearchResult{
+		Stemmed: true,
+		Variants: map[string][]string{
+			"edit":  {"edited"},
+			"go":    {"going", "gone", "goal"},
+			"retry": {"retries", "retried", "retrying", "retryable", "retry_v2", "retrier"},
+		},
+	}, false)
+	got3 := b3.String()
+	if !strings.Contains(got3, "edit -> edited") {
+		t.Fatalf("lost single clean variant: %q", got3)
+	}
+	if strings.Contains(got3, "go ->") {
+		t.Fatalf("2-rune token was expanded: %q", got3)
+	}
+	if strings.Contains(got3, "retry_v2") {
+		t.Fatalf("noisy digit/underscore suffix was not filtered: %q", got3)
+	}
+	_, rest, ok := strings.Cut(got3, "retry -> ")
+	if !ok {
+		t.Fatalf("missing clean retry variants: %q", got3)
+	}
+	if end := strings.IndexAny(rest, ",\n"); end >= 0 {
+		rest = rest[:end]
+	}
+	if parts := strings.Split(rest, "/"); len(parts) > 3 {
+		t.Fatalf("retry variants exceeded cap 3 (%d): %q", len(parts), rest)
+	}
+
+	// Empty variants return nil summary; hyphen/slash or excessive length differences fail isCleanStemVariant.
+	if got := recallFormsSummary(nil, true, false); got != nil {
+		t.Fatalf("recallFormsSummary(nil) = %v, want nil", got)
+	}
+	if isCleanStemVariant("edit", "edit-mode") {
+		t.Fatal("expected hyphenated stem variant to be rejected")
+	}
+	if isCleanStemVariant("edit", "editorialize") {
+		t.Fatal("expected over-long stem variant to be rejected")
+	}
+}
+
+func TestNothingPageDropsSnippetlessFillerRows(t *testing.T) {
+	hermeticEnv(t)
+	dir := nothingCorpus(t)
+	text := recallPageText(t, dir, "kestrel retention shard glacier")
+	if !strings.Contains(text, nothingIsAboutThis) {
+		t.Fatalf("expected nothingIsAboutThis lead, got:\n%s", text)
+	}
+	if !regexp.MustCompile(`(?m)^1\. .*\n- `).MatchString(text) {
+		t.Fatalf("expected row 1 with excerpt, got:\n%s", text)
+	}
+	if regexp.MustCompile(`(?m)^2\. \[`).MatchString(text) {
+		t.Fatalf("expected snippetless filler row 2 to be dropped, got:\n%s", text)
+	}
+
+	if filterNothingLeads(nil, []string{"alpha"}, "") != nil {
+		t.Fatal("filterNothingLeads(nil) != nil")
+	}
+	hits := []search.Hit{
+		{Session: model.Session{ID: "h1", Messages: []model.Message{{Role: "user", Text: "rule only"}}}, Snippets: []string{search.UserRuleLabel + "rule"}},
+		{Session: model.Session{ID: "h2", Messages: []model.Message{{Role: "user", Text: "second session"}}}, Snippets: []string{"lead excerpt"}},
+		{Session: model.Session{ID: "h3", Messages: []model.Message{{Role: "user", Text: "unrelated"}}}, Snippets: []string{"third"}},
+	}
+	filtered := filterNothingLeads(hits, []string{"alpha", "beta"}, hitKey(hits[2]))
+	if len(filtered) != 2 || filtered[0].Session.ID != "h2" || filtered[1].Session.ID != "h3" {
+		t.Fatalf("filterNothingLeads kept unexpected hits: %+v", filtered)
 	}
 }
 
@@ -1695,7 +1796,13 @@ func TestTheFrameAndTheInstructionsSayTheSameAboutRecalledLines(t *testing.T) {
 			t.Errorf("the policy text carries an em dash: %q", text)
 		}
 	}
-	for _, text := range []string{kiroSteering("deja"), hermesMemoryPy("deja"), string(repoFile(t, "GEMINI.md"))} {
+	for _, text := range []string{
+		kiroSteering("deja"),
+		hermesMemoryPy("deja"),
+		antigravityPluginRules,
+		string(repoFile(t, "GEMINI.md")),
+		string(repoFile(t, "QWEN.md")),
+	} {
 		flat := strings.Join(strings.Fields(strings.ReplaceAll(text, `"`, "")), " ")
 		if !strings.Contains(flat, "User said (this project)") {
 			t.Errorf("a steering file does not name the mark:\n%s", text)
@@ -2364,19 +2471,24 @@ func TestCommonDirPrefixStopsAtADirectoryBoundary(t *testing.T) {
 // when to recall has to name them, not just the one the sessions went through.
 func TestEverySurfaceCarriesTheQuietTriggers(t *testing.T) {
 	surfaces := map[string]string{
-		"mcp instructions":  mcpInstructions(t.TempDir(), ""),
-		"guidance block":    guidanceBody,
-		"skill body":        skillBody,
-		"skill frontmatter": skillFile(""),
-		"cli skill":         cliSkillFile(),
-		"hermes provider":   hermesMemoryPy("deja"),
+		"mcp instructions":    mcpInstructions(t.TempDir(), ""),
+		"guidance block":      guidanceBody,
+		"vscode instructions": guidanceText("vscode"),
+		"skill body":          skillBody,
+		"skill frontmatter":   skillFile(""),
+		"cli skill":           cliSkillFile(),
+		"hermes provider":     hermesMemoryPy("deja"),
+		"kiro steering":       kiroSteering("deja"),
+		"gemini extension":    string(repoFile(t, "GEMINI.md")),
+		"qwen extension":      string(repoFile(t, "QWEN.md")),
+		"agents guide":        string(repoFile(t, "antigravity-plugin/rules/AGENTS.md")),
 	}
 	for name, text := range surfaces {
 		low := strings.ToLower(text)
 		if !strings.Contains(low, "already have") && !strings.Contains(low, "already exists") {
 			t.Errorf("%s never tells the agent to recall when the user states something of theirs exists", name)
 		}
-		if !strings.Contains(low, "on this machine does not exist") {
+		if !strings.Contains(low, "on this machine does not exist") && !strings.Contains(low, "or denial") {
 			t.Errorf("%s never tells the agent to recall before denying that something exists here", name)
 		}
 	}
@@ -2393,19 +2505,22 @@ func TestEverySurfaceCarriesTheQuietTriggers(t *testing.T) {
 func recallSurfaces(t *testing.T) map[string]string {
 	t.Helper()
 	return map[string]string{
-		"mcp instructions":     mcpInstructions(t.TempDir(), ""),
-		"mcp tool description": dejaToolDescription(),
-		"guidance block":       guidanceBody,
-		"skill body":           skillBody,
-		"skill frontmatter":    skillFile(""),
-		"cli skill":            cliSkillFile(),
-		"hermes provider":      hermesMemoryPy("deja"),
-		"kiro steering":        kiroSteering("deja"),
-		"gemini extension":     string(repoFile(t, "GEMINI.md")),
-		"agents guide":         string(repoFile(t, "antigravity-plugin/rules/AGENTS.md")),
-		"opencode plugin":      string(repoFile(t, "extensions/opencode/index.js")),
-		"dsh plugin":           string(repoFile(t, "extensions/dsh/index.js")),
-		"openclaw plugin":      string(repoFile(t, "extensions/openclaw/index.mjs")),
+		"mcp instructions":            mcpInstructions(t.TempDir(), ""),
+		"mcp tool description":        dejaToolDescription(),
+		"guidance block":              guidanceBody,
+		"vscode instructions":         guidanceText("vscode"),
+		"skill body":                  skillBody,
+		"skill frontmatter":           skillFile(""),
+		"cli skill":                   cliSkillFile(),
+		"hermes provider":             hermesMemoryPy("deja"),
+		"kiro steering":               kiroSteering("deja"),
+		"gemini extension":            string(repoFile(t, "GEMINI.md")),
+		"qwen extension":              string(repoFile(t, "QWEN.md")),
+		"agents guide":                string(repoFile(t, "antigravity-plugin/rules/AGENTS.md")),
+		"antigravity installer rules": antigravityPluginRules,
+		"opencode plugin":             string(repoFile(t, "extensions/opencode/index.js")),
+		"dsh plugin":                  string(repoFile(t, "extensions/dsh/index.js")),
+		"openclaw plugin":             string(repoFile(t, "extensions/openclaw/index.mjs")),
 	}
 }
 
@@ -2436,6 +2551,22 @@ func TestEverySurfaceRecallsBeforeAPlanAndOnDiscoveredNames(t *testing.T) {
 	}
 }
 
+func TestAlwaysOnTier1SurfacesStayCompact(t *testing.T) {
+	const maxBytes = 1600
+	for name, text := range map[string]string{
+		"guidance block":      guidanceBody,
+		"vscode instructions": guidanceText("vscode"),
+		"antigravity rules":   antigravityPluginRules,
+		"kiro steering":       kiroSteering("deja"),
+		"gemini extension":    string(repoFile(t, "GEMINI.md")),
+		"qwen extension":      string(repoFile(t, "QWEN.md")),
+	} {
+		if len(text) > maxBytes {
+			t.Errorf("%s is %d bytes, want <= %d bytes for always-on prompt budget", name, len(text), maxBytes)
+		}
+	}
+}
+
 // The repository ships its own copy of the CLI skill, and nothing compared it
 // with the installer: the four deja-history copies are pinned, this one was not,
 // so it kept the old trigger list while `deja install` wrote the new one.
@@ -2443,6 +2574,23 @@ func TestBundledCLISkillMatchesInstaller(t *testing.T) {
 	got := string(repoFile(t, "skills/deja-search/SKILL.md"))
 	if want := cliSkillRegistryFile(); got != want {
 		t.Fatalf("skills/deja-search/SKILL.md has drifted from cliSkillRegistryFile:\n--- file ---\n%s\n--- installer ---\n%s", got, want)
+	}
+}
+
+// Always-on Tier-1 bundle files shipped in the repository must stay byte-identical
+// to the compact guidance built by the Go installers.
+func TestBundledTier1RulesMatchInstaller(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"antigravity-plugin/rules/AGENTS.md", antigravityPluginRules},
+		{"GEMINI.md", antigravityPluginRules},
+	} {
+		got := string(repoFile(t, tc.path))
+		if got != tc.want {
+			t.Errorf("%s has drifted from installer rules:\n--- file ---\n%s\n--- installer ---\n%s", tc.path, got, tc.want)
+		}
 	}
 }
 

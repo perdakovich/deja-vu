@@ -602,68 +602,65 @@ type doctorMCPConfig struct {
 	dupes func(string) []string
 }
 
+// doctorMCPOrder preserves the operator-facing display order across all
+// MCP-capable descriptors in harnessRegistry.
+var doctorMCPOrder = []string{
+	"claude-code",
+	"codex",
+	"opencode",
+	"cursor",
+	"gemini",
+	"antigravity",
+	"grok",
+	"qwen",
+	"gigacode",
+	"codebuddy",
+	"workbuddy",
+	"trae",
+	"muse",
+	"kimi",
+	"cline",
+	"pi",
+	"omp",
+	"amp",
+	"prime",
+	"openclaw",
+	"copilot",
+	"vscode",
+	"hermes",
+	"goose",
+	"continue",
+	"crush",
+	"zed",
+	"devin",
+	"deepseek",
+	"roo",
+	"kilocode",
+	"mimo",
+	"omnigent",
+	"orca",
+	"kiro",
+	"senpi",
+	"kimchi",
+	"codewhale",
+	"junie",
+	"jetbrains",
+	"windsurf",
+	"mcode",
+	"gjc",
+	"zcode",
+	"commandcode",
+	"clawcode",
+	"ante",
+	"cherrystudio",
+	"reasonix",
+	"trae-ide",
+}
+
 func doctorMCPConfigs() []doctorMCPConfig {
-	configs := []doctorMCPConfig{ //nolint:prealloc // a literal table; the loop below adds a row per IDE
-		{"claude-code", sources.ClaudeJSONPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"codex", filepath.Join(sources.CodexHome(), "config.toml"), doctorTOMLWired, doctorTOMLDejaKeys},
-		{"opencode", doctorOpencodeConfigPath(), doctorJSONWiredIn(doctorOpencodeServers), doctorJSONDejaKeysIn(doctorOpencodeServers)},
-		{"cursor", filepath.Join(sources.CursorCLIHome(), "mcp.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"gemini", filepath.Join(sources.GeminiHome(), "settings.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"antigravity", filepath.Join(antigravityConfigHome(), "mcp_config.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"grok", filepath.Join(sources.GrokHome(), "config.toml"), doctorTOMLWired, doctorTOMLDejaKeys},
-		{"qwen", filepath.Join(sources.QwenConfigDir(), "settings.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"gigacode", filepath.Join(sources.GigaCodeConfigDir(), "settings.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"codebuddy", codeBuddyMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"workbuddy", workBuddyMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"trae", traeConfigPath(), doctorTOMLWired, doctorTOMLDejaKeys},
-		{"muse", museSettingsPath(), doctorJSONWiredIn(doctorMuseServers), doctorJSONDejaKeysIn(doctorMuseServers)},
-		{"kimi", filepath.Join(sources.KimiConfigDir(), "mcp.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"cline", sources.ClineMCPSettingsPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"pi", filepath.Join(sources.PiConfigDir(), "mcp.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"omp", filepath.Join(sources.OmpConfigDir(), "mcp.json"), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"amp", sources.AmpSettingsFile(), doctorJSONWired(ampServersKey), doctorJSONDejaKeys(ampServersKey)},
-		{"prime", primeSettingsPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"openclaw", filepath.Join(sources.OpenClawStateDir(), "openclaw.json"), doctorOpenClawWired, doctorJSONDejaKeysIn(doctorMCPServersBlock)},
-		{"copilot", copilotMCPConfigPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"vscode", doctorVSCodeMCPPath(), doctorJSONWired("servers"), doctorJSONDejaKeys("servers")},
-		{"hermes", filepath.Join(sources.HermesHome(), "config.yaml"), doctorHermesWired, nil},
-		{"goose", filepath.Join(gooseConfigDir(), "config.yaml"), doctorGooseWired, nil},
-		{"continue", continueConfigPath(), doctorContinueWired, nil},
-		{"crush", crushConfigPath(), doctorJSONWired("mcp"), doctorJSONDejaKeys("mcp")},
-		{"zed", sources.ZedSettingsPath(), doctorZedWired, nil},
-		{"devin", devinMCPConfigPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		// The nine targets `deja install` has always had and this table never
-		// named. A row here is the only place a machine says whether the
-		// server is declared and which binary it runs, so for these the report
-		// said nothing at all — deepseek's entry on the author's machine still
-		// pointed at a throwaway build with every other row repaired.
-		{"deepseek", dshPatchPath(), doctorDSHWired, nil},
-		{"roo", doctorFirstExisting(rooMCPSettingsPaths(), vsCodeExtensionMCPPath(sources.RooExtensionID)), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"kilocode", kilocodeDoctorPath(), doctorKilocodeWired, doctorJSONDejaKeysIn(doctorKilocodeServers)},
-		{"mimo", mimoConfigPath(), doctorJSONWiredIn(doctorOpencodeServers), doctorJSONDejaKeysIn(doctorOpencodeServers)},
-		{"omnigent", omnigentMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"orca", orcaMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"kiro", kiroMCPSettingsPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"senpi", senpiMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"kimchi", kimchiMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"codewhale", codewhaleMCPPath(), doctorJSONWired("servers"), doctorJSONDejaKeys("servers")},
-		{"junie", junieMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"jetbrains", jetBrainsMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"windsurf", windsurfMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"mcode", mcodeConfigPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"gjc", gjcMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"zcode", zcodeDoctorMCPPath(), doctorZCodeWired, doctorJSONDejaKeysIn(doctorMCPServersBlock)},
-		{"commandcode", commandCodeMCPPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"clawcode", clawCodeSettings(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-		{"ante", anteSettingsPath(), doctorJSONWired("mcp_servers"), doctorJSONDejaKeys("mcp_servers")},
-		{"cherrystudio", cherryStudioImportPath(), doctorFileWired, nil},
-		// The server rides in deja's plugin package; the manifest Reasonix
-		// loaded it from is the file that says so.
-		{"reasonix", reasonixInstalledManifest(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")},
-	}
-	// One row per TRAE IDE build on this machine; each reads its own file.
-	for _, e := range traeIDEPresent() {
-		configs = append(configs, doctorMCPConfig{"trae-ide", e.mcpPath(), doctorJSONWired("mcpServers"), doctorJSONDejaKeys("mcpServers")})
+	configs := make([]doctorMCPConfig, 0, len(doctorMCPOrder))
+	for _, name := range doctorMCPOrder {
+		configs = append(configs, doctorMCPRows(name)...)
 	}
 	return configs
 }
@@ -917,20 +914,10 @@ func kilocodeDoctorPath() string {
 	return vsCodeExtensionMCPPath(sources.KiloExtensionID)
 }
 
-// doctorKilocodeServers picks the server map out of whichever of Kilo's shapes
-// the file is in: `mcpServers` in the extension's settings, or OpenCode-shaped
-// `mcp` / `mcp.servers` in the CLI's kilo.jsonc.
-func doctorKilocodeServers(root map[string]any) map[string]any {
-	if m, _ := root["mcpServers"].(map[string]any); m != nil {
-		return m
-	}
-	return doctorOpencodeServers(root)
-}
-
 // doctorKilocodeWired reads whichever of the two shapes the named file is in:
 // `mcpServers` in the extension's settings, `mcp` / `mcp.servers` in the CLI's config.
 func doctorKilocodeWired(path string) bool {
-	return doctorJSONWiredIn(doctorKilocodeServers)(path)
+	return probeDoctorJSONSpecWired(kilocodeCLIMCPSpec(nil, ""), path)
 }
 
 // vsCodeExtensionMCPPath is where an extension would keep its MCP settings in
@@ -1018,20 +1005,6 @@ func doctorOpencodeServers(root map[string]any) map[string]any {
 	return m
 }
 
-// doctorMuseServers is the block Muse loads: either key on its own, and
-// neither when both are present, since Muse then drops every server (#4709).
-func doctorMuseServers(root map[string]any) map[string]any {
-	legacy, hasLegacy := root["mcp_servers"].(map[string]any)
-	current, hasCurrent := root["mcpServers"].(map[string]any)
-	if hasLegacy && hasCurrent {
-		return nil
-	}
-	if hasLegacy {
-		return legacy
-	}
-	return current
-}
-
 func doctorJSONWired(key string) func(string) bool {
 	return func(path string) bool { return probeDoctorJSONWired(path, key) }
 }
@@ -1069,8 +1042,8 @@ func doctorJSONWiredIn(pick func(map[string]any) map[string]any) func(string) bo
 // the duplicate line reads the same on every run (#2269). Nil on a file that
 // will not parse — the substring fallback above can say "wired", but it
 // cannot count.
-func doctorJSONDejaKeys(key string) func(string) []string {
-	return func(path string) []string { return probeDoctorJSONKeys(path, key) }
+func doctorJSONDejaKeys() func(string) []string {
+	return func(path string) []string { return probeDoctorJSONKeys(path, "mcpServers") }
 }
 
 func doctorJSONDejaKeysIn(pick func(map[string]any) map[string]any) func(string) []string {

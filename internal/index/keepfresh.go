@@ -31,13 +31,15 @@ type freshKeeper struct {
 	kick    chan struct{}
 	queried atomic.Int64 // unix nanos of the last query served
 
-	mu          sync.Mutex
-	checked     time.Time
-	lastOnStale time.Time
-	stale       bool
-	pending     int
-	found       int
-	stamp       string // manifest stamp the stale verdict was reached against
+	mu               sync.Mutex
+	runs             uint64
+	checked          time.Time
+	lastOnStale      time.Time
+	lastOnStaleStamp string
+	stale            bool
+	pending          int
+	found            int
+	stamp            string // manifest stamp the stale verdict was reached against
 }
 
 var keeper atomic.Pointer[freshKeeper]
@@ -108,15 +110,19 @@ func (k *freshKeeper) check(onStale func(), progress io.Writer) {
 	}
 	unlock()
 	k.mu.Lock()
-	k.checked, k.stale, k.pending, k.found, k.stamp = time.Now(), stale, pending, found, stamp
-	cooldown := k.every >= time.Second && !k.lastOnStale.IsZero() && time.Since(k.lastOnStale) < 60*time.Second
+	cooldown := stale && k.every >= time.Second && k.lastOnStaleStamp == stamp && !k.lastOnStale.IsZero() && time.Since(k.lastOnStale) < 60*time.Second
 	if stale && onStale != nil && !cooldown {
 		k.lastOnStale = time.Now()
+		k.lastOnStaleStamp = stamp
 	}
 	k.mu.Unlock()
 	if stale && onStale != nil && !cooldown {
 		onStale()
 	}
+	k.mu.Lock()
+	k.runs++
+	k.checked, k.stale, k.pending, k.found, k.stamp = time.Now(), stale, pending, found, stamp
+	k.mu.Unlock()
 }
 
 // verdict is what a query takes instead of walking: whether the index was

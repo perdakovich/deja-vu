@@ -3,6 +3,7 @@ package sources
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 // Cursor keeps IDE chats in per-user SQLite key-value stores (state.vscdb,
@@ -43,7 +45,7 @@ func CursorUserRoot() string {
 		}
 		return filepath.Join(app, "Cursor", "User")
 	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+	if xdg := ospaths.XDGConfigHome(); xdg != "" {
 		if _, err := os.Stat(filepath.Join(xdg, "Cursor", "User")); err == nil {
 			return filepath.Join(xdg, "Cursor", "User")
 		}
@@ -140,6 +142,158 @@ func LoadCursor() []model.Session {
 	return ss
 }
 
+var cursorDBTables = []sqliteTableSpec{{Name: "cursorDiskKV", KeyExpr: "cast(key as text)"}}
+
+const (
+	cursorBubbleSelect = `select json_object('key',cast(key as text),` +
+		`'type',json_extract(value,'$.type'),` +
+		`'text',coalesce(json_extract(value,'$.text'), json_extract(value,'$.rawText')),` +
+		`'ts',json_extract(value,'$.timestamp'),` +
+		`'wsdir',json_extract(value,'$.workspaceProjectDir')) ` +
+		`from cursorDiskKV where key >= 'bubbleId:' and key < 'bubbleId;' and value is not null`
+	cursorComposerSelect = `select json_object('key',cast(key as text),` +
+		`'cid',json_extract(value,'$.composerId'),` +
+		`'name',json_extract(value,'$.name'),` +
+		`'created',json_extract(value,'$.createdAt'),` +
+		`'updated',json_extract(value,'$.lastUpdatedAt')) ` +
+		`from cursorDiskKV where key >= 'composerData:' and key < 'composerData;' and value is not null`
+)
+
+var errNoCursorDiskKV = errors.New("no cursorDiskKV table")
+
+func isCursorWorkspaceDB(db string) bool {
+	return hasBase(db, "state.vscdb") && cursorPathHasDir(db, "workspaceStorage")
+}
+
+// CursorDBMissingDiskKV reports whether db is a readable SQLite store that
+// lacks Cursor's cursorDiskKV table (such as workspaceStorage databases that
+// carry only ItemTable state).
+func CursorDBMissingDiskKV(db string) bool {
+	out, err := sqliteOutput(db, `select count(*) from sqlite_master where type='table' and name='cursorDiskKV'`)
+	return err == nil && strings.TrimSpace(string(out)) == "0"
+}
+
+// CursorDBHasConversations reports whether state.vscdb holds any bubble row
+// that appears to contain chat content (non-blank text/rawText, or schema
+// drift where neither field exists). Returns true on SQLite errors so broken
+// stores still report rather than silently reading as empty.
+func CursorDBHasConversations(db string) bool {
+	if CursorDBMissingDiskKV(db) {
+		return false
+	}
+	out, err := sqliteOutput(db, `select count(*) from (`+
+		`select 1 from cursorDiskKV `+
+		`where key >= 'bubbleId:' and key < 'bubbleId;' and value is not null and (`+
+		`trim(coalesce(json_extract(value,'$.text'),json_extract(value,'$.rawText'),''), ' '||char(9,10,13)) != '' `+
+		`or (json_type(value,'$.text') is null and json_type(value,'$.rawText') is null and trim(value, ' '||char(9,10,13)) != '{}')`+
+		`) limit 1)`)
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(string(out)) != "0"
+}
+
+// CaptureCursorDBCursor snapshots Cursor's cursorDiskKV rowid watermark.
+func CaptureCursorDBCursor(db string) string {
+	if isCursorWorkspaceDB(db) && CursorDBMissingDiskKV(db) {
+		return ""
+	}
+	return captureSQLiteTableCursor(db, cursorDBTables)
+}
+
+// ParseCursorDBDelta returns composers touched after (t, cursor) whole,
+// seeking cursorDiskKV by rowid for new bubbles and inspecting updated composers.
+func ParseCursorDBDelta(db string, t time.Time, cursor string) ([]model.Session, string, error) {
+	if fi, err := os.Stat(db); err != nil || fi.Size() == 0 {
+		return nil, "", nil //nolint:nilerr // a missing or empty store holds no sessions
+	}
+	if cursor == "" && isCursorWorkspaceDB(db) && CursorDBMissingDiskKV(db) {
+		return nil, "", nil
+	}
+	ss, nextCursor, err := parseCursorDBDelta(db, t, cursor)
+	if errors.Is(err, errNoCursorDiskKV) {
+		return nil, "", nil
+	}
+	return ss, nextCursor, err
+}
+
+func parseCursorDBDelta(db string, t time.Time, cursor string) ([]model.Session, string, error) {
+	prev, nextCursor, canDelta := prepareSQLiteDelta(db, cursor, cursorDBTables)
+	if !canDelta || t.IsZero() {
+		ss, err := parseCursorDBRaw(db, t)
+		return ss, nextCursor, err
+	}
+	prevMax := prev.Tables["cursorDiskKV"].MaxRowID
+	// Unary + on key keeps SQLite on the INTEGER PRIMARY KEY (rowid > ?) seek
+	// rather than scanning the key index across all historical bubbles.
+	deltaBubblesQ := fmt.Sprintf(
+		`select json_object('key',cast(key as text)) from cursorDiskKV `+
+			`where rowid > %d and +key >= 'bubbleId:' and +key < 'bubbleId;' and value is not null`,
+		prevMax)
+	deltaBubbles, err := cursorQuery(db, deltaBubblesQ)
+	if err != nil {
+		return nil, "", err
+	}
+	deltaComposersQ := fmt.Sprintf(
+		`select json_object('key',cast(key as text),'cid',json_extract(value,'$.composerId')) `+
+			`from cursorDiskKV where key >= 'composerData:' and key < 'composerData;' and value is not null `+
+			`and (rowid > %d or %s)`,
+		prevMax, newerThanEpoch("json_extract(value,'$.lastUpdatedAt')", t))
+	deltaComposers, err := cursorQuery(db, deltaComposersQ)
+	if err != nil {
+		return nil, "", err
+	}
+	touched := map[string]bool{}
+	composerKeys := map[string]bool{}
+	for _, b := range deltaBubbles {
+		if parts := strings.SplitN(str(b["key"]), ":", 3); len(parts) == 3 && parts[1] != "" {
+			touched[parts[1]] = true
+		}
+	}
+	for _, c := range deltaComposers {
+		if cid := cursorComposerID(c); cid != "" {
+			touched[cid] = true
+		}
+		if k := str(c["key"]); k != "" {
+			composerKeys[k] = true
+		}
+	}
+	if len(touched) == 0 {
+		return nil, nextCursor, nil
+	}
+	if len(touched) > cursorComposerListMax {
+		ss, derr := parseCursorDBRaw(db, t)
+		return ss, nextCursor, derr
+	}
+	var cKeys []string
+	for k := range composerKeys {
+		cKeys = append(cKeys, k)
+	}
+	var ranges []string
+	for cid := range touched {
+		ck := "composerData:" + cid
+		if !composerKeys[ck] {
+			cKeys = append(cKeys, ck)
+		}
+		esc := sqlEscape(cid)
+		ranges = append(ranges, "(key >= 'bubbleId:"+esc+":' and key < 'bubbleId:"+esc+";')")
+	}
+	sort.Strings(cKeys)
+	sort.Strings(ranges)
+	composers, err := cursorQuery(db, cursorComposerSelect+" and key in ("+sqlInValues(cKeys)+")")
+	if err != nil {
+		return nil, "", err
+	}
+	if len(composers) == 0 {
+		return nil, nextCursor, nil
+	}
+	bubbles, err := cursorQuery(db, cursorBubbleSelect+" and ("+strings.Join(ranges, " or ")+")")
+	if err != nil {
+		return nil, "", err
+	}
+	return cursorSessions(db, composers, bubbles), nextCursor, nil
+}
+
 // ParseCursorDBSince returns the composers touched after t, whole: those
 // whose lastUpdatedAt passed the watermark or that gained a bubble stamped
 // after it, each with every bubble it has. The index replaces those sessions
@@ -164,6 +318,17 @@ func ParseCursorDBNewest(db string) ([]model.Session, error) {
 	if fi, err := os.Stat(db); err != nil || fi.Size() == 0 {
 		return nil, nil //nolint:nilerr // a missing or empty store holds no sessions
 	}
+	if isCursorWorkspaceDB(db) && CursorDBMissingDiskKV(db) {
+		return nil, nil
+	}
+	ss, err := parseCursorDBNewest(db)
+	if errors.Is(err, errNoCursorDiskKV) {
+		return nil, nil
+	}
+	return ss, err
+}
+
+func parseCursorDBNewest(db string) ([]model.Session, error) {
 	const bubbleSelect = `select json_object('key',cast(key as text),` +
 		`'type',json_extract(value,'$.type'),` +
 		`'text',coalesce(json_extract(value,'$.text'), json_extract(value,'$.rawText')),` +
@@ -222,18 +387,19 @@ func parseCursorDB(db string, since time.Time) ([]model.Session, error) {
 	if fi, err := os.Stat(db); err != nil || fi.Size() == 0 {
 		return nil, nil //nolint:nilerr // a missing or empty store holds no sessions
 	}
-	const bubbleSelect = `select json_object('key',cast(key as text),` +
-		`'type',json_extract(value,'$.type'),` +
-		`'text',coalesce(json_extract(value,'$.text'), json_extract(value,'$.rawText')),` +
-		`'ts',json_extract(value,'$.timestamp'),` +
-		`'wsdir',json_extract(value,'$.workspaceProjectDir')) ` +
-		`from cursorDiskKV where key >= 'bubbleId:' and key < 'bubbleId;' and value is not null`
-	const composerSelect = `select json_object('key',cast(key as text),` +
-		`'cid',json_extract(value,'$.composerId'),` +
-		`'name',json_extract(value,'$.name'),` +
-		`'created',json_extract(value,'$.createdAt'),` +
-		`'updated',json_extract(value,'$.lastUpdatedAt')) ` +
-		`from cursorDiskKV where key >= 'composerData:' and key < 'composerData;' and value is not null`
+	if isCursorWorkspaceDB(db) && CursorDBMissingDiskKV(db) {
+		return nil, nil
+	}
+	ss, err := parseCursorDBRaw(db, since)
+	if errors.Is(err, errNoCursorDiskKV) {
+		return nil, nil
+	}
+	return ss, err
+}
+
+func parseCursorDBRaw(db string, since time.Time) ([]model.Session, error) {
+	const bubbleSelect = cursorBubbleSelect
+	const composerSelect = cursorComposerSelect
 	if since.IsZero() {
 		bubbles, err := cursorQuery(db, bubbleSelect)
 		if err != nil {
@@ -383,6 +549,9 @@ func cursorQuery(db, q string) ([]map[string]any, error) {
 	defer stopRead()
 	b, err := cmd.Output()
 	if err != nil {
+		if strings.Contains(q, "cursorDiskKV") && CursorDBMissingDiskKV(db) {
+			return nil, errNoCursorDiskKV
+		}
 		return nil, fmt.Errorf("cursor sqlite: %w", err)
 	}
 	if len(b) == 0 {
@@ -393,7 +562,7 @@ func cursorQuery(db, q string) ([]map[string]any, error) {
 	dec.UseNumber()
 	for dec.More() {
 		var r map[string]any
-		if err := dec.Decode(&r); err != nil {
+		if err := sqliteDecodeRow(dec, &r); err != nil {
 			return nil, err
 		}
 		rows = append(rows, r)

@@ -56,6 +56,9 @@ One MCP tool, `deja`, with a `mode` argument (clients wired earlier can still ca
 - `remember` — store one durable decision for a later session to recall.
 - `handoff` — another session's state, to continue its work: the goal, standing instructions, latest conclusions and where it stopped.
 - `inspect` — structural session projections (`session`, `state`, `spine`, `lineage`, `timeline`, `effects`, `resources`) for one session id.
+- `wip` — what the latest session in this project left in progress (goals, edits, decisions).
+- `review` — prior sessions and repo notes attached to uncommitted changes or a git revision.
+- `origin` — which past agent sessions introduced the current working-tree changes or a git revision.
 
 No API keys and no configuration. Unless semantic search is set up with
 `deja embed`, which sends each query to the endpoint you name, indexing, search

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 // TeleAgent (星辰超级智能体, the China Telecom TeleAI desktop client) keeps one
@@ -30,8 +31,8 @@ func TeleAgentDataDir() string {
 	if p := strings.TrimSpace(os.Getenv("TELEAGENT_HOME")); p != "" {
 		return expandTilde(p)
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		return filepath.Join(expandTilde(xdg), "TeleAgent")
+	if xdg := ospaths.XDGDataHome(); xdg != "" {
+		return filepath.Join(xdg, "TeleAgent")
 	}
 	return filepath.Join(Home(), ".local", "share", "TeleAgent")
 }
@@ -95,6 +96,17 @@ func ParseTeleagentDBSince(db string, t time.Time) ([]model.Session, error) {
 		}
 	}
 	return ss, err
+}
+
+// ParseTeleagentDBDelta reads one account's sessions touched after (t, cursor) and returns the next cursor token.
+func ParseTeleagentDBDelta(db string, t time.Time, cursor string) ([]model.Session, string, error) {
+	ss, next, err := parseOpencodeSchemaDBDelta("teleagent", db, t, cursor)
+	if err == nil {
+		for i := range ss {
+			ss[i].Path = db
+		}
+	}
+	return ss, next, err
 }
 
 // TeleAgentSessionFiles lists every account's store that exists and is

@@ -148,12 +148,12 @@ func TestExtractSessionFacetsAndTransducers(t *testing.T) {
 		Harness: "antigravity",
 		Project: "tmp/ai",
 		From:    "archbox",
-		Touched: []string{
+		SessionDerived: index.SessionDerived{Touched: []string{
 			"/home/dev/Projects/apinet/relay/helper/pseudo_error.go",
 			"/home/dev/Projects/apinet/scripts/eval_replay.py",
 			"/root/gateway/Dockerfile",
 			"/home/dev/Projects/apinet/Makefile",
-		},
+		}},
 		Lifecycle: "accepted",
 	}
 	facets, primaryRepo := extractSessionFacets(meta, []string{"ssh apinet uptime", "ssh jenkem status"}, false, true, 3, rules)

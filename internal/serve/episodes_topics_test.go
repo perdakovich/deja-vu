@@ -17,31 +17,32 @@ func TestSpawnedDetectionAndLineageCollapse(t *testing.T) {
 	rootMeta := index.SessionMeta{
 		ID: "root-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title: "Fix streaming relay 503", Started: now.Add(-2 * time.Hour), Updated: now.Add(-10 * time.Minute),
-		Words: 1200, Touched: []string{"/home/dev/Projects/apinet/main.go"},
+		SessionWatermark: index.SessionWatermark{Words: 1200},
+		SessionDerived:   index.SessionDerived{Touched: []string{"/home/dev/Projects/apinet/main.go"}},
 	}
 	childMeta := index.SessionMeta{
 		ID: "child-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title: "Verify patch", Kind: model.KindSubagent, Parent: "root-1", Agent: "verifier",
-		Started: now.Add(-90 * time.Minute), Updated: now.Add(-30 * time.Minute), Words: 300,
+		Started: now.Add(-90 * time.Minute), Updated: now.Add(-30 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 300},
 	}
 	grandChildMeta := index.SessionMeta{
 		ID: "grandchild-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title: "tool output: pytest", Kind: model.KindSubagent, Parent: "child-1", Agent: "runner",
-		Started: now.Add(-80 * time.Minute), Updated: now.Add(-20 * time.Minute), Words: 80,
+		Started: now.Add(-80 * time.Minute), Updated: now.Add(-20 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 80},
 	}
 	swarmWorkerMeta := index.SessionMeta{
 		ID: "swarm-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title:   `agent: "@coordinator You have just started. Your assignment (recorded on the board as #5)"`,
-		Started: now.Add(-60 * time.Minute), Updated: now.Add(-15 * time.Minute), Words: 400,
+		Started: now.Add(-60 * time.Minute), Updated: now.Add(-15 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 400},
 	}
 	forkMeta := index.SessionMeta{
 		ID: "fork-1", Harness: "claude", Project: "Projects/apinet",
 		Title: "Explore alternate caching strategy", Kind: model.KindFork, Parent: "root-1",
-		Started: now.Add(-50 * time.Minute), Updated: now.Add(-5 * time.Minute), Words: 500,
+		Started: now.Add(-50 * time.Minute), Updated: now.Add(-5 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 500},
 	}
 	emptyShard := index.SessionMeta{
 		ID: "empty-1", Harness: "claude", Project: "Projects/apinet",
-		Title: "", Words: 0,
+		Title: "", SessionWatermark: index.SessionWatermark{Words: 0},
 	}
 
 	if isSpawnedSession(rootMeta) {
@@ -90,7 +91,7 @@ func TestSpawnedDetectionAndLineageCollapse(t *testing.T) {
 	cycB := buildCatalogEntry(index.SessionMeta{ID: "cyc-b", Harness: "claude", Kind: model.KindSubagent, Parent: "cyc-a"}, index.SessionFact{})
 	buildLineage([]*catalogEntry{cycA, cycB})
 	for _, title := range []string{"harness output: ok", "[swarm] worker", "You have just started", "Subagent: helper"} {
-		if !isSpawnedSession(index.SessionMeta{ID: "sp", Title: title, Words: 10}) {
+		if !isSpawnedSession(index.SessionMeta{ID: "sp", Title: title, SessionWatermark: index.SessionWatermark{Words: 10}}) {
 			t.Errorf("expected spawned detection for %q", title)
 		}
 	}
@@ -105,7 +106,7 @@ func TestSynthesizeAndRefineTitles(t *testing.T) {
 
 	// 2. Weak title "ye" falls back to Settled.
 	title, raw = synthesizeTitle(index.SessionMeta{
-		ID: "s2", Title: "ye", Settled: "Switched Nginx proxy_buffering off for SSE streams. Verified TTFT.",
+		ID: "s2", Title: "ye", SessionDerived: index.SessionDerived{Settled: "Switched Nginx proxy_buffering off for SSE streams. Verified TTFT."},
 	}, nil)
 	if !strings.Contains(title, "Switched Nginx proxy_buffering off") || raw != "ye" {
 		t.Fatalf("settled fallback = (%q, %q)", title, raw)
@@ -114,7 +115,7 @@ func TestSynthesizeAndRefineTitles(t *testing.T) {
 	// 3. Weak title "tool output: ..." falls back to Touched files.
 	title, _ = synthesizeTitle(index.SessionMeta{
 		ID: "s3", Title: "tool output: ok", Project: "Projects/apinet",
-		Touched: []string{"/a/pseudo_error.go", "/a/text_quota.go", "/a/main.go"},
+		SessionDerived: index.SessionDerived{Touched: []string{"/a/pseudo_error.go", "/a/text_quota.go", "/a/main.go"}},
 	}, nil)
 	if !strings.Contains(title, "pseudo_error.go") || !strings.Contains(title, "+1 files") || !strings.Contains(title, "(apinet)") {
 		t.Fatalf("touched fallback = %q", title)
@@ -229,7 +230,7 @@ func TestTopicsParseMatchRedactionAndDrift(t *testing.T) {
 	newer2 := buildCatalogEntry(index.SessionMeta{
 		ID: "new-2", Harness: "codex", Project: "tmp/ai",
 		Title: "Deploy check", Updated: time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC),
-		Touched: []string{"/home/dev/Projects/apinet/main.go"},
+		SessionDerived: index.SessionDerived{Touched: []string{"/home/dev/Projects/apinet/main.go"}},
 	}, index.SessionFact{})
 	newer2.facetSet = map[string]bool{"repo:apinet": true}
 

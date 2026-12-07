@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/termwidth"
@@ -217,19 +218,39 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	if ops.HasOps {
 		briefQ = ops.Query
 	}
-	brief := liveRecallBriefScoped(dir, cwd, briefProject, offset, briefQ)
-	budgetFor := func(frameOver int) int {
-		b := recallMCPBudget - frameOver
-		if brief != "" {
-			b -= len(brief) + 2
+	checkCWD := cwd
+	clientName := cliClientName()
+	if checkCWD != "" && clientName != "" {
+		pol := policy.Load()
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: checkCWD, Activation: policy.ActivationMCP})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			checkCWD = ""
 		}
-		return b
+	}
+	var blameHead string
+	if offset == 0 {
+		ps, _ := resolveQueryScope(QueryScopeInput{
+			IndexDir:           dir,
+			CWD:                checkCWD,
+			Project:            briefProject,
+			AllProjects:        ops.AllProjects || search.IsGlobalProject(project),
+			IncludeLiveLineage: true,
+			Activation:         policy.ActivationMCP,
+		})
+		if ps.ProjectDir != "" {
+			checkCWD = ps.ProjectDir
+		}
+		if looksLikeExistingFileForBlameIn(checkCWD, briefQ) {
+			blameHead = recallFileBlameSummaryFor(dir, harness, briefProject, clientName, ps, checkCWD, briefQ)
+		}
+	}
+	brief := liveRecallBriefScoped(dir, checkCWD, briefProject, offset, briefQ)
+	budgetFor := func(frameOver int) int {
+		return app.RecallBodyBudget(recallMCPBudget, frameOver, brief, blameHead, "", "")
 	}
 	assemble := func(body string) (string, string) {
-		if brief != "" {
-			body = brief + "\n\n" + body
-		}
-		return body, frameRecall(body)
+		inner := app.AssembleRecallBody(body, brief, blameHead, "")
+		return inner, frameRecall(inner)
 	}
 	text, sessions, raw, ids, projects, err := recallTextResultInCWD(dir, cwd, q, harness, project, limit, offset, budgetFor(recallPlainFrameOverhead))
 	if err != nil {
@@ -248,7 +269,7 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 	if offset > 0 {
 		servedIDs = nil
 	}
-	usage.RecordServedFromInto(dir, usage.KindRecall, text, "", sessions, raw, servedIDs, projects, policy.Load().Describe(policy.ActivationMCP))
+	usage.RecordServedQueryFromInto(dir, usage.KindRecall, q, text, "", sessions, raw, servedIDs, projects, policy.Load().Describe(policy.ActivationMCP))
 	// Only a terminal gets the screen form: printableWidth answers COLUMNS for
 	// a pipe too, and a plugin tool that inherited it handed the model a
 	// rewrapped page with the frame's own line cut in four (#5568).

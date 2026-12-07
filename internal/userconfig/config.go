@@ -42,6 +42,7 @@ type EmbedConfig struct {
 	QueryPrefix   string
 	PassagePrefix string
 	Off           *bool
+	AsyncBatch    *bool
 }
 
 // HooksConfig controls runtime hook behavior.
@@ -51,6 +52,7 @@ type HooksConfig struct {
 	AutoRecallLocalOnly *bool
 	NoSourceHints       *bool
 	NoAutoIndex         *bool
+	LiveRules           *bool
 }
 
 // IndexConfig controls storage locations, source selection, and indexed fields.
@@ -238,12 +240,14 @@ func (c Config) EnvBindings() []EnvBinding {
 	addStr("DEJA_EMBED_QUERY_PREFIX", c.Embed.QueryPrefix)
 	addStr("DEJA_EMBED_PASSAGE_PREFIX", c.Embed.PassagePrefix)
 	addBool("DEJA_EMBED_OFF", c.Embed.Off)
+	addBool("DEJA_EMBED_ASYNC_BATCH", c.Embed.AsyncBatch)
 
 	addStr("DEJA_RECALL", c.Hooks.Recall)
 	addBool("DEJA_RECALL_GLOBAL", c.Hooks.RecallGlobal)
 	addBool("DEJA_AUTORECALL_LOCAL_ONLY", c.Hooks.AutoRecallLocalOnly)
 	addBool("DEJA_NO_SOURCE_HINTS", c.Hooks.NoSourceHints)
 	addBool("DEJA_NO_AUTO_INDEX", c.Hooks.NoAutoIndex)
+	addBool("DEJA_LIVE_RULES", c.Hooks.LiveRules)
 
 	addStr("DEJA_INDEX_DIR", c.Index.Dir)
 	addStr("DEJA_POLICY_FILE", c.Index.PolicyFile)
@@ -418,6 +422,8 @@ func applyEmbedEntry(path, full string, val tomlValue, cfg *EmbedConfig, sawTop,
 			return true, err
 		}
 		cfg.Off = &b
+	case "embed.async_batch":
+		return applyBoolField(path, full, val, &cfg.AsyncBatch)
 	default:
 		return false, nil
 	}
@@ -446,6 +452,8 @@ func applyHooksEntry(path, full string, val tomlValue, cfg *HooksConfig) (bool, 
 		return applyBoolField(path, full, val, &cfg.NoSourceHints)
 	case "hooks.no_auto_index":
 		return applyBoolField(path, full, val, &cfg.NoAutoIndex)
+	case "hooks.live_rules":
+		return applyBoolField(path, full, val, &cfg.LiveRules)
 	default:
 		return false, nil
 	}

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +34,7 @@ type Client struct {
 	// nothing: a prefix someone chose is never second-guessed.
 	queryPrefixSet bool
 	sendInputType  bool
+	asyncBatch     *bool
 	// VerifyCanary forces a live 1-vector canary cosine check on incremental
 	// EmbedIndex runs even for small/toy vector dimensions (< 128).
 	VerifyCanary bool
@@ -103,10 +105,9 @@ func (c *Client) MadeMmap(m *MmapSidecar) bool {
 }
 
 func (c *Client) madeNoteFor(gotModel string) string {
-	if saidModelMismatch {
+	if !saidModelMismatch.CompareAndSwap(false, true) {
 		return ""
 	}
-	saidModelMismatch = true
 	return fmt.Sprintf("deja: the vector sidecar was made with %q, the embedder is set to %q — semantic search is off until `deja embed` runs with the same model and DEJA_EMBED_PASSAGE_PREFIX\n", gotModel, c.storedModel())
 }
 
@@ -123,7 +124,7 @@ func (c *Client) MadeNoteMmap(m *MmapSidecar) string {
 	return c.madeNoteFor(m.Model())
 }
 
-var saidModelMismatch bool
+var saidModelMismatch atomic.Bool
 
 // storedModel is the name a sidecar is filed under: the model, plus the
 // passage prefix when there is one. Vectors made with another prefix are not
@@ -152,8 +153,30 @@ func Off() bool {
 	return os.Getenv("DEJA_EMBED_OFF") == "1" || Disabled()
 }
 
+// AsyncBatchEnabled reports whether DEJA_EMBED_ASYNC_BATCH enables OpenAI-compatible
+// async Batch API indexing for this process.
+func AsyncBatchEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("DEJA_EMBED_ASYNC_BATCH"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+// AsyncBatch reports whether index embedding uses async Batch API endpoints.
+// Query embedding always remains synchronous.
+func (c *Client) AsyncBatch() bool {
+	if c != nil && c.asyncBatch != nil {
+		return *c.asyncBatch
+	}
+	return AsyncBatchEnabled()
+}
+
 // New builds a client from the DEJA_EMBED_* environment.
 func New() (*Client, error) {
+	return NewContext(context.Background())
+}
+
+// NewContext builds a client from the DEJA_EMBED_* environment, bounding any
+// localhost probe by ctx.
+func NewContext(ctx context.Context) (*Client, error) {
 	if Disabled() {
 		return nil, errNoEmbedEndpoint
 	}
@@ -182,7 +205,7 @@ func New() (*Client, error) {
 	}
 	for _, endpoint := range probeURLs {
 		c := &Client{URL: endpoint, Model: model, HTTP: &http.Client{Timeout: 120 * time.Second}, QueryPrefix: qPrefix, queryPrefixSet: qSet, PassagePrefix: pPrefix}
-		if err := c.probe(); err == nil {
+		if err := c.probe(ctx); err == nil {
 			return c, nil
 		}
 	}
@@ -375,10 +398,10 @@ func embedAPIKey(endpoint string) string {
 	return ""
 }
 
-func (c *Client) probe() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (c *Client) probe(ctx context.Context) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	v, err := c.Embed(ctx, []string{"deja probe"})
+	v, err := c.Embed(probeCtx, []string{"deja probe"})
 	if err != nil || len(v) != 1 || len(v[0]) == 0 {
 		if err != nil {
 			return err

@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 const (
@@ -40,7 +40,10 @@ var contentSidecars = []string{
 	".embeddings.bin",
 	".vectors.bin",
 	".vectors.wal",
+	".embed-batch",
+	".compactions.gob",
 	".firstrecall",
+	".tui-history",
 }
 
 // Init enables encryption at rest, generates a random 32-byte DEK wrapped by
@@ -79,6 +82,7 @@ func Init(indexDir, passphrase string, autoLock time.Duration) (string, error) {
 		AutoLockSeconds: int64(autoLock.Seconds()),
 		UnlockedAt:      time.Now().UTC().Format(time.RFC3339Nano),
 	}
+	ClearCache()
 	if err := activeKeyring.Set(cfg.KeyID, dek); err != nil {
 		cfg.KeyBackend = "passphrase"
 	}
@@ -86,18 +90,34 @@ func Init(indexDir, passphrase string, autoLock time.Duration) (string, error) {
 		_ = activeKeyring.Delete(cfg.KeyID)
 		return "", err
 	}
-	if err := encryptExistingNotes(dek); err != nil {
-		return "", err
+	dir := effectiveIndexDir(indexDir)
+	if dir != "" {
+		wipePromptCache(dir)
 	}
-	if err := encryptExistingSnapshots(effectiveIndexDir(indexDir), dek); err != nil {
+	if err := sealUnlockedArtifacts(dir, dek); err != nil {
 		return "", err
 	}
 	return cfg.KeyBackend, nil
 }
 
+func sealUnlockedArtifacts(dir string, dek []byte) error {
+	for _, step := range []func() error{
+		func() error { return encryptExistingNotes(dek) },
+		func() error { return encryptExistingSnapshots(dir, dek) },
+		func() error { return encryptExistingSidecars(dir, dek) },
+		func() error { return runMigrators(dir, dek) },
+	} {
+		if err := step(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Lock seals the index directory and content-bearing sibling sidecars into
 // ArchivePath(indexDir), securely wipes the plaintext files, and evicts the key.
 func Lock(indexDir, passphrase string) error {
+	ClearCache()
 	if !Enabled() {
 		return ErrNotInitialized
 	}
@@ -133,12 +153,14 @@ func Lock(indexDir, passphrase string) error {
 		return err
 	}
 	_ = activeKeyring.Delete(cfg.KeyID)
+	ClearCache()
 	return nil
 }
 
 // Unlock validates passphrase, restores any sealed archive back into indexDir,
 // stores the DEK in the OS keyring when available, and clears the locked flag.
 func Unlock(indexDir, passphrase string) error {
+	ClearCache()
 	if !Enabled() {
 		return ErrNotInitialized
 	}
@@ -173,7 +195,10 @@ func Unlock(indexDir, passphrase string) error {
 	}
 	cfg.Locked = false
 	cfg.UnlockedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	return saveConfig(cfg)
+	if err := saveConfig(cfg); err != nil {
+		return err
+	}
+	return sealUnlockedArtifacts(dir, dek)
 }
 
 func hasPlaintextStore(indexDir string) bool {
@@ -205,54 +230,70 @@ func hasPlaintextStore(indexDir string) bool {
 func SealTree(indexDir string, dek []byte) error {
 	base := strings.TrimSuffix(indexDir, string(filepath.Separator))
 	archPath := ArchivePath(base)
-	if err := os.MkdirAll(filepath.Dir(archPath), 0o700); err != nil {
-		return err
+	pendingPath := sealPendingPath(base)
+	if mkErr := atomicfile.MkdirSharedAll(filepath.Dir(archPath)); mkErr != nil {
+		return mkErr
 	}
 	if !hasPlaintextStore(base) {
+		_ = os.Remove(pendingPath)
 		return nil
 	}
-	tmpPath := archPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if fi, statErr := os.Lstat(archPath); statErr == nil && fi.Mode().IsRegular() {
+		verifyErr := verifyArchive(archPath, dek)
+		if verifyErr == nil {
+			return finishWipePlaintextStore(base, pendingPath)
+		}
+		if _, pErr := os.Stat(pendingPath); pErr == nil {
+			return fmt.Errorf("vault: existing archive corrupt after interrupted cleanup: %w", verifyErr)
+		}
+	}
+	staged, err := atomicfile.Stage(archPath, 0o600, true, func(w io.Writer) error {
+		cw, err := newChunkWriter(w, dek)
+		if err != nil {
+			return err
+		}
+		tw := tar.NewWriter(cw)
+		if err := writeTreeToTar(tw, base); err != nil {
+			_ = tw.Close()
+			return err
+		}
+		if err := tw.Close(); err != nil {
+			return err
+		}
+		return cw.Close()
+	})
 	if err != nil {
 		return err
 	}
-	cw, err := newChunkWriter(f, dek)
-	if err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
+	if writeErr := atomicfile.WritePending(pendingPath, []byte("1\n")); writeErr != nil {
+		staged.Abort()
+		return writeErr
+	}
+	if renErr := staged.Commit(); renErr != nil {
+		staged.Abort()
+		_ = os.Remove(pendingPath)
+		return renErr
+	}
+	return finishWipePlaintextStore(base, pendingPath)
+}
+
+func mkdirAllInRoot(root *os.Root, rel string, shared bool) error {
+	clean := filepath.Clean(rel)
+	if clean == "." || clean == "" {
+		return nil
+	}
+	mode := os.FileMode(0o700)
+	if shared {
+		mode = 0o770
+	}
+	if err := root.MkdirAll(clean, mode); err != nil {
 		return err
 	}
-	tw := tar.NewWriter(cw)
-	if err := writeTreeToTar(tw, base); err != nil {
-		_ = tw.Close()
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
+	if shared {
+		for cur := clean; cur != "." && cur != string(filepath.Separator); cur = filepath.Dir(cur) {
+			_ = root.Chmod(cur, mode)
+		}
 	}
-	if err := tw.Close(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := cw.Close(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, archPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	wipePlaintextStore(base)
 	return nil
 }
 
@@ -260,15 +301,10 @@ func SealTree(indexDir string, dek []byte) error {
 func OpenTree(indexDir string, dek []byte) error {
 	base := strings.TrimSuffix(indexDir, string(filepath.Separator))
 	archPath := ArchivePath(base)
-	f, err := os.Open(archPath)
-	if err != nil {
-		return err
+	if _, statErr := os.Stat(archPath); statErr != nil {
+		return statErr
 	}
-	defer func() { _ = f.Close() }()
-	cr, err := newChunkReader(f, dek)
-	if err != nil {
-		return err
-	}
+	shared := atomicfile.SharedGroup(base)
 	stage, err := os.MkdirTemp(filepath.Dir(base), ".vault-unpack-*")
 	if err != nil {
 		return err
@@ -281,69 +317,56 @@ func OpenTree(indexDir string, dek []byte) error {
 	}
 	defer func() { _ = stageRoot.Close() }()
 
-	tr := tar.NewReader(cr)
-	entries := 0
-	for {
-		hdr, nextErr := tr.Next()
-		if errors.Is(nextErr, io.EOF) {
-			break
-		}
-		if nextErr != nil {
-			return nextErr
-		}
-		entries++
-		if entries > maxArchiveFiles {
-			return errors.New("vault archive exceeds file limit")
-		}
-		if strings.Contains(hdr.Name, "..") {
-			return fmt.Errorf("unsafe path in vault archive: %q", hdr.Name)
-		}
-		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if rel == "." {
-			continue
-		}
-		if !filepath.IsLocal(rel) {
-			return fmt.Errorf("unsafe path in vault archive: %q", hdr.Name)
-		}
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if mkErr := stageRoot.MkdirAll(rel, 0o700); mkErr != nil {
-				return mkErr
-			}
-		case tar.TypeReg:
+	fileMode := os.FileMode(0o600)
+	if shared {
+		fileMode = 0o660
+	}
+	walkErr := walkArchive(archPath, dek,
+		func(rel string) error {
+			return mkdirAllInRoot(stageRoot, rel, shared)
+		},
+		func(rel string, size int64, r io.Reader) error {
 			if parent := filepath.Dir(rel); parent != "." {
-				if mkErr := stageRoot.MkdirAll(parent, 0o700); mkErr != nil {
+				if mkErr := mkdirAllInRoot(stageRoot, parent, shared); mkErr != nil {
 					return mkErr
 				}
 			}
-			if hdr.Size < 0 || hdr.Size > maxArchiveFileBytes {
-				return fmt.Errorf("vault archive entry %q exceeds size limit (%d)", hdr.Name, hdr.Size)
-			}
-			out, openErr := stageRoot.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			out, openErr := stageRoot.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileMode)
 			if openErr != nil {
 				return openErr
 			}
-			if _, copyErr := io.CopyN(out, tr, hdr.Size); copyErr != nil {
+			if _, copyErr := io.CopyN(out, r, size); copyErr != nil {
 				_ = out.Close()
 				return copyErr
 			}
-			if closeErr := out.Close(); closeErr != nil {
-				return closeErr
+			if shared {
+				_ = out.Chmod(0o660)
 			}
-		default:
-			return fmt.Errorf("unsupported tar entry type %d in vault archive", hdr.Typeflag)
-		}
-	}
-	if verifyErr := cr.VerifyEOF(); verifyErr != nil {
-		return verifyErr
+			return out.Close()
+		},
+	)
+	if walkErr != nil {
+		return walkErr
 	}
 	_ = stageRoot.Close()
 
 	stagedIndex := filepath.Join(stage, "index")
 	if fi, err := os.Stat(stagedIndex); err == nil && fi.IsDir() {
 		wipeTree(base)
-		if err := os.Rename(stagedIndex, base); err != nil {
+		if err := atomicfile.Publish(stagedIndex, base); err != nil {
 			return err
+		}
+		if shared {
+			_ = os.Chmod(base, 0o770|os.ModeSetgid)
+			if baseRoot, rErr := os.OpenRoot(base); rErr == nil {
+				_ = fs.WalkDir(baseRoot.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
+					if werr == nil && d.IsDir() && rel != "." {
+						_ = baseRoot.Chmod(rel, 0o770|os.ModeSetgid)
+					}
+					return nil
+				})
+				_ = baseRoot.Close()
+			}
 		}
 	}
 	for _, suf := range contentSidecars {
@@ -351,16 +374,22 @@ func OpenTree(indexDir string, dek []byte) error {
 		if _, err := os.Stat(src); err == nil {
 			dst := base + suf
 			shredFile(dst)
-			if err := os.Rename(src, dst); err != nil {
+			if err := atomicfile.Publish(src, dst); err != nil {
 				return err
+			}
+			if shared {
+				_ = os.Chmod(dst, 0o660)
 			}
 		}
 	}
-	if err := restorePromptCache(stage, base); err != nil {
+	if err := restorePromptCacheWithMode(stage, base, shared); err != nil {
 		return err
 	}
-	_ = f.Close()
-	return os.Remove(archPath)
+	if rmErr := os.Remove(archPath); rmErr != nil {
+		return rmErr
+	}
+	_ = os.Remove(sealPendingPath(base))
+	return nil
 }
 
 func writeTreeToTar(tw *tar.Writer, base string) error {
@@ -431,6 +460,83 @@ func addFileToTar(tw *tar.Writer, srcPath, tarName string, info fs.FileInfo) err
 	return err
 }
 
+func sealPendingPath(base string) string {
+	return ArchivePath(base) + ".wiping"
+}
+
+func finishWipePlaintextStore(base, pendingPath string) error {
+	wipePlaintextStoreFn(base)
+	if hasPlaintextStore(base) {
+		return errors.New("vault: failed to wipe plaintext store after sealing")
+	}
+	_ = os.Remove(pendingPath)
+	return nil
+}
+
+func verifyArchive(archPath string, dek []byte) error {
+	return walkArchive(archPath, dek, nil, func(_ string, size int64, r io.Reader) error {
+		_, err := io.CopyN(io.Discard, r, size)
+		return err
+	})
+}
+
+func walkArchive(archPath string, dek []byte, onDir func(rel string) error, onFile func(rel string, size int64, r io.Reader) error) error {
+	f, err := os.Open(archPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	cr, err := newChunkReader(f, dek)
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(cr)
+	entries := 0
+	for {
+		hdr, nextErr := tr.Next()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			return nextErr
+		}
+		entries++
+		if entries > maxArchiveFiles {
+			return errors.New("vault archive exceeds file limit")
+		}
+		if strings.Contains(hdr.Name, "..") {
+			return fmt.Errorf("unsafe path in vault archive: %q", hdr.Name)
+		}
+		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if rel == "." {
+			continue
+		}
+		if !filepath.IsLocal(rel) {
+			return fmt.Errorf("unsafe path in vault archive: %q", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if onDir != nil {
+				if dirErr := onDir(rel); dirErr != nil {
+					return dirErr
+				}
+			}
+		case tar.TypeReg:
+			if hdr.Size < 0 || hdr.Size > maxArchiveFileBytes {
+				return fmt.Errorf("vault archive entry %q exceeds size limit (%d)", hdr.Name, hdr.Size)
+			}
+			if fileErr := onFile(rel, hdr.Size, tr); fileErr != nil {
+				return fileErr
+			}
+		default:
+			return fmt.Errorf("unsupported tar entry type %d in vault archive", hdr.Typeflag)
+		}
+	}
+	return cr.VerifyEOF()
+}
+
+var wipePlaintextStoreFn = wipePlaintextStore
+
 func wipePlaintextStore(base string) {
 	wipeTree(base)
 	for _, suffix := range []string{".old", ".tmp", ".part"} {
@@ -444,6 +550,10 @@ func wipePlaintextStore(base string) {
 	for _, suf := range contentSidecars {
 		shredFile(base + suf)
 	}
+	wipePromptCache(base)
+}
+
+func wipePromptCache(base string) {
 	cacheDir, singleFile := promptCacheTargets(base)
 	if cacheDir != "" {
 		wipeTree(cacheDir)
@@ -454,7 +564,7 @@ func wipePlaintextStore(base string) {
 }
 
 func promptCacheRoot() string {
-	if base := os.Getenv("XDG_CACHE_HOME"); filepath.IsAbs(base) {
+	if base := ospaths.XDGCacheHome(); base != "" {
 		return filepath.Clean(base)
 	}
 	if runtime.GOOS == "windows" {
@@ -535,13 +645,13 @@ func addPromptCacheToTar(tw *tar.Writer, base string) error {
 	return nil
 }
 
-func restorePromptCache(stage, base string) error {
+func restorePromptCacheWithMode(stage, base string, shared bool) error {
 	cacheDir, singleFile := promptCacheTargets(base)
 	if cacheDir != "" {
 		wipeTree(cacheDir)
 		srcDir := filepath.Join(stage, "prompt-cache")
 		if info, err := os.Stat(srcDir); err == nil && info.IsDir() {
-			if err := copyTreeSecure(srcDir, cacheDir); err != nil {
+			if err := copyTreeMode(srcDir, cacheDir, shared); err != nil {
 				return err
 			}
 		}
@@ -559,7 +669,11 @@ func restorePromptCache(stage, base string) error {
 			if readErr != nil {
 				return readErr
 			}
-			if err := atomicfile.Write(singleFile, b, 0o600); err != nil {
+			perm := os.FileMode(0o600)
+			if shared {
+				perm = 0o660
+			}
+			if err := atomicfile.Write(singleFile, b, perm); err != nil {
 				return err
 			}
 		}
@@ -567,9 +681,21 @@ func restorePromptCache(stage, base string) error {
 	return nil
 }
 
-func copyTreeSecure(srcDir, dstDir string) error {
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+func copyTreeMode(srcDir, dstDir string, shared bool) error {
+	if !shared {
+		shared = atomicfile.SharedGroup(dstDir)
+	}
+	rootDirMode := os.FileMode(0o700)
+	fileMode := os.FileMode(0o600)
+	if shared {
+		rootDirMode = 0o770
+		fileMode = 0o660
+	}
+	if err := os.MkdirAll(dstDir, rootDirMode); err != nil {
 		return err
+	}
+	if shared {
+		_ = os.Chmod(dstDir, 0o770|os.ModeSetgid)
 	}
 	srcRoot, err := os.OpenRoot(srcDir)
 	if err != nil {
@@ -593,8 +719,12 @@ func copyTreeSecure(srcDir, dstDir string) error {
 			return nil
 		}
 		if d.IsDir() {
-			if mkErr := dstRoot.Mkdir(rel, 0o700); mkErr != nil && !os.IsExist(mkErr) {
+			if mkErr := dstRoot.Mkdir(rel, rootDirMode); mkErr != nil && !os.IsExist(mkErr) {
 				return mkErr
+			}
+			if shared {
+				_ = dstRoot.Chmod(rel, rootDirMode)
+				_ = os.Chmod(filepath.Join(dstDir, rel), 0o770|os.ModeSetgid)
 			}
 			return nil
 		}
@@ -605,7 +735,13 @@ func copyTreeSecure(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		return dstRoot.WriteFile(rel, data, 0o600)
+		if err := dstRoot.WriteFile(rel, data, fileMode); err != nil {
+			return err
+		}
+		if shared {
+			return dstRoot.Chmod(rel, fileMode)
+		}
+		return nil
 	})
 }
 
@@ -739,16 +875,11 @@ type chunkWriter struct {
 }
 
 func newChunkWriter(w io.Writer, dek []byte) (*chunkWriter, error) {
-	sub, err := deriveSubkey(dek, archiveDomain)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(sub)
-	block, err := aes.NewCipher(sub)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	return newChunkWriterDomain(w, dek, archiveDomain)
+}
+
+func newChunkWriterDomain(w io.Writer, dek []byte, domain string) (*chunkWriter, error) {
+	aead, err := aeadFor(dek, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -823,6 +954,10 @@ type chunkReader struct {
 }
 
 func newChunkReader(r io.Reader, dek []byte) (*chunkReader, error) {
+	return newChunkReaderDomain(r, dek, archiveDomain)
+}
+
+func newChunkReaderDomain(r io.Reader, dek []byte, domain string) (*chunkReader, error) {
 	var head [12]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return nil, fmt.Errorf("vault archive header: %w", err)
@@ -830,16 +965,7 @@ func newChunkReader(r io.Reader, dek []byte) (*chunkReader, error) {
 	if string(head[:4]) != archiveMagic {
 		return nil, errors.New("not a deja vault archive")
 	}
-	sub, err := deriveSubkey(dek, archiveDomain)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(sub)
-	block, err := aes.NewCipher(sub)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := aeadFor(dek, domain)
 	if err != nil {
 		return nil, err
 	}

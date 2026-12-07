@@ -152,7 +152,8 @@ Stemmed search may also include `variants`; semantic search sets `semantic`.
 `superseded` (optional) carries the date of a newer same-project session whose
 matches overlap this hit — an earlier-attempt signal. `superseded_by` (optional) names
 that newer session's id, so a reader can open the latest pass directly. `reused` (optional)
-counts recent agent recalls that served this session. `moved` (optional) is a
+counts recent agent recalls that served this session on overlapping query
+terms. `moved` (optional) is a
 sentence saying how many of the files the session touched have commits since
 it ended; only the first three hits are checked, and `DEJA_MOVED=0` turns it
 off. `lifecycle`, `lifecycle_note` and `lifecycle_at` (optional) on the hit
@@ -516,12 +517,23 @@ appears only after `deja embed` has built a semantic sidecar. The heatmap grid u
     "imported": [
       {"machine": "desktop", "sessions": 5}
     ]
+  },
+  "vault": {
+    "enabled": true,
+    "locked": false,
+    "key_backend": "keyring",
+    "keyring_available": true,
+    "auto_lock_seconds": 1800,
+    "encrypted_store": true
   }
 }
 ```
 
 `embed`, `ingest_health`, `ingest_files` and `deep` (present only under
-`--deep`) are omitted when unavailable or empty; `policy` is always present. `embed.state` is the endpoint's,
+`--deep`) are omitted when unavailable or empty; `policy` and `vault`
+(`enabled`, `locked`, `key_backend`, `keyring_available`, `auto_lock_seconds`,
+`encrypted_store`, `error`) are always present (`key_backend`,
+`auto_lock_seconds` and `error` are omitted inside `vault` when empty or zero). `embed.state` is the endpoint's,
 `unavailable` or `reachable`. `sidecar` is the file's own state and appears only
 when it is `unreadable` — the sidecar is on disk and deja cannot parse it —
 with an `error` saying why. A sidecar fault is reported whether or not an
@@ -1258,7 +1270,8 @@ rows never carry query text or memory content and carry additive metadata fields
 behind a served digest, which is omitted when there is none. `bytes` is always
 there, zero included: a recall that served nothing is a fact, not a missing
 field. `sessions` counts what the digest held, `ids` names them for a
-recall, and `empty` marks an event no session went into — a recall that returned
+recall, `qtags` holds short hashed query-subject digests used to scope reuse
+boosts to the matched topic without writing plaintext query terms, and `empty` marks an event no session went into — a recall that returned
 no sessions is still a recall, and the count of those is what
 `empty_result_rate` is made of. It does not mean nothing was served: a session
 start on a checkout with no sessions of its own injects the environment block,
@@ -1350,7 +1363,7 @@ one line, and the array above is unchanged — a consumer reading
 `deja blame <path> --json` sees nothing new.
 
 ```json
-{"kind":"deja.blame-line","schema_version":2,"file":"pool.go","line":42,"commit":{"sha":"33ec9160c1","subject":"fix: one pool per shard","author":"someone","when":"2026-09-18T09:12:00Z"},"attributed":true,"rule":"wrote","matched":"cfg.MaxConns = int32(size)","said_before":"the pool was one per shard and the shard count moved at runtime, so the size has to come from config","session":{"harness":"claude","id":"2915986c","project":"myapp","asked":"make the pool size configurable","ctx":"deja ctx 2915986c"}}
+{"kind":"deja.blame-line","schema_version":2,"file":"pool.go","line":42,"commit":{"sha":"33ec9160c1","subject":"fix: one pool per shard","author":"someone","when":"2026-09-18T09:12:00Z"},"attributed":true,"rule":"wrote","matched":"cfg.MaxConns = int32(size)","said_before":"the pool was one per shard and the shard count moved at runtime, so the size has to come from config","prompt":"make the pool size configurable","turn_gap":"2m","session":{"harness":"claude","id":"2915986c","project":"myapp","asked":"make the pool size configurable","ctx":"deja ctx 2915986c"}}
 ```
 
 `rule` says which rule answered, and the two are not equally strong.
@@ -1358,6 +1371,12 @@ one line, and the array above is unchanged — a consumer reading
 made this change. `wrote` means the session wrote this line, into this file,
 before the commit — a line written in twenty sessions attributes to the last of
 them. A consumer that wants only the strong claim reads `rule == "replaced"`.
+
+`prompt` is the nearest substantive user turn before the edit (skipping
+compaction summaries, agent plumbing, slash commands, and bare continuations)
+and is absent when none precedes the edit. `turn_gap` is the elapsed time from
+that user turn to the edit and is omitted when timestamps are equal or absent.
+`session.asked` remains the session's opening prompt.
 
 `said_before` is what the session said in the turn the edit sits in, bounded to
 220 characters. It is deliberately not called the reason: measured over 41
@@ -1521,4 +1540,63 @@ risk, indexed recoverable edits, and wiring state:
 and non-empty. `next_command` is omitted when at least one agent target is
 wired; when none are wired, it holds the `install --auto` command to wire
 recall.
+
+## `deja forget --json`
+
+Drops sessions matching the given selectors (or `--project` / `--before`), writes
+tombstones, and optionally defers index compaction with `--defer-rebuild`:
+
+```json
+{
+  "schema_version": 2,
+  "sessions": 1,
+  "messages": 6,
+  "tombstones": 1,
+  "deferred": true,
+  "dry_run": true,
+  "results": [
+    {
+      "id": "fix03",
+      "key": "claude:fix03",
+      "status": "dry_run"
+    }
+  ]
+}
+```
+
+`schema_version`, `sessions`, `messages`, and `tombstones` are always present.
+`deferred` is omitted unless `--defer-rebuild` recorded tombstones without a full
+rebuild. `dry_run` is omitted outside `--dry-run`. `results` holds per-selector
+or per-key entries (`id`, `key`, `status`) and is omitted when nothing matched;
+`key` is omitted on `not_found` entries. `status` is `erased`, `tombstoned`,
+`dry_run`, or `not_found`.
+
+## `deja delete --json`
+
+Erases the matched transcripts from their agent stores and drops them from
+deja's index:
+
+```json
+{
+  "schema_version": 2,
+  "sessions": 1,
+  "tombstones": 1,
+  "deferred": true,
+  "dry_run": true,
+  "results": [
+    {
+      "id": "fix03",
+      "key": "claude:fix03",
+      "status": "dry_run"
+    }
+  ]
+}
+```
+
+`delete` emits no `messages` count, and under `--dry-run` it sets `status` to
+`dry_run` and `tombstones` to `0`. `deferred` is omitted unless `--defer-rebuild`
+recorded tombstones without a full rebuild. `dry_run` is omitted outside
+`--dry-run`. `results` holds per-selector entries (`id`, `key`, `status`) and is
+omitted when empty; `key` is omitted on `not_found` entries. `status` is
+`erased`, `tombstoned`, `dry_run`, or `not_found`.
 

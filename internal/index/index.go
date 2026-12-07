@@ -829,7 +829,9 @@ import (
 // Antigravity multi-workspace project attribution.
 // 111: canonicalized recurring commands and per-command outcome counts.
 // 112: Codex VS Code IDE setup wrappers unwrapped and Desktop imported external-agent tool envelopes restored (#6099).
-const version = 112
+// 113: OpenCode 2.4+ assistant turns parsed from session_part (#6222).
+// 114: Codex AGENTS.md preamble with directory heading stripped from index and cached titles (#6224).
+const version = 114
 
 // onDiskFormat is how the store is laid out on disk — the record encoding, the
 // bucket encoding, the manifest's own shape. It moves only when a reader of an

@@ -345,9 +345,9 @@ func TestGraphNotesAndHTTPHandlerSecurity(t *testing.T) {
 
 func TestGraphLineageEdgesAndPolicySnapshotWithheld(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	e1 := buildCatalogEntry(index.SessionMeta{ID: "p1", Harness: "claude", Project: "Projects/apinet", Updated: now.Add(-2 * time.Hour), Opening: 42, Words: 20000}, index.SessionFact{})
+	e1 := buildCatalogEntry(index.SessionMeta{ID: "p1", Harness: "claude", Project: "Projects/apinet", Updated: now.Add(-2 * time.Hour), SessionWatermark: index.SessionWatermark{Opening: 42, Words: 20000}}, index.SessionFact{})
 	e1.primaryRepo = "apinet"
-	e2 := buildCatalogEntry(index.SessionMeta{ID: "c1", Harness: "claude", Project: "Projects/apinet", Updated: now.Add(-time.Hour), Parent: "p1", Kind: model.KindFork, Opening: 42}, index.SessionFact{})
+	e2 := buildCatalogEntry(index.SessionMeta{ID: "c1", Harness: "claude", Project: "Projects/apinet", Updated: now.Add(-time.Hour), Parent: "p1", Kind: model.KindFork, SessionWatermark: index.SessionWatermark{Opening: 42}}, index.SessionFact{})
 	e2.primaryRepo = "apinet"
 	e2.parentKey = e1.key
 	ordered := []*catalogEntry{e1, e2}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/hookengine"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
@@ -81,6 +82,40 @@ type hookDigestVariant struct {
 	Projects    []string `json:"projects,omitempty"`
 }
 
+func variantCitesExcluded(v hookDigestVariant, exclude []string) bool {
+	if len(exclude) == 0 {
+		return false
+	}
+	if slices.ContainsFunc(exclude, func(id string) bool { return id != "" && slices.Contains(v.IDs, id) }) {
+		return true
+	}
+	// Recall radar or inline provenance can cite a session excluded by the
+	// caller even when v.IDs does not list it; reject cached variants that
+	// echo caller or ancestor provenance (#4199).
+	rest := v.Digest
+	for rest != "" {
+		idx := strings.Index(rest, "(deja:")
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+len("(deja:"):]
+		end := strings.IndexByte(rest, ')')
+		if end <= 0 {
+			break
+		}
+		short := rest[:end]
+		if len(short) >= 6 {
+			for _, id := range exclude {
+				if id != "" && (id == short || digest.Short(id) == short || strings.HasPrefix(id, short) || strings.HasPrefix(short, id)) {
+					return true
+				}
+			}
+		}
+		rest = rest[end+1:]
+	}
+	return false
+}
+
 // servedWithout is what the entry serves to a session that must not see
 // itself, and whether it has that at all. The entry holds a variant for one
 // session left out; a caller leaving out two that are both in it builds.
@@ -93,13 +128,17 @@ func (e hookCacheEntry) servedWithout(exclude ...string) (hookDigestVariant, boo
 	}
 	switch len(in) {
 	case 0:
-		return hookDigestVariant{Digest: e.Digest, Sessions: e.Sessions, Raw: e.Raw, TaskMatched: e.TaskMatched, IDs: e.IDs, Projects: e.Projects}, true
+		v := hookDigestVariant{Digest: e.Digest, Sessions: e.Sessions, Raw: e.Raw, TaskMatched: e.TaskMatched, IDs: e.IDs, Projects: e.Projects}
+		if variantCitesExcluded(v, exclude) {
+			return hookDigestVariant{}, false
+		}
+		return v, true
 	case 1:
 		v, ok := e.Without[in[0]]
 		// The variant backfills from the sessions behind the digest, and a
 		// fork leaves out its sources too, which the full digest may not hold
 		// (#5138).
-		if !ok || slices.ContainsFunc(exclude, func(id string) bool { return id != "" && slices.Contains(v.IDs, id) }) {
+		if !ok || variantCitesExcluded(v, exclude) {
 			return hookDigestVariant{}, false
 		}
 		return v, true
@@ -147,15 +186,7 @@ func notesStamp() string {
 // 2026.09.02), so a hook reading cwd alone fell back to whatever directory the
 // harness happened to spawn it in — which is not the project on every host.
 func hookProjectPath(cwd string, roots []string) string {
-	if strings.TrimSpace(cwd) != "" {
-		return cwd
-	}
-	for _, r := range roots {
-		if strings.TrimSpace(r) != "" {
-			return r
-		}
-	}
-	return ""
+	return hookengine.ProjectPath(cwd, roots)
 }
 
 // hookCWD is where the hook is standing: what the payload says, else the
@@ -196,11 +227,9 @@ func cachedHookDigestFor(dir, fromPayload string, exclude ...string) (string, in
 	// deletion invisible to the hook (#874). Caches do get wiped: ~/.cache is
 	// fair game for cleanup tools and CI images.
 	if !index.HasManifest(dir) || !index.IsCurrentVersion(dir) || index.HookDamaged(dir) {
-		if !index.RebuildInProgress(dir) {
-			requestWarmup(dir)
-		}
+		requestWarmupIfIdle(dir)
 	}
-	gate := hookGate() + repoMemoryStamp(cwd)
+	gate := hookGateFor(cwd)
 	p := hookCachePath(dir, cwd)
 	if b, err := os.ReadFile(p); err == nil {
 		var e hookCacheEntry
@@ -243,12 +272,58 @@ func writeHookCacheEntry(dir, cwd string, e hookCacheEntry) {
 	if e.Digest == "" {
 		return
 	}
-	e.At, e.CWD, e.Gate = time.Now(), cwd, hookGate()+repoMemoryStamp(cwd)
+	e.At, e.CWD, e.Gate = time.Now(), cwd, hookGateFor(cwd)
 	// Renamed into place: a hook reading while the refresh writes would
 	// otherwise see a torn entry and rebuild.
 	if b, err := json.Marshal(e); err == nil {
 		_ = atomicfile.Write(hookCachePath(dir, cwd), b, 0o600)
 	}
+}
+
+// claimDetachedSentinel atomically claims a detached-worker sentinel via
+// O_CREATE|O_EXCL, reclaiming unheld claims. When a freshly created file is
+// empty (parsed is false), held uses modTime.
+func claimDetachedSentinel(sentinel string, held func(now time.Time, claim warmupClaim, parsed bool, modTime time.Time) bool) (int64, bool) {
+	if err := atomicfile.MkdirSharedAll(filepath.Dir(sentinel)); err != nil {
+		return 0, false
+	}
+	now := time.Now()
+	f, err := atomicfile.OpenSharedFile(sentinel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if !os.IsExist(err) {
+			return 0, false
+		}
+		b, readErr := os.ReadFile(sentinel)
+		fi, statErr := os.Stat(sentinel)
+		if readErr == nil && statErr == nil {
+			claim, parsed := parseWarmupClaim(b)
+			if held(now, claim, parsed, fi.ModTime()) {
+				return 0, false
+			}
+			_ = os.Remove(sentinel)
+		} else if !os.IsNotExist(readErr) && !os.IsNotExist(statErr) {
+			return 0, false
+		}
+		f, err = atomicfile.OpenSharedFile(sentinel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return 0, false
+		}
+	}
+	stamp := now.UnixNano()
+	_, writeErr := fmt.Fprintln(f, stamp)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(sentinel)
+		return 0, false
+	}
+	return stamp, true
+}
+
+func hookRefreshClaimHeld(now time.Time, claim warmupClaim, parsed bool, modTime time.Time) bool {
+	if parsed && claim.state() == ownerLive {
+		return true
+	}
+	return within(now.Sub(modTime), 2*time.Minute)
 }
 
 // requestHookRefresh spawns a detached `deja hook-refresh` for cwd; a
@@ -259,26 +334,20 @@ func requestHookRefresh(dir, cwd string) {
 	}
 	sentinel := hookCachePath(dir, cwd) + ".refreshing"
 	// Waiting for the index lock can outlast the window, as in warmup (#5719).
-	if b, err := os.ReadFile(sentinel); err == nil {
-		if claim, ok := parseWarmupClaim(b); ok && claim.state() == ownerLive {
-			return
-		}
-	}
-	if fi, err := os.Stat(sentinel); err == nil && time.Since(fi.ModTime()) < 2*time.Minute {
-		return
-	}
-	stamp := time.Now().UnixNano()
-	if err := atomicfile.Write(sentinel, []byte(strconv.FormatInt(stamp, 10)), 0o600); err != nil {
+	stamp, ok := claimDetachedSentinel(sentinel, hookRefreshClaimHeld)
+	if !ok {
 		return
 	}
 	exe, err := os.Executable()
 	if err != nil {
+		_ = os.Remove(sentinel)
 		return
 	}
 	cmd := proc.CommandContext(context.Background(), exe, "hook-refresh")
 	cmd.Env = append(os.Environ(), "DEJA_HOOK_REFRESH=1", "CLAUDE_PROJECT_DIR="+cwd)
 	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
+		_ = os.Remove(sentinel)
 		return
 	}
 	defer func() { _ = devNull.Close() }()
@@ -308,18 +377,37 @@ func runHookRefresh(dir string) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+	busy := false
+	defer func() {
+		if !busy {
+			_ = os.Remove(hookCachePath(dir, cwd) + ".refreshing")
+		}
+	}()
 	// The digest is recomputed from the index, so refreshing it off a stale
 	// index only re-serves the same snapshot: a project whose newest session
 	// reversed an earlier decision kept handing the agent the earlier one for
 	// as long as the user went without running the CLI (#913). This runs
 	// detached, off the startup path, so the incremental build costs the hook
 	// nothing; a directory that cannot be written stays stale, as before.
-	if err := index.Ensure(dir, "", false, nil); err != nil {
+	//
+	// It never waits for the index lock, not even for a first build or a
+	// floor rebuild. A refresher is started per prompt per project, detached
+	// and with no terminal to close it with, so waiting let every later one
+	// queue behind a holder that never let go: dozens of idle refreshers alive
+	// for hours. Busy means another deja is bringing the index up to date; the
+	// sentinel stays, so the next prompt asks again once it ages out.
+	if b, err := index.EnsureNoWait(dir, nil); err != nil || b {
+		busy = b
 		return
 	}
+	captureSessionEndCandidates(dir, cwd)
 	autoEvolveRepoMemory(dir, cwd)
+	orientRepoTreeTo(dir, cwd)
+	if root := safeScanRoot(cwd); root != "" && root != filepath.Clean(cwd) {
+		orientRepoTreeTo(dir, root)
+	}
+	loadRepoSymbolMapTo(dir, cwd)
 	writeHookCacheEntry(dir, cwd, hookDigestEntryFor(dir, ""))
-	_ = os.Remove(hookCachePath(dir, cwd) + ".refreshing")
 }
 
 // hookDigestResultFor is hookDigestResult for a caller that was told which
@@ -359,6 +447,46 @@ func withProjectsOf(names []string, ss []model.Session) []string {
 // cache hit from a rebuild.
 var hookDigestRenders atomic.Int64
 
+// forkCutTailLimit bounds RecentProjectsUnderTail when fork lineage cuts are
+// active, supplying enough recent records to trim down to 150 post-cut
+// messages without walking hundreds of megabytes of records.bin.
+const forkCutTailLimit = 600
+
+func newMemoBlock[T any](label string, mark func(string), load func() T, format func(T, ...string) string) func(omit ...string) string {
+	done := false
+	var loaded T
+	cache := map[string]string{}
+	return func(omit ...string) string {
+		key := strings.Join(omit, "\x00")
+		if cached, ok := cache[key]; ok {
+			return cached
+		}
+		if !done {
+			done = true
+			loaded = load()
+			mark(label)
+		}
+		out := format(loaded, omit...)
+		cache[key] = out
+		return out
+	}
+}
+
+func newHookBranchBlockMemo(dir, cwd string, mark func(string)) func(omit ...string) string {
+	branch := currentFeatureBranch(cwd)
+	if branch == "" {
+		return func(...string) string { return "" }
+	}
+	return newMemoBlock(
+		"branch",
+		mark,
+		func() []model.Session { return loadBranchContinuityCandidates(dir, cwd) },
+		func(candidates []model.Session, omit ...string) string {
+			return formatBranchContinuityBlock(cwd, branch, candidates, omit...)
+		},
+	)
+}
+
 // cut leaves out each session's records at or before its time, the turns a
 // fork asking already holds as its copy of a source that went on (#5335).
 func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, cut map[string]time.Time) (entry hookCacheEntry) {
@@ -389,9 +517,7 @@ func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, c
 	// Damaged as well as stale: a kill during a write leaves records the
 	// manifest still describes, and this path answers from them (#800).
 	if !index.HasManifest(dir) || !index.IsCurrentVersion(dir) || index.HookDamaged(dir) {
-		if !index.RebuildInProgress(dir) {
-			requestWarmup(dir)
-		}
+		requestWarmupIfIdle(dir)
 		if repo, repoProj := repoMemoryDigestAndProject(cwd, pol, changedTaskFiles(cwd)...); repo != "" {
 			return hookCacheEntry{Digest: strings.TrimRight(repo, "\n"), Projects: []string{repoProj}}
 		}
@@ -448,7 +574,7 @@ func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, c
 	// down to it (#2040).
 	tailLimit := 150
 	if len(cut) > 0 {
-		tailLimit = 0
+		tailLimit = forkCutTailLimit
 	}
 	if got, err := index.RecentProjectsUnderTail(dir, lookupNames, cwd, perName, tailLimit); err == nil {
 		for _, s := range got {
@@ -504,6 +630,13 @@ func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, c
 		}
 		return orient
 	}
+	radarBlock := newMemoBlock(
+		"radar",
+		mark,
+		func() []index.ExperienceItem { return experienceRadarItems(dir, cwd, allowedNames) },
+		formatExperienceRadarBlock,
+	)
+	branchBlock := newHookBranchBlockMemo(dir, cwd, mark)
 	// Each variant works on its own copy: the steps below sort and trim in
 	// place, and the next variant has to start from the order the store gave.
 	render := func(exclude []string) hookCacheEntry {
@@ -530,8 +663,12 @@ func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, c
 			// show them (the transcript was forgotten, or aged past the window).
 			// The standing decisions still apply, so serve them alone rather than
 			// going out empty.
-			if conventions != "" {
-				return hookCacheEntry{Digest: conventions, Withheld: withheld, Projects: allowedNames}
+			combined := conventions
+			if withheld == 0 {
+				combined = joinBranchAndRadar(combined, branchBlock(exclude...), radarBlock(exclude...))
+			}
+			if combined != "" {
+				return hookCacheEntry{Digest: combined, Withheld: withheld, Projects: allowedNames}
 			}
 			// withheld travels even with nothing to show: it is the only thing
 			// that separates "the rule hid all of it" from "no history here".
@@ -588,6 +725,9 @@ func hookDigestBuild(dir, fromPayload string, exclude []string, variants bool, c
 		// environment block, from tables the build already wrote.
 		if om := orientBlock(); om != "" {
 			text += "\n" + om
+		}
+		if withheld == 0 {
+			text = joinBranchAndRadar(text, branchBlock(exclude...), radarBlock(exclude...))
 		}
 		// The project's standing decisions lead the block: they are the user's own
 		// settled choices, and an agent should read them before the session digest,
@@ -711,6 +851,30 @@ func warmupLooksDead(dir string, now time.Time, stamp int64) bool {
 	return !within(now.Sub(time.Unix(0, stamp)), warmupDeadAfter)
 }
 
+const (
+	warmupCooldown = 90 * time.Second
+	warmupDoneFile = "warmup.done"
+)
+
+func recordWarmupCompleted(dir string) {
+	if err := atomicfile.MkdirSharedAll(dir); err != nil {
+		return
+	}
+	_ = atomicfile.NewStore(dir).Write(warmupDoneFile, []byte(strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"))
+}
+
+func warmupCompletedRecently(dir string, now time.Time) bool {
+	b, err := os.ReadFile(filepath.Join(dir, warmupDoneFile))
+	if err != nil {
+		return false
+	}
+	stamp, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return false
+	}
+	return within(now.Sub(time.Unix(0, stamp)), warmupCooldown)
+}
+
 func requestWarmup(dir string) {
 	if os.Getenv("DEJA_WARMUP_SENTINEL") != "" || installBuildsIndex || index.Manual() {
 		return
@@ -720,6 +884,9 @@ func requestWarmup(dir string) {
 	}
 	sentinel := filepath.Join(dir, "warmup.sentinel")
 	now := time.Now()
+	if _, statErr := os.Stat(sentinel); os.IsNotExist(statErr) && planIndexReady(dir) && warmupCompletedRecently(dir, now) {
+		return
+	}
 	f, err := atomicfile.OpenSharedFile(sentinel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if !os.IsExist(err) {

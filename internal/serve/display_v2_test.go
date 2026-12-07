@@ -224,7 +224,7 @@ func TestDialogueFirstSessionAndPureGraphLanesNoGhosts(t *testing.T) {
 	}
 
 	// Also verify unscopedLaneID sorts strictly last when present alongside concrete repos.
-	unscoped := buildCatalogEntry(index.SessionMeta{ID: "u1", Harness: "claude", Title: "Quick shell question", Words: 20, Updated: now}, index.SessionFact{})
+	unscoped := buildCatalogEntry(index.SessionMeta{ID: "u1", Harness: "claude", Title: "Quick shell question", SessionWatermark: index.SessionWatermark{Words: 20}, Updated: now}, index.SessionFact{})
 	eng.mu.Lock()
 	eng.snap.entries = append(eng.snap.entries, unscoped)
 	eng.mu.Unlock()

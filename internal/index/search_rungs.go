@@ -37,7 +37,7 @@ func postingsRung(dir string, m Manifest, o query.Options, ranking *relevanceOnc
 	}
 	hit.used = true
 	var err error
-	hit.posts, err = intersectPostings(dir, retrievalKeys(keys))
+	hit.posts, err = intersectPostingsDead(dir, retrievalKeys(keys), m.DeadRecords)
 	if err != nil {
 		return hit, nil, fmt.Errorf("postings: %w", err)
 	}
@@ -59,7 +59,7 @@ func postingsRung(dir string, m Manifest, o query.Options, ranking *relevanceOnc
 	var variants map[string][]string
 	bare, spelledApart := compoundQueryTokens(tokens(o.Query))
 
-	hit.posts, variants, err = intersectSubstringPostingsDetailed(dir, bare)
+	hit.posts, variants, err = intersectSubstringPostingsDead(dir, bare, m.DeadRecords)
 	if err != nil {
 		return hit, nil, fmt.Errorf("substr postings: %w", err)
 	}

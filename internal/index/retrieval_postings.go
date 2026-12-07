@@ -24,11 +24,15 @@ import (
 )
 
 func postingsFor(dir, tok string) ([]posting, error) {
+	return postingsForDead(dir, tok, deadRecordsOf(dir))
+}
+
+func postingsForDead(dir, tok string, dead []int64) ([]posting, error) {
 	p, ok := bucketPath(dir, tok)
 	if !ok {
 		return nil, nil
 	}
-	return readBucketToken(p, tok, deadRecordsOf(dir))
+	return readBucketToken(p, tok, dead)
 }
 
 // bucketName is every name bucket can return. A query reaches a file name
@@ -114,7 +118,7 @@ func resetTermDFCache() {
 	termDFCacheMu.Unlock()
 }
 
-func termDFPolicySig() string {
+func termDFPolicySig(dir string) string {
 	p := policy.Path()
 	var statSig string
 	if p != "" {
@@ -122,13 +126,23 @@ func termDFPolicySig() string {
 			statSig = fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
 		}
 	}
-	return p + "|" + statSig + "|" + os.Getenv("DEJA_POLICY_FILE") + "|" + os.Getenv("XDG_CONFIG_HOME") + "|" + os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY") + "|" + os.Getenv("DEJA_EXCLUDE_HARNESSES")
+	var tombSig string
+	for _, tp := range []string{tombstonePath(), tombstoneMirrorPath(dir)} {
+		if tp != "" {
+			if fi, err := os.Stat(tp); err == nil {
+				tombSig += fmt.Sprintf("%d:%d;", fi.ModTime().UnixNano(), fi.Size())
+			} else {
+				tombSig += "-;"
+			}
+		}
+	}
+	return p + "|" + statSig + "|" + tombSig + "|" + os.Getenv("DEJA_POLICY_FILE") + "|" + os.Getenv("XDG_CONFIG_HOME") + "|" + os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY") + "|" + os.Getenv("DEJA_EXCLUDE_HARNESSES")
 }
 
 func lookupOrComputeTermDF(dir string, m *Manifest, terms []string) (corpusSessions int, avgWords float64, df map[string]int) {
 	norm := normSnapshotDir(dir)
 	mStamp := manifestStamp(dir)
-	pSig := termDFPolicySig()
+	pSig := termDFPolicySig(dir)
 
 	var cachedDF map[string]int
 	var servable map[uint32]bool
@@ -167,7 +181,7 @@ func lookupOrComputeTermDF(dir string, m *Manifest, terms []string) (corpusSessi
 			man = *m
 		} else {
 			var err error
-			man, err = readManifestCached(dir)
+			man, err = readVisibleManifest(dir)
 			if err != nil {
 				return 0, 0, nil
 			}
@@ -457,7 +471,7 @@ func termSessionCounts(dir string, terms []string, spokenOnly bool) map[string]i
 // nil when the manifest cannot be read, which the callers treat as "count
 // everything" rather than "count nothing".
 func servableSids(dir string) map[uint32]bool {
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return nil
 	}
@@ -475,7 +489,7 @@ func servableSids(dir string) map[uint32]bool {
 // ignoredSids is the set of session ordinals withheld by the ignore rule (and
 // not from an excluded harness).
 func ignoredSids(dir string) map[uint32]bool {
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return nil
 	}
@@ -549,12 +563,16 @@ func IgnoredWithAllTerms(dir string, terms []string) int {
 }
 
 func intersectPostings(dir string, keys []string) ([]posting, error) {
+	return intersectPostingsDead(dir, keys, deadRecordsOf(dir))
+}
+
+func intersectPostingsDead(dir string, keys []string, dead []int64) ([]posting, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
 	lists := make([][]posting, 0, len(keys))
 	for _, key := range keys {
-		list, err := postingsFor(dir, key)
+		list, err := postingsForDead(dir, key, dead)
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
@@ -681,6 +699,12 @@ func sameBucketFileStat(a, b os.FileInfo) bool {
 }
 
 func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
+	if dek, vErr := indexDEKForDir(dir); vErr != nil {
+		dropSubBucketDirCache(dir)
+		return nil, vErr
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
 	bucketsDir := filepath.Join(dir, "buckets")
 	entries, err := os.ReadDir(bucketsDir)
 	if err != nil {
@@ -781,6 +805,10 @@ func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
 }
 
 func intersectSubstringPostingsDetailed(dir string, bare []string) ([]posting, map[string][]string, error) {
+	return intersectSubstringPostingsDead(dir, bare, deadRecordsOf(dir))
+}
+
+func intersectSubstringPostingsDead(dir string, bare []string, dead []int64) ([]posting, map[string][]string, error) {
 	if len(bare) == 0 {
 		return nil, nil, nil
 	}
@@ -794,7 +822,6 @@ func intersectSubstringPostingsDetailed(dir string, bare []string) ([]posting, m
 	if len(dirs) == 0 {
 		return nil, nil, nil
 	}
-	dead := deadRecordsOf(dir)
 	if posts, variants, ok, err := substringPostingsFrom(dirs, bare, dead); ok || err != nil {
 		return posts, variants, err
 	}
@@ -820,7 +847,7 @@ func substringPostingsFrom(dirs []bucketDir, bare []string, dead []int64) (_ []p
 	}
 	for _, bd := range dirs {
 		entries := bd.entries
-		var f *os.File
+		var f *indexBlobFile
 		var err error
 		if entries == nil {
 			entries, f, err = openBucketDir(bd.path)
@@ -845,7 +872,7 @@ func substringPostingsFrom(dirs []bucketDir, bare []string, dead []int64) (_ []p
 					continue
 				}
 				if f == nil {
-					if f, err = openIndexFile(bd.path); err != nil {
+					if f, err = openIndexBlobFile(bd.path); err != nil {
 						if os.IsNotExist(err) && isOverlay(bd.path) {
 							// The overlay was folded and retired concurrently (#6168).
 							ei = len(entries)
@@ -1274,7 +1301,7 @@ func FindAskedTwice(dir string, allow func(project string) bool) (AskedTwice, bo
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	m, err := readManifestCached(dir)
+	m, err := readVisibleManifest(dir)
 	if err != nil {
 		return AskedTwice{}, false
 	}

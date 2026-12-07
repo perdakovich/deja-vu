@@ -292,6 +292,9 @@ func ReadFixes(dir string) []FixPair {
 	if dir == "" {
 		dir = DefaultDir()
 	}
+	if err := ensureVaultUnlocked(dir); err != nil {
+		return nil
+	}
 	p := fixesPath(dir)
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -303,9 +306,9 @@ func ReadFixes(dir string) []FixPair {
 	snap := snapshots.getOrCreateLocked(norm)
 	if snap.fixesOK && sameGeneration(snap.fixesFI, fi) {
 		snapshots.touchLocked(norm)
-		cached := slices.Clone(snap.fixesPairs)
+		cached := snap.fixesPairs
 		snapshots.mu.Unlock()
-		return cached
+		return filterTombstonedFixes(dir, cached)
 	}
 	wantEpoch := snap.epoch
 	snapshots.mu.Unlock()
@@ -314,7 +317,45 @@ func ReadFixes(dir string) []FixPair {
 		return nil
 	}
 	storeFixesAtEpoch(dir, wantEpoch, fi, out)
-	return slices.Clone(out)
+	return filterTombstonedFixes(dir, out)
+}
+
+func filterTombstonedFixes(dir string, fixes []FixPair) []FixPair {
+	if len(fixes) == 0 || !hasTombstones(dir) {
+		return slices.Clone(fixes)
+	}
+	dead := readTombstonesAt(dir)
+	if len(dead) == 0 {
+		return slices.Clone(fixes)
+	}
+	raw, rawErr := readManifestCached(dir)
+	var out []FixPair
+	for i, p := range fixes {
+		drop := false
+		if p.Key != "" {
+			if dead[p.Key] {
+				drop = true
+			} else if rawErr == nil {
+				if meta, ok := raw.Sessions[p.Key]; ok && isTombstonedMeta(meta, dead) {
+					drop = true
+				}
+			}
+		}
+		if drop {
+			if out == nil {
+				out = make([]FixPair, i, len(fixes)-1)
+				copy(out, fixes[:i])
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, p)
+		}
+	}
+	if out == nil {
+		return slices.Clone(fixes)
+	}
+	return out
 }
 
 // fixSignaturesFor is the set of error signatures the text asks about.
@@ -367,7 +408,7 @@ func fixIgnoreGate(dir string) func(FixPair) bool {
 			if dir == "" {
 				dir = DefaultDir()
 			}
-			m, _ = readManifestCached(dir)
+			m, _ = readVisibleManifest(dir)
 			pol = policy.Load()
 			excluded = excludedHarnesses()
 			loaded = true
@@ -424,7 +465,7 @@ func FixesForCommand(dir, command, text string, limit int, allow func(project st
 		if len(timeoutOnly) > 0 && !p.answers(without(sigs, timeoutOnly)) && !sameFailingCommand(p, command) {
 			continue
 		}
-		if remedyIsTheFailure(p) || remedyIsIrreversible(p.Command) || (p.Edit != "" && !looksLikeEditedPath(p.Edit)) || IsViewerFixPair(p) {
+		if nonServableFixPair(p) {
 			continue
 		}
 		if !sigs[p.Sig] && (p.Repaired || p.Substitute) && !repairedAlsoAnswers(p, text, command) {
@@ -649,7 +690,7 @@ func FixCandidateSeen(dir, text string, allow func(project string) bool) bool {
 		}
 		// A sighting FixesFor would drop is not one a second session can
 		// promote into an answer, so it is not "waiting for a second sighting".
-		if remedyIsTheFailure(p) || remedyIsIrreversible(p.Command) || (p.Edit != "" && !looksLikeEditedPath(p.Edit)) || IsViewerFixPair(p) {
+		if nonServableFixPair(p) {
 			continue
 		}
 		if !sigs[p.Sig] && (p.Repaired || p.Substitute) && !repairedAlsoAnswers(p, text, "") {
@@ -692,4 +733,17 @@ func FixWithheldAsIrreversible(dir, text string, allow func(project string) bool
 		return true
 	}
 	return false
+}
+
+// nonServableFixPair reports whether p is a remedy FixesFor and
+// FixCandidateSeen must never surface: the failure echoed back, an
+// irreversible command, an abandonment or VCS workflow command that did not
+// itself repair or substitute the failing command, a non-source edit path,
+// or a viewer command.
+func nonServableFixPair(p FixPair) bool {
+	return remedyIsTheFailure(p) ||
+		remedyIsIrreversible(p.Command) ||
+		(!p.Repaired && !p.Substitute && isAbandonmentOrWorkflowCmd(p.Command)) ||
+		(p.Edit != "" && !looksLikeEditedPath(p.Edit)) ||
+		IsViewerFixPair(p)
 }

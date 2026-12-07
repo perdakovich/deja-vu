@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 	"github.com/vshulcz/deja-vu/internal/proc"
 )
 
@@ -68,7 +69,7 @@ func zedDataDir(goos string) string {
 		if p := os.Getenv("FLATPAK_XDG_DATA_HOME"); p != "" {
 			return filepath.Join(p, "zed")
 		}
-		if p := os.Getenv("XDG_DATA_HOME"); p != "" {
+		if p := ospaths.EnvForOS(goos).XDGDataHome(); p != "" {
 			return filepath.Join(p, "zed")
 		}
 		return filepath.Join(Home(), ".local", "share", "zed")
@@ -104,7 +105,7 @@ func zedConfigDir(goos string) string {
 		}
 		return filepath.Join(Home(), "AppData", "Roaming", "Zed")
 	}
-	if p := os.Getenv("XDG_CONFIG_HOME"); p != "" {
+	if p := ospaths.EnvForOS(goos).XDGConfigHome(); p != "" {
 		return filepath.Join(p, "zed")
 	}
 	return filepath.Join(Home(), ".config", "zed")
@@ -290,6 +291,29 @@ func zedRows(db, cols, where string) ([]zedRow, error) {
 			cut = err
 		}
 	}
+	if cut != nil {
+		werr, killedLive := cmd.abortWait()
+		if werr != nil {
+			if len(rows) == 0 {
+				return nil, schemaChanged("zed", werr)
+			}
+			return nil, werr
+		}
+		if killedLive {
+			return nil, errors.New("unexpected non-JSON output on sqlite3 stdout")
+		}
+		// Anything that is not a truncation — output that was never JSON, a row
+		// whose shape is wrong — still fails: the store is then unreadable rather
+		// than short. Half an object is a truncation whatever came before it; a
+		// syntax error is one only after a whole row has arrived, since with no
+		// row behind it the answer was never rows to begin with.
+		var syntax *json.SyntaxError
+		truncated := errors.Is(cut, io.ErrUnexpectedEOF) || (errors.As(cut, &syntax) && len(rows) > 0)
+		if !truncated {
+			return nil, cut
+		}
+		return rows, nil
+	}
 	if err := cmd.Wait(); err != nil {
 		if len(rows) == 0 {
 			// Empty stdout means either a query that matched nothing or one
@@ -299,16 +323,6 @@ func zedRows(db, cols, where string) ([]zedRow, error) {
 			return nil, schemaChanged("zed", err)
 		}
 		return nil, err
-	}
-	// Anything that is not a truncation — output that was never JSON, a row
-	// whose shape is wrong — still fails: the store is then unreadable rather
-	// than short. Half an object is a truncation whatever came before it; a
-	// syntax error is one only after a whole row has arrived, since with no
-	// row behind it the answer was never rows to begin with.
-	var syntax *json.SyntaxError
-	truncated := errors.Is(cut, io.ErrUnexpectedEOF) || (errors.As(cut, &syntax) && len(rows) > 0)
-	if cut != nil && !truncated {
-		return nil, cut
 	}
 	return rows, nil
 }

@@ -9,14 +9,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/cliarg"
-	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/nfcfold"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
 func cmdShow(dir string, rest []string, sourceInstance string) error {
@@ -86,27 +87,27 @@ func cmdShow(dir string, rest []string, sourceInstance string) error {
 		return err
 	}
 	attachSessionStatus(&s)
+	mode := app.ModeTerminal
 	if o.json {
-		limit := o.limit
-		if !o.sliced {
-			limit = len(s.Messages)
-		}
-		return printSessionJSON(os.Stdout, s, o.offset, limit, sourceInstance)
+		mode = app.ModeJSON
 	}
-	if o.sliced {
+	win := app.ResolveSessionSlice(mode, len(s.Messages), o.offset, o.limit, o.sliced)
+	if o.json {
+		return printSessionJSON(os.Stdout, s, win.Offset, win.Limit, sourceInstance)
+	}
+	if win.Sliced {
 		// Both flags are documented for `show` and only the JSON path honoured
 		// them; the text output printed the whole session (#709).
-		total := len(s.Messages)
-		s.Messages = sliceMessages(s.Messages, o.offset, o.limit)
+		s.Messages = sliceMessages(s.Messages, win.Offset, win.Limit)
 		// The JSON has reported the window all along; the terminal printed the
 		// slice and said nothing, so five turns of two hundred read the same as
 		// a session that is five turns long (#2296). search says it in this
 		// shape two commands away.
-		if line := showWindowNote(o.offset, len(s.Messages), total); line != "" {
+		if line := showWindowNote(win.Offset, len(s.Messages), win.Total); line != "" {
 			fmt.Fprintln(os.Stderr, line)
 		}
-	} else if n := len(s.Messages); n > showLargeSession {
-		fmt.Fprintf(os.Stderr, "deja: %d messages — `--offset n --limit n` reads a slice\n", n)
+	} else if win.SuggestSliceFlags {
+		fmt.Fprintf(os.Stderr, "deja: %d messages — `--offset n --limit n` reads a slice\n", len(s.Messages))
 	}
 	if o.harness == "" {
 		noteAmbiguousPrefix(dir, o.id, "showing")
@@ -116,10 +117,10 @@ func cmdShow(dir string, rest []string, sourceInstance string) error {
 	// A day bucket's date is the day the index was built in, not the moment a
 	// line was written: read in another zone, `show` lists a record dated the
 	// day before the id says, and nothing connected the two (#1006).
-	if note := bucketDayNote(s); note != "" {
+	if note := app.BucketDayNote(s); note != "" {
 		fmt.Fprintln(os.Stderr, note)
 	}
-	printSpawnEdges(os.Stderr, dir, s)
+	writeSpawnEdges(os.Stderr, dir, s)
 	if s.Harness == "claude" && sources.IsPromptLog(s.Path) {
 		fmt.Fprintln(os.Stderr, "deja: only the prompts are left — Claude Code deleted the transcript, and history.jsonl kept what was typed")
 	}
@@ -145,26 +146,10 @@ func clippedMessageNote(dir string, s model.Session) string {
 	}
 	files := index.IngestFilesReport(dir)
 	e, ok := files[s.Path]
-	if !ok || e.Clipped == 0 {
+	if !ok {
 		return ""
 	}
-	n := e.ClippedSessions[s.ID]
-	if e.ClippedSessions == nil {
-		// A store built before the split: the file's count is all there is.
-		n = e.Clipped
-	}
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf("deja: %s stored short of what the transcript holds — the rest of %s is in the file itself",
-		pluralMessages(n), pluralThem(n))
-}
-
-func pluralMessages(n int) string {
-	if n == 1 {
-		return "one message was"
-	}
-	return fmt.Sprintf("%d messages were", n)
+	return app.FormatClippedMessageNote(e.Clipped, e.ClippedSessions, s.ID)
 }
 
 func pluralThem(n int) string {
@@ -178,63 +163,26 @@ func pluralThem(n int) string {
 // printed and how many there are. Empty when the slice is the whole session,
 // because a reader who asked for everything needs no arithmetic.
 func showWindowNote(offset, returned, total int) string {
-	if total == 0 {
-		// Not the offset's fault, and asked before the full-window case below:
-		// a session deja holds with nothing readable in it answers every
-		// window the same way, and printing a bare header for it is the silent
-		// empty this note exists to end.
-		return "deja: this session has no messages to show"
-	}
-	if offset <= 0 && returned == total {
-		return ""
-	}
-	if returned == 0 {
-		return fmt.Sprintf("deja: --offset %d is past the end — the session has %d message%s", offset, total, pluralS(total))
-	}
-	first := offset + 1
-	last := offset + returned
-	if last >= total {
-		// The last slice has no next one, and pointing at the offset after it
-		// sent the reader to "--offset 16 is past the end — the session has 16
-		// messages", which is deja answering its own advice (#3578).
-		return fmt.Sprintf("deja: showing message%s %d-%d of %d — the end of the session",
-			pluralS(returned), first, last, total)
-	}
-	return fmt.Sprintf("deja: showing message%s %d-%d of %d — `--offset %d` reads the next slice",
-		pluralS(returned), first, last, total, last)
+	return app.FormatSliceWindowNote(offset, returned, total)
 }
 
-// printSpawnEdges names the sessions around this one when an agent spawned it
-// or spawned others from it. A subagent's work lives in its own session, so a
-// reader who found the parent could not get to it and a reader who found the
-// child could not say what asked for it (#1385).
-func printSpawnEdges(w io.Writer, dir string, s model.Session) {
+// writeSpawnEdges resolves child sessions, filters hidden parent/child links for
+// the active client policy, and formats spawn edges onto w.
+func writeSpawnEdges(w io.Writer, dir string, s model.Session) {
 	pol := policy.Load()
 	clientName := cliClientName()
-	parentAllowed := s.Parent != "" && inspectParentAllowedForClient(dir, pol, policy.ActivationSearch, clientName, s.Parent)
-	switch {
-	case parentAllowed && s.Kind == "fork":
-		// A Codex fork names the thread it branched from; nothing spawned it.
-		fmt.Fprintf(w, "deja: forked from %s — `deja show %s`\n", digest.Short(s.Parent), pasteSafe(digest.Short(s.Parent)))
-	case parentAllowed:
-		by := ""
-		if s.Agent != "" {
-			by = " as " + s.Agent
+	edgeSession := s
+	if edgeSession.Parent != "" && !inspectParentAllowedForClient(dir, pol, policy.ActivationSearch, clientName, edgeSession.Parent) {
+		edgeSession.Parent = ""
+		if !edgeSession.IsImported() {
+			edgeSession.Kind = ""
 		}
-		fmt.Fprintf(w, "deja: spawned from %s%s — `deja show %s`\n", digest.Short(s.Parent), by, pasteSafe(digest.Short(s.Parent)))
-	case s.Kind != "" && s.IsImported():
-		// The parent is on the machine that sent it.
-		fmt.Fprintf(w, "deja: %s session from another machine\n", s.Kind)
-	case s.Kind != "" && s.Parent == "":
-		// A kind with no parent is all the harness recorded; saying which
-		// session asked for it would be a guess.
-		fmt.Fprintf(w, "deja: %s session — the harness records no parent for it\n", s.Kind)
 	}
 	rawChildren, err := ChildrenOfSession(dir, s.ID)
-	if err != nil || len(rawChildren) == 0 {
-		return
+	if err != nil {
+		rawChildren = nil
 	}
-	children := make([]model.Session, 0, len(rawChildren))
+	var children []model.Session
 	for _, c := range rawChildren {
 		if !sources.HarnessExcluded(c.Harness) &&
 			!pol.Ignored(c.Path, c.Project) &&
@@ -243,49 +191,12 @@ func printSpawnEdges(w io.Writer, dir string, s model.Session) {
 			children = append(children, c)
 		}
 	}
-	if len(children) == 0 {
-		return
-	}
-	// A long session spawns a hundred agents; naming them all buries the line
-	// that says how many there were.
-	const named = 3
-	ids := make([]string, 0, named)
-	for _, c := range children[:min(named, len(children))] {
-		ids = append(ids, digest.Short(c.ID))
-	}
-	rest := ""
-	if len(children) > len(ids) {
-		rest = fmt.Sprintf(" and %d more", len(children)-len(ids))
-	}
-	fmt.Fprintf(w, "deja: spawned %d session%s: %s%s\n", len(children), pluralS(len(children)), strings.Join(ids, ", "), rest)
+	app.FormatSpawnEdges(w, edgeSession, children, pasteSafe)
 }
 
 // ChildrenOfSession is a thin seam so the surface can be tested without an
 // index on disk.
 var ChildrenOfSession = index.ChildrenOf
-
-// bucketDayNote explains a note bucket's date when the records inside it fall
-// on a different local day than the id claims — and stays silent otherwise, so
-// the ordinary case gains no line.
-func bucketDayNote(s model.Session) string {
-	if s.Harness != "deja" || !strings.HasPrefix(s.ID, "deja-20") {
-		return ""
-	}
-	parts := strings.Split(strings.TrimPrefix(s.ID, "deja-"), "-")
-	if len(parts) < 3 {
-		return ""
-	}
-	day := strings.Join(parts[:3], "-")
-	for _, m := range s.Messages {
-		if m.Time.IsZero() {
-			continue
-		}
-		if m.Time.Local().Format("2006-01-02") != day {
-			return fmt.Sprintf("deja: %s in this id is the day the index was built in; the times below are this machine's — `deja index` regroups them", day)
-		}
-	}
-	return ""
-}
 
 type showOptions struct {
 	id, harness   string
@@ -296,10 +207,6 @@ type showOptions struct {
 	// --json modes, while --offset/--limit pages up to 50 default / 200 max.
 	sliced bool
 }
-
-// showLargeSession is where `deja show` mentions the flags that read a slice.
-// A 200k-message transcript prints 600 001 lines.
-const showLargeSession = 1000
 
 func parseShow(args []string) (showOptions, error) {
 	o := showOptions{limit: 50}
@@ -627,13 +534,14 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 			"ctx needs query or id-prefix (see `deja last`)")
 	}
 	o := search.Options{
-		Query:   nfcfold.Compose(effectiveQ),
-		Harness: ops.Harness,
-		Role:    ops.Role,
-		Since:   ops.Since,
-		Regex:   ops.Regex,
-		Session: ops.Session,
-		All:     true,
+		Query:      nfcfold.Compose(effectiveQ),
+		Harness:    ops.Harness,
+		Role:       ops.Role,
+		Since:      ops.Since,
+		Regex:      ops.Regex,
+		Session:    ops.Session,
+		RecallWorn: usage.WornSessionsForQuery(dir, effectiveQ),
+		All:        true,
 	}
 	if !ops.AllProjects && ops.Project != "" {
 		o.Project = ops.Project
@@ -663,22 +571,14 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	// Which rung answered, said out loud on stderr as the search screen says
 	// it — stdout stays the context block an agent parses. ctx served an
 	// answer to a word the caller never typed and said nothing about it.
-	switch {
-	case result.Neighbour:
+	switch app.ApplySearchLadder(&o, searchLadderInput(result)) {
+	case app.RungExact:
+	case app.RungNeighbour:
 		printNeighbour(stderr, result.Variants)
-		o.Stemmed = true
-		o.FuzzyVariants = result.Variants
-	case result.Stemmed:
+	case app.RungStemmed:
 		printStemmed(stderr, result.Variants)
-		o.Stemmed = true
-		o.FuzzyVariants = result.Variants
-	case result.Fuzzy:
+	case app.RungFuzzy:
 		printSpellings(stderr, result.Variants)
-		o.Fuzzy = true
-		o.FuzzyVariants = result.Variants
-	}
-	if result.Tier == search.TierClose && o.FuzzyVariants == nil {
-		o.FuzzyVariants = result.Variants
 	}
 	var hits []search.Hit
 	if result.Tier == search.TierError {

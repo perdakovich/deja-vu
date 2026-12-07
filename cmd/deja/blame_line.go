@@ -655,6 +655,10 @@ type lineAuthor struct {
 	Session model.Session
 	Matched string // the text this session replaced, the line it wrote, or the jj Change-ID
 	Asked   string // what the session was asked to do, which is its own title
+	// Prompt is the nearest substantive user turn before this edit, with
+	// TurnGap recording how long before the edit it arrived.
+	Prompt  string
+	TurnGap time.Duration
 	// Wrote distinguishes the written rule from replaced. Replacing the text a
 	// commit deleted proves the session made that very change; having written
 	// the line, in this file, before the commit is weaker — a line written in
@@ -813,10 +817,13 @@ func attributeSingleLineByWritten(sessions []model.Session, target search.BlameT
 				continue
 			}
 			if best.Matched == "" || m.Time.After(bestAt) || (m.Time.Equal(bestAt) && betterOnAttributionTie(sessions, s, best.Session, m.Time, c.ChangeID)) {
+				prompt, turnGap := originUserTurnBefore(s, i, m.Time)
 				best = lineAuthor{
 					Session: s,
 					Matched: blameSpanKey(line),
 					Asked:   search.SessionTitle(s),
+					Prompt:  prompt,
+					TurnGap: turnGap,
 					Wrote:   true,
 					Said:    saidBefore(s, i),
 				}
@@ -881,7 +888,15 @@ func attributeByReplaced(sessions []model.Session, target search.BlameTarget, c 
 				// a second candidate. The last one to write it before the
 				// commit is the one the commit carried (#3723).
 				if best.Matched == "" || m.Time.After(bestAt) || (m.Time.Equal(bestAt) && betterOnAttributionTie(sessions, s, best.Session, m.Time, c.ChangeID)) {
-					best = lineAuthor{Session: s, Matched: key, Asked: search.SessionTitle(s), Said: saidBefore(s, i)}
+					prompt, turnGap := originUserTurnBefore(s, i, m.Time)
+					best = lineAuthor{
+						Session: s,
+						Matched: key,
+						Asked:   search.SessionTitle(s),
+						Prompt:  prompt,
+						TurnGap: turnGap,
+						Said:    saidBefore(s, i),
+					}
 					bestAt = m.Time
 				}
 				break
@@ -1135,8 +1150,14 @@ func printLineAuthor(w io.Writer, target search.BlameTarget, c lineCommit, a lin
 	default:
 		line("replaced: ", search.SafeLine(trunc80(a.Matched)))
 	}
-	if a.Asked != "" {
-		line("asked: ", search.SafeLine(trunc80(a.Asked)))
+	if a.Prompt != "" {
+		label := "user turn before edit: "
+		if a.TurnGap > 0 {
+			label = fmt.Sprintf("user turn (%s before edit): ", formatOriginGap(a.TurnGap))
+		}
+		line(label, search.SafeLine(trunc80(a.Prompt)))
+	} else if a.Asked != "" {
+		line("session asked: ", search.SafeLine(trunc80(a.Asked)))
 	}
 	if a.Said != "" {
 		line(saidBeforePrefix, search.SafeLine(a.Said))

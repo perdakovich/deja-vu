@@ -188,13 +188,13 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 
 	// 2. isSpawnedSession detections: artifact-*, swarm-*, Kind swarm/artifact, PUPA, You are the **, [PEER AGENT MESSAGE.
 	spawnedCases := []index.SessionMeta{
-		{ID: "artifact-" + uuid + "-plan", Harness: "antigravity", Title: "Implementation Plan", Words: 200},
-		{ID: "swarm-" + uuid, Harness: "antigravity", Title: "Worker run", Words: 180},
-		{ID: "pod3-swarm", Harness: "antigravity", Kind: "swarm", Title: "Worker shard", Words: 100},
-		{ID: "pod3-art", Harness: "antigravity", Kind: "artifact", Title: "Plan artifact", Words: 100},
-		{ID: "senpi-1", Harness: "senpi", Title: "You are PUPA, the solver in a two-agent architecture", Words: 300},
-		{ID: "agy-role-1", Harness: "antigravity", Title: "You are the **Division I Lead** auditing serve", Words: 250},
-		{ID: "agy-peer-1", Harness: "antigravity", Title: "[PEER AGENT MESSAGE - NOT THE USER] status check", Words: 90},
+		{ID: "artifact-" + uuid + "-plan", Harness: "antigravity", Title: "Implementation Plan", SessionWatermark: index.SessionWatermark{Words: 200}},
+		{ID: "swarm-" + uuid, Harness: "antigravity", Title: "Worker run", SessionWatermark: index.SessionWatermark{Words: 180}},
+		{ID: "pod3-swarm", Harness: "antigravity", Kind: "swarm", Title: "Worker shard", SessionWatermark: index.SessionWatermark{Words: 100}},
+		{ID: "pod3-art", Harness: "antigravity", Kind: "artifact", Title: "Plan artifact", SessionWatermark: index.SessionWatermark{Words: 100}},
+		{ID: "senpi-1", Harness: "senpi", Title: "You are PUPA, the solver in a two-agent architecture", SessionWatermark: index.SessionWatermark{Words: 300}},
+		{ID: "agy-role-1", Harness: "antigravity", Title: "You are the **Division I Lead** auditing serve", SessionWatermark: index.SessionWatermark{Words: 250}},
+		{ID: "agy-peer-1", Harness: "antigravity", Title: "[PEER AGENT MESSAGE - NOT THE USER] status check", SessionWatermark: index.SessionWatermark{Words: 90}},
 	}
 	for _, m := range spawnedCases {
 		if !isSpawnedSession(m) {
@@ -202,26 +202,26 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 		}
 	}
 	// KindFork & promoted notes must NOT be collapsed as spawned.
-	if isSpawnedSession(index.SessionMeta{ID: "artifact-" + uuid + "-fork", Harness: "antigravity", Kind: model.KindFork, Title: "User fork", Words: 120}) {
+	if isSpawnedSession(index.SessionMeta{ID: "artifact-" + uuid + "-fork", Harness: "antigravity", Kind: model.KindFork, Title: "User fork", SessionWatermark: index.SessionWatermark{Words: 120}}) {
 		t.Fatal("KindFork should not be treated as spawned")
 	}
-	if isSpawnedSession(index.SessionMeta{ID: "swarm-" + uuid, Harness: "antigravity", Lifecycle: model.LifecycleAccepted, Title: "Promoted", Words: 120}) {
+	if isSpawnedSession(index.SessionMeta{ID: "swarm-" + uuid, Harness: "antigravity", Lifecycle: model.LifecycleAccepted, Title: "Promoted", SessionWatermark: index.SessionWatermark{Words: 120}}) {
 		t.Fatal("lifecycle-promoted entry should not be treated as spawned")
 	}
 
 	// 3. buildLineage deterministically links artifact-* and swarm-* to coordinator <uuid> even with empty Parent.
 	coord := buildCatalogEntry(index.SessionMeta{
 		ID: uuid, Harness: "antigravity", Project: "tmp/ai",
-		Title: "Coordinate deja-vu refactor", Started: now.Add(-2 * time.Hour), Updated: now.Add(-5 * time.Minute), Words: 900,
+		Title: "Coordinate deja-vu refactor", Started: now.Add(-2 * time.Hour), Updated: now.Add(-5 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 900},
 	}, index.SessionFact{})
 	art := buildCatalogEntry(index.SessionMeta{
 		ID: "artifact-" + uuid + "-plan", Harness: "antigravity", Project: "tmp/ai",
-		Title: "Architecture plan", Started: now.Add(-90 * time.Minute), Updated: now.Add(-30 * time.Minute), Words: 400,
+		Title: "Architecture plan", Started: now.Add(-90 * time.Minute), Updated: now.Add(-30 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 400},
 	}, index.SessionFact{})
 	sw := buildCatalogEntry(index.SessionMeta{
 		ID: "swarm-" + uuid, Harness: "antigravity", Project: "/tmp/ai/.scratch/" + uuid + "/wt/pod4-serve-rcu",
-		Title: "Pod 4 worker", Started: now.Add(-80 * time.Minute), Updated: now.Add(-15 * time.Minute), Words: 500,
-		Touched: []string{"/home/dev/Projects/.deja-wt/serve/internal/serve/engine.go"},
+		Title: "Pod 4 worker", Started: now.Add(-80 * time.Minute), Updated: now.Add(-15 * time.Minute), SessionWatermark: index.SessionWatermark{Words: 500},
+		SessionDerived: index.SessionDerived{Touched: []string{"/home/dev/Projects/.deja-wt/serve/internal/serve/engine.go"}},
 	}, index.SessionFact{Commands: []index.SessionCommand{{Text: "ssh jenkem systemctl status deja"}}})
 
 	entries := []*catalogEntry{coord, art, sw}

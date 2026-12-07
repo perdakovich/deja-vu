@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/jsonout"
@@ -23,6 +23,8 @@ import (
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/userconfig"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 type doctorStore struct {
@@ -153,6 +155,7 @@ type doctorReport struct {
 	Config  *doctorConfigReport            `json:"config,omitempty"`
 	Embed   *doctorEmbedReport             `json:"embed,omitempty"`
 	Policy  doctorPolicyReport             `json:"policy"`
+	Vault   vault.DiagnosticStatus         `json:"vault"`
 	Ingest  map[string]index.HarnessIngest `json:"ingest_health,omitempty"`
 	// IngestFiles is where those counts came from. Without it the pointer at
 	// the end of doctor's ingest line led back to the numbers it had just
@@ -297,11 +300,13 @@ var configEnvToKey = map[string]string{ //nolint:gosec // env var name to config
 	"DEJA_EMBED_QUERY_PREFIX":    "embed.query_prefix",
 	"DEJA_EMBED_PASSAGE_PREFIX":  "embed.passage_prefix",
 	"DEJA_EMBED_OFF":             "embed.off",
+	"DEJA_EMBED_ASYNC_BATCH":     "embed.async_batch",
 	"DEJA_RECALL":                "hooks.recall",
 	"DEJA_RECALL_GLOBAL":         "hooks.recall_global",
 	"DEJA_AUTORECALL_LOCAL_ONLY": "hooks.autorecall_local_only",
 	"DEJA_NO_SOURCE_HINTS":       "hooks.no_source_hints",
 	"DEJA_NO_AUTO_INDEX":         "hooks.no_auto_index",
+	"DEJA_LIVE_RULES":            "hooks.live_rules",
 	"DEJA_INDEX_DIR":             "index.dir",
 	"DEJA_POLICY_FILE":           "index.policy_file",
 	"DEJA_NOTES_FILE":            "index.notes_file",
@@ -498,6 +503,7 @@ func collectDoctorReport(lookup doctorVersionLookup, dir string) doctorReport {
 		report.Git.State = "ok"
 	}
 	report.Policy = collectDoctorPolicy(dir)
+	report.Vault = vault.Status(dir)
 	report.Config = collectDoctorConfig()
 	report.Sync = collectDoctorSync(dir)
 	report.Version = collectDoctorVersion(lookup)
@@ -640,7 +646,10 @@ func doctorStoreChecks() []doctorStoreCheck {
 		{"qwen", []string{filepath.Join(sources.QwenRoot(), "projects")}, sources.QwenSessionFiles, sources.ParseQwenFile},
 		{"gigacode", []string{filepath.Join(sources.GigaCodeRoot(), "projects")}, sources.GigaCodeSessionFiles, sources.ParseGigaCodeFile},
 		{"qoder", []string{filepath.Join(sources.QoderRoot(), "projects")}, sources.QoderSessionFiles, sources.ParseQoderFile},
-		{"codebuddy", sources.CodeBuddyRoots(), sources.CodeBuddySessionFiles, sources.ParseCodeBuddyFile},
+		// The CLI transcripts and the IDE 4.x conversation indexes are one
+		// harness with two readers. The newest of either store is probed with
+		// the parser its path belongs to, as ZCode's two stores are.
+		{"codebuddy", append(sources.CodeBuddyRoots(), sources.CodeBuddyIDE4Roots()...), sources.CodeBuddyAllFiles, doctorProbeCodeBuddy},
 		{"kimi", []string{filepath.Join(sources.KimiRoot(), "sessions")}, sources.KimiSessionFiles, sources.ParseKimiFile},
 		{"goose", sources.GooseSessionsDirs(), sources.GooseSessionFiles, parseDoctorGoose},
 		{"continue", []string{filepath.Join(sources.ContinueRoot(), "sessions")}, sources.ContinueSessionFiles, sources.ParseContinueFile},
@@ -767,6 +776,20 @@ func doctorProbeZCode(path string) ([]model.Session, error) {
 		return sources.ParseZCodeLegacyFile(path)
 	}
 	return sources.ParseZCodeFile(path)
+}
+
+// doctorProbeCodeBuddy picks the reader by path: a 4.x conversation's
+// index.json and a CodeBuddy Code transcript are different files under one
+// harness. Probing the newest 4.x index with the JSONL reader reported the
+// store as empty when it held the only history on the machine.
+func doctorProbeCodeBuddy(path string) ([]model.Session, error) {
+	if sources.IsCodeBuddyIDE4Session(path) {
+		if converted := sources.CodeBuddyIDE4ConvertedTranscript(path); converted != "" {
+			return sources.ParseCodeBuddyFile(converted)
+		}
+		return sources.ParseCodeBuddyIDE4File(path)
+	}
+	return sources.ParseCodeBuddyFile(path)
 }
 
 // doctorProbeZed reads the newest thread in the store the way the indexer does,
@@ -1024,6 +1047,13 @@ func parseDoctorStore(check doctorStoreCheck, store doctorStore, mod time.Time, 
 		store.Partial = len(check.files) > 1
 		return store, mod
 	}
+	if check.name == "cursor" && parseErr == nil && len(sessions) == 0 &&
+		strings.EqualFold(filepath.Base(newest), "state.vscdb") && sources.CursorDBMissingDiskKV(newest) {
+		if target := doctorNextCursorTarget(check.files, newest); target != "" {
+			newest = target
+			sessions, parseErr = check.parse(newest)
+		}
+	}
 	// A parser that could not run is not a store that could not be understood.
 	// Without this, removing the sqlite3 CLI told the user their harness had
 	// changed its format and asked them to report it — two lines above deja
@@ -1048,7 +1078,7 @@ func parseDoctorStore(check doctorStoreCheck, store doctorStore, mod time.Time, 
 	// correctly. Calling that a parse failure sends people looking for a bug
 	// in deja when the file simply holds no conversation — so only a file
 	// with something to parse counts.
-	if len(sessions) == 0 && !fileHasConversation(newest) {
+	if len(sessions) == 0 && !doctorFileHasConversation(newest) {
 		return store, mod
 	}
 	if len(sessions) == 0 {
@@ -1164,7 +1194,12 @@ func inspectDoctorIndex(dir string, storeMods []time.Time) doctorIndexReport {
 }
 
 func sharedIndexClientReady(dir string, idx doctorIndexReport) bool {
-	return index.SharedGroup(dir) && index.Manual() && idx.State == "ok"
+	return app.ResolveRolePolicy(app.RoleInput{
+		SharedGroup: index.SharedGroup(dir),
+		Manual:      index.Manual(),
+		HasManifest: idx.State != "missing",
+		IndexState:  idx.State,
+	}).ReadyClient()
 }
 
 // collectDoctorAutoRecall reads the same files and asks the same questions as
@@ -1291,6 +1326,55 @@ func doctorParsedZeroWarning() string {
 	return "warning: " + strings.Join(names, ", ") + " files found but newest parsed to zero"
 }
 
+func doctorNextCursorTarget(files []string, skip string) string {
+	type candidate struct {
+		path string
+		mod  time.Time
+	}
+	cands := make([]candidate, 0, len(files))
+	for _, p := range files {
+		if p == skip {
+			continue
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		cands = append(cands, candidate{path: p, mod: fi.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].mod.Equal(cands[j].mod) {
+			return cands[i].mod.After(cands[j].mod)
+		}
+		return cands[i].path < cands[j].path
+	})
+	const maxWSProbes = 8
+	wsProbes := 0
+	for _, c := range cands {
+		if !strings.EqualFold(filepath.Base(c.path), "state.vscdb") {
+			return c.path
+		}
+		isWS := strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(c.path))), "workspaceStorage")
+		if isWS {
+			if wsProbes >= maxWSProbes {
+				continue
+			}
+			wsProbes++
+		}
+		if !sources.CursorDBMissingDiskKV(c.path) {
+			return c.path
+		}
+	}
+	return ""
+}
+
+func doctorFileHasConversation(path string) bool {
+	if strings.EqualFold(filepath.Ext(path), ".vscdb") {
+		return sources.CursorDBHasConversations(path)
+	}
+	return fileHasConversation(path)
+}
+
 // fileHasConversation reports whether a store file holds anything that should
 // have produced a message. Harness files begin with setup records — protocol
 // metadata, model config, tool lists — and a session that was opened and never
@@ -1341,11 +1425,7 @@ func boundedStoreError(msg string) string {
 		msg = strings.TrimSpace(msg[:i])
 	}
 	if len(msg) > storeErrorMax {
-		cut := storeErrorMax
-		for cut > 0 && !utf8.ValidString(msg[:cut]) {
-			cut--
-		}
-		msg = strings.TrimSpace(msg[:cut]) + "…"
+		msg = strings.TrimSpace(utf8cut.Bytes(msg, storeErrorMax)) + "…"
 	}
 	return msg
 }

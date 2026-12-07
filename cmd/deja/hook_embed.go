@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,9 +21,32 @@ const hookEmbedFallbackStale = 2 * time.Minute
 const hookEmbedMaxRetryBackoff = 15 * time.Minute
 
 var (
-	startEmbedWorker = startRefresher
-	embedRunner      = func(dir string) error { return runEmbed(dir, nil) }
+	startEmbedWorker     = startRefresher
+	embedRunner          = runHookEmbedPass
+	errEmbedBatchPending = errors.New("async embed batch pending")
 )
+
+func runHookEmbedPass(dir string) error {
+	if err := index.Ensure(dir, "", false, io.Discard); err != nil {
+		return err
+	}
+	client, err := embed.New()
+	if err != nil {
+		return err
+	}
+	keep, _, err := embedPolicyKeep(dir)
+	if err != nil {
+		return err
+	}
+	_, pending, err := embed.IndexStep(context.Background(), dir, client, keep)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errEmbedBatchPending
+	}
+	return nil
+}
 
 func embedSidecarBase(dir string) string {
 	return strings.TrimSuffix(filepath.Clean(dir), string(filepath.Separator))
@@ -51,12 +76,8 @@ func requestPeriodicEmbed(dir string) {
 	}
 
 	sentinel := embedRunningPath(dir)
-	if !canClaimEmbedSentinel(sentinel) {
-		return
-	}
-
-	stamp := time.Now().UnixNano()
-	if err := atomicfile.Write(sentinel, []byte(strconv.FormatInt(stamp, 10)), 0o600); err != nil {
+	stamp, ok := claimDetachedSentinel(sentinel, embedClaimHeld)
+	if !ok {
 		return
 	}
 	exe, err := os.Executable()
@@ -89,6 +110,13 @@ func runHookEmbed(dir string) {
 	}
 	defer func() { _ = os.Remove(embedRunningPath(dir)) }()
 	if err := embedRunner(dir); err != nil {
+		if errors.Is(err, errEmbedBatchPending) {
+			_ = os.Remove(embedRetryPath(dir))
+			return
+		}
+		if errors.Is(err, embed.ErrIndexBusy) {
+			return
+		}
 		backoff := userconfig.EffectiveEmbedEvery()
 		if backoff <= 0 || backoff > hookEmbedMaxRetryBackoff {
 			backoff = hookEmbedMaxRetryBackoff
@@ -102,24 +130,20 @@ func runHookEmbed(dir string) {
 	_ = os.Remove(embedRetryPath(dir))
 }
 
-func canClaimEmbedSentinel(sentinel string) bool {
-	b, err := os.ReadFile(sentinel)
-	if err != nil {
-		return true
+func embedClaimHeld(now time.Time, claim warmupClaim, parsed bool, modTime time.Time) bool {
+	if !parsed {
+		return within(now.Sub(modTime), hookEmbedFallbackStale)
 	}
-	if claim, ok := parseWarmupClaim(b); ok {
-		switch claim.state() {
-		case ownerLive:
-			return false
-		case ownerGone:
-			return true
-		case ownerUnknown:
-			fi, statErr := os.Stat(sentinel)
-			return statErr != nil || time.Since(fi.ModTime()) >= hookEmbedFallbackStale
-		}
+	var held bool
+	switch claim.state() {
+	case ownerLive:
+		held = true
+	case ownerGone:
+		held = false
+	case ownerUnknown:
+		held = within(now.Sub(modTime), hookEmbedFallbackStale)
 	}
-	fi, err := os.Stat(sentinel)
-	return err != nil || time.Since(fi.ModTime()) >= hookEmbedFallbackStale
+	return held
 }
 
 func readTimestampFile(path string, fallbackModTime bool) (time.Time, bool) {

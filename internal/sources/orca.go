@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 // Orca (github.com/stablyai/orca) is an Electron agent orchestrator that
@@ -53,7 +54,7 @@ func orcaDataDir(goos string) string {
 			base = filepath.Join(Home(), "AppData", "Roaming")
 		}
 	default:
-		base = os.Getenv("XDG_CONFIG_HOME")
+		base = ospaths.EnvForOS(goos).XDGConfigHome()
 		if base == "" {
 			base = filepath.Join(Home(), ".config")
 		}
@@ -139,8 +140,7 @@ func parseOrcaDBWhere(db, where string) ([]model.Session, error) {
 			Rec   string `json:"rec"`
 		}
 		if err := dec.Decode(&r); err != nil {
-			_ = cmd.Wait()
-			return nil, fmt.Errorf("bad sqlite json: %w", err)
+			return nil, sqliteRowError(cmd, err)
 		}
 		rows++
 		var rec struct {
@@ -173,7 +173,7 @@ func parseOrcaDBWhere(db, where string) ([]model.Session, error) {
 			Title:   strings.TrimSpace(rec.Title),
 		}
 		if err := orcaLoadJournalRows(&s, db, sid, r.Epoch); err != nil {
-			_ = cmd.Wait()
+			_, _ = cmd.abortWait()
 			return nil, err
 		}
 		if len(s.Messages) == 0 {
@@ -196,8 +196,7 @@ func parseOrcaDBWhere(db, where string) ([]model.Session, error) {
 		out = append(out, s)
 	}
 	if _, err := dec.Token(); err != nil && err != io.EOF {
-		_ = cmd.Wait()
-		return nil, err
+		return nil, sqliteRowError(cmd, err)
 	}
 	if err := cmd.Wait(); err != nil {
 		if rows == 0 {
