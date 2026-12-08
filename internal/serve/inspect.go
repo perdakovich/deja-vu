@@ -58,6 +58,10 @@ type livePolicyGate struct {
 	realDirCache map[string]string
 }
 
+func newSearchLivePolicyGate() *livePolicyGate {
+	return newLivePolicyGate(policy.Load(), policy.ActivationSearch)
+}
+
 func newLivePolicyGate(pol policy.Policy, activation string) *livePolicyGate {
 	if activation == "" {
 		activation = policy.ActivationSearch
@@ -83,6 +87,30 @@ func (g *livePolicyGate) blocked(ent *catalogEntry) bool {
 	v := isEntryBlockedCached(g.pol, ent, g.activation, g.realDirCache)
 	g.blockedByKey[ent.key] = v
 	return v
+}
+
+func (g *livePolicyGate) blockedWithResolvedPath(ent *catalogEntry, rawPath, resolvedPath string) bool {
+	if g.blocked(ent) {
+		return true
+	}
+	pol := policy.Load()
+	var dirCache map[string]string
+	if g != nil {
+		pol = g.pol
+		dirCache = g.realDirCache
+	}
+	return isPathIgnoredCached(pol, rawPath, resolvedPath, ent.meta.Project, dirCache)
+}
+
+func isPathIgnoredCached(pol policy.Policy, rawPath, resolvedPath, project string, dirCache map[string]string) bool {
+	p := strings.TrimSpace(rawPath)
+	if pol.Ignored(p, project) {
+		return true
+	}
+	if p != "" && resolvedPath == "" {
+		resolvedPath = resolveSymlinkPathCached(p, dirCache)
+	}
+	return resolvedPath != "" && resolvedPath != p && pol.Ignored(resolvedPath, project)
 }
 
 func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
@@ -134,15 +162,8 @@ func isEntryBlockedCached(pol policy.Policy, ent *catalogEntry, activation strin
 			return true
 		}
 	}
-	if pol.Ignored(ent.meta.Path, ent.meta.Project) {
+	if isPathIgnoredCached(pol, ent.meta.Path, "", ent.meta.Project, dirCache) {
 		return true
-	}
-	if p := strings.TrimSpace(ent.meta.Path); p != "" {
-		if realPath := resolveSymlinkPathCached(p, dirCache); realPath != "" && realPath != p {
-			if pol.Ignored(realPath, ent.meta.Project) {
-				return true
-			}
-		}
 	}
 	return false
 }

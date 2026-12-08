@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -94,7 +95,7 @@ func Run(indexDir string, options Options) (Response, error) {
 		activation = policy.ActivationInspect
 	}
 	pol := policy.Load()
-	if blocked(pol, activation, options.ClientName, s.Path, s.Project) {
+	if sources.HarnessExcluded(s.Harness) || blocked(pol, activation, options.ClientName, s.Path, s.Project) {
 		return withheldResponse(target, view), nil
 	}
 
@@ -915,15 +916,16 @@ func buildLineagePaged(indexDir string, s model.Session, options Options, pol po
 	parentSession := effectiveParent(s.ID, s.Harness, s.Parent, s.OrigID, s.Kind, s.From, s.Project)
 	var children []ChildSession
 	if metas, err := index.AllMetaShared(indexDir); err == nil {
+		dirCache := make(map[string]string, 16)
 		for _, m := range metas {
 			if m.ID == s.ID && m.Harness == s.Harness {
 				continue
 			}
-			if sources.HarnessExcluded(m.Harness) || blocked(pol, activation, options.ClientName, m.Path, m.Project) {
-				continue
-			}
 			childParent := effectiveParent(m.ID, m.Harness, m.Parent, m.OrigID, m.Kind, m.From, m.Project)
 			if childParent != s.ID {
+				continue
+			}
+			if sources.HarnessExcluded(m.Harness) || blockedCached(pol, activation, options.ClientName, m.Path, m.Project, dirCache) {
 				continue
 			}
 			cleanID := scrubLine(m.ID)
@@ -1325,6 +1327,10 @@ func withheldResponse(target TargetInfo, view string) Response {
 }
 
 func blocked(pol policy.Policy, activation, clientName, path, project string) bool {
+	return blockedCached(pol, activation, clientName, path, project, nil)
+}
+
+func blockedCached(pol policy.Policy, activation, clientName, path, project string, dirCache map[string]string) bool {
 	if strings.TrimSpace(clientName) != "" && !pol.AllowsClientProject(clientName, project) {
 		return true
 	}
@@ -1335,5 +1341,50 @@ func blocked(pol policy.Policy, activation, clientName, path, project string) bo
 			act = policy.ActivationSearch
 		}
 	}
-	return !pol.Allows(act, project) || pol.Ignored(path, project)
+	if !pol.Allows(act, project) {
+		return true
+	}
+	return isPathIgnoredCached(pol, path, project, dirCache)
+}
+
+func isPathIgnoredCached(pol policy.Policy, rawPath, project string, dirCache map[string]string) bool {
+	p := strings.TrimSpace(rawPath)
+	if pol.Ignored(p, project) {
+		return true
+	}
+	if p == "" {
+		return false
+	}
+	resolved := resolveSymlinkPathCached(p, dirCache)
+	return resolved != "" && resolved != p && pol.Ignored(resolved, project)
+}
+
+func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
+	if p == "" {
+		return ""
+	}
+	if dirCache == nil {
+		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
+			return rp
+		}
+		return p
+	}
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	realDir, ok := dirCache[dir]
+	if !ok {
+		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
+			realDir = rd
+		} else {
+			realDir = dir
+		}
+		dirCache[dir] = realDir
+	}
+	cand := filepath.Join(realDir, base)
+	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
+			return rp
+		}
+	}
+	return cand
 }

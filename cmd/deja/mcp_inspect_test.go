@@ -15,9 +15,36 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
+
+func parseStrictTestPolicyJSON(raw string) (policy.Policy, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var pol policy.Policy
+	if err := dec.Decode(&pol); err != nil {
+		return policy.Policy{}, err
+	}
+	if dec.More() {
+		return policy.Policy{}, os.ErrInvalid
+	}
+	return pol, nil
+}
+
+func writeStrictTestPolicy(t *testing.T, raw string) string {
+	t.Helper()
+	if _, err := parseStrictTestPolicyJSON(raw); err != nil {
+		t.Fatalf("invalid test policy JSON: %v\n%s", err, raw)
+	}
+	polFile := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(polFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	return polFile
+}
 
 func seedMCPInspectFixture(t *testing.T) string {
 	t.Helper()
@@ -129,11 +156,7 @@ func TestMCPInspectModesAliasesJSONAndTelemetry(t *testing.T) {
 func TestMCPInspectEnforcesClientProjectScopeOnBareID(t *testing.T) {
 	dir := seedMCPInspectFixture(t)
 
-	polFile := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"projects":["work/alpha"]}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("DEJA_POLICY_FILE", polFile)
+	writeStrictTestPolicy(t, `{"clients":{"restricted":{"projects":["work/alpha"]}}}`)
 	t.Setenv("DEJA_CLIENT", "restricted")
 
 	// Allowed session in work/alpha succeeds.
@@ -238,11 +261,7 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	polFile := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"read":true,"projects":["work/alpha"]}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("DEJA_POLICY_FILE", polFile)
+	writeStrictTestPolicy(t, `{"clients":{"restricted":{"read":true,"projects":["work/alpha"]}}}`)
 	// Simulate shared HTTP MCP server: process-global DEJA_CLIENT and mcpClient are empty!
 	t.Setenv("DEJA_CLIENT", "")
 	setMCPClient("")
@@ -281,6 +300,12 @@ func TestHTTPMCPAllModesEnforcePerClientProjectScope(t *testing.T) {
 	adminRecall, err := callUnrestricted(`{"mode":"recall","q":"ERROR: BetaSecretQuorumError: quorum lost on node 2"}`)
 	if err != nil || (!strings.Contains(adminRecall, "beta_secret_router.go") && !strings.Contains(adminRecall, "beta-secret-remedy")) {
 		t.Fatalf("positive control failed: unrestricted recall should surface beta remedy, err=%v out:\n%s", err, adminRecall)
+	}
+	if gotAdminCmds := orientRecurringCommandsFor(dir, []string{"work/beta"}, policy.ActivationMCP, "admin"); len(gotAdminCmds) == 0 {
+		t.Fatal("positive control failed: admin orientRecurringCommandsFor(work/beta) returned 0 recurring commands")
+	}
+	if gotRestCmds := orientRecurringCommandsFor(dir, []string{"work/beta"}, policy.ActivationMCP, "restricted"); len(gotRestCmds) != 0 {
+		t.Fatalf("restricted orientRecurringCommandsFor(work/beta) leaked recurring commands: %+v", gotRestCmds)
 	}
 	for _, tc := range []struct {
 		label, payload, want string
@@ -394,11 +419,7 @@ func TestHTTPMCPLineageOrientAndDaemonCLIRegressions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	polFile := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(polFile, []byte(`{"clients":{"restricted":{"read":true,"projects":["work/alpha"]},"cli-denied":{"read":false}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("DEJA_POLICY_FILE", polFile)
+	writeStrictTestPolicy(t, `{"clients":{"restricted":{"read":true,"projects":["work/alpha"]},"cli-denied":{"read":false}}}`)
 	t.Setenv("DEJA_CLIENT", "")
 	setMCPClient("")
 	t.Cleanup(func() { setMCPClient("") })
@@ -693,17 +714,16 @@ func TestHTTPMCPUpstreamModesAndLiveBriefEnforceClientScope(t *testing.T) {
 	t.Chdir(betaRepo)
 	t.Setenv("DEJA_REPO_DIR", betaRepo)
 
-	polFile := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(polFile, []byte(`{
+	if _, err := parseStrictTestPolicyJSON(`{"clients":{"restricted":{"project":["work/alpha"]}}}`); err == nil {
+		t.Fatal("parseStrictTestPolicyJSON must reject misspelled policy field \"project\"")
+	}
+	writeStrictTestPolicy(t, `{
 		"activations": {"mcp": {"local": true, "repo": true, "imported": true}},
 		"clients": {
 			"restricted": {"read": true, "projects": ["work/alpha"]},
 			"cli": {"read": true, "projects": ["work/beta"]}
 		}
-	}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("DEJA_POLICY_FILE", polFile)
+	}`)
 	t.Setenv("DEJA_CLIENT", "")
 	setMCPClient("")
 	t.Cleanup(func() { setMCPClient("") })
@@ -864,5 +884,26 @@ func TestHTTPMCPUpstreamModesAndLiveBriefEnforceClientScope(t *testing.T) {
 	}
 	if _, rCode, _ := mcpResourceReadFor(dir, "deja://session/gemini-web:unproj99", "restricted", "http-rest-1"); rCode == 0 {
 		t.Errorf("mcpResourceReadFor allowed restricted client to read literal empty-project gemini-web session")
+	}
+
+	// 7. mcpInstructions(dir, "restricted") with server CWD in betaRepo must NOT leak Active project: work/beta!
+	adminInstr := mcpInstructions(dir, "admin")
+	if !strings.Contains(adminInstr, "Active project: work/beta") {
+		t.Fatalf("positive control: admin mcpInstructions should show Active project: work/beta, got:\n%s", adminInstr)
+	}
+	restInstr := mcpInstructions(dir, "restricted")
+	assertZeroBetaOrEmptyLeak("restricted mcpInstructions", restInstr)
+	if strings.Contains(restInstr, "Active project:") {
+		t.Errorf("restricted mcpInstructions leaked forbidden CWD trailer:\n%s", restInstr)
+	}
+
+	// 8. CLI ctx (both ID-prefix and query paths) must enforce clientAllowsProjectStrict against empty-project sessions!
+	t.Setenv("DEJA_CLIENT", "restricted")
+	for _, arg := range []string{"empty-proj-0000", "EMPTY_PROJECT_SECRET_PROMPT"} {
+		var outBuf, errBuf bytes.Buffer
+		err := runCtxIO(dir, alphaRepo, []string{arg}, &outBuf, &errBuf)
+		if err == nil || strings.Contains(outBuf.String(), "EMPTY_PROJECT_SECRET") {
+			t.Errorf("CLI runCtxIO(%q) allowed restricted client to read empty-project session: err=%v out=%s", arg, err, outBuf.String())
+		}
 	}
 }

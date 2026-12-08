@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -333,5 +334,22 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		if !strings.Contains(js, sharedClass) {
 			t.Errorf("app.js missing shared v2/v3 class %q", sharedClass)
 		}
+	}
+}
+
+func TestUIAppJSNodeSyntaxAndBehavioralSuite(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not in PATH")
+	}
+
+	checkCmd := exec.CommandContext(t.Context(), nodePath, "--check", "app.js")
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		t.Fatalf("node --check app.js failed: %v\n%s", err, out)
+	}
+
+	suiteCmd := exec.CommandContext(t.Context(), nodePath, "--test", "review_fixes.test.mjs")
+	if out, err := suiteCmd.CombinedOutput(); err != nil {
+		t.Fatalf("node --test review_fixes.test.mjs failed: %v\n%s", err, out)
 	}
 }

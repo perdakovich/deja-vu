@@ -52,7 +52,7 @@ func mcpInstructions(dir, client string) string {
 		// instructions and an index this build cannot read (#879).
 		b.WriteString(" The index is being rebuilt right now; recall covers more history once it finishes.")
 	} else {
-		b.WriteString(activeProjectInstructionTrailer(dir))
+		b.WriteString(activeProjectInstructionTrailerFor(dir, client))
 	}
 	return b.String()
 }
@@ -60,6 +60,10 @@ func mcpInstructions(dir, client string) string {
 // activeProjectInstructionTrailer appends a compact live project summary when
 // the index is ready and holds sessions for the caller's working directory.
 func activeProjectInstructionTrailer(dir string) string {
+	return activeProjectInstructionTrailerFor(dir, "")
+}
+
+func activeProjectInstructionTrailerFor(dir, client string) string {
 	if dir == "" || !index.HasManifest(dir) || readWarmupStatus(dir) != nil || warmupJustRequested(dir) {
 		return ""
 	}
@@ -70,6 +74,11 @@ func activeProjectInstructionTrailer(dir string) string {
 	if cwd == "" {
 		return ""
 	}
+	pol := policy.Load()
+	implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: policy.ActivationMCP})
+	if !clientAllowsProjectStrict(pol, client, implicitScope.Name()) {
+		return ""
+	}
 	cands := digest.ProjectNameCandidates(cwd)
 	if len(cands) == 0 {
 		return ""
@@ -78,12 +87,11 @@ func activeProjectInstructionTrailer(dir string) string {
 	if err != nil || len(metas) == 0 {
 		return ""
 	}
-	pol := policy.Load()
 	var count int
 	var latest time.Time
 	bestIdx := len(cands)
 	for _, meta := range metas {
-		if meta.ID == "" || !policyAllowsProject(pol, policy.ActivationMCP, meta.Project) {
+		if meta.ID == "" || !policyAllowsProjectForClient(pol, policy.ActivationMCP, client, meta.Project) {
 			continue
 		}
 		idx := slices.Index(cands, meta.Project)
@@ -98,7 +106,7 @@ func activeProjectInstructionTrailer(dir string) string {
 			latest = meta.Updated
 		}
 	}
-	if count == 0 || bestIdx >= len(cands) {
+	if count == 0 || bestIdx >= len(cands) || !clientAllowsProjectStrict(pol, client, cands[bestIdx]) {
 		return ""
 	}
 	const maxTrailerBytes = 180

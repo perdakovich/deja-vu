@@ -411,48 +411,31 @@ func cleanHeaderPath(p string) string {
 	if p == "" {
 		return ""
 	}
-	red := redactMask(p)
-	noCtrl := stripTransmuteControls(red)
+	noCtrl := stripTransmuteControls(p)
 	noCtrl = strings.NewReplacer("\n", " ", "\t", " ").Replace(noCtrl)
-	return strings.TrimSpace(digest.NeutralizeHandoffMarkers(noCtrl))
+	red := redactMask(noCtrl)
+	return strings.TrimSpace(digest.NeutralizeHandoffMarkers(red))
 }
 
 func cleanTransmuteText(s string) string {
 	if s == "" {
 		return ""
 	}
-	stripped := inspect.StripThinkingNoise(s)
-	if stripped == "" && strings.TrimSpace(s) != "" {
+	noCtrl := stripTransmuteControls(s)
+	if strings.TrimSpace(noCtrl) == "" {
+		return ""
+	}
+	stripped := inspect.StripThinkingNoise(noCtrl)
+	if stripped == "" {
 		// Message consisted purely of [Thinking] or ::: thoughts noise.
 		return ""
 	}
 	red := redactMask(stripped)
-	noCtrl := stripTransmuteControls(red)
-	return strings.TrimSpace(digest.NeutralizeHandoffMarkers(noCtrl))
+	return strings.TrimSpace(digest.NeutralizeHandoffMarkers(red))
 }
 
 func stripTransmuteControls(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = strings.ToValidUTF8(s, "")
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == '\n' || r == '\t':
-			b.WriteRune(r)
-		case r == '\r':
-			continue
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
-			continue
-		case (r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0xfeff:
-			continue
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return stripInvisibleRedactRunes(s)
 }
 
 func clipUTF8Bytes(s string, maxBytes int) string {
@@ -486,8 +469,9 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("unsupported transmute target %q", req.To)
 	}
 
+	gate := newSearchLivePolicyGate()
 	ent := findCatalogEntry(snap, harness, id)
-	if ent == nil || isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, ent.meta.Path, "") {
+	if ent == nil || gate.blocked(ent) {
 		return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 	}
 	if ent.meta.IsImported() {
@@ -503,7 +487,7 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	pointerPath := ""
 	uri := ""
 	if cleanPath, resolvedPath, verr := ValidateBucketTranscriptPath(ent.meta.Project, ent.meta.Path); verr == nil {
-		if isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, cleanPath, resolvedPath) {
+		if gate.blockedWithResolvedPath(ent, cleanPath, resolvedPath) {
 			return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 		}
 		pointerPath = cleanPath

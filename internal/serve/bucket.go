@@ -18,7 +18,6 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/cliarg"
 	"github.com/vshulcz/deja-vu/internal/digest"
-	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
@@ -64,35 +63,6 @@ var (
 		"chat.json":             true,
 	}
 )
-
-// isLivePolicyWithheld re-checks live policy.Load() synchronously (including
-// resolved symlink targets) so policy updates and parent-symlink swaps take
-// effect immediately before async snapshot reloads complete, returning 404
-// with zero oracle.
-func isLivePolicyWithheld(harness, project, rawPath, resolvedPath string) bool {
-	if sources.HarnessExcluded(harness) {
-		return true
-	}
-	pol := policy.Load()
-	if !pol.Allows(policy.ActivationSearch, project) {
-		return true
-	}
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath != "" {
-		if pol.Ignored(rawPath, project) {
-			return true
-		}
-		if resolvedPath == "" {
-			if r, err := filepath.EvalSymlinks(rawPath); err == nil {
-				resolvedPath = filepath.Clean(r)
-			}
-		}
-	}
-	if resolvedPath != "" && resolvedPath != rawPath && pol.Ignored(resolvedPath, project) {
-		return true
-	}
-	return false
-}
 
 // FilePathToURI converts an absolute local filesystem path into an RFC 8089
 // file:// URI with percent-encoded spaces, '#', '?', '%', and UTF-8 bytes.
@@ -279,11 +249,12 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 	seenKeys := make(map[string]bool, len(requested))
 	seenResolved := make(map[string]bool, len(requested))
 	candidates := make([]bucketCandidate, 0, len(requested))
+	gate := newSearchLivePolicyGate()
 	var firstEnt *catalogEntry
 
 	for _, sel := range requested {
 		ent := findCatalogEntry(snap, sel.harness, sel.id)
-		if ent == nil || isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, ent.meta.Path, "") {
+		if ent == nil || gate.blocked(ent) {
 			return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 		}
 		if firstEnt == nil {
@@ -304,7 +275,7 @@ func (e *Engine) openBucket(ctx context.Context, snap *catalogSnapshot, req Open
 		if verr != nil {
 			return OpenResponse{}, http.StatusUnprocessableEntity, verr
 		}
-		if isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, cleanPath, resolvedPath) {
+		if gate.blockedWithResolvedPath(ent, cleanPath, resolvedPath) {
 			return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 		}
 		if seenResolved[resolvedPath] {

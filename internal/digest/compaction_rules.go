@@ -87,11 +87,22 @@ var (
 		`(?:doesn't|does\s+not|isn't|is\s+not)\s+(?:work|working|respond|responding|compile|compiling|pass|passing)\b|` +
 		`(?:動かない|動きません|応答しない|応答しません|反応しない|通らない)` +
 		`)`)
-	standingNumRefusalRE    = regexp.MustCompile(`(?i)^\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?:[.)、．]|\s+иде[ияй])?\s*(?:нет|не\s+надо|не\s+буду|не\s+нужно|мимо|отбой|no|don't|won't|skip|不要|不用|不需要|不做|算了|跳过|いいえ|いや|やらない|しない|スキップ)(?:$|[^\p{L}]|[，,、：:\s])(.*)$`)
-	standingDirectRefusalRE = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)(?:[,，、.。:：!！\s]+)(.+)$`)
-	standingSlashCmdRE      = regexp.MustCompile(`(?:^|[\s` + "`" + `(*"«「『（])(\/[a-z][a-z0-9_-]{2,20})\b`)
-	standingBacktickRE      = regexp.MustCompile("`([^`\\n]{2,60})`")
-	standingProvenanceRE    = regexp.MustCompile(`\s*\[[A-Za-z0-9_-]+:[^\]]+/[A-Za-z_-]+(?:\s+@[^\]]+)?\]\s*$`)
+	standingNumRefusalRE         = regexp.MustCompile(`(?i)^\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?:[.)、．]|\s+иде[ияй])?\s*(?:нет|не\s+надо|не\s+буду|не\s+нужно|мимо|отбой|no|don't|won't|skip|不要|不用|不需要|不做|算了|跳过|いいえ|いや|やらない|しない|スキップ)(?:$|[^\p{L}]|[，,、：:\s])(.*)$`)
+	standingDirectRefusalRE      = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)(?:[,，、.。:：!！\s]+)(.+)$`)
+	standingSlashCmdRE           = regexp.MustCompile(`(?:^|[\s` + "`" + `(*"«「『（])(\/[a-z][a-z0-9_-]{2,20})\b`)
+	standingBacktickRE           = regexp.MustCompile("`([^`\\n]{2,60})`")
+	standingProvenanceRE         = regexp.MustCompile(`\s*\[[A-Za-z0-9_-]+:[^\]]+/[A-Za-z_-]+(?:\s+@[^\]]+)?\]\s*$`)
+	standingPositiveSubstituteRE = regexp.MustCompile(`(?i)^(?:use\s+\S+(?:\s+\S+)?\s+(?:instead\s+of|rather\s+than|not)\b|prefer\b|keep\s+using\b|используй\s+\S+(?:\s+\S+)?\s+(?:вместо|а\s+не)\b|优先使用)|(?:ではなく|じゃなく).*?(?:を使って|にして|で実行して)`)
+	standingPositiveOpenerRE     = regexp.MustCompile(`(?i)^(?:always|всегда|обязательно)(?:$|[^\p{L}])|^(?:必须|务必|一定要|总是|始终|必ず|常に)`)
+	standingMustStartRE          = regexp.MustCompile(`(?i)^must(?:$|[^\p{L}])`)
+	standingMustNotStartRE       = regexp.MustCompile(`(?i)^must(?:\s+not|n't)(?:$|[^\p{L}])`)
+	standingNegativePolarityRE   = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:` +
+		`never|don't|dont|do\s+not|avoid|must\s+not|mustn't|should\s+not|shouldn't|won't|will\s+not|not\s+going\s+to|no\s+need\s+to|` +
+		`stop\s+(?:using|suggesting|recommending|asking|doing|running)|let's\s+not|lets\s+not|better\s+not|cannot|can't|no|nope|nah|` +
+		`никогда|нельзя|не|нет|не-а|мимо|отбой|хватит|перестань\p{L}*|давай\s+без` +
+		`)(?:$|[^\p{L}])|` +
+		`(?:不要|不用|不需要|不必|不会|不打算|不能|不可以|别|禁止|严禁|切勿|请勿|算了|跳过)|` +
+		`(?:しない|ないで|やめて|使わない|変更しない|触らない|いじらない|手を出さない|提案しない|実行しない|プッシュしない|コミットしない|やりません|使いません|実行しません|不要|必要ありません|いいえ|いや|やらない|スキップ|気にするな)`)
 )
 
 // ExtractStandingRules returns the user's standing instructions from every
@@ -286,6 +297,22 @@ func standingRule(sentence string) bool {
 	return standingStartRE.MatchString(folded) || standingPredicateRE.MatchString(folded)
 }
 
+func hasNegativeStandingPolarity(sentence string) bool {
+	folded := strings.TrimSpace(cjkfold.String(sentence))
+	if folded == "" {
+		return false
+	}
+	folded = strings.TrimLeft(folded, "\"'«“`(「『")
+	folded = standingLeadAckRE.ReplaceAllString(folded, "")
+	if standingPositiveSubstituteRE.MatchString(folded) || standingPositiveOpenerRE.MatchString(folded) {
+		return false
+	}
+	if standingMustStartRE.MatchString(folded) && !standingMustNotStartRE.MatchString(folded) {
+		return false
+	}
+	return standingNegativePolarityRE.MatchString(folded)
+}
+
 func standingLinesWithContext(prevAssistant, text string) []string {
 	hits := standingLines(text)
 	if len(hits) == 0 || strings.TrimSpace(prevAssistant) == "" {
@@ -299,20 +326,21 @@ func standingLinesWithContext(prevAssistant, text string) []string {
 	for _, h := range hits {
 		lowH := strings.ToLower(cjkfold.String(h))
 		matchedEnt := false
-		for _, ent := range entities {
-			lowEnt := strings.ToLower(ent)
-			bare := strings.TrimPrefix(lowEnt, "/")
-			if !strings.HasPrefix(h, "Do not suggest ") &&
-				(strings.Contains(lowH, lowEnt) || (strings.HasPrefix(ent, "/") && (strings.Contains(lowH, bare) || (bare == "compact" &&
-					(strings.Contains(lowH, "компакт") || strings.Contains(lowH, "压缩") || strings.Contains(lowH, "コンパクト") || strings.Contains(lowH, "圧縮")))))) {
-				h = "Do not suggest " + ent + ": " + h
-				matchedEnt = true
-				break
+		if !strings.HasPrefix(h, "Do not suggest ") && !IsBareRefusalBody(h) && hasNegativeStandingPolarity(h) {
+			for _, ent := range entities {
+				lowEnt := strings.ToLower(ent)
+				bare := strings.TrimPrefix(lowEnt, "/")
+				if strings.Contains(lowH, lowEnt) || (strings.HasPrefix(ent, "/") && (strings.Contains(lowH, bare) || (bare == "compact" &&
+					(strings.Contains(lowH, "компакт") || strings.Contains(lowH, "压缩") || strings.Contains(lowH, "コンパクト") || strings.Contains(lowH, "圧縮"))))) {
+					h = "Do not suggest " + ent + ": " + h
+					matchedEnt = true
+					break
+				}
 			}
-		}
-		if !matchedEnt && !strings.HasPrefix(h, "Do not suggest ") && standingDirectRefusalRE.MatchString(cjkfold.String(h)) {
-			if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
-				h = "Do not suggest " + target + ": " + h
+			if !matchedEnt && standingDirectRefusalRE.MatchString(cjkfold.String(h)) {
+				if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
+					h = "Do not suggest " + target + ": " + h
+				}
 			}
 		}
 		out = append(out, h)
@@ -377,6 +405,17 @@ func turnPairRules(prevAssistant, userText string) []string {
 }
 
 func unambiguousProposalTarget(text string, entities []string) string {
+	if qClause, ok := trailingProposalQuestionClause(text); ok {
+		qEnts := proposedEntities(qClause)
+		if len(qEnts) == 0 {
+			return ""
+		}
+		return selectProposalEntity(qClause, qEnts)
+	}
+	return selectProposalEntity(text, entities)
+}
+
+func selectProposalEntity(text string, entities []string) string {
 	if cmds := proposedSlashCommands(text); len(cmds) == 1 {
 		return cmds[0]
 	}
@@ -392,16 +431,102 @@ func unambiguousProposalTarget(text string, entities []string) string {
 	if len(entities) == 1 {
 		return entities[0]
 	}
-	if idx := strings.LastIndexAny(text, "?？"); idx >= 0 {
-		qClause := text[:idx+1]
-		if cut := strings.LastIndexAny(qClause, ".!\n。！"); cut >= 0 && cut < idx {
-			qClause = qClause[cut+1:]
-		}
-		if qEnts := proposedEntities(qClause); len(qEnts) == 1 {
-			return qEnts[0]
+	return ""
+}
+
+func trailingProposalQuestionClause(text string) (string, bool) {
+	clean := standingFenceRE.ReplaceAllString(text, "\n")
+	lastQ := -1
+	lastQLen := 0
+	inBacktick := false
+	for i, r := range clean {
+		switch {
+		case r == '\n':
+			inBacktick = false
+		case r == '`':
+			inBacktick = !inBacktick
+		case !inBacktick && r == '？':
+			lastQ = i
+			lastQLen = utf8.RuneLen(r)
+		case !inBacktick && r == '?':
+			after := i + 1
+			if after == len(clean) {
+				lastQ = i
+				lastQLen = 1
+			} else {
+				nextR, _ := utf8.DecodeRuneInString(clean[after:])
+				if unicode.IsSpace(nextR) || strings.ContainsRune("\"'»”)*_])},;:", nextR) {
+					lastQ = i
+					lastQLen = 1
+				}
+			}
 		}
 	}
-	return ""
+	if lastQ < 0 {
+		return "", false
+	}
+	tail := strings.TrimSpace(clean[lastQ+lastQLen:])
+	if strings.Trim(tail, " \t\r\n\"'»”)*_])}") != "" && len(proposedEntities(tail)) > 0 {
+		return "", false
+	}
+	prefix := clean[:lastQ]
+	cut := 0
+	inBacktick = false
+	for i, r := range prefix {
+		if r == '\n' {
+			inBacktick = false
+			cut = i + 1
+			continue
+		}
+		if r == '`' {
+			inBacktick = !inBacktick
+			continue
+		}
+		if inBacktick {
+			continue
+		}
+		switch r {
+		case '。', '！', '？':
+			cut = i + utf8.RuneLen(r)
+		case '.', '!', ';', '?':
+			after := i + 1
+			if after >= len(prefix) {
+				continue
+			}
+			nextR, _ := utf8.DecodeRuneInString(prefix[after:])
+			if !unicode.IsSpace(nextR) || isProposalAbbrevOrListDot(prefix, cut, i) {
+				continue
+			}
+			cut = after
+		}
+	}
+	return clean[cut : lastQ+lastQLen], true
+}
+
+func isProposalAbbrevOrListDot(prefix string, lineStart, dotIdx int) bool {
+	if prefix[dotIdx] != '.' {
+		return false
+	}
+	seg := strings.TrimSpace(prefix[lineStart:dotIdx])
+	if seg != "" {
+		allDigits := true
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return true
+		}
+	}
+	low := strings.ToLower(prefix[:dotIdx+1])
+	for _, abbr := range []string{"e.g.", "i.e.", "vs.", "cf."} {
+		if strings.HasSuffix(low, abbr) {
+			return true
+		}
+	}
+	return false
 }
 
 func proposedEntities(text string) []string {

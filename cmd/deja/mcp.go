@@ -951,7 +951,7 @@ func checkMCPReadToolAccessFor(dir, clientName, name string, raw json.RawMessage
 		_ = json.Unmarshal(raw, &scope)
 		proj := strings.TrimSpace(scope.Project)
 		if proj != "" && (filepath.IsAbs(proj) || proj == "~" || strings.HasPrefix(proj, "~/") || strings.HasPrefix(proj, "~\\")) {
-			if !policy.Load().AllowsClientProject(clientName, proj) {
+			if !clientAllowsProjectStrict(policy.Load(), clientName, proj) {
 				if ps, err := resolveQueryScope(QueryScopeInput{Project: proj, Activation: policy.ActivationMCP}); err == nil && ps.ProjectDir != "" {
 					dirScope, _ := resolveQueryScope(QueryScopeInput{CWD: ps.ProjectDir, Activation: policy.ActivationMCP})
 					if n := dirScope.Name(); n != "" {

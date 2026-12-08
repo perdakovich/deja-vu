@@ -411,7 +411,7 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 		return false, err
 	}
 	pol := policy.Load()
-	if !pol.AllowsClientProject(cliClientName(), s.Project) {
+	if !clientAllowsProjectStrict(pol, cliClientName(), s.Project) {
 		if cerr := checkCLIAccess(dir, "read", s.Project); cerr != nil {
 			return false, cerr
 		}
@@ -660,7 +660,7 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 		whole = full
 	}
 	pol := policy.Load()
-	if !pol.AllowsClientProject(cliClientName(), whole.Project) {
+	if !clientAllowsProjectStrict(pol, cliClientName(), whole.Project) {
 		if cerr := checkCLIAccess(dir, "read", whole.Project); cerr != nil {
 			return cerr
 		}

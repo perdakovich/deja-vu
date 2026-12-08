@@ -1078,9 +1078,9 @@ func TestRelevanceMatchTermsCarryFoldForms(t *testing.T) {
 func TestSessionMetadataIsTheSameWhicheverWayTheIndexGotThere(t *testing.T) {
 	type sess struct{ name, ts, body, tail string }
 	corpus := []sess{
-		{name: "alpha", ts: "2026-01-02T03:04:05Z", body: `{"type":"user","sessionId":"alpha","cwd":"/w/app","timestamp":"TS","isSidechain":true,"parentUuid":"root","agentId":"worker-1","message":{"role":"user","content":"the quokkasprocket deadlock in scheduler.go hangs every deploy"}}
-{"type":"assistant","sessionId":"alpha","cwd":"/w/app","timestamp":"TS","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":120,"output_tokens":45},"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/app/scheduler.go","old_string":"mu.Lock()"}}]}}
-{"type":"assistant","sessionId":"alpha","cwd":"/w/app","timestamp":"TS","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":80,"output_tokens":30},"role":"assistant","content":"took the queue lock before the worker lock"}}
+		{name: "alpha", ts: "2026-01-02T03:04:05Z", body: `{"type":"user","sessionId":"beta","cwd":"/w/app","timestamp":"TS","isSidechain":true,"parentUuid":"root","agentId":"worker-1","attributionAgent":"explorer","message":{"role":"user","content":"the quokkasprocket deadlock in scheduler.go hangs every deploy"}}
+{"type":"assistant","sessionId":"beta","cwd":"/w/app","timestamp":"TS","isSidechain":true,"agentId":"worker-1","attributionAgent":"explorer","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":120,"output_tokens":45},"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/app/scheduler.go","old_string":"mu.Lock()"}}]}}
+{"type":"assistant","sessionId":"beta","cwd":"/w/app","timestamp":"TS","isSidechain":true,"agentId":"worker-1","attributionAgent":"explorer","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":80,"output_tokens":30},"role":"assistant","content":"took the queue lock before the worker lock"}}
 `},
 		{name: "beta", ts: "2026-01-03T03:04:05Z", body: `{"type":"user","sessionId":"beta","cwd":"/w/app","timestamp":"TS","message":{"role":"user","content":"build broken again"}}
 {"type":"user","sessionId":"beta","cwd":"/w/app","timestamp":"TS","message":{"role":"user","content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"undefined: renderInvoice in vendor/billing/api.go"}]}]}}
@@ -1105,7 +1105,7 @@ func TestSessionMetadataIsTheSameWhicheverWayTheIndexGotThere(t *testing.T) {
 `},
 	}
 
-	build := func(t *testing.T, grow bool) map[string]SessionMeta {
+	build := func(t *testing.T, grow bool) (string, map[string]SessionMeta) {
 		t.Helper()
 		tmp := t.TempDir()
 		setHome(t, filepath.Join(tmp, "home"))
@@ -1165,15 +1165,32 @@ func TestSessionMetadataIsTheSameWhicheverWayTheIndexGotThere(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return m.Sessions
+		return dir, m.Sessions
 	}
 
-	whole, grown := build(t, false), build(t, true)
+	wholeDir, whole := build(t, false)
+	grownDir, grown := build(t, true)
 	if len(whole) != len(corpus) {
 		t.Fatalf("built whole indexed %d sessions, want %d", len(whole), len(corpus))
 	}
 	if len(whole) != len(grown) {
 		t.Fatalf("built whole has %d sessions, grown has %d", len(whole), len(grown))
+	}
+	side, ok := whole["claude:worker-1"]
+	if !ok {
+		t.Fatalf("expected Claude sidechain session keyed by agentId \"claude:worker-1\", got keys %v", whole)
+	}
+	if side.ID != "worker-1" || side.Parent != "beta" || side.Kind != "sidechain" || side.Agent != "explorer" {
+		t.Fatalf("sidechain metadata = %+v, want ID=worker-1 Parent=beta Kind=sidechain Agent=explorer", side)
+	}
+	for label, idxDir := range map[string]string{"whole": wholeDir, "grown": grownDir} {
+		kids, err := ChildrenOf(idxDir, "beta")
+		if err != nil {
+			t.Fatalf("%s ChildrenOf(beta): %v", label, err)
+		}
+		if len(kids) != 1 || kids[0].ID != "worker-1" || kids[0].Parent != "beta" || kids[0].Kind != "sidechain" || kids[0].Agent != "explorer" {
+			t.Fatalf("%s ChildrenOf(beta) = %+v, want [worker-1 sidechain of beta]", label, kids)
+		}
 	}
 
 	keys := make([]string, 0, len(whole))

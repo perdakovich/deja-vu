@@ -421,7 +421,7 @@ func (e *Engine) ReloadIfStale() error {
 	if policyChanged {
 		e.clearCaches()
 	} else if indexChanged {
-		e.clearSearchAndSnippetCaches()
+		e.clearSearchAndSnippetCaches(next)
 	}
 	if prev != nil && prev.vec != nil && prev.vec != next.vec {
 		_ = prev.vec.retire()
@@ -494,12 +494,33 @@ func (e *Engine) clearCaches() {
 	e.glueMu.Unlock()
 }
 
-func (e *Engine) clearSearchAndSnippetCaches() {
+func (e *Engine) clearSearchAndSnippetCaches(next *catalogSnapshot) {
+	var validSessionKeys map[string]bool
+	if next != nil && len(next.entries) > 0 {
+		validSessionKeys = make(map[string]bool, len(next.entries))
+		for _, ent := range next.entries {
+			validSessionKeys["full\x00"+entryVersionKey(ent)] = true
+		}
+	}
 	e.cacheMu.Lock()
 	e.searchCache = nil
-	e.sessionCache = nil
-	e.sessionCacheBytes = 0
 	e.snippetCache = nil
+	if len(validSessionKeys) == 0 {
+		e.sessionCache = nil
+		e.sessionCacheBytes = 0
+	} else if len(e.sessionCache) > 0 {
+		kept := e.sessionCache[:0]
+		var totalBytes int64
+		for _, item := range e.sessionCache {
+			if validSessionKeys[item.key] {
+				kept = append(kept, item)
+				totalBytes += item.approxBytes
+			}
+		}
+		clear(e.sessionCache[len(kept):])
+		e.sessionCache = kept
+		e.sessionCacheBytes = totalBytes
+	}
 	e.cacheMu.Unlock()
 	e.glueMu.Lock()
 	e.glueStamp = ""
@@ -608,9 +629,10 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 
 	hiddenProjects := make(map[string]bool)
 	keptMetas := make([]index.SessionMeta, 0, len(metas))
+	realDirCache := make(map[string]string, 32)
 	withheld := 0
 	for _, meta := range metas {
-		if sources.HarnessExcluded(meta.Harness) || pol.Ignored(meta.Path, meta.Project) {
+		if sources.HarnessExcluded(meta.Harness) || isPathIgnoredCached(pol, meta.Path, "", meta.Project, realDirCache) {
 			continue
 		}
 		if !pol.Allows(policy.ActivationSearch, meta.Project) {
@@ -925,6 +947,9 @@ func entryVersionKey(ent *catalogEntry) string {
 	return strconv.FormatInt(ent.meta.Updated.UnixNano(), 10) + ":" +
 		strconv.Itoa(ent.meta.Words) + ":" +
 		strconv.Itoa(ent.meta.Counted) + ":" +
+		strconv.FormatUint(ent.meta.LastMsg, 16) + ":" +
+		strconv.FormatUint(ent.meta.Opening, 16) + ":" +
+		ent.meta.Lifecycle + ":" +
 		ent.key
 }
 

@@ -954,6 +954,10 @@ type orientCommandUse struct {
 // session's typing — the same bar the table itself applies before keeping a
 // command at all.
 func orientRecurringCommands(dir string, projects []string, activation string) []orientCommandUse {
+	return orientRecurringCommandsFor(dir, projects, activation, activeClientForPolicy())
+}
+
+func orientRecurringCommandsFor(dir string, projects []string, activation, clientName string) []orientCommandUse {
 	pol := policy.Load()
 	type orientCmdAcc struct {
 		text     string
@@ -969,7 +973,7 @@ func orientRecurringCommands(dir string, projects []string, activation string) [
 		failures := 0
 		var last time.Time
 		for proj, use := range cu.ByProject {
-			if !howProjectMatches(proj, projects) || !policyAllowsProject(pol, activation, proj) {
+			if !howProjectMatches(proj, projects) || !policyAllowsProjectForClient(pol, activation, clientName, proj) {
 				continue
 			}
 			n += use.Sessions

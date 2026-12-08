@@ -665,7 +665,11 @@ func isOpaqueSecretToken(val string) bool {
 
 func isInvisibleRedactRune(r rune) bool {
 	switch {
-	case r == '\u00ad' || r == '\u200b' || r == '\u2060' || r == '\ufeff':
+	case r == '\n' || r == '\t':
+		return false
+	case r == '\r' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+		return true
+	case r == '\u00ad' || r == '\u200b' || r == '\u200c' || r == '\u2060' || r == '\ufeff':
 		return true
 	case r == '\u200e' || r == '\u200f' || r == '\u061c' ||
 		(r >= '\u202a' && r <= '\u202e') ||
@@ -679,6 +683,13 @@ func isInvisibleRedactRune(r rune) bool {
 }
 
 func stripInvisibleRedactRunes(s string) string {
+	if s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	s = redact.StripEscapes(s)
 	if !strings.ContainsFunc(s, isInvisibleRedactRune) {
 		return s
 	}

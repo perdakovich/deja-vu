@@ -431,7 +431,7 @@ func selectBranchContinuityFromSessions(cwd string, recent []model.Session, excl
 		if !isHandoverSession(s) || strings.HasPrefix(s.ID, model.RepoOriginPrefix) {
 			continue
 		}
-		if pol.Ignored(s.Path, s.Project) || !pol.Allows(policy.ActivationAuto, s.Project) || !pol.AllowsClientProject(activeClientForPolicy(), s.Project) {
+		if pol.Ignored(s.Path, s.Project) || !policyAllowsProject(pol, policy.ActivationAuto, s.Project) {
 			continue
 		}
 		r := digest.ResumeFrom(s, index.LooksLikeError)

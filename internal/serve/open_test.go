@@ -911,3 +911,93 @@ func TestDefaultOpenResolverAndDesktopEdgeCases(t *testing.T) {
 		t.Errorf("DefaultOpenResolver antigravity artifact webURL = %q", agInfo.WebURL)
 	}
 }
+
+func TestLookupGorgeContainerStateSQLiteAndLegacyFallback(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not in PATH")
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DEJA_GORGE_LEDGER", "")
+	t.Setenv("DEJA_GORGE_STATE_DB", "")
+
+	gorgeDir := filepath.Join(home, ".local", "state", "gorge")
+	if err := os.MkdirAll(filepath.Join(gorgeDir, "ledger"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(gorgeDir, "state.sqlite")
+	initSQL := `
+CREATE TABLE entities (
+    domain TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    site_kind TEXT NOT NULL DEFAULT '',
+    canonical_url TEXT NOT NULL DEFAULT '',
+    slug TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    completeness TEXT NOT NULL DEFAULT 'partial',
+    completeness_rank INTEGER NOT NULL DEFAULT 2,
+    expected_units INTEGER NOT NULL DEFAULT 1,
+    ingested_units INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT '',
+    source_rank INTEGER NOT NULL DEFAULT 0,
+    hop INTEGER NOT NULL DEFAULT 0,
+    primary_path TEXT NOT NULL DEFAULT '',
+    all_paths_json TEXT NOT NULL DEFAULT '[]',
+    site_meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (domain, entity_id)
+);
+INSERT INTO entities (domain, entity_id, site_meta_json, created_at_ms, updated_at_ms) VALUES
+  ('gemini.google.com', 'gem-sqlite-01', '{"account":"alice@gmail.com","cookie_store_id":"firefox-container-11"}', 1000, 2000),
+  ('gemini.google.com', 'gem-sqlite-02', '{"account":"bob@gmail.com","cookie_store_id":"firefox-container-12"}', 1000, 1900),
+  ('ai-mode.google.com', 'aim-sqlite-01', '{"account":"bob@gmail.com","source":"aimode_rpc"}', 1000, 2100),
+  ('gemini.google.com', 'gem-malformed', '{not-valid-json', 1000, 1500),
+  ('reddit.com', 'ignored-domain', '{"account":"mallory@gmail.com","cookie_store_id":"firefox-container-99"}', 1000, 3000);
+`
+	cmd := exec.CommandContext(t.Context(), sqliteBin, dbPath, initSQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed state.sqlite: %v\n%s", err, out)
+	}
+
+	// 1. Default ~/.local/state/gorge/state.sqlite (without legacy JSON) resolves both direct Gemini chat_id
+	// and AI Mode chat_id cross-joined via account!
+	gemCRV := filepath.Join(home, "gem-sqlite-01.crv")
+	if err := os.WriteFile(gemCRV, []byte("---yaml\nid: \"gemini:gem-sqlite-01\"\nchat_id: \"gem-sqlite-01\"\ncanonical_url: \"https://gemini.google.com/app/gem-sqlite-01\"\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if u, c := ResolveWebSession("gemini-web", "gem-sqlite-01", gemCRV); u != "https://gemini.google.com/app/gem-sqlite-01" || c != "firefox-container-11" {
+		t.Fatalf("ResolveWebSession from state.sqlite = (%q, %q), want container firefox-container-11", u, c)
+	}
+
+	aiCRV := filepath.Join(home, "aim-sqlite-01.crv")
+	aiURL := "https://www.google.com/search?udm=50&mstk=abc"
+	if err := os.WriteFile(aiCRV, []byte("---yaml\nid: \"ai-mode:aim-sqlite-01\"\ncanonical_url: \""+aiURL+"\"\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if u, c := ResolveWebSession("ai-mode", "ai-mode:aim-sqlite-01", aiCRV); u != aiURL || c != "firefox-container-12" {
+		t.Fatalf("ResolveWebSession ai-mode account cross-join from state.sqlite = (%q, %q), want firefox-container-12", u, c)
+	}
+	if got := lookupGorgeContainer("ignored-domain", "mallory@gmail.com"); got != "" {
+		t.Fatalf("unexpectedly matched non-Gemini/AI-Mode domain from state.sqlite: %q", got)
+	}
+
+	// 2. Legacy JSON fallback works when chat is absent from state.sqlite (or when state.sqlite is absent).
+	legacyJSONPath := filepath.Join(gorgeDir, "ledger", "gemini.google.com.json")
+	if err := os.WriteFile(legacyJSONPath, []byte(`{"legacy-only-chat":{"account":"legacy@gmail.com","cookie_store_id":"firefox-container-4"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupGorgeContainer("legacy-only-chat", ""); got != "firefox-container-4" {
+		t.Fatalf("fallback to legacy JSON when missing in state.sqlite = %q, want firefox-container-4", got)
+	}
+
+	// Point DEJA_GORGE_STATE_DB at a missing path and verify legacy JSON still resolves cleanly.
+	t.Setenv("DEJA_GORGE_STATE_DB", filepath.Join(home, "missing-state.sqlite"))
+	if got := lookupGorgeContainer("", "legacy@gmail.com"); got != "firefox-container-4" {
+		t.Fatalf("fallback to legacy JSON when state.sqlite absent = %q, want firefox-container-4", got)
+	}
+}

@@ -838,7 +838,7 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		scope = poolScope.Projects
 		o.PoolScope = scope
 	}
-	result, o2, hits, policyHidden, err := recallRankWithLive(dir, effectiveQ, o, live, true)
+	result, o2, hits, policyHidden, err := recallRankWithLiveForClient(dir, effectiveQ, o, live, true, clientName)
 	if err != nil {
 		return rankedRecall{}, err
 	}
@@ -868,9 +868,9 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		var phidden int
 		var perr error
 		if cut, ok := index.ScopedFrom(result, scope); ok {
-			pr, po2, ph, phidden, perr = recallRankFromWithLive(dir, effectiveQ, po, cut, live, true)
+			pr, po2, ph, phidden, perr = recallRankFromWithLiveForClient(dir, effectiveQ, po, cut, live, true, clientName)
 		} else if index.AnyInScope(dir, scope) {
-			pr, po2, ph, phidden, perr = recallRankWithLive(dir, effectiveQ, po, live, true)
+			pr, po2, ph, phidden, perr = recallRankWithLiveForClient(dir, effectiveQ, po, live, true, clientName)
 		}
 		// The index filter matches names as substrings; kept are the
 		// sessions the hooks call this project's, by the same rule, so a

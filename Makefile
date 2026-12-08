@@ -2,13 +2,16 @@ BINARY := deja
 CMD := ./cmd/deja
 PREFIX ?= /usr/local
 
-.PHONY: build test lint install release-dry demo
+.PHONY: build test test-lowmem lint install release-dry demo
 
 build:
 	go build -o $(BINARY) $(CMD)
 
 test:
 	go test ./...
+
+test-lowmem:
+	GOGC=50 GOMEMLIMIT=1500MiB GOMAXPROCS=1 go test -p 1 -gcflags="all=-c=1" ./...
 
 lint:
 	golangci-lint run

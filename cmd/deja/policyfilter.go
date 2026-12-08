@@ -111,11 +111,15 @@ func metaVisibleAllow(pol policy.Policy, allow func(string) bool, m index.Sessio
 // the same empty answer — and only the second one is something the reader can
 // act on (#680).
 func policyFilterHitsCounted(activation string, hits []search.Hit) ([]search.Hit, int) {
+	return policyFilterHitsCountedForClient(activation, activeClientForPolicy(), hits)
+}
+
+func policyFilterHitsCountedForClient(activation, clientName string, hits []search.Hit) ([]search.Hit, int) {
 	before := len(hits)
 	pol := policy.Load()
 	kept := make([]search.Hit, 0, len(hits))
 	for _, h := range hits {
-		if policyAllowsProject(pol, activation, h.Session.Project) {
+		if policyAllowsProjectForClient(pol, activation, clientName, h.Session.Project) {
 			kept = append(kept, h)
 		}
 	}

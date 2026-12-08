@@ -1664,6 +1664,96 @@ func TestStandingRulesRejectsVagueTargetsAndBareDeferrals(t *testing.T) {
 	}
 }
 
+func TestStandingRulesNoFalseDoNotSuggestOnPositiveOrStatusFlags(t *testing.T) {
+	// Bug A: Positive standing instructions mentioning a previously discussed entity
+	// (or bare refusals) must never be inverted into "Do not suggest <entity>: ...".
+	sPositive := model.Session{
+		ID:      "positive-deja-rule",
+		Harness: "antigravity",
+		Messages: []model.Message{
+			{
+				Role: "assistant",
+				Text: "We can wire `/deja` and `deja recall` into the tab workflow.",
+			},
+			{
+				Role: "user",
+				Text: "from now on tab is gone into the hands of `deja` tool.",
+			},
+			{
+				Role: "assistant",
+				Text: "Все тесты с `-race` прошли.",
+			},
+			{
+				Role: "user",
+				Text: "всегда гоняй `go test -race`, чтобы не пропустить гонки в пуле",
+			},
+		},
+	}
+	posRules := ExtractStandingRules(sPositive, nil)
+	if len(posRules) != 2 {
+		t.Fatalf("expected 2 positive standing rules, got %+v", posRules)
+	}
+	for _, r := range posRules {
+		if strings.HasPrefix(r.Text, "Do not suggest ") {
+			t.Fatalf("positive rule inverted into Do not suggest: %q", r.Text)
+		}
+	}
+	if posRules[0].Text != "from now on tab is gone into the hands of `deja` tool." {
+		t.Errorf("posRules[0] = %q", posRules[0].Text)
+	}
+
+	// Bug B: Multi-paragraph status receipt mentioning `-race` followed by a prose-only
+	// trailing question ("Оставить коммент в PR?") + user refusal ("не надо оставлять"
+	// or substantive refusal) must never synthesize "Do not suggest -race".
+	for _, userReply := range []string{
+		"не надо оставлять",
+		"Нет, я сам напишу ревью в браузере",
+	} {
+		sStatusThenProseAsk := model.Session{
+			ID:      "race-status-prose-question",
+			Harness: "antigravity",
+			Messages: []model.Message{
+				{
+					Role: "assistant",
+					Text: "Все тесты с `-race` прошли.\n\nОбновил сводку по ветке.\n\nОставить коммент в PR?",
+				},
+				{
+					Role: "user",
+					Text: userReply,
+				},
+			},
+		}
+		for _, r := range ExtractStandingRules(sStatusThenProseAsk, nil) {
+			if strings.Contains(r.Text, "Do not suggest -race") {
+				t.Fatalf("reply %q misattributed prose question refusal to earlier -race status receipt: %q", userReply, r.Text)
+			}
+		}
+	}
+
+	// Positive control for trailing question isolation: when earlier paragraphs mention
+	// status files/flags and the trailing `.go` question names one concrete target,
+	// attribute the refusal to the trailing question's target rather than earlier status tokens.
+	sTrailingGoTarget := model.Session{
+		ID:      "trailing-question-go-file",
+		Harness: "claude",
+		Messages: []model.Message{
+			{
+				Role: "assistant",
+				Text: "Все тесты с `-race` в `pkg/ledger/entry.go` прошли.\n\nУдалить старый `legacy_auth.go`?",
+			},
+			{
+				Role: "user",
+				Text: "Нет, на него еще завязаны внешние клиенты",
+			},
+		},
+	}
+	gotTrailing := ExtractStandingRules(sTrailingGoTarget, nil)
+	wantTrailing := "Do not suggest legacy_auth.go: Нет, на него еще завязаны внешние клиенты"
+	if len(gotTrailing) != 1 || gotTrailing[0].Text != wantTrailing {
+		t.Fatalf("ExtractStandingRules(trailing .go question) = %+v, want %q", gotTrailing, wantTrailing)
+	}
+}
+
 // A Claude transcript records no exit code for a failed command, so the first
 // run of a fix — the one whose output ended in `--- FAIL` — was labelled
 // "recorded" in the handoff, next to the later runs that passed. The runner's

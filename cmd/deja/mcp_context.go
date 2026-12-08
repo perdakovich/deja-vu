@@ -209,7 +209,7 @@ func recallContextResultInServedFor(dir, q, harness, project, clientName string)
 		}
 		return "", 0, 0, nil, nil, "", false, err
 	}
-	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
+	hits, policyHidden := policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	policyHidden += app.UnreadWithheld(result.Unread)
 	var semantic bool
 	hits, semantic = maybeSemantic(dir, hits, o, os.Stderr)
@@ -217,7 +217,7 @@ func recallContextResultInServedFor(dir, q, harness, project, clientName string)
 		o.Tier = search.TierSemantic
 		// Semantic hits skip the policy scoping the lexical ones got; apply it
 		// here too, or recall_context leaks a withheld imported session.
-		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
+		hits, _ = policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	}
 	hits = dropCopiedHits(dir, hits)
 	if clientName != "" {

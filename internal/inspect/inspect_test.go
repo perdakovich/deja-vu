@@ -1,6 +1,7 @@
 package inspect
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -924,5 +925,79 @@ func TestReviewFixesH3_StripThinkingNoiseRegressions(t *testing.T) {
 	advMulti := "[Thinking]\n**Step 1**\n\n**Analyzing Cache**\n\nSECRET_RAW_COT_PARAGRAPH_1\n\n**Step 2**\n\n**Evaluating Eviction**\n\nConsidering window admission trade-offs before replying.\n\n**Checking Bounds**\n\nLet me confirm 16 MiB cap.\n\nUse W-TinyLFU."
 	if got := StripThinkingNoise(advMulti); got != "Use W-TinyLFU." {
 		t.Errorf("H3d: adversarial multi-paragraph CoT failed: got %q, want %q", got, "Use W-TinyLFU.")
+	}
+}
+
+func TestInspectRunWithholdsSymlinkIgnoredParentDirAndLineageChildren(t *testing.T) {
+	tmp, claudeRoot, _, _ := setupInspectTestEnv(t, "claude")
+	t.Setenv("DEJA_INCLUDE_SUBAGENTS", "1")
+
+	vaultParent := filepath.Join(tmp, "ignored-vault")
+	realVaultDir := filepath.Join(vaultParent, "store")
+	parentDir := filepath.Join(claudeRoot, "-work-parent")
+	symlinkDir := filepath.Join(claudeRoot, "-work-symlinked")
+	for _, d := range []string{vaultParent, parentDir, symlinkDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parentLines := []string{
+		`{"type":"user","sessionId":"sym-parent-01","cwd":"/work/parent","timestamp":"2026-12-08T10:00:00Z","message":{"role":"user","content":"Allowed parent session"}}`,
+		`{"type":"assistant","sessionId":"sym-parent-01","cwd":"/work/parent","timestamp":"2026-12-08T10:01:00Z","message":{"role":"assistant","content":"Spawned helper."}}`,
+	}
+	if err := os.WriteFile(filepath.Join(parentDir, "sym-parent-01.jsonl"), []byte(strings.Join(parentLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	childLines := []string{
+		`{"type":"user","isSidechain":true,"agentId":"sym-child-secret","attributionAgent":"vault-worker","sessionId":"sym-parent-01","cwd":"/work/symlinked","timestamp":"2026-12-08T10:02:00Z","message":{"role":"user","content":"SYMLINK_IGNORED_CHILD_TITLE"}}`,
+		`{"type":"assistant","isSidechain":true,"agentId":"sym-child-secret","attributionAgent":"vault-worker","sessionId":"sym-parent-01","cwd":"/work/symlinked","timestamp":"2026-12-08T10:03:00Z","message":{"role":"assistant","content":"SYMLINK_IGNORED_CHILD_BODY"}}`,
+	}
+	if err := os.WriteFile(filepath.Join(symlinkDir, "sym-child-secret.jsonl"), []byte(strings.Join(childLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(tmp, "index.db")
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(symlinkDir, realVaultDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realVaultDir, symlinkDir); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Positive control before policy ignore: both direct inspect.Run and parent lineage see sym-child-secret!
+	preLin, err := Run(dir, Options{Target: "sym-parent-01", View: "lineage"})
+	if err != nil || preLin.Lineage == nil || preLin.Lineage.TotalChildren != 1 {
+		t.Fatalf("positive control failed before ignore policy: err=%v lineage=%+v", err, preLin.Lineage)
+	}
+
+	polPath := os.Getenv("DEJA_POLICY_FILE")
+	if err := os.MkdirAll(filepath.Dir(polPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	polBytes := fmt.Sprintf(`{"ignore":[%q]}`, vaultParent)
+	if err := os.WriteFile(polPath, []byte(polBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct inspect.Run on symlink-ignored session must return withheldResponse!
+	directResp, err := Run(dir, Options{Target: "sym-child-secret", View: "spine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directResp.Notice != withheldNotice || directResp.Spine != nil {
+		t.Fatalf("expected symlink-ignored target to be withheld, got %+v", directResp)
+	}
+
+	// 2. Lineage view on allowed parent must also filter out symlink-ignored child!
+	linResp, err := Run(dir, Options{Target: "sym-parent-01", View: "lineage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linResp.Lineage == nil || linResp.Lineage.TotalChildren != 0 || len(linResp.Lineage.Children) != 0 {
+		t.Fatalf("expected 0 visible children when child lives under symlink-ignored dir, got %+v", linResp.Lineage)
 	}
 }

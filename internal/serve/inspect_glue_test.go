@@ -18,6 +18,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 	"github.com/vshulcz/deja-vu/internal/vault"
@@ -1136,7 +1137,10 @@ func TestInspectAndSessionZeroWidthSplitPATRedacted(t *testing.T) {
 	rawAnswer := strings.Join([]string{
 		"Rotated token ghp_12345\u200b67890abcdefghijklmnopqrstuvwx",
 		"and soft-hyphen ghp_abcde\u00adfghij1234567890klmnopqrstuvwx",
-		"and bidi-tag ghp_ZYXWV\u202e\U000e0041UTSRQ9876543210ponmlkjihgfedc.",
+		"and bidi-tag ghp_ZYXWV\u202e\U000e0041UTSRQ9876543210ponmlkjihgfedc",
+		"and cr-split ghp_01234\r56789abcdefghijklmnopqrstuvwxyzAB",
+		"and del-split ghp_54321\x7f98760ZYXWVUTSRQPONMLKJIHGFEDC",
+		"and c1-ansi-split ghp_99999\u0085\x1b[31m88888abcdefghijklmnopqrstuvwx.",
 	}, " ")
 
 	writeJSONLLines(t, filepath.Join(claudeRoot, "-home-dev-Projects-apinet", "zw-pat.jsonl"), []string{
@@ -1183,10 +1187,145 @@ func TestInspectAndSessionZeroWidthSplitPATRedacted(t *testing.T) {
 			"fghij1234567890klmnopqrstuvwx",
 			"ghp_ZYXWV",
 			"UTSRQ9876543210ponmlkjihgfedc",
+			"ghp_01234",
+			"56789abcdefghijklmnopqrstuvwxyzAB",
+			"ghp_54321",
+			"98760ZYXWVUTSRQPONMLKJIHGFEDC",
+			"ghp_99999",
+			"88888abcdefghijklmnopqrstuvwx",
 		} {
 			if strings.Contains(body, leak) {
 				t.Fatalf("GET %s leaked %q in response: %s", path, leak, body)
 			}
+		}
+	}
+
+	// Verify BuildTransmuteSeed and cleanHeaderPath ALSO strip \r/C0/DEL/C1/ANSI BEFORE redactMask!
+	transmuteSeed := BuildTransmuteSeed(model.Session{
+		ID:      "ctrl-pat",
+		Harness: "claude",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Token ghp_01234\r56789abcdefghijklmnopqrstuvwxyzAB and ghp_54321\x7f98760ZYXWVUTSRQPONMLKJIHGFEDC"},
+			{Role: model.RoleAssistant, Text: "ANSI ghp_99999\x07\u0085\x1b[31m88888abcdefghijklmnopqrstuvwx"},
+		},
+	}, TransmuteOptions{
+		TranscriptPath: "/tmp/ghp_01234\r56789abcdefghijklmnopqrstuvwxyzAB/chat.jsonl",
+		WebURL:         "https://example.com/t?tok=ghp_54321\x7f98760ZYXWVUTSRQPONMLKJIHGFEDC",
+	})
+	if !strings.Contains(transmuteSeed, "[redacted:github-token]") {
+		t.Fatalf("BuildTransmuteSeed missing [redacted:github-token]:\n%s", transmuteSeed)
+	}
+	for _, leak := range []string{
+		"ghp_01234",
+		"56789abcdefghijklmnopqrstuvwxyzAB",
+		"ghp_54321",
+		"98760ZYXWVUTSRQPONMLKJIHGFEDC",
+		"ghp_99999",
+		"88888abcdefghijklmnopqrstuvwx",
+	} {
+		if strings.Contains(transmuteSeed, leak) {
+			t.Fatalf("BuildTransmuteSeed leaked control/ANSI-split secret %q:\n%s", leak, transmuteSeed)
+		}
+	}
+}
+
+func TestSearchAndInspectEnforceSymlinkResolvedPolicyIgnore(t *testing.T) {
+	tmp, indexDir, claudeRoot := hermeticServeEnv(t)
+	t.Setenv("DEJA_STORES", "claude")
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	vaultParent := filepath.Join(tmp, "private-vault")
+	realSecretDir := filepath.Join(vaultParent, "secret-store")
+	allowedDir := filepath.Join(claudeRoot, "-home-dev-Projects-allowed")
+	symlinkStoreDir := filepath.Join(claudeRoot, "-home-dev-Projects-linked")
+	for _, d := range []string{vaultParent, allowedDir, symlinkStoreDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeJSONLLines(t, filepath.Join(allowedDir, "ok-sess.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "ok-sess", "cwd": "/home/dev/Projects/allowed",
+			"timestamp": now.Add(-2 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "symlinkcheck visible episode"},
+		}),
+	})
+	writeJSONLLines(t, filepath.Join(symlinkStoreDir, "sym-ignored.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "sym-ignored", "cwd": "/home/dev/Projects/linked",
+			"timestamp": now.Add(-1 * time.Minute).Format(time.RFC3339),
+			"message":   map[string]any{"role": "user", "content": "symlinkcheck SYMLINK_SECRET_TOKEN"},
+		}),
+	})
+
+	// Index while symlinkStoreDir is a regular directory so sym-ignored is recorded in
+	// manifest under its lexical claudeRoot path, then move it behind a directory symlink.
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+	if err := os.Rename(symlinkStoreDir, realSecretDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realSecretDir, symlinkStoreDir); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Positive control before policy ignore: both ok-sess and sym-ignored are visible in catalog!
+	preEng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("preEng NewEngine: %v", err)
+	}
+	preSearch := preEng.Search(SearchRequest{Query: "symlinkcheck", Limit: 10})
+	_ = preEng.Close()
+	if preSearch.Total != 2 {
+		t.Fatalf("positive control failed: expected 2 episodes before ignore rule, got %d", preSearch.Total)
+	}
+
+	polJSON, err := json.Marshal(policy.Policy{
+		Ignore: []string{vaultParent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polPath := filepath.Join(tmp, "policy.json")
+	if err := os.WriteFile(polPath, polJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polPath)
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+	h := NewHandler(eng, "")
+
+	// 1. /api/search must exclude sym-ignored via directory-cached EvalSymlinks pol.Ignored!
+	searchReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071/api/search?q=symlinkcheck", nil)
+	searchRec := httptest.NewRecorder()
+	h.ServeHTTP(searchRec, searchReq)
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("/api/search status = %d, body = %s", searchRec.Code, searchRec.Body.String())
+	}
+	searchBody := searchRec.Body.String()
+	if strings.Contains(searchBody, "sym-ignored") || strings.Contains(searchBody, "SYMLINK_SECRET_TOKEN") {
+		t.Fatalf("/api/search leaked symlink-ignored session: %s", searchBody)
+	}
+	if !strings.Contains(searchBody, "ok-sess") {
+		t.Fatalf("/api/search dropped allowed session: %s", searchBody)
+	}
+
+	// 2. /api/inspect and /api/session on sym-ignored must return 404 with zero oracle!
+	for _, path := range []string{
+		"/api/inspect?target=claude:sym-ignored&view=session",
+		"/api/session?harness=claude&id=sym-ignored",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8071"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SYMLINK_SECRET_TOKEN") {
+			t.Fatalf("GET %s = (%d, %s), want 404", path, rec.Code, rec.Body.String())
 		}
 	}
 }

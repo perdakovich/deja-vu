@@ -87,11 +87,15 @@ type gorgeLedgerCache struct {
 	path      string
 	modTime   time.Time
 	size      int64
+	stamp     string
 	byChatID  map[string]string
 	byAccount map[string]string
 }
 
-var defaultGorgeLedger gorgeLedgerCache
+var (
+	defaultGorgeLedger  gorgeLedgerCache
+	defaultGorgeStateDB gorgeLedgerCache
+)
 
 // ParseCarveFrontmatter reads at most the first 8 KiB of a regular .crv file
 // and extracts canonical_url/url, account, chat_id, and optional container keys
@@ -255,6 +259,17 @@ func ResolveWebSession(harness, id, path string) (webURL, container string) {
 	return webURL, container
 }
 
+func gorgeStateDBPath() string {
+	if p := strings.TrimSpace(os.Getenv("DEJA_GORGE_STATE_DB")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "gorge", "state.sqlite")
+}
+
 func gorgeLedgerPath() string {
 	if p := strings.TrimSpace(os.Getenv("DEJA_GORGE_LEDGER")); p != "" {
 		return p
@@ -267,14 +282,95 @@ func gorgeLedgerPath() string {
 }
 
 func lookupGorgeContainer(chatID, account string) string {
-	p := gorgeLedgerPath()
-	if p == "" {
-		return ""
+	explicitDB := strings.TrimSpace(os.Getenv("DEJA_GORGE_STATE_DB")) != ""
+	explicitJSON := strings.TrimSpace(os.Getenv("DEJA_GORGE_LEDGER")) != ""
+	dbPath := gorgeStateDBPath()
+	jsonPath := gorgeLedgerPath()
+
+	if explicitJSON && !explicitDB {
+		if cid := defaultGorgeLedger.lookupJSON(jsonPath, chatID, account); cid != "" {
+			return cid
+		}
+		return defaultGorgeStateDB.lookupSQLite(dbPath, chatID, account)
 	}
-	return defaultGorgeLedger.lookup(p, chatID, account)
+	if cid := defaultGorgeStateDB.lookupSQLite(dbPath, chatID, account); cid != "" {
+		return cid
+	}
+	return defaultGorgeLedger.lookupJSON(jsonPath, chatID, account)
 }
 
-func (c *gorgeLedgerCache) lookup(path, chatID, account string) string {
+func (c *gorgeLedgerCache) resolveCached(chatID, account string) string {
+	if chatID != "" {
+		if cid := c.byChatID[chatID]; cid != "" {
+			return cid
+		}
+	}
+	if acc := strings.ToLower(strings.TrimSpace(account)); acc != "" {
+		if cid := c.byAccount[acc]; cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
+func (c *gorgeLedgerCache) lookupSQLite(path, chatID, account string) string {
+	stamp, ok := sources.GorgeStateStamp(path)
+	if !ok {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.path != path || c.stamp != stamp {
+		rows, err := sources.ReadGorgeStateEntities(path)
+		if err != nil {
+			return ""
+		}
+		byChat := make(map[string]string, len(rows))
+		byAcc := make(map[string]string, 8)
+		chatAcc := make(map[string]string, len(rows))
+		for _, row := range rows {
+			id := strings.TrimSpace(row.EntityID)
+			acc := strings.ToLower(strings.TrimSpace(row.Account))
+			if id != "" && acc != "" {
+				if _, exists := chatAcc[id]; !exists {
+					chatAcc[id] = acc
+				}
+			}
+			cid := strings.TrimSpace(row.CookieStoreID)
+			if cid == "" || !safeContainerPattern.MatchString(cid) {
+				continue
+			}
+			if id != "" {
+				if _, exists := byChat[id]; !exists {
+					byChat[id] = cid
+				}
+			}
+			if acc != "" {
+				if _, exists := byAcc[acc]; !exists {
+					byAcc[acc] = cid
+				}
+			}
+		}
+		for id, acc := range chatAcc {
+			if byChat[id] == "" {
+				if cid := byAcc[acc]; cid != "" {
+					byChat[id] = cid
+				}
+			}
+		}
+		c.path = path
+		c.stamp = stamp
+		c.byChatID = byChat
+		c.byAccount = byAcc
+	}
+	return c.resolveCached(chatID, account)
+}
+
+func (c *gorgeLedgerCache) lookupJSON(path, chatID, account string) string {
+	if path == "" {
+		return ""
+	}
 	fi, err := os.Stat(path)
 	if err != nil || fi.IsDir() {
 		return ""
@@ -313,18 +409,7 @@ func (c *gorgeLedgerCache) lookup(path, chatID, account string) string {
 		c.byChatID = byChat
 		c.byAccount = byAcc
 	}
-
-	if chatID != "" {
-		if cid := c.byChatID[chatID]; cid != "" {
-			return cid
-		}
-	}
-	if acc := strings.ToLower(strings.TrimSpace(account)); acc != "" {
-		if cid := c.byAccount[acc]; cid != "" {
-			return cid
-		}
-	}
-	return ""
+	return c.resolveCached(chatID, account)
 }
 
 // BrowserResumeCommand formats a safe, pasteable single-line command that opens
@@ -703,8 +788,9 @@ func (e *Engine) Open(ctx context.Context, req OpenRequest) (OpenResponse, int, 
 	}
 
 	snap := e.snapshot()
+	gate := newSearchLivePolicyGate()
 	ent := findCatalogEntry(snap, harness, id)
-	if ent == nil || isLivePolicyWithheld(ent.meta.Harness, ent.meta.Project, ent.meta.Path, "") {
+	if ent == nil || gate.blocked(ent) {
 		return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 	}
 	if ent.meta.IsImported() {

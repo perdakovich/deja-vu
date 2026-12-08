@@ -1034,11 +1034,15 @@ func recallRank(dir, q string, o search.Options) (index.SearchResult, search.Opt
 }
 
 func recallRankWithLive(dir, q string, o search.Options, live map[string]bool, liveKnown bool) (index.SearchResult, search.Options, []search.Hit, int, error) {
+	return recallRankWithLiveForClient(dir, q, o, live, liveKnown, mcpActiveClientName())
+}
+
+func recallRankWithLiveForClient(dir, q string, o search.Options, live map[string]bool, liveKnown bool, clientName string) (index.SearchResult, search.Options, []search.Hit, int, error) {
 	result, err := recallSearch(dir, o, mcpProgress())
 	if err != nil {
 		return index.SearchResult{}, o, nil, 0, err
 	}
-	return recallRankFromWithLive(dir, q, o, result, live, liveKnown)
+	return recallRankFromWithLiveForClient(dir, q, o, result, live, liveKnown, clientName)
 }
 
 // recallSearch is the index search recall ranks; a test counts the calls.
@@ -1046,6 +1050,10 @@ var recallSearch = index.SearchWithRecoveryDetailed
 
 // recallRankFromWithLive is recallRankWithLive on a search already run.
 func recallRankFromWithLive(dir, q string, o search.Options, result index.SearchResult, live map[string]bool, liveKnown bool) (index.SearchResult, search.Options, []search.Hit, int, error) {
+	return recallRankFromWithLiveForClient(dir, q, o, result, live, liveKnown, mcpActiveClientName())
+}
+
+func recallRankFromWithLiveForClient(dir, q string, o search.Options, result index.SearchResult, live map[string]bool, liveKnown bool, clientName string) (index.SearchResult, search.Options, []search.Hit, int, error) {
 	var err error
 	ss := app.WithoutScopedSessions(result.Sessions, result.Unread)
 	if liveKnown {
@@ -1065,7 +1073,7 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 		}
 		return index.SearchResult{}, o, nil, 0, err
 	}
-	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
+	hits, policyHidden := policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	policyHidden += app.UnreadWithheld(result.Unread)
 	o.Activation = policy.ActivationMCP
 	if !embedOff() {
@@ -1077,7 +1085,7 @@ func recallRankFromWithLive(dir, q string, o search.Options, result index.Search
 		// The semantic tier reaches the whole sidecar, past the policy scoping
 		// the lexical hits already had; scope its hits too or an imported peer's
 		// content the policy withholds reaches the agent through recall.
-		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
+		hits, _ = policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	}
 	o.Semantic = semantic
 	if !o.Regex && o.Sort != search.SortDate {

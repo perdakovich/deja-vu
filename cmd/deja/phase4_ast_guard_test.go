@@ -290,3 +290,102 @@ func TestQueryScopeAndValidationLiveInInternalApp(t *testing.T) {
 		t.Fatalf("scope/validation duplication violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
+
+func TestMCPAndCLIScopeHelpersUseExplicitStrictClient(t *testing.T) {
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob *.go: %v", err)
+	}
+	sort.Strings(paths)
+	if len(paths) == 0 {
+		t.Fatal("found no *.go files in cmd/deja")
+	}
+
+	// Non-HTTP wrapper shims in mcp*.go that exist solely to forward
+	// activeClientForPolicy() to their explicit *For/*ForClient counterparts
+	// for CLI/hook callers. No MCP handler path may call them.
+	allowedMCPActiveClientShims := map[string]bool{
+		"mcp_orient.go:computeOrient":                         true,
+		"mcp_orient.go:orientSessionCount":                    true,
+		"mcp_orient.go:orientFiles":                           true,
+		"mcp_orient.go:orientFilesWithTree":                   true,
+		"mcp_orient.go:orientRecurringCommands":               true,
+		"mcp_orient.go:orientCoChangePairs":                   true,
+		"mcp_orient.go:orientProjectFixes":                    true,
+		"mcp_orient.go:orientProjectCorrections":              true,
+		"mcp_context_verbatim.go:contextLineageLine":          true,
+		"mcp_context_verbatim.go:withContextMapMeta":          true,
+		"mcp_context_verbatim.go:renderVerbatimContextWindow": true,
+	}
+
+	fset := token.NewFileSet()
+	var violations []string
+	for _, p := range paths {
+		if strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		base := filepath.Base(p)
+		isMCPFile := strings.HasPrefix(base, "mcp")
+		f, perr := parser.ParseFile(fset, p, nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", p, perr)
+		}
+
+		for _, decl := range f.Decls {
+			fnName := ""
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				fnName = fn.Name.Name
+			}
+			shimKey := base + ":" + fnName
+
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				pos := fset.Position(call.Pos())
+				loc := base + ":" + strconv.Itoa(pos.Line)
+
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					if !isMCPFile {
+						return true
+					}
+					switch fun.Name {
+					case "policyAllowsProject", "policyFilterHitsCounted":
+						violations = append(violations, loc+": "+fnName+" calls process-global "+fun.Name+" instead of *ForClient")
+					case "activeClientForPolicy":
+						if !allowedMCPActiveClientShims[shimKey] {
+							violations = append(violations, loc+": "+fnName+" calls process-global activeClientForPolicy outside allowlisted non-HTTP shim")
+						}
+					}
+				case *ast.SelectorExpr:
+					if fun.Sel.Name == "AllowsClientProject" && base != "policyfilter.go" {
+						if !isExplicitWildcardOrProbeProjectArg(call.Args) {
+							violations = append(violations, loc+": "+fnName+" calls raw .AllowsClientProject instead of clientAllowsProjectStrict")
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("#6071 explicit/strict client scope violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+func isExplicitWildcardOrProbeProjectArg(args []ast.Expr) bool {
+	if len(args) != 2 {
+		return false
+	}
+	lit, ok := args[1].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return false
+	}
+	return val == "*" || val == "\x00"
+}

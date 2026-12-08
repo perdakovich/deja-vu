@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -72,12 +71,12 @@ func TestWatchTUISignalsRestoresTerminalAndResignals(t *testing.T) {
 		)
 		defer stop()
 
-		sigCh <- syscall.SIGTERM
+		sigCh <- os.Interrupt
 
 		select {
 		case got := <-done:
-			if got != syscall.SIGTERM {
-				t.Fatalf("resignal got %v, want SIGTERM", got)
+			if got != os.Interrupt {
+				t.Fatalf("resignal got %v, want os.Interrupt", got)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for resignal callback")
@@ -85,7 +84,7 @@ func TestWatchTUISignalsRestoresTerminalAndResignals(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		want := []string{"restore", "resignal:" + syscall.SIGTERM.String()}
+		want := []string{"restore", "resignal:" + os.Interrupt.String()}
 		if len(order) != len(want) || order[0] != want[0] || order[1] != want[1] {
 			t.Fatalf("callback order = %v, want %v", order, want)
 		}

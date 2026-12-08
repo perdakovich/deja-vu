@@ -294,12 +294,12 @@ func resolveContextSessionMCPFor(dir, q, harness, project, clientName string) (m
 		}
 		return model.Session{}, effectiveQ, "", 0, false, err
 	}
-	hits, policyHidden := policyFilterHitsCounted(policy.ActivationMCP, hits)
+	hits, policyHidden := policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	policyHidden += app.UnreadWithheld(result.Unread)
 	var semantic bool
 	hits, semantic = maybeSemantic(dir, hits, o, os.Stderr)
 	if semantic {
-		hits, _ = policyFilterHitsCounted(policy.ActivationMCP, hits)
+		hits, _ = policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	}
 	hits = dropCopiedHits(dir, hits)
 	if clientName != "" {
