@@ -388,15 +388,6 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "--state --note --tag --to --repo" -- "$cur") )
             fi
             ;;
-        done)
-            if [[ "$prev" == "--harness" ]]; then
-                COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
-            elif [[ "$prev" == "--undo" ]]; then
-                COMPREPLY=()
-            else
-                COMPREPLY=( $(compgen -W "--undo --list --json --harness" -- "$cur") )
-            fi
-            ;;
         friction)
             if [[ "$prev" == "--limit" || "$prev" == "--settle" || "$prev" == "--unsettle" ]]; then
                 COMPREPLY=()
@@ -692,9 +683,6 @@ _deja() {
         _arguments '--state=[mark the note]:state:(%NOTE_STATES%)' '--note=[the note text]:text:' '*--tag=[tag the note, repeatable]:tag:' '--to=[also append the note to a Markdown file]:file:_files' '--repo[write to .deja/notes.jsonl in the repository]' '1:session ID prefix:'
       fi
       ;;
-    done)
-      _arguments '--undo=[clear the done mark on a session]:session ID prefix:' '--list[list sessions marked done]' '--json[print JSON]' '--harness=[filter by harness]:harness:($harnesses)' '1:session ID prefix:'
-      ;;
     friction)
       _arguments '--limit=[max results]:count:' '--json[print JSON]' '--settle=[mark a wall fixed by the id its row prints]:wall id:' '--unsettle=[take a --settle back]:wall id:'
       ;;
@@ -958,10 +946,6 @@ complete -c deja -n '__fish_seen_subcommand_from promote' -l note -x -d 'The not
 complete -c deja -n '__fish_seen_subcommand_from promote' -l tag -x -d 'Tag the note, repeatable'
 complete -c deja -n '__fish_seen_subcommand_from promote' -l to -r -F -d 'Also append the note to a Markdown file'
 complete -c deja -n '__fish_seen_subcommand_from promote' -l repo -d 'Write to .deja/notes.jsonl in the repository'
-complete -c deja -n '__fish_seen_subcommand_from done' -l undo -x -d 'Clear the done mark on a session'
-complete -c deja -n '__fish_seen_subcommand_from done' -l list -d 'List sessions marked done'
-complete -c deja -n '__fish_seen_subcommand_from done' -l json -d 'Print JSON'
-complete -c deja -n '__fish_seen_subcommand_from done' -l harness -x -a '%HARNESSES%' -d 'Filter by harness'
 complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -a 'export ack import ssh forget'
 complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -l full
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l include-imported
@@ -1163,11 +1147,6 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--state') { $noteStates }
                 elseif ($previous -in @('--note', '--tag', '--to')) { @() }
                 else { @('--state', '--note', '--tag', '--to', '--repo') }
-            }
-            'done' {
-                if ($previous -eq '--harness') { $harnesses }
-                elseif ($previous -eq '--undo') { @() }
-                else { @('--undo', '--list', '--json', '--harness') }
             }
             'friction' {
                 if ($previous -in @('--limit', '--settle', '--unsettle')) { @() }

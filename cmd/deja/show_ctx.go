@@ -86,7 +86,6 @@ func cmdShow(dir string, rest []string, sourceInstance string) error {
 	if err := denyPolicyHidden(o.id, s, os.Stderr); err != nil {
 		return err
 	}
-	attachSessionStatus(&s)
 	mode := app.ModeTerminal
 	if o.json {
 		mode = app.ModeJSON

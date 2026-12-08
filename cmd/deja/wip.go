@@ -208,12 +208,11 @@ func wipSessionForClient(dir, project, harness, activation, clientName string) (
 	if err != nil {
 		return wipResult{}, err
 	}
-	done := policy.LoadDone()
 	var res wipResult
 	var fallback model.Session
 	var fallbackResume digest.Resume
 	for _, s := range ss {
-		if !isHandoverSession(s) || len(s.Messages) == 0 || isSessionDone(done, s) {
+		if !isHandoverSession(s) || len(s.Messages) == 0 {
 			continue
 		}
 		if harness != "" && !strings.EqualFold(s.Harness, harness) {

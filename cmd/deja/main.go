@@ -210,7 +210,6 @@ var commands = map[string]command{
 	"stats":    runStats,
 	"remember": runRemember,
 	"promote":  func(dir string, rest []string) error { return runPromote(dir, rest, os.Stdout) },
-	"done":     func(dir string, rest []string) error { return runDone(dir, rest, os.Stdout) },
 	"rules":    runRules,
 	"repo":     runRepo,
 	"forget":   runForget,
@@ -986,7 +985,6 @@ func cmdLast(dir string, rest []string, sourceInstance string) error {
 		fmt.Fprintln(os.Stderr, emptyIndexHint("no sessions indexed yet"))
 		return nil
 	}
-	attachSessionStatuses(ss)
 	if o.JSON {
 		return printRecentJSONWithheld(os.Stdout, ss, sourceInstance, policyHidden)
 	}
@@ -1050,13 +1048,6 @@ func printLastRows(w io.Writer, ss []model.Session) {
 			// (#1100).
 			if s.AgentTitle {
 				title = "agent: " + title
-			}
-		}
-		if s.Status != "" {
-			if title != "" {
-				title += " [" + s.Status + "]"
-			} else {
-				title = "[" + s.Status + "]"
 			}
 		}
 		r.title = title
