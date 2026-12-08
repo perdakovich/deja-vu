@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -103,6 +105,49 @@ func decodeCWDSegments(s string) string {
 		parts[i] = strings.ReplaceAll(seg, "-", "/")
 	}
 	return strings.Join(parts, "/")
+}
+
+// IgnoredCached checks Ignored on rawPath and, when needed, on rawPath's
+// symlink-resolved real path using an optional directory memoization map.
+func (p Policy) IgnoredCached(rawPath, resolvedPath, project string, dirCache map[string]string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if p.Ignored(trimmed, project) {
+		return true
+	}
+	if trimmed != "" && resolvedPath == "" {
+		resolvedPath = resolveSymlinkPathCached(trimmed, dirCache)
+	}
+	return resolvedPath != "" && resolvedPath != trimmed && p.Ignored(resolvedPath, project)
+}
+
+func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
+	if p == "" {
+		return ""
+	}
+	if dirCache == nil {
+		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
+			return rp
+		}
+		return p
+	}
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	realDir, ok := dirCache[dir]
+	if !ok {
+		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
+			realDir = rd
+		} else {
+			realDir = dir
+		}
+		dirCache[dir] = realDir
+	}
+	cand := filepath.Join(realDir, base)
+	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
+			return rp
+		}
+	}
+	return cand
 }
 
 // IgnorePatterns is what is in force, for doctor to print.

@@ -120,7 +120,7 @@ func callRecallBatchInFor(dir, cwd, surface, activation string, queries []string
 	}
 	offset := int(a.Offset)
 
-	twins := twinSessionsFor(dir)
+	twins := twinSessionsForClient(dir, clientName)
 	for i := range subs {
 		sub := &subs[i]
 		if sub.ops.HasOps && sub.ops.Session != "" && strings.TrimSpace(sub.effectiveQ) == "" {

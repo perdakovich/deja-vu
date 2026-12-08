@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,48 +97,7 @@ func (g *livePolicyGate) blockedWithResolvedPath(ent *catalogEntry, rawPath, res
 		pol = g.pol
 		dirCache = g.realDirCache
 	}
-	return isPathIgnoredCached(pol, rawPath, resolvedPath, ent.meta.Project, dirCache)
-}
-
-func isPathIgnoredCached(pol policy.Policy, rawPath, resolvedPath, project string, dirCache map[string]string) bool {
-	p := strings.TrimSpace(rawPath)
-	if pol.Ignored(p, project) {
-		return true
-	}
-	if p != "" && resolvedPath == "" {
-		resolvedPath = resolveSymlinkPathCached(p, dirCache)
-	}
-	return resolvedPath != "" && resolvedPath != p && pol.Ignored(resolvedPath, project)
-}
-
-func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
-	if p == "" {
-		return ""
-	}
-	if dirCache == nil {
-		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
-			return rp
-		}
-		return p
-	}
-	dir := filepath.Dir(p)
-	base := filepath.Base(p)
-	realDir, ok := dirCache[dir]
-	if !ok {
-		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
-			realDir = rd
-		} else {
-			realDir = dir
-		}
-		dirCache[dir] = realDir
-	}
-	cand := filepath.Join(realDir, base)
-	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
-			return rp
-		}
-	}
-	return cand
+	return pol.IgnoredCached(rawPath, resolvedPath, ent.meta.Project, dirCache)
 }
 
 func isEntryBlocked(pol policy.Policy, ent *catalogEntry, activation string) bool {
@@ -162,7 +119,7 @@ func isEntryBlockedCached(pol policy.Policy, ent *catalogEntry, activation strin
 			return true
 		}
 	}
-	if isPathIgnoredCached(pol, ent.meta.Path, "", ent.meta.Project, dirCache) {
+	if pol.IgnoredCached(ent.meta.Path, "", ent.meta.Project, dirCache) {
 		return true
 	}
 	return false

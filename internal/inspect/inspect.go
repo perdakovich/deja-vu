@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -1344,47 +1343,5 @@ func blockedCached(pol policy.Policy, activation, clientName, path, project stri
 	if !pol.Allows(act, project) {
 		return true
 	}
-	return isPathIgnoredCached(pol, path, project, dirCache)
-}
-
-func isPathIgnoredCached(pol policy.Policy, rawPath, project string, dirCache map[string]string) bool {
-	p := strings.TrimSpace(rawPath)
-	if pol.Ignored(p, project) {
-		return true
-	}
-	if p == "" {
-		return false
-	}
-	resolved := resolveSymlinkPathCached(p, dirCache)
-	return resolved != "" && resolved != p && pol.Ignored(resolved, project)
-}
-
-func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
-	if p == "" {
-		return ""
-	}
-	if dirCache == nil {
-		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
-			return rp
-		}
-		return p
-	}
-	dir := filepath.Dir(p)
-	base := filepath.Base(p)
-	realDir, ok := dirCache[dir]
-	if !ok {
-		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
-			realDir = rd
-		} else {
-			realDir = dir
-		}
-		dirCache[dir] = realDir
-	}
-	cand := filepath.Join(realDir, base)
-	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
-			return rp
-		}
-	}
-	return cand
+	return pol.IgnoredCached(path, "", project, dirCache)
 }

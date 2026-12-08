@@ -632,7 +632,7 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	realDirCache := make(map[string]string, 32)
 	withheld := 0
 	for _, meta := range metas {
-		if sources.HarnessExcluded(meta.Harness) || isPathIgnoredCached(pol, meta.Path, "", meta.Project, realDirCache) {
+		if sources.HarnessExcluded(meta.Harness) || pol.IgnoredCached(meta.Path, "", meta.Project, realDirCache) {
 			continue
 		}
 		if !pol.Allows(policy.ActivationSearch, meta.Project) {

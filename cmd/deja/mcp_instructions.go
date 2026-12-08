@@ -10,6 +10,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/hookengine"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
@@ -57,12 +58,8 @@ func mcpInstructions(dir, client string) string {
 	return b.String()
 }
 
-// activeProjectInstructionTrailer appends a compact live project summary when
+// activeProjectInstructionTrailerFor appends a compact live project summary when
 // the index is ready and holds sessions for the caller's working directory.
-func activeProjectInstructionTrailer(dir string) string {
-	return activeProjectInstructionTrailerFor(dir, "")
-}
-
 func activeProjectInstructionTrailerFor(dir, client string) string {
 	if dir == "" || !index.HasManifest(dir) || readWarmupStatus(dir) != nil || warmupJustRequested(dir) {
 		return ""
@@ -75,8 +72,13 @@ func activeProjectInstructionTrailerFor(dir, client string) string {
 		return ""
 	}
 	pol := policy.Load()
+	effectiveClient := strings.TrimSpace(client)
+	if effectiveClient == "" {
+		effectiveClient = mcpActiveClientName()
+	}
+	token := mcpActiveClientTokenFor(currentMCPClientSession())
 	implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: policy.ActivationMCP})
-	if !clientAllowsProjectStrict(pol, client, implicitScope.Name()) {
+	if !clientAllowsProjectStrict(pol, effectiveClient, implicitScope.Name()) {
 		return ""
 	}
 	cands := digest.ProjectNameCandidates(cwd)
@@ -91,7 +93,10 @@ func activeProjectInstructionTrailerFor(dir, client string) string {
 	var latest time.Time
 	bestIdx := len(cands)
 	for _, meta := range metas {
-		if meta.ID == "" || !policyAllowsProjectForClient(pol, policy.ActivationMCP, client, meta.Project) {
+		if meta.ID == "" || sources.HarnessExcluded(meta.Harness) || pol.Ignored(meta.Path, meta.Project) || !pol.Allows(policy.ActivationMCP, meta.Project) {
+			continue
+		}
+		if ok, _ := pol.AllowsClientRead("mcp", effectiveClient, token, meta.Project); !ok {
 			continue
 		}
 		idx := slices.Index(cands, meta.Project)
@@ -106,7 +111,7 @@ func activeProjectInstructionTrailerFor(dir, client string) string {
 			latest = meta.Updated
 		}
 	}
-	if count == 0 || bestIdx >= len(cands) || !clientAllowsProjectStrict(pol, client, cands[bestIdx]) {
+	if count == 0 || bestIdx >= len(cands) || !clientAllowsProjectStrict(pol, effectiveClient, cands[bestIdx]) {
 		return ""
 	}
 	const maxTrailerBytes = 180

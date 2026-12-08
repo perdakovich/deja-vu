@@ -1701,6 +1701,26 @@ func TestStandingRulesNoFalseDoNotSuggestOnPositiveOrStatusFlags(t *testing.T) {
 	if posRules[0].Text != "from now on tab is gone into the hands of `deja` tool." {
 		t.Errorf("posRules[0] = %q", posRules[0].Text)
 	}
+	for _, reminder := range []string{
+		"don't forget to update `worker.py` when changing schemas",
+		"не забывай обновлять `worker.py` при миграциях",
+		"make sure to run `-race`, never skip tests",
+		"теперь используй `worker.py`, а не `legacy_worker.py`",
+	} {
+		remRules := ExtractStandingRules(model.Session{
+			ID:      "positive-reminder",
+			Harness: "claude",
+			Messages: []model.Message{
+				{Role: "assistant", Text: "Updated `worker.py` and ran `-race`."},
+				{Role: "user", Text: reminder},
+			},
+		}, nil)
+		for _, r := range remRules {
+			if strings.HasPrefix(r.Text, "Do not suggest ") {
+				t.Fatalf("reminder/contrastive rule %q inverted into prohibition: %q", reminder, r.Text)
+			}
+		}
+	}
 
 	// Bug B: Multi-paragraph status receipt mentioning `-race` followed by a prose-only
 	// trailing question ("Оставить коммент в PR?") + user refusal ("не надо оставлять"

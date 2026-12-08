@@ -87,22 +87,20 @@ var (
 		`(?:doesn't|does\s+not|isn't|is\s+not)\s+(?:work|working|respond|responding|compile|compiling|pass|passing)\b|` +
 		`(?:動かない|動きません|応答しない|応答しません|反応しない|通らない)` +
 		`)`)
-	standingNumRefusalRE         = regexp.MustCompile(`(?i)^\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?:[.)、．]|\s+иде[ияй])?\s*(?:нет|не\s+надо|не\s+буду|не\s+нужно|мимо|отбой|no|don't|won't|skip|不要|不用|不需要|不做|算了|跳过|いいえ|いや|やらない|しない|スキップ)(?:$|[^\p{L}]|[，,、：:\s])(.*)$`)
-	standingDirectRefusalRE      = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)(?:[,，、.。:：!！\s]+)(.+)$`)
-	standingSlashCmdRE           = regexp.MustCompile(`(?:^|[\s` + "`" + `(*"«「『（])(\/[a-z][a-z0-9_-]{2,20})\b`)
-	standingBacktickRE           = regexp.MustCompile("`([^`\\n]{2,60})`")
-	standingProvenanceRE         = regexp.MustCompile(`\s*\[[A-Za-z0-9_-]+:[^\]]+/[A-Za-z_-]+(?:\s+@[^\]]+)?\]\s*$`)
-	standingPositiveSubstituteRE = regexp.MustCompile(`(?i)^(?:use\s+\S+(?:\s+\S+)?\s+(?:instead\s+of|rather\s+than|not)\b|prefer\b|keep\s+using\b|используй\s+\S+(?:\s+\S+)?\s+(?:вместо|а\s+не)\b|优先使用)|(?:ではなく|じゃなく).*?(?:を使って|にして|で実行して)`)
-	standingPositiveOpenerRE     = regexp.MustCompile(`(?i)^(?:always|всегда|обязательно)(?:$|[^\p{L}])|^(?:必须|务必|一定要|总是|始终|必ず|常に)`)
-	standingMustStartRE          = regexp.MustCompile(`(?i)^must(?:$|[^\p{L}])`)
-	standingMustNotStartRE       = regexp.MustCompile(`(?i)^must(?:\s+not|n't)(?:$|[^\p{L}])`)
-	standingNegativePolarityRE   = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:` +
-		`never|don't|dont|do\s+not|avoid|must\s+not|mustn't|should\s+not|shouldn't|won't|will\s+not|not\s+going\s+to|no\s+need\s+to|` +
-		`stop\s+(?:using|suggesting|recommending|asking|doing|running)|let's\s+not|lets\s+not|better\s+not|cannot|can't|no|nope|nah|` +
-		`никогда|нельзя|не|нет|не-а|мимо|отбой|хватит|перестань\p{L}*|давай\s+без` +
-		`)(?:$|[^\p{L}])|` +
-		`(?:不要|不用|不需要|不必|不会|不打算|不能|不可以|别|禁止|严禁|切勿|请勿|算了|跳过)|` +
-		`(?:しない|ないで|やめて|使わない|変更しない|触らない|いじらない|手を出さない|提案しない|実行しない|プッシュしない|コミットしない|やりません|使いません|実行しません|不要|必要ありません|いいえ|いや|やらない|スキップ|気にするな)`)
+	standingNumRefusalRE       = regexp.MustCompile(`(?i)^\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?:[.)、．]|\s+иде[ияй])?\s*(?:нет|не\s+надо|не\s+буду|не\s+нужно|мимо|отбой|no|don't|won't|skip|不要|不用|不需要|不做|算了|跳过|いいえ|いや|やらない|しない|スキップ)(?:$|[^\p{L}]|[，,、：:\s])(.*)$`)
+	standingDirectRefusalRE    = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)(?:[,，、.。:：!！\s]+)(.+)$`)
+	standingContrastivePrefRE  = regexp.MustCompile(`(?i)(?:\b(?:instead\s+of|rather\s+than)\b|(?:^|[^\p{L}])(?:вместо|а\s+не)(?:$|[^\p{L}])|ではなく|じゃなく)`)
+	standingPositiveReminderRE = regexp.MustCompile(`(?i)(?:(?:^|[^\p{L}])(?:(?:don't|dont|do\s+not|never)\s+forget\b|не\s+забывай\p{L}*)|(?:不要|别|千万不要|千万别)忘(?:记|了)|忘れないで)`)
+	standingSubClauseSplitRE   = regexp.MustCompile(`[,;，；]+`)
+	standingRefusalPolarityRE  = regexp.MustCompile(`(?i)(?:` +
+		`(?:^|[^\p{L}])(?:never|don't|dont|do\s+not|avoid|must\s+not|mustn't|won't|will\s+not|not\s+going\s+to|stop\s+(?:using|suggesting|recommending|asking|doing|running)|no\s+need\s+to|shouldn't|should\s+not|let's\s+not|lets\s+not|better\s+not|cannot|can't|` +
+		`никогда|нельзя|не\s+(?:надо|нужно|стоит|следует|буду|будем|собираюсь|стану|смей|предлагай\p{L}*|вздумай|задевай)|только\s+не|ни\s+в\s+коем\s+случае|хватит\s+\p{L}+|перестань\p{L}*|давай\s+без|лучше\s+не|не\s+\p{L}+(?:й|йте|ь|ьте|и|ите)(?:сь|ся)?)(?:$|[^\p{L}])|` +
+		`(?:永远不要|千万不要|绝对不要|千万别|切勿|请勿|禁止|严禁|不要|不用|不需要|不必|不会|不打算|不能|不可以|最好不要|别再|不要再|别\s*(?:再\s*|手动\s*)?(?:做|用|使用|运行|执行|跑|改|修改|动|建议|推荐|提及|推送|提交))|` +
+		`(?:絶対に|決して|しないで|やめて|使わないで|変更しないで|触らないで|いじらないで|手を出さないで|提案しないで|実行しないで|プッシュしないで|コミットしないで|するつもりはない|するつもりはありません|しないつもり|やりません|使いません|実行しません|しなくていい|やらなくていい|不要です|必要ありません)` +
+		`)`)
+	standingSlashCmdRE   = regexp.MustCompile(`(?:^|[\s` + "`" + `(*"«「『（])(\/[a-z][a-z0-9_-]{2,20})\b`)
+	standingBacktickRE   = regexp.MustCompile("`([^`\\n]{2,60})`")
+	standingProvenanceRE = regexp.MustCompile(`\s*\[[A-Za-z0-9_-]+:[^\]]+/[A-Za-z_-]+(?:\s+@[^\]]+)?\]\s*$`)
 )
 
 // ExtractStandingRules returns the user's standing instructions from every
@@ -297,22 +295,6 @@ func standingRule(sentence string) bool {
 	return standingStartRE.MatchString(folded) || standingPredicateRE.MatchString(folded)
 }
 
-func hasNegativeStandingPolarity(sentence string) bool {
-	folded := strings.TrimSpace(cjkfold.String(sentence))
-	if folded == "" {
-		return false
-	}
-	folded = strings.TrimLeft(folded, "\"'«“`(「『")
-	folded = standingLeadAckRE.ReplaceAllString(folded, "")
-	if standingPositiveSubstituteRE.MatchString(folded) || standingPositiveOpenerRE.MatchString(folded) {
-		return false
-	}
-	if standingMustStartRE.MatchString(folded) && !standingMustNotStartRE.MatchString(folded) {
-		return false
-	}
-	return standingNegativePolarityRE.MatchString(folded)
-}
-
 func standingLinesWithContext(prevAssistant, text string) []string {
 	hits := standingLines(text)
 	if len(hits) == 0 || strings.TrimSpace(prevAssistant) == "" {
@@ -324,28 +306,51 @@ func standingLinesWithContext(prevAssistant, text string) []string {
 	}
 	out := make([]string, 0, len(hits))
 	for _, h := range hits {
-		lowH := strings.ToLower(cjkfold.String(h))
+		foldedH := cjkfold.String(h)
+		lowH := strings.ToLower(foldedH)
 		matchedEnt := false
-		if !strings.HasPrefix(h, "Do not suggest ") && !IsBareRefusalBody(h) && hasNegativeStandingPolarity(h) {
+		if !strings.HasPrefix(h, "Do not suggest ") && !IsBareRefusalBody(h) {
 			for _, ent := range entities {
-				lowEnt := strings.ToLower(ent)
-				bare := strings.TrimPrefix(lowEnt, "/")
-				if strings.Contains(lowH, lowEnt) || (strings.HasPrefix(ent, "/") && (strings.Contains(lowH, bare) || (bare == "compact" &&
-					(strings.Contains(lowH, "компакт") || strings.Contains(lowH, "压缩") || strings.Contains(lowH, "コンパクト") || strings.Contains(lowH, "圧縮"))))) {
+				if entityRefusedInStandingLine(foldedH, lowH, ent) {
 					h = "Do not suggest " + ent + ": " + h
 					matchedEnt = true
 					break
 				}
 			}
-			if !matchedEnt && standingDirectRefusalRE.MatchString(cjkfold.String(h)) {
-				if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
-					h = "Do not suggest " + target + ": " + h
-				}
+		}
+		if !matchedEnt && !strings.HasPrefix(h, "Do not suggest ") && standingDirectRefusalRE.MatchString(foldedH) && !IsBareRefusalBody(h) {
+			if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
+				h = "Do not suggest " + target + ": " + h
 			}
 		}
 		out = append(out, h)
 	}
 	return out
+}
+
+func entityMatchesStandingClause(lowClause, ent, lowEnt, bare string) bool {
+	return strings.Contains(lowClause, lowEnt) ||
+		(strings.HasPrefix(ent, "/") && (strings.Contains(lowClause, bare) || (bare == "compact" &&
+			(strings.Contains(lowClause, "компакт") || strings.Contains(lowClause, "压缩") || strings.Contains(lowClause, "コンパクト") || strings.Contains(lowClause, "圧縮")))))
+}
+
+func entityRefusedInStandingLine(foldedH, lowH, ent string) bool {
+	lowEnt := strings.ToLower(ent)
+	bare := strings.TrimPrefix(lowEnt, "/")
+	if !entityMatchesStandingClause(lowH, ent, lowEnt, bare) || standingContrastivePrefRE.MatchString(foldedH) {
+		return false
+	}
+	directRefusal := standingDirectRefusalRE.MatchString(foldedH)
+	for clause := range strings.SplitSeq(standingSubClauseSplitRE.ReplaceAllString(foldedH, "\n"), "\n") {
+		if !entityMatchesStandingClause(strings.ToLower(clause), ent, lowEnt, bare) {
+			continue
+		}
+		cleaned := standingPositiveReminderRE.ReplaceAllString(clause, " ")
+		if standingRefusalPolarityRE.MatchString(cleaned) || directRefusal {
+			return true
+		}
+	}
+	return false
 }
 
 func turnPairRules(prevAssistant, userText string) []string {

@@ -354,6 +354,10 @@ func TestMCPAndCLIScopeHelpersUseExplicitStrictClient(t *testing.T) {
 					switch fun.Name {
 					case "policyAllowsProject", "policyFilterHitsCounted":
 						violations = append(violations, loc+": "+fnName+" calls process-global "+fun.Name+" instead of *ForClient")
+					case "metaVisible":
+						if len(call.Args) < 4 {
+							violations = append(violations, loc+": "+fnName+" calls 3-arg metaVisible without explicit client")
+						}
 					case "activeClientForPolicy":
 						if !allowedMCPActiveClientShims[shimKey] {
 							violations = append(violations, loc+": "+fnName+" calls process-global activeClientForPolicy outside allowlisted non-HTTP shim")

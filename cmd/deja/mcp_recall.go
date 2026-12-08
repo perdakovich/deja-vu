@@ -451,11 +451,11 @@ func recallHeaderReserve(q, tier string, offset, limit, total int) int {
 	return recallCountLineReserve + long
 }
 
-// twinSessionsFor pairs each session with the same session as it exists on
+// twinSessionsForClient pairs each session with the same session as it exists on
 // another machine, so a page holding both copies can say so. One manifest read
 // per page; empty when the index cannot be read, which costs a marker rather
 // than an answer.
-func twinSessionsFor(dir string) map[string][]string {
+func twinSessionsForClient(dir, clientName string) map[string][]string {
 	metas, err := index.AllMetaShared(dir)
 	if err != nil {
 		return nil
@@ -463,7 +463,7 @@ func twinSessionsFor(dir string) map[string][]string {
 	pol := policy.Load()
 	visible := make([]index.SessionMeta, 0, len(metas))
 	for _, m := range metas {
-		if metaVisible(pol, policy.ActivationMCP, m) {
+		if metaVisible(pol, policy.ActivationMCP, m, clientName) {
 			visible = append(visible, m)
 		}
 	}
@@ -574,7 +574,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	// attempts and none of the 5 clean ones.
 	total := len(hits) + unread
 	attachLifecycles(dir, hits)
-	twins := twinSessionsFor(dir)
+	twins := twinSessionsForClient(dir, clientName)
 	demoted := demoteRejected(hits)
 	if offset > 0 {
 		// Past the read hits too: the total counts sessions ranking never
