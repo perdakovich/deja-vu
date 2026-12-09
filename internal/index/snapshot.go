@@ -410,6 +410,7 @@ func scheduleDerivedEvictionLocked(norm string, snap *indexSnapshot) {
 		snapshots.mu.Unlock()
 		if evicted {
 			dropSubBucketDirCache(norm)
+			dropRecordOffsetsCache(norm)
 			scavengeIdleHeap()
 		}
 	})
@@ -439,6 +440,7 @@ func TrimCaches(dir string) {
 		}
 		snapshots.mu.Unlock()
 		dropSubBucketDirCache(norm)
+		dropRecordOffsetsCache(norm)
 	}
 	invalidateExperienceMemo(dir)
 }

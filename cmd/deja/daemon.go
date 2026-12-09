@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/serve"
@@ -35,9 +36,12 @@ func trimDaemonIdleCaches(dir string, eng *serve.Engine) {
 	repoSymbolMapCache.Clear()
 	fileSessionDFCache.Clear()
 	orientTreeCache.Clear()
+	orientMainRepoRootCache.Clear()
 	projectNamesCache.Clear()
 	repoRemoteWordsCache.Clear()
+	repoCheck.Clear()
 	codexRolloutCache.Clear()
+	embed.TrimIdleCaches()
 	index.TrimCaches(dir)
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -356,40 +360,16 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	}
 
 	var eng *serve.Engine
-	var sessions int
-	if serveLn != nil {
-		eng, err = serve.NewEngine(serve.Config{
-			IndexDir:        dir,
-			TopicsDir:       resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
-			FacetsConfig:    resolveFacetsConfig(),
-			ReadOnly:        opts.readOnly,
-			AllowBootLocked: true,
-			Token:           serveToken,
-			Resume:          serveResumeResolver,
-			Open:            serveOpenResolver,
-			Launcher:        serveLauncher,
-		})
-		if err != nil {
-			return err
-		}
-		sessions = eng.SessionCount()
-	} else if ov, ovErr := index.OverviewServable(dir); ovErr == nil {
-		sessions = ov.Sessions
-	}
-
-	// Return transient boot HeapIdle spans to the OS immediately so steady-state
-	// VmRSS starts at its compact warm footprint (< 95 MiB).
-	runtime.GC()
-	debug.FreeOSMemory()
-
 	var (
 		lastReloadCheckNs atomic.Int64
+		activeOps         atomic.Int64
 		idleMu            sync.Mutex
 		idleGen           uint64
 		idleTimer         *time.Timer
 		daemonClosed      atomic.Bool
+		scheduleIdleTrim  func()
 	)
-	scheduleIdleTrim := func() {
+	scheduleIdleTrim = func() {
 		if daemonClosed.Load() {
 			return
 		}
@@ -403,12 +383,44 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 			idleMu.Lock()
 			same := !daemonClosed.Load() && idleGen == gen
 			idleMu.Unlock()
-			if same {
-				trimDaemonIdleCaches(dir, eng)
+			if !same {
+				return
 			}
+			if activeOps.Load() > 0 || (eng != nil && eng.IsReloading()) {
+				scheduleIdleTrim()
+				return
+			}
+			trimDaemonIdleCaches(dir, eng)
 		})
 		idleMu.Unlock()
 	}
+
+	var sessions int
+	if serveLn != nil {
+		eng, err = serve.NewEngine(serve.Config{
+			IndexDir:        dir,
+			TopicsDir:       resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
+			FacetsConfig:    resolveFacetsConfig(),
+			ReadOnly:        opts.readOnly,
+			AllowBootLocked: true,
+			Token:           serveToken,
+			Resume:          serveResumeResolver,
+			Open:            serveOpenResolver,
+			Launcher:        serveLauncher,
+			OnReload:        scheduleIdleTrim,
+		})
+		if err != nil {
+			return err
+		}
+		sessions = eng.SessionCount()
+	} else if ov, ovErr := index.OverviewServable(dir); ovErr == nil {
+		sessions = ov.Sessions
+	}
+
+	// Return transient boot HeapIdle spans to the OS immediately so steady-state
+	// VmRSS starts at its compact warm footprint (< 95 MiB).
+	runtime.GC()
+	debug.FreeOSMemory()
 
 	rollback = false
 	defer func() {
@@ -448,6 +460,15 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		if lastReloadCheckNs.CompareAndSwap(prevNs, nowNs) {
 			_ = eng.TriggerReloadIfStaleAsync()
 		}
+	}
+	beginActivity := func() {
+		activeOps.Add(1)
+	}
+	endActivity := func() {
+		if activeOps.Add(-1) < 0 {
+			activeOps.Store(0)
+		}
+		notifyActivity()
 	}
 	scheduleIdleTrim()
 
@@ -502,7 +523,8 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	if serveLn != nil {
 		baseServe := serve.NewHandler(eng, serveToken)
 		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			scheduleIdleTrim()
+			beginActivity()
+			defer endActivity()
 			baseServe.ServeHTTP(w, r)
 		})
 		if hook := daemonServeHook; hook != nil {
@@ -524,7 +546,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 
 	if mcpLn != nil {
 		mcpHTTP = &http.Server{
-			Handler:           withTransportRecover("mcp-http", newMCPHTTPHandlerWithActivity(dir, opts.contextOnly, mcpToken, false, notifyActivity)),
+			Handler:           withTransportRecover("mcp-http", newMCPHTTPHandlerWithHooks(dir, opts.contextOnly, mcpToken, false, beginActivity, endActivity)),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		srvWG.Add(1)
@@ -541,7 +563,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		srvWG.Add(1)
 		go func() {
 			defer srvWG.Done()
-			if uerr := serveBoundMCPUnixSocket(dir, unixLn, opts.contextOnly, mcpToken, notifyActivity, childStop); uerr != nil {
+			if uerr := serveBoundMCPUnixSocketWithHooks(dir, unixLn, opts.contextOnly, mcpToken, beginActivity, endActivity, childStop); uerr != nil {
 				errCh <- fmt.Errorf("daemon unix socket (%s): %w", sockPath, uerr)
 				triggerStop()
 			}

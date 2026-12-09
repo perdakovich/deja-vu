@@ -412,6 +412,9 @@ func (e *Engine) ReloadIfStale() error {
 			if prevVec != nil {
 				_ = prevVec.retire()
 			}
+			if e.cfg.OnReload != nil {
+				e.cfg.OnReload()
+			}
 			return nil
 		}
 	}
@@ -475,7 +478,15 @@ func (e *Engine) ReloadIfStale() error {
 	if prev != nil && prev.vec != nil && prev.vec != next.vec {
 		_ = prev.vec.retire()
 	}
+	if e.cfg.OnReload != nil {
+		e.cfg.OnReload()
+	}
 	return nil
+}
+
+// IsReloading reports whether a background TriggerReloadIfStaleAsync pass is currently running.
+func (e *Engine) IsReloading() bool {
+	return e != nil && e.reloading.Load()
 }
 
 // TriggerReloadIfStaleAsync serves the warm catalog immediately when present
@@ -529,19 +540,14 @@ func (e *Engine) snapshot() *catalogSnapshot {
 
 func (e *Engine) clearCaches() {
 	e.TrimIdleCaches()
-	e.cacheMu.Lock()
-	e.notesCacheStamp = ""
-	e.notesCacheResp = NotesRecallsResponse{}
-	e.notesCacheOK = false
-	e.cacheMu.Unlock()
 	e.glueMu.Lock()
 	e.glueStamp = ""
 	e.glueState = nil
 	e.glueMu.Unlock()
 }
 
-// TrimIdleCaches releases transient per-query transcript, snippet, and cosine
-// caches while preserving the warm session catalog and ThoughtDAG glue index.
+// TrimIdleCaches releases transient per-query transcript, snippet, notes, and
+// cosine caches while preserving the warm session catalog and ThoughtDAG glue index.
 func (e *Engine) TrimIdleCaches() {
 	if e == nil {
 		return
@@ -551,12 +557,16 @@ func (e *Engine) TrimIdleCaches() {
 	e.sessionCache = nil
 	e.sessionCacheBytes = 0
 	e.snippetCache = nil
+	e.notesCacheStamp = ""
+	e.notesCacheResp = NotesRecallsResponse{}
+	e.notesCacheOK = false
 	e.cacheMu.Unlock()
 	e.semMu.Lock()
 	e.semCosineCache = nil
 	e.semMu.Unlock()
 	if snap := e.snapshot(); snap != nil && snap.vec != nil {
 		snap.vec.clearMeanVecCache()
+		snap.vec.adviseCold()
 	}
 }
 
@@ -937,14 +947,12 @@ func buildCatalogEntryInterned(meta index.SessionMeta, fact index.SessionFact, i
 		meta.ToolCalls = tc
 	}
 	cmds := make([]string, 0, len(fact.Commands))
-	cmdsLow := make([]string, 0, len(fact.Commands))
 	for _, c := range fact.Commands {
 		txt := intern(safeLine(index.BareCommand(c.Text)))
 		if txt == "" {
 			continue
 		}
 		cmds = append(cmds, txt)
-		cmdsLow = append(cmdsLow, intern(strings.ToLower(txt)))
 	}
 	touchedSafe := make([]string, 0, len(meta.Touched))
 	touchedLow := make([]string, 0, len(meta.Touched))
@@ -1005,7 +1013,6 @@ func buildCatalogEntryInterned(meta index.SessionMeta, fact index.SessionFact, i
 		touchedLow:     touchedLow,
 		glueFiles:      glueFiles,
 		glueFilesReady: true,
-		cmdsLow:        cmdsLow,
 		titleLow:       strings.ToLower(title),
 		rawTitleLow:    strings.ToLower(rawTitle),
 		settledLow:     strings.ToLower(safeLine(meta.Settled)),

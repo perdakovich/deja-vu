@@ -121,6 +121,7 @@ type Config struct {
 	Open            OpenResolver     // optional; falls back to DefaultOpenResolver
 	Launcher        Launcher         // optional; defaults to NewDesktopLauncher()
 	Now             func() time.Time // optional clock for deterministic tests
+	OnReload        func()           // optional hook invoked after ReloadIfStale swaps a snapshot
 }
 
 // SearchRequest holds parameters for Engine.Search.

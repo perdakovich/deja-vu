@@ -76,6 +76,7 @@ type mcpServer struct {
 	// contextOnly serves the External Context profile instead of deja's tool.
 	contextOnly bool
 	handler     func(string, rpcRequest) (any, int, string)
+	onStart     func()
 	onDone      func()
 
 	mu      sync.Mutex
@@ -242,12 +243,14 @@ func (s *mcpServer) run(req rpcRequest, w *mcpWork) {
 	if req.Method == "tools/call" && !s.contextOnly {
 		req.served = &served
 	}
-	result, code, msg := s.handle(req)
-	<-s.slots
-
+	if s.onStart != nil {
+		s.onStart()
+	}
 	if s.onDone != nil {
 		defer s.onDone()
 	}
+	result, code, msg := s.handle(req)
+	<-s.slots
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := mcpCallKey(req)

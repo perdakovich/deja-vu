@@ -628,9 +628,17 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 		if foreignConcreteRepo && utf8.RuneCountInString(alias) <= 4 {
 			continue
 		}
-		for _, cmd := range e.cmdsLow {
-			if matchTopicAlias(cmd, alias) {
-				return true
+		if len(e.cmdsLow) > 0 {
+			for _, cmd := range e.cmdsLow {
+				if matchTopicAlias(cmd, alias) {
+					return true
+				}
+			}
+		} else {
+			for _, cmd := range e.commands {
+				if matchTopicAlias(strings.ToLower(cmd), alias) {
+					return true
+				}
 			}
 		}
 	}

@@ -96,6 +96,25 @@ var (
 	}
 )
 
+// TrimIdleCaches drops transient heap-backed sidecar and record-identity
+// catalogs so a long-running unified daemon retains only cold-advised mmaps
+// across idle periods.
+func TrimIdleCaches() {
+	identCatalogMemo.Lock()
+	if identCatalogMemo.timer != nil {
+		identCatalogMemo.timer.Stop()
+		identCatalogMemo.timer = nil
+	}
+	identCatalogMemo.dir, identCatalogMemo.gen, identCatalogMemo.ver, identCatalogMemo.cat = "", "", 0, nil
+	identCatalogMemo.Unlock()
+
+	readMemo.Lock()
+	clearMemoLocked()
+	readMemo.Unlock()
+
+	adviseColdMmapMemo()
+}
+
 func identKeyVersion(sidecarVer uint16) uint16 {
 	if sidecarVer == 2 {
 		return 2

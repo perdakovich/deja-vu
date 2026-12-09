@@ -1205,6 +1205,33 @@ func EachRecordInRoles(dir string, roles []string, fn func(SessionMeta, Record))
 	return eachRecordOfRoles(dir, want, fn)
 }
 
+// EachRecordForKeys streams every live visible record belonging to want session
+// keys in log order, using recoffsets.bin addressed reads when available.
+func EachRecordForKeys(dir string, want map[string]bool, fn func(Record)) error {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	return walkRecordsStable(dir, func(m Manifest) error {
+		liveWant := make(map[string]bool, len(want))
+		for k := range want {
+			if _, ok := m.Sessions[k]; ok {
+				liveWant[k] = true
+			}
+		}
+		if len(liveWant) == 0 {
+			return nil
+		}
+		return eachRecordForKeys(filepath.Join(dir, "records.bin"), tablesFromManifest(m), liveWant, func(r Record) {
+			if _, ok := m.Sessions[r.Key]; ok {
+				fn(r)
+			}
+		})
+	})
+}
+
 // RoleEdit is the record kind holding the exact bytes an agent replaced.
 const RoleEdit = roleEdit
 

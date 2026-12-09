@@ -272,9 +272,14 @@ func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixS
 }
 
 func newMCPHTTPHandlerWithActivity(dir string, contextOnly bool, token string, unixSocket bool, onActivity func()) http.Handler {
+	return newMCPHTTPHandlerWithHooks(dir, contextOnly, token, unixSocket, nil, onActivity)
+}
+
+func newMCPHTTPHandlerWithHooks(dir string, contextOnly bool, token string, unixSocket bool, onStart, onActivity func()) http.Handler {
 	store := newMCPHTTPSessionStore()
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
+	srv.onStart = onStart
 	srv.onDone = onActivity
 	canonDir := canonicalIndexDir(dir)
 
@@ -331,10 +336,13 @@ func newMCPHTTPHandlerWithActivity(dir string, contextOnly bool, token string, u
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
-			serveDaemonCLIPost(w, r, dir, canonDir, unixSocket)
-			if onActivity != nil {
-				onActivity()
+			if onStart != nil {
+				onStart()
 			}
+			if onActivity != nil {
+				defer onActivity()
+			}
+			serveDaemonCLIPost(w, r, dir, canonDir, unixSocket)
 		default:
 			http.NotFound(w, r)
 		}

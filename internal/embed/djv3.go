@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1064,6 +1065,21 @@ func invalidateMmapMemo() {
 	mmapMemo.Unlock()
 	if old != nil {
 		_ = old.release()
+	}
+}
+
+func adviseColdMmapMemo() {
+	mmapMemo.Lock()
+	reg := mmapMemo.region
+	if reg != nil && !reg.retain() {
+		reg = nil
+	}
+	mmapMemo.Unlock()
+	if reg != nil {
+		if reg.adviseCold != nil {
+			reg.adviseCold()
+		}
+		_ = reg.release()
 	}
 }
 
@@ -2596,24 +2612,15 @@ func semanticHitsByOffsetMmap(dir string, o search.Options, m *MmapSidecar, quer
 }
 
 func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+	layout := sameLayout(m.Generation(), gen)
+	if o.Role == "" {
+		return semanticHitsByIdentMmap(dir, layout, o, m, query, byKey)
+	}
 	cat, err := loadIdentCatalog(dir, gen, m.Version())
 	if err != nil {
 		return nil, err
 	}
-	layout := sameLayout(m.Generation(), gen)
-	r := m.region
-
-	// When Role filtering is active, score matching records per session via catalog check;
-	// when Role == "", maxSessionMatches followed by catalog meta resolution is equivalent and O(1) mmap.
-	var matches map[string]mmapSessionBest
-	if o.Role == "" {
-		matches = m.maxSessionMatches(query, func(k string) bool {
-			_, ok := byKey[k]
-			return ok
-		})
-	} else {
-		matches = m.maxSessionMatchesWithRole(query, byKey, cat, layout, o.Role)
-	}
+	matches := m.maxSessionMatchesWithRole(query, byKey, cat, layout, o.Role)
 
 	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches)
 	if len(out) == 0 {
@@ -2626,7 +2633,7 @@ func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSideca
 	for _, hit := range out {
 		bm := hitMmapMatch(hit, best, heldNotes, floor)
 		off, role, ok := cat.findMeta(bm.vector, layout)
-		if !ok || (o.Role != "" && !model.RoleMatches(role, o.Role)) {
+		if !ok || !model.RoleMatches(role, o.Role) {
 			continue
 		}
 		resolved = append(resolved, hit)
@@ -2651,7 +2658,94 @@ func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSideca
 		}
 		resolved[i].Snippets = []string{search.Snippet(textByOff[hitOffsets[i]], q)}
 	}
-	_ = r
+	return resolved, nil
+}
+
+// semanticHitsByIdentMmap resolves snippets for top-K winning sessions after an
+// index rewrite without scanning records.bin into a process-wide identCatalog.
+func semanticHitsByIdentMmap(dir string, layout bool, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+	matches := m.maxSessionMatches(query, func(k string) bool {
+		_, ok := byKey[k]
+		return ok
+	})
+	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches)
+	if len(out) == 0 {
+		return out, nil
+	}
+	type keyIdent struct {
+		key   string
+		ident uint64
+	}
+	wantKeys := make(map[string]bool, len(out))
+	wantIdents := make(map[keyIdent]bool, len(out))
+	var layoutZeroOffsets []int64
+	for _, hit := range out {
+		v := hitMmapMatch(hit, best, heldNotes, floor).vector
+		if v.Ident != 0 {
+			wantKeys[v.Key] = true
+			wantIdents[keyIdent{key: v.Key, ident: v.Ident}] = true
+		} else if layout {
+			layoutZeroOffsets = append(layoutZeroOffsets, v.Offset)
+		}
+	}
+	var zeroByOff map[int64]index.Record
+	if len(layoutZeroOffsets) > 0 {
+		loaded, err := index.ReadRecordsAt(dir, layoutZeroOffsets)
+		if err != nil {
+			return nil, err
+		}
+		zeroByOff = make(map[int64]index.Record, len(loaded))
+		for _, rec := range loaded {
+			zeroByOff[rec.Offset] = rec.Record
+		}
+	}
+	identFn := identOf(m.Version())
+	var textByIdent map[keyIdent]string
+	if len(wantKeys) > 0 {
+		for attempt := range 2 {
+			textByIdent = make(map[keyIdent]string, len(wantIdents))
+			err := index.EachRecordForKeys(dir, wantKeys, func(r index.Record) {
+				ki := keyIdent{key: r.Key, ident: identFn(r)}
+				if !wantIdents[ki] {
+					return
+				}
+				if _, seen := textByIdent[ki]; !seen {
+					textByIdent[ki] = r.Text
+				}
+			})
+			if err == nil {
+				break
+			}
+			if attempt == 1 || !strings.Contains(err.Error(), "rebuilt while this read was in flight") {
+				return nil, err
+			}
+		}
+	}
+	resolved := make([]search.Hit, 0, len(out))
+	for _, hit := range out {
+		v := hitMmapMatch(hit, best, heldNotes, floor).vector
+		var text string
+		var ok bool
+		if v.Ident != 0 {
+			text, ok = textByIdent[keyIdent{key: v.Key, ident: v.Ident}]
+		} else if layout {
+			if rec, found := zeroByOff[v.Offset]; found && rec.Key == v.Key {
+				text, ok = rec.Text, true
+			}
+		}
+		if !ok {
+			continue
+		}
+		q := o.Query
+		if hit.Score < floor {
+			q = ""
+		}
+		hit.Snippets = []string{search.Snippet(text, q)}
+		resolved = append(resolved, hit)
+	}
+	if len(resolved) == 0 {
+		return nil, nil
+	}
 	return resolved, nil
 }
 

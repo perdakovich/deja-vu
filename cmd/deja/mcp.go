@@ -140,12 +140,18 @@ func serveMCPAs(dir string, r io.Reader, w io.Writer, contextOnly bool) error {
 }
 
 func serveMCPBuffered(dir string, br *bufio.Reader, w io.Writer, contextOnly bool, sess *mcpClientSession, authToken string) error {
+	return serveMCPBufferedWithHooks(dir, br, w, contextOnly, sess, authToken, nil, nil)
+}
+
+func serveMCPBufferedWithHooks(dir string, br *bufio.Reader, w io.Writer, contextOnly bool, sess *mcpClientSession, authToken string, onStart, onDone func()) error {
 	if sess == nil {
 		sess = newMCPClientSession(newMCPConn())
 	}
 	enc := json.NewEncoder(w)
 	srv := newMCPServer(dir, enc)
 	srv.contextOnly = contextOnly
+	srv.onStart = onStart
+	srv.onDone = onDone
 	for {
 		if werr := srv.writeErr(); werr != nil {
 			srv.wait()
