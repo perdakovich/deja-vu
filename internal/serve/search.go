@@ -3636,6 +3636,8 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		TermURI:              openInfo.TermURI,
 		CanBucket:            canBucket,
 		CanTransmute:         ent.canTransmute,
+		IsNote:               ent.isNote,
+		Lifecycle:            ent.meta.Lifecycle,
 		HasSourceFile:        canBucket,
 		SourceKind:           sourceKind,
 		Parent:               parent,

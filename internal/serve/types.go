@@ -392,6 +392,8 @@ type SessionResponse struct {
 	TermURI              string           `json:"term_uri,omitempty"`
 	CanBucket            bool             `json:"can_bucket"`
 	CanTransmute         bool             `json:"can_transmute"`
+	IsNote               bool             `json:"is_note"`
+	Lifecycle            string           `json:"lifecycle,omitempty"`
 	HasSourceFile        bool             `json:"has_source_file"`
 	SourceKind           string           `json:"source_kind,omitempty"`
 	Parent               *ParentSummary   `json:"parent,omitempty"`

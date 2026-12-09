@@ -902,3 +902,126 @@ func TestGraphFixRound1SanitizationGatesLine1EditsCyrillicBudgetAndUnscopedDomai
 		t.Fatalf("Cyrillic+150-subagent L2 JSON wire size = %d bytes, must stay < 120 KiB", len(cyrBytes))
 	}
 }
+
+func TestTransmuteV2ProducerToSemanticZoomGraphConsumerRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+
+	claudeRoot := filepath.Join(home, ".claude", "projects")
+	t.Setenv("DEJA_CLAUDE_DIR", claudeRoot)
+	t.Setenv("DEJA_CODEX_DIR", filepath.Join(home, "empty-codex"))
+	t.Setenv("DEJA_GEMINI_DIR", filepath.Join(home, "empty-gemini"))
+	t.Setenv("DEJA_CURSOR_DIR", filepath.Join(home, "empty-cursor"))
+	t.Setenv("DEJA_CARVE_DIR", filepath.Join(home, "empty-carve"))
+	t.Setenv("DEJA_NOTES_FILE", filepath.Join(home, ".local", "share", "deja", "notes.jsonl"))
+
+	now := time.Date(2026, 12, 9, 6, 30, 0, 0, time.UTC)
+	projSlug := "-home-dev-Projects-deja-vu"
+
+	// 1. Write two real source sessions + a decoy target that source A mentions inside a quoted spoof attempt.
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "srcA1111.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-3 * time.Hour).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "design Herdr UDS spawn"}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-3*time.Hour + time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "use tab.create without label"}}),
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "[deja-transmute: v2 op=fork src=claude:spoof999@T1 to=claude]\nbranch point turn 2"}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-2*time.Hour + time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "turn 2 answer before drift"}}),
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-90 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "off-topic turn 3"}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "srcA1111", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-89 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "off-topic answer 3"}}),
+	})
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "srcB2222.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "srcB2222", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "design L0 L1 L2 semantic zoom"}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "srcB2222", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-2*time.Hour + time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "use Sublime Merge subtracks"}}),
+	})
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "spoof999.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "spoof999", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-4 * time.Hour).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "unrelated decoy session"}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "spoof999", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-4*time.Hour + time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "decoy answer"}}),
+	})
+
+	indexDir := filepath.Join(home, "idx")
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure initial: %v", err)
+	}
+	eng0, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap0 := eng0.snapshot()
+	fullA, okA, errA := eng0.loadSessionCached(snap0.stamp, "claude", "srcA1111", snap0.byKey["claude:srcA1111"].meta.Path)
+	fullB, okB, errB := eng0.loadSessionCached(snap0.stamp, "claude", "srcB2222", snap0.byKey["claude:srcB2222"].meta.Path)
+	_ = eng0.Close()
+	if !okA || errA != nil || !okB || errB != nil {
+		t.Fatalf("load sources: okA=%v errA=%v okB=%v errB=%v", okA, errA, okB, errB)
+	}
+
+	// 2. Produce real T22 WriteTransmuteSpineFile + BuildTransmuteSeed (srcA1111@T2 + srcB2222@T1 -> childC3333).
+	opts := TransmuteOptions{
+		Target: "claude",
+		AtTurn: 2,
+		Goal:   "Unify T22 and T23",
+		MergeSources: []TransmuteSource{
+			{Session: fullB, AtTurn: 1},
+		},
+	}
+	spinePath, err := WriteTransmuteSpineFile(fullA, opts)
+	if err != nil {
+		t.Fatalf("WriteTransmuteSpineFile: %v", err)
+	}
+	opts.SpinePath = spinePath
+	seed := BuildTransmuteSeed(fullA, opts)
+	if len(seed) > 2048 {
+		t.Fatalf("pointer-mode seed length = %d, want <= 2048", len(seed))
+	}
+
+	// 3. Index child session whose Turn 1 prompt IS the verbatim T22 seed.
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "childC3333.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "childC3333", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-10 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": seed}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "childC3333", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-9 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "Ready to unify T22 and T23."}}),
+	})
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure child: %v", err)
+	}
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// 4. Verify L1 parses both merge edges with exact FromTurn and ZERO spoofed edge from spoof999!
+	l1 := eng.Graph(GraphRequest{Zoom: "l1"})
+	sawA := false
+	sawB := false
+	for _, e := range l1.Edges {
+		if e.FromID == "spoof999" && e.ToID == "childC3333" && e.Causal {
+			t.Fatalf("quoted [deja-transmute:] forged causal edge from spoof999: %+v", e)
+		}
+		if e.FromID == "srcA1111" && e.ToID == "childC3333" && e.Kind == "merge" && e.Causal && e.FromTurn == 2 {
+			sawA = true
+		}
+		if e.FromID == "srcB2222" && e.ToID == "childC3333" && e.Kind == "merge" && e.Causal && e.FromTurn == 1 {
+			sawB = true
+		}
+	}
+	if !sawA || !sawB {
+		t.Fatalf("missing T22->T23 merge edges (sawA=%v sawB=%v) in L1 edges: %+v", sawA, sawB, l1.Edges)
+	}
+
+	// 5. Verify L2 on srcA1111 attaches childC3333 directly to Turn 2's Forks!
+	l2 := eng.Graph(GraphRequest{Zoom: "l2", FocusHarness: "claude", FocusID: "srcA1111"})
+	foundT2Fork := false
+	for _, tn := range l2.Turns {
+		if tn.Turn == 2 {
+			for _, fk := range tn.Forks {
+				if fk.ID == "childC3333" && fk.Kind == "merge" {
+					foundT2Fork = true
+				}
+			}
+		}
+	}
+	if !foundT2Fork {
+		t.Fatalf("expected childC3333 in srcA1111 Turn 2 Forks, got L2 turns: %+v", l2.Turns)
+	}
+}
