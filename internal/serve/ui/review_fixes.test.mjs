@@ -1352,3 +1352,212 @@ test('T23 Fix Round 1: omitempty can_transmute, popstate safety, focus reset, ag
   await h.flush();
   await h.flush();
 });
+
+test('Post-Review Fixes: capped SpineTurn @T305, duplicate prompt alias, L2 UserSeq ?focus=, authoritative can_fork, and L1 .svg-lane-label click vs Alt+Click', async () => {
+  const sessionRequests = [];
+  const graphRequests = [];
+  const searchRequests = [];
+  const openBodies = [];
+
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/meta')) {
+      return { ok: true, status: 200, json: async () => ({ total_episodes: 3, harnesses: 2, has_source_file_field: true }) };
+    }
+    if (url.startsWith('/api/search')) {
+      searchRequests.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total_episodes: 3,
+          terms: [],
+          facets: {},
+          episodes: [
+            { id: 'mara305', short_id: 'mara305', harness: 'claude', title: 'Marathon 305', can_transmute: true, can_fork: true, has_source_file: true },
+            { id: 'dupAlias', short_id: 'dupAlias', harness: 'claude', title: 'Dup Prompt', can_transmute: true, can_fork: true, has_source_file: true },
+            { id: 'srvNoFork', short_id: 'srvNoFork', harness: 'claude', title: 'Server Denied Fork', can_transmute: false, can_fork: false, has_source_file: false },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/graph')) {
+      graphRequests.push(url);
+      const u = new URL('http://127.0.0.1:8071' + url);
+      const zoom = u.searchParams.get('zoom') || 'l1';
+      const focusLane = u.searchParams.get('focus_lane') || '';
+      if (zoom === 'l2') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zoom: 'l2',
+            focus_lane: 'repo:deja-vu',
+            focus_harness: 'claude',
+            focus_id: 'mara305',
+            focus_short_id: 'mara305',
+            focus_title: 'Marathon 305',
+            can_transmute: true,
+            total_turns: 305,
+            breadcrumbs: [{ zoom: 'l0', label: 'Domains' }, { zoom: 'l1', label: 'deja-vu' }, { zoom: 'l2', label: 'mara305' }],
+            lanes: [{ id: 'repo:deja-vu', label: 'Marathon 305', count: 305, bins: new Array(24).fill(1) }],
+            turns: [
+              { turn: 1, node_id: 't:1', kind: 'turn', user_text: 'Opening turn', assist_text: 'Opening reply' },
+              { turn: 150, user_seq: 298, node_id: 't:150', kind: 'turn', user_text: 'Middle turn 150', assist_text: 'Middle reply 150' },
+              { turn: 305, user_seq: 608, node_id: 't:305', kind: 'turn', user_text: 'Final turn 305', assist_text: 'Final reply 305' },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          zoom: 'l1',
+          focus_lane: focusLane,
+          date_start: '2026-12-08',
+          date_end: '2026-12-09',
+          lanes: [{ id: 'repo:deja-vu', label: 'repo:deja-vu', count: 3, bins: new Array(24).fill(1) }],
+          nodes: [
+            { id: 'mara305', short_id: 'mara305', harness: 'claude', lane: 'repo:deja-vu', title: 'Marathon 305', updated: '2026-12-09T09:00:00Z', weight: 80, can_transmute: true },
+          ],
+          edges: [],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      sessionRequests.push(url);
+      const u = new URL('http://127.0.0.1:8071' + url);
+      const id = u.searchParams.get('id') || 'mara305';
+      const focus = u.searchParams.get('focus');
+      if (id === 'dupAlias') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'dupAlias',
+            short_id: 'dupAlias',
+            harness: 'claude',
+            title: 'Dup Prompt',
+            can_transmute: true,
+            can_fork: true,
+            messages: [
+              { turn_index: 0, spine_turn: 1, role: 'user', text: 'Retry identical prompt', is_work: false, is_match: false, highlights: [] },
+              { turn_index: 1, spine_turn: 2, role: 'user', text: 'Retry identical prompt', is_work: false, is_match: false, highlights: [] },
+              { turn_index: 2, role: 'assistant', text: 'Answered on turn 2', is_work: false, is_match: false, highlights: [] },
+            ],
+          }),
+        };
+      }
+      if (id === 'srvNoFork') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'srvNoFork',
+            short_id: 'srvNoFork',
+            harness: 'claude',
+            project: '/home/dev/Projects/deja-vu',
+            title: 'Server Denied Fork',
+            can_transmute: false,
+            can_fork: false,
+            messages: [
+              { turn_index: 0, spine_turn: 1, role: 'user', text: 'No fork allowed', is_work: false, is_match: false, highlights: [] },
+            ],
+          }),
+        };
+      }
+      const msgs = [
+        { turn_index: 0, spine_turn: 1, role: 'user', text: 'Opening turn', is_work: false, is_match: false, highlights: [] },
+        { turn_index: 1, role: 'assistant', text: 'Opening reply', is_work: false, is_match: false, highlights: [] },
+      ];
+      if (focus === '298') {
+        msgs.push(
+          { turn_index: 298, spine_turn: 150, role: 'user', text: 'Middle turn 150', is_work: false, is_match: false, highlights: [] },
+          { turn_index: 299, role: 'assistant', text: 'Middle reply 150', is_work: false, is_match: false, highlights: [] }
+        );
+      }
+      msgs.push(
+        { turn_index: 608, spine_turn: 305, role: 'user', text: 'Final turn 305', is_work: false, is_match: false, highlights: [] },
+        { turn_index: 609, role: 'assistant', text: 'Final reply 305', is_work: false, is_match: false, highlights: [] }
+      );
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'mara305',
+          short_id: 'mara305',
+          harness: 'claude',
+          title: 'Marathon 305',
+          can_transmute: true,
+          can_fork: true,
+          messages_total: 610,
+          messages_capped: true,
+          messages: msgs,
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, action: 'transmuted', label: 'forked in agy' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  }, { initialURL: '/?view=graph' });
+
+  await h.flush();
+  const svg = h.byId.get('swimlane-svg');
+
+  // 1. L1 .svg-lane-label Alt+Click toggles focus_lane inside L1, whereas plain click switches to Sessions with +repo:deja-vu!
+  const laneLbl = svg.querySelector('.svg-lane-label');
+  assert.ok(laneLbl);
+  laneLbl.click({ altKey: true });
+  await h.flush();
+  assert.equal(h.byId.get('view-graph').hidden, false);
+  assert.ok(graphRequests[graphRequests.length - 1].includes('focus_lane=repo%3Adeja-vu'));
+
+  const laneLblFocused = svg.querySelector('.svg-lane-label');
+  laneLblFocused.click();
+  await h.flush();
+  assert.equal(h.byId.get('view-graph').hidden, true);
+  assert.ok(searchRequests[searchRequests.length - 1].includes('%2Brepo%3Adeja-vu') || searchRequests[searchRequests.length - 1].includes('repo%3Adeja-vu'));
+
+  // 2. Open capped marathon mara305 in Reader -> omitted middle turns must NOT shift Turn 305 label down to @T2!
+  const cards = h.byId.get('episodes-stream').children;
+  cards[0].click();
+  await h.flush();
+  const turn608 = h.byId.get('reader-turn-608');
+  assert.ok(turn608);
+  const fork305Btn = turn608.querySelector('.turn-fork-btn');
+  assert.ok(fork305Btn);
+  assert.ok(fork305Btn.textContent.includes('@T305'), `expected @T305, got ${fork305Btn.textContent}`);
+  fork305Btn.click();
+  await h.flush();
+  assert.equal(openBodies[openBodies.length - 1].at_turn, 305);
+
+  // 3. Duplicate consecutive user prompts aliased by prepareReaderMessages must bind to final turn @T2 (not @T1)!
+  cards[1].click();
+  await h.flush();
+  const dupTurn0 = h.byId.get('reader-turn-0');
+  assert.ok(dupTurn0);
+  const dupForkBtn = dupTurn0.querySelector('.turn-fork-btn');
+  assert.ok(dupForkBtn);
+  assert.ok(dupForkBtn.textContent.includes('@T2'), `expected aliased turn to bind @T2, got ${dupForkBtn.textContent}`);
+
+  // 4. Server-authoritative can_fork: false suppresses .turn-fork-btn even on local project path!
+  cards[2].click();
+  await h.flush();
+  assert.equal(h.byId.get('reader-turns').querySelectorAll('.turn-fork-btn').length, 0);
+
+  // 5. L2 capsule click passes ?focus=298 (tn.user_seq) so omitted middle turn 150 loads and renders @T150!
+  cards[0].click();
+  await h.flush();
+  h.byId.get('reader-zoom-l2-btn').click();
+  await h.flush();
+  const capsules = svg.querySelectorAll('.svg-turn-capsule');
+  assert.equal(capsules.length, 3);
+  capsules[1].click();
+  await h.flush();
+  assert.ok(sessionRequests[sessionRequests.length - 1].includes('focus=298'), `expected focus=298 in ${sessionRequests[sessionRequests.length - 1]}`);
+  const turn298 = h.byId.get('reader-turn-298');
+  assert.ok(turn298);
+  assert.ok(turn298.querySelector('.turn-fork-btn').textContent.includes('@T150'));
+});

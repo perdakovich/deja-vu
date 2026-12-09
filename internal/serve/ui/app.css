@@ -2902,12 +2902,6 @@ html:not([data-kb-nav="1"]) .topic-row:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.svg-cluster-count {
-  fill: var(--muted);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
 .svg-turn-spine-line {
   stroke: var(--line-2);
   stroke-width: 1.5;
@@ -2925,7 +2919,6 @@ html:not([data-kb-nav="1"]) .topic-row:hover {
   stroke-dasharray: 3 2;
 }
 
-.svg-turn-capsule.is-selected-turn .svg-turn-rect,
 .svg-turn-capsule:hover .svg-turn-rect,
 .svg-turn-capsule:focus-visible .svg-turn-rect {
   fill: var(--surface-selected);

@@ -1864,6 +1864,7 @@
 
   function canForkSessionAtTurn(item) {
     if (!item || !item.id || item.is_note) return false;
+    if (typeof item.can_fork === 'boolean') return item.can_fork;
     const lifecycle = String(item.lifecycle || '').toLowerCase();
     const sourceKind = String(item.source_kind || '').toLowerCase();
     const proj = String(item.project || '').toLowerCase();
@@ -5552,8 +5553,11 @@
             if (firstToolSeq === null) firstToolSeq = Number(mj.turn_index ?? j);
           }
         }
+        const explicitTurn = Number(m.spine_turn);
+        const resolvedTurn = Number.isInteger(explicitTurn) && explicitTurn > 0 ? explicitTurn : turnNum;
+        turnNum = Math.max(turnNum, resolvedTurn) + 1;
         pairs.push({
-          turn: turnNum++,
+          turn: resolvedTurn,
           time: m.time || '',
           user: String(m.text || '').trim(),
           userSeq,
@@ -5580,8 +5584,11 @@
       const clean = stripClientThinkingNoise(m.text, sess.harness);
       if (!clean) continue;
       const seq = Number(m.turn_index ?? i);
+      const explicitTurn = Number(m.spine_turn);
+      const resolvedTurn = Number.isInteger(explicitTurn) && explicitTurn > 0 ? explicitTurn : turnNum;
+      turnNum = Math.max(turnNum, resolvedTurn) + 1;
       asstOnly.push({
-        turn: turnNum++,
+        turn: resolvedTurn,
         time: m.time || '',
         user: '',
         userSeq: seq,
@@ -6474,9 +6481,7 @@
     for (const st of projectClientSpine(sess)) {
       const rawSeq = Number(st.userSeq);
       const mapped = state.reader.turnAliasMap.has(rawSeq) ? state.reader.turnAliasMap.get(rawSeq) : rawSeq;
-      if (!spineTurnBySeq.has(mapped)) {
-        spineTurnBySeq.set(mapped, Number(st.turn));
-      }
+      spineTurnBySeq.set(mapped, Number(st.turn));
     }
 
     const rawHits = [];
@@ -7782,7 +7787,8 @@
             }
             return;
           }
-          openSessionReader(focusHarness, focusId, undefined, {
+          const targetTurnIndex = !isComp && Number.isInteger(tn.user_seq) ? tn.user_seq : undefined;
+          openSessionReader(focusHarness, focusId, targetTurnIndex, {
             pushHistory: true,
             spineTurn: isComp ? undefined : turnNum,
             forceTurnsLens: true,
@@ -7791,7 +7797,8 @@
         onKeydown: (ev) => {
           if (ev.key === 'Enter' || ev.key === ' ') {
             ev.preventDefault();
-            openSessionReader(focusHarness, focusId, undefined, {
+            const targetTurnIndex = !isComp && Number.isInteger(tn.user_seq) ? tn.user_seq : undefined;
+            openSessionReader(focusHarness, focusId, targetTurnIndex, {
               pushHistory: true,
               spineTurn: isComp ? undefined : turnNum,
               forceTurnsLens: true,
@@ -8242,13 +8249,19 @@
             },
             onClick: (ev) => {
               const laneStr = String(lane.id || '');
-              if (ev.altKey) {
-                const colon = laneStr.indexOf(':');
-                if (colon > 0 && laneStr.slice(colon + 1) !== 'unscoped') {
-                  setActiveView('episodes', true);
-                  applyQueryChange(toggleFacetToken(state.q, laneStr.slice(0, colon), laneStr.slice(colon + 1), false), true);
-                  return;
+              if (ev && ev.altKey) {
+                if (state.graphFocusLane === laneStr) {
+                  setGraphZoom('l1', { focusLane: '', pushHistory: true });
+                } else {
+                  setGraphZoom('l1', { focusLane: laneStr, pushHistory: true });
                 }
+                return;
+              }
+              const colon = laneStr.indexOf(':');
+              if (colon > 0 && laneStr.slice(colon + 1) !== 'unscoped') {
+                setActiveView('episodes', true);
+                applyQueryChange(toggleFacetToken(state.q, laneStr.slice(0, colon), laneStr.slice(colon + 1), false), true);
+                return;
               }
               if (state.graphFocusLane === laneStr) {
                 setGraphZoom('l1', { focusLane: '', pushHistory: true });
