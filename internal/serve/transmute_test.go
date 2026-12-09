@@ -107,6 +107,29 @@ func TestSliceSessionAtTurnNonDestructiveAndTouchedFiltering(t *testing.T) {
 		t.Fatalf("original session was mutated: msgs=%d touched=%d", len(sess.Messages), len(sess.Touched))
 	}
 
+	// Colliding basename guard: Turn 1 touches internal/serve/transmute.go; Turn 2 touches cmd/deja/transmute.go.
+	// Slicing at Turn 1 must NOT let basename "transmute.go" from Turn 1 leak cmd/deja/transmute.go from Turn 2!
+	collide := model.Session{
+		Harness: "claude",
+		ID:      "cl-collide-1",
+		Touched: []string{"internal/serve/transmute.go", "cmd/deja/transmute.go"},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Turn 1: update internal/serve/transmute.go", Time: base},
+			{Role: model.RoleEdit, Text: "internal/serve/transmute.go", Time: base.Add(time.Second)},
+			{Role: model.RoleAssistant, Text: "Updated transmute.go in internal/serve.", Time: base.Add(2 * time.Second)},
+			{Role: model.RoleUser, Text: "Turn 2: wire cmd/deja/transmute.go", Time: base.Add(3 * time.Second)},
+			{Role: model.RoleEdit, Text: "cmd/deja/transmute.go", Time: base.Add(4 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Updated cmd/deja/transmute.go.", Time: base.Add(5 * time.Second)},
+		},
+	}
+	slicedCollide, _, err := SliceSessionAtTurn(collide, 1)
+	if err != nil {
+		t.Fatalf("SliceSessionAtTurn(collide, 1): %v", err)
+	}
+	if !slices.Equal(slicedCollide.Touched, []string{"internal/serve/transmute.go"}) {
+		t.Errorf("colliding basename leaked future path: got Touched=%v, want [internal/serve/transmute.go]", slicedCollide.Touched)
+	}
+
 	// Out-of-range turn -> clear error.
 	if _, _, err := SliceSessionAtTurn(sess, 4); err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Errorf("SliceSessionAtTurn(4) err = %v, want out of range", err)
@@ -529,4 +552,157 @@ func TestTransmuteHerdrAgentAndHTTPOpenTransmuteV2(t *testing.T) {
 	}); err == nil || code != http.StatusNotFound {
 		t.Fatalf("merge with policy-blocked secondary session = (%d, %v), want 404", code, err)
 	}
+
+	// 2f. DEJA_EXCLUDE_PROJECTS on primary or merged session in openTransmute returns uniform 404.
+	t.Setenv("DEJA_POLICY_FILE", "")
+	_ = policy.Load()
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "proj")
+	if _, code, err := eng.Open(t.Context(), OpenRequest{Harness: "claude", ID: "cl-m1", Target: "transmute"}); err == nil || code != http.StatusNotFound {
+		t.Fatalf("ExcludedProject openTransmute = (%d, %v), want 404", code, err)
+	}
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+}
+
+func TestTransmuteGate2PolicyExcludedLargeMergeAndSymlinkGuards(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("DEJA_TRANSMUTE_DIR", filepath.Join(tmp, "transmute"))
+	now := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+
+	// 1. Large 24-session merge in pointerMode must NEVER clip @spineFilePath or Goal at 2048 bytes!
+	primary := model.Session{
+		Harness:  "claude",
+		ID:       "merge-src-00",
+		Title:    strings.Repeat("Very Long Source Session Title For Overflow Check ", 3),
+		Updated:  now,
+		Messages: []model.Message{{Role: model.RoleUser, Text: "T1 primary"}, {Role: model.RoleAssistant, Text: "A1 primary"}},
+	}
+	var merges []TransmuteSource
+	for i := 1; i < 24; i++ {
+		merges = append(merges, TransmuteSource{
+			Session: model.Session{
+				Harness:  "antigravity",
+				ID:       fmt.Sprintf("49093a2b-83bc-4462-a406-%012d", i),
+				Title:    fmt.Sprintf("Long Branch Title Number %02d With Architecture Context Padding", i),
+				Updated:  now,
+				Messages: []model.Message{{Role: model.RoleUser, Text: fmt.Sprintf("Branch %d prompt", i)}, {Role: model.RoleAssistant, Text: fmt.Sprintf("Branch %d answer", i)}},
+			},
+			AtTurn: 1,
+		})
+	}
+	spineFile := filepath.Join(tmp, "transmute", "20261209-merge-src-00-merge24-abcdef012345.md")
+	goalText := "CRITICAL_LARGE_MERGE_GOAL_MUST_SURVIVE_2KIB_BUDGET"
+	largeSeed := BuildTransmuteSeed(primary, TransmuteOptions{
+		Target:       "antigravity",
+		SpinePath:    spineFile,
+		Goal:         goalText,
+		MergeSources: merges,
+	})
+	if len(largeSeed) > 2048 || !utf8.ValidString(largeSeed) {
+		t.Fatalf("large merge pointer seed len=%d validUTF8=%v, want <=2048", len(largeSeed), utf8.ValidString(largeSeed))
+	}
+	if !strings.Contains(largeSeed, "Full dialogue spine (lossless): @"+spineFile) {
+		t.Errorf("large merge pointer seed clipped off @spineFilePath:\n%s", largeSeed)
+	}
+	if !strings.Contains(largeSeed, "Goal: "+goalText) {
+		t.Errorf("large merge pointer seed clipped off Goal:\n%s", largeSeed)
+	}
+	if !strings.Contains(largeSeed, "more sources in @") {
+		t.Errorf("expected capped Source lines summary (+N more sources in @...) on 24-way pointer seed:\n%s", largeSeed)
+	}
+
+	// 2. Direct Go API live policy, symlink-ignore, ExcludedProject, and HarnessExcluded enforcement.
+	realSecretDir := filepath.Join(tmp, "secret-vault")
+	if err := os.MkdirAll(realSecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realSecretFile := filepath.Join(realSecretDir, "sec.jsonl")
+	if err := os.WriteFile(realSecretFile, []byte(`{"role":"user","text":"VAULT_TOKEN_LEAK"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(tmp, "benign-alias")
+	if err := os.Symlink(realSecretDir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	aliasedSecretFile := filepath.Join(aliasDir, "sec.jsonl")
+
+	polFile := filepath.Join(tmp, "policy.json")
+	if err := os.WriteFile(polFile, []byte(`{"ignore":["**/secret-vault/**"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	_ = policy.Load()
+
+	allowedSess := model.Session{
+		Harness:  "claude",
+		ID:       "allowed-1",
+		Project:  "work/public",
+		Messages: []model.Message{{Role: model.RoleUser, Text: "public prompt"}, {Role: model.RoleAssistant, Text: "public answer"}},
+	}
+	symlinkBlockedSess := model.Session{
+		Harness:  "claude",
+		ID:       "blocked-sym-1",
+		Project:  "work/public",
+		Path:     aliasedSecretFile,
+		Title:    "SYMLINK_SECRET_TITLE",
+		Messages: []model.Message{{Role: model.RoleUser, Text: "SYMLINK_SECRET_BODY"}},
+	}
+
+	if _, err := WriteTransmuteSpineFile(symlinkBlockedSess, TransmuteOptions{Target: "antigravity"}); err == nil {
+		t.Error("WriteTransmuteSpineFile allowed symlink-ignored primary session, want error")
+	}
+	if _, err := WriteTransmuteSpineFile(allowedSess, TransmuteOptions{
+		Target:        "antigravity",
+		MergeSessions: []model.Session{symlinkBlockedSess},
+	}); err == nil {
+		t.Error("WriteTransmuteSpineFile allowed symlink-ignored MergeSessions entry, want error")
+	}
+
+	gotBlockedPrimary := BuildTransmuteSeed(symlinkBlockedSess, TransmuteOptions{
+		Target:         "antigravity",
+		TranscriptPath: aliasedSecretFile,
+	})
+	if strings.Contains(gotBlockedPrimary, "SYMLINK_SECRET") || strings.Contains(gotBlockedPrimary, "sec.jsonl") {
+		t.Errorf("BuildTransmuteSeed leaked symlink-ignored primary session:\n%s", gotBlockedPrimary)
+	}
+
+	gotFilteredMerge := BuildTransmuteSeed(allowedSess, TransmuteOptions{
+		Target:        "antigravity",
+		MergeSessions: []model.Session{symlinkBlockedSess},
+	})
+	if strings.Contains(gotFilteredMerge, "SYMLINK_SECRET") || strings.Contains(gotFilteredMerge, "blocked-sym-1") {
+		t.Errorf("BuildTransmuteSeed leaked symlink-ignored MergeSessions entry:\n%s", gotFilteredMerge)
+	}
+	if !strings.Contains(gotFilteredMerge, "public answer") {
+		t.Errorf("BuildTransmuteSeed dropped allowed primary content:\n%s", gotFilteredMerge)
+	}
+
+	// ExcludedProject & HarnessExcluded on direct Go APIs.
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "forbidden-corp")
+	exclSess := model.Session{
+		Harness:  "claude",
+		ID:       "excl-1",
+		Project:  "work/forbidden-corp",
+		Messages: []model.Message{{Role: model.RoleUser, Text: "EXCLUDED_PROJECT_SECRET"}},
+	}
+	if _, err := WriteTransmuteSpineFile(exclSess, TransmuteOptions{Target: "antigravity"}); err == nil {
+		t.Error("WriteTransmuteSpineFile allowed ExcludedProject session, want error")
+	}
+	if seed := BuildTransmuteSeed(allowedSess, TransmuteOptions{MergeSessions: []model.Session{exclSess}}); strings.Contains(seed, "EXCLUDED_PROJECT_SECRET") || strings.Contains(seed, "excl-1") {
+		t.Errorf("BuildTransmuteSeed leaked ExcludedProject merge session:\n%s", seed)
+	}
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "codex")
+	exclHarnessSess := model.Session{
+		Harness:  "codex",
+		ID:       "cx-excl-1",
+		Messages: []model.Message{{Role: model.RoleUser, Text: "EXCLUDED_HARNESS_SECRET"}},
+	}
+	if _, err := WriteTransmuteSpineFile(exclHarnessSess, TransmuteOptions{Target: "antigravity"}); err == nil {
+		t.Error("WriteTransmuteSpineFile allowed HarnessExcluded session, want error")
+	}
+	if seed := BuildTransmuteSeed(exclHarnessSess, TransmuteOptions{}); strings.Contains(seed, "EXCLUDED_HARNESS_SECRET") {
+		t.Errorf("BuildTransmuteSeed leaked HarnessExcluded primary session:\n%s", seed)
+	}
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
 }

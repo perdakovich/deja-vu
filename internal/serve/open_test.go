@@ -1165,11 +1165,20 @@ func TestDesktopLauncherSpawnViaHerdrUDSProtocolAndFallbacks(t *testing.T) {
 		SpinePath: "/tmp/spine.md",
 	}
 
-	// 1. Happy path: CWD workspace affinity + tab.create WITHOUT label + agent_pane_busy retry + agent.rename(nil).
+	// 1. Happy path: CWD workspace affinity + tab.create WITHOUT label + agent_pane_busy retry + 6-attempt agent.rename(nil) + pane-unique temp name.
+	if herdrAgentStartIOTimeout <= 15*time.Second {
+		t.Fatalf("herdrAgentStartIOTimeout = %v, must exceed 15000ms server timeout_ms (want 20s)", herdrAgentStartIOTimeout)
+	}
+	n1 := buildHerdrTempAgentName("w5:p9", "c004c51d", "c004c51d4d39d62b")
+	n2 := buildHerdrTempAgentName("w5:p10", "c004c51d", "c004c51d4d39d62b")
+	if n1 == n2 || !strings.Contains(n1, "w5-p9") || len(n1) > 32 {
+		t.Fatalf("concurrent fork temp names collided or missing pane slug: n1=%q n2=%q", n1, n2)
+	}
+
 	mu.Lock()
 	calls = nil
 	busyLeft = 2
-	renamePending = 1
+	renamePending = 6
 	startFail = false
 	agentListItems = []map[string]any{
 		{"agent": "agy", "pane_id": "w5:p1", "workspace_id": "w5", "cwd": subWorkDir},
@@ -1193,6 +1202,7 @@ func TestDesktopLauncherSpawnViaHerdrUDSProtocolAndFallbacks(t *testing.T) {
 
 	var sawTabCreate, sawAgentStart, sawAgentRename bool
 	startAttempts := 0
+	renameAttempts := 0
 	for _, c := range gotCalls {
 		switch c.Method {
 		case "tab.create":
@@ -1210,11 +1220,12 @@ func TestDesktopLauncherSpawnViaHerdrUDSProtocolAndFallbacks(t *testing.T) {
 				t.Errorf("unexpected agent.start params: %+v", c.Params)
 			}
 			name, _ := c.Params["name"].(string)
-			if !strings.HasPrefix(name, "tm-") {
-				t.Errorf("agent.start transient name = %q, want tm-* prefix", name)
+			if !strings.HasPrefix(name, "tm-w5-p9-") {
+				t.Errorf("agent.start transient name = %q, want tm-w5-p9-* prefix", name)
 			}
 		case "agent.rename":
 			sawAgentRename = true
+			renameAttempts++
 			if c.Params["target"] != "w5:p9" {
 				t.Errorf("agent.rename target = %v, want w5:p9", c.Params["target"])
 			}
@@ -1223,8 +1234,8 @@ func TestDesktopLauncherSpawnViaHerdrUDSProtocolAndFallbacks(t *testing.T) {
 			}
 		}
 	}
-	if !sawTabCreate || !sawAgentStart || !sawAgentRename || startAttempts != 3 {
-		t.Fatalf("expected tab.create + 3 agent.start attempts + agent.rename, got calls=%+v", gotCalls)
+	if !sawTabCreate || !sawAgentStart || !sawAgentRename || startAttempts != 3 || renameAttempts != 7 {
+		t.Fatalf("expected tab.create + 3 agent.start attempts + 7 agent.rename attempts, got start=%d rename=%d calls=%+v", startAttempts, renameAttempts, gotCalls)
 	}
 
 	// 2. HERDR_WORKSPACE_ID env fallback when no CWD match exists.

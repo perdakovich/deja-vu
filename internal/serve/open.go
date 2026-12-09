@@ -43,6 +43,7 @@ const (
 	gbHTTPTimeout            = 3 * time.Second
 	herdrDialTimeout         = 150 * time.Millisecond
 	herdrIOTimeout           = 150 * time.Millisecond
+	herdrAgentStartIOTimeout = 20 * time.Second
 	envDejaHerdrSock         = "DEJA_HERDR_SOCK"
 	envHerdrSocket           = "HERDR_SOCKET_PATH"
 )
@@ -1761,7 +1762,7 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 		return OpenResponse{}, errors.New("herdr tab.create returned empty pane_id")
 	}
 
-	tempName := buildHerdrTempAgentName(spec.ShortID, spec.ID)
+	tempName := buildHerdrTempAgentName(paneID, spec.ShortID, spec.ID)
 	startParams := map[string]any{
 		"name":       tempName,
 		"kind":       spec.AgentKind,
@@ -1772,7 +1773,7 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 	retryDeadline := time.Now().Add(3500 * time.Millisecond)
 	var startErr error
 	for {
-		_, startErr = herdrRPCCallTimeout(ctx, sockPath, "deja-tm-start", "agent.start", startParams, 10*time.Second)
+		_, startErr = herdrRPCCallTimeout(ctx, sockPath, "deja-tm-start", "agent.start", startParams, herdrAgentStartIOTimeout)
 		if startErr == nil {
 			break
 		}
@@ -1799,7 +1800,7 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 	}
 
 	// herdr-fork C3 #2: clear transient agent launch handle so herdr-pulse owns dynamic naming.
-	for attempt := range 3 {
+	for attempt := range 8 {
 		_, renErr := herdrRPCCallTimeout(ctx, sockPath, "deja-tm-rename", "agent.rename", map[string]any{
 			"target": paneID,
 			"name":   nil,
@@ -1807,8 +1808,16 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 		if renErr == nil || !isHerdrErrorCode(renErr, "agent_launch_pending") {
 			break
 		}
-		if attempt < 2 {
-			time.Sleep(40 * time.Millisecond)
+		if attempt < 7 {
+			timer := time.NewTimer(80 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
 
@@ -1869,23 +1878,54 @@ func (l *DesktopLauncher) resolveHerdrWorkspaceAffinity(ctx context.Context, soc
 	return ""
 }
 
-func buildHerdrTempAgentName(shortID, fullID string) string {
-	raw := strings.TrimSpace(shortID)
-	if raw == "" {
-		raw = strings.TrimSpace(fullID)
-	}
+func sanitizeHerdrNamePart(raw string, maxLen int) string {
 	var b strings.Builder
-	b.WriteString("tm-")
-	for _, r := range strings.ToLower(raw) {
+	prevSep := true
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
 		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
 			b.WriteRune(r)
+			prevSep = false
+		case r == '_':
+			if !prevSep {
+				b.WriteByte('_')
+				prevSep = true
+			}
+		case r == '-' || r == ':' || r == '.':
+			if !prevSep {
+				b.WriteByte('-')
+				prevSep = true
+			}
 		}
-		if b.Len() >= 20 {
+		if maxLen > 0 && b.Len() >= maxLen {
 			break
 		}
 	}
-	res := strings.TrimRight(b.String(), "-_")
+	return strings.Trim(b.String(), "-_")
+}
+
+func buildHerdrTempAgentName(paneID, shortID, fullID string) string {
+	rawID := strings.TrimSpace(shortID)
+	if rawID == "" {
+		rawID = strings.TrimSpace(fullID)
+	}
+	paneSlug := sanitizeHerdrNamePart(paneID, 12)
+	idSlug := sanitizeHerdrNamePart(rawID, 14)
+
+	var b strings.Builder
+	b.WriteString("tm")
+	if paneSlug != "" {
+		b.WriteByte('-')
+		b.WriteString(paneSlug)
+	}
+	if idSlug != "" {
+		b.WriteByte('-')
+		b.WriteString(idSlug)
+	}
+	res := b.String()
+	if len(res) > 32 {
+		res = strings.TrimRight(res[:32], "-_")
+	}
 	if len(res) <= 3 {
 		return "tm-deja"
 	}

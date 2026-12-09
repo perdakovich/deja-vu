@@ -21,6 +21,8 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
+	srcpkg "github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
@@ -66,6 +68,7 @@ type TransmuteOptions struct {
 	SpinePath      string            // optional pre-written lossless 0600 spine.md path
 	MergeSources   []TransmuteSource // optional 1+ additional sessions for A + B -> C synthesis
 	MergeSessions  []model.Session   // convenience shorthand when TranscriptPath/WebURL/AtTurn not needed
+	Fresh          bool              // allow explicit same-harness fresh continuation
 }
 
 var transmuteTargetAliases = map[string]string{
@@ -270,10 +273,15 @@ func filterSlicedTouched(origTouched []string, keptMsgs, futureMsgs []model.Mess
 			continue
 		}
 		switch {
-		case messagesMentionPath(keptMsgs, p):
+		case messagesMentionExactPath(keptMsgs, p):
 			addPath(p)
-		case messagesMentionPath(futureMsgs, p):
-			// Touched only in turns > atTurn: drop.
+		case messagesMentionExactPath(futureMsgs, p):
+			// Exact/slash-normalized path was touched exclusively in turns > atTurn:
+			// drop immediately before any basename fallback can collide.
+		case messagesMentionBasename(keptMsgs, p):
+			addPath(p)
+		case messagesMentionBasename(futureMsgs, p):
+			// Basename mentioned only in turns > atTurn: drop.
 		case !hasFileRoles:
 			// Metadata-only Touched without per-turn file role messages or future mention: keep.
 			addPath(p)
@@ -296,22 +304,58 @@ func filterSlicedTouched(origTouched []string, keptMsgs, futureMsgs []model.Mess
 	return out
 }
 
-func messagesMentionPath(msgs []model.Message, rawPath string) bool {
+func containsBoundedPath(text, needle string, bareName bool) bool {
+	if needle == "" || text == "" {
+		return false
+	}
+	start := 0
+	for start < len(text) {
+		idx := strings.Index(text[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		if bareName && pos > 0 {
+			prev := text[pos-1]
+			if prev == '/' || prev == '\\' {
+				start = pos + len(needle)
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func messagesMentionExactPath(msgs []model.Message, rawPath string) bool {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return false
 	}
 	slashP := filepath.ToSlash(p)
-	base := filepath.Base(slashP)
-	checkBase := base != "" && base != "." && base != "/" && strings.Contains(base, ".") && len(base) >= 4
+	bare := !strings.Contains(slashP, "/")
 	for _, m := range msgs {
 		if m.Text == "" {
 			continue
 		}
-		if strings.Contains(m.Text, p) || (slashP != p && strings.Contains(m.Text, slashP)) {
+		if containsBoundedPath(m.Text, p, bare) || (slashP != p && containsBoundedPath(m.Text, slashP, bare)) {
 			return true
 		}
-		if checkBase && strings.Contains(m.Text, base) {
+	}
+	return false
+}
+
+func messagesMentionBasename(msgs []model.Message, rawPath string) bool {
+	slashP := filepath.ToSlash(strings.TrimSpace(rawPath))
+	if slashP == "" {
+		return false
+	}
+	base := filepath.Base(slashP)
+	if base == "" || base == "." || base == "/" || !strings.Contains(base, ".") || len(base) < 4 {
+		return false
+	}
+	for _, m := range msgs {
+		if m.Text != "" && strings.Contains(m.Text, base) {
 			return true
 		}
 	}
@@ -337,7 +381,41 @@ type contestedFileEntry struct {
 	sources     []string
 }
 
-func collectTransmuteSources(primary model.Session, opts TransmuteOptions, strictSlice bool) ([]resolvedTransmuteSource, error) {
+func isTransmutePathBlocked(pol policy.Policy, project, rawPath string, dirCache map[string]string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false
+	}
+	cleanP := filepath.Clean(trimmed)
+	resolvedP := ""
+	if rp, err := filepath.EvalSymlinks(cleanP); err == nil {
+		resolvedP = rp
+	}
+	return pol.IgnoredCached(cleanP, resolvedP, project, dirCache)
+}
+
+func isTransmuteSessionBlocked(pol policy.Policy, s model.Session, transcriptPath string, dirCache map[string]string) bool {
+	if srcpkg.HarnessExcluded(s.Harness) {
+		return true
+	}
+	if proj := strings.TrimSpace(s.Project); proj != "" {
+		if srcpkg.ExcludedProject(proj) || !pol.Allows(policy.ActivationSearch, proj) {
+			return true
+		}
+	}
+	if isTransmutePathBlocked(pol, s.Project, s.Path, dirCache) {
+		return true
+	}
+	if isTransmutePathBlocked(pol, s.Project, transcriptPath, dirCache) {
+		return true
+	}
+	return false
+}
+
+func collectTransmuteSources(primary model.Session, opts TransmuteOptions, strict bool) ([]resolvedTransmuteSource, error) {
+	pol := policy.Load()
+	dirCache := make(map[string]string, 8)
+
 	rawList := make([]TransmuteSource, 0, 1+len(opts.MergeSources)+len(opts.MergeSessions))
 	rawList = append(rawList, TransmuteSource{
 		Session:        primary,
@@ -351,15 +429,21 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 	}
 
 	out := make([]resolvedTransmuteSource, 0, len(rawList))
-	for idx, item := range rawList {
+	for _, item := range rawList {
 		s := item.Session
+		if isTransmuteSessionBlocked(pol, s, item.TranscriptPath, dirCache) {
+			if strict {
+				return nil, errors.New("session withheld by policy")
+			}
+			continue
+		}
 		sliced := s
 		totalTurns := 0
 		if item.AtTurn > 0 {
 			var err error
 			sliced, totalTurns, err = SliceSessionAtTurn(s, item.AtTurn)
 			if err != nil {
-				if strictSlice {
+				if strict {
 					return nil, err
 				}
 				sp := inspect.BuildSpine(s)
@@ -373,9 +457,14 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 		}
 
 		trPath := strings.TrimSpace(item.TranscriptPath)
+		if trPath != "" && isTransmutePathBlocked(pol, s.Project, trPath, dirCache) {
+			trPath = ""
+		}
 		if trPath == "" && !s.IsImported() && strings.TrimSpace(s.Path) != "" {
-			if clean, _, verr := ValidateBucketTranscriptPath(s.Project, s.Path); verr == nil {
-				trPath = clean
+			if clean, resolved, verr := ValidateBucketTranscriptPath(s.Project, s.Path); verr == nil {
+				if !pol.IgnoredCached(clean, resolved, s.Project, dirCache) {
+					trPath = clean
+				}
 			}
 		}
 		webURL := strings.TrimSpace(item.WebURL)
@@ -396,7 +485,7 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			shortSel = fmt.Sprintf("%s@T%d", shortSel, item.AtTurn)
 		}
 		out = append(out, resolvedTransmuteSource{
-			label:          transmuteSourceLabel(idx),
+			label:          transmuteSourceLabel(len(out)),
 			raw:            s,
 			sliced:         sliced,
 			atTurn:         item.AtTurn,
@@ -1131,9 +1220,28 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		}
 	}
 
+	pol := policy.Load()
+	dirCache := make(map[string]string, 8)
+	if isTransmuteSessionBlocked(pol, s, opts.TranscriptPath, dirCache) {
+		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
+	}
+
 	sources, _ := collectTransmuteSources(s, opts, false)
+	if len(sources) == 0 {
+		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
+	}
 	sharedTurns, lcaSpec := computeTransmuteLCA(sources)
 	provHdr := buildProvenanceHeader(sources, target, lcaSpec)
+	if pointerMode && budget >= 1024 && len(provHdr) > budget/2 {
+		// On massive (20..64-way) UUID merges, cap inline argv src= list to half the
+		// pointer budget so line 1 stays valid and leaves room for @spineFilePath,
+		// Goal, capped Source summary, and quoted tail; @spineFilePath carries the
+		// full unclipped provenance header on line 1.
+		maxProvLen := budget / 2
+		for cut := len(sources) - 1; cut >= 2 && len(provHdr) > maxProvLen; cut-- {
+			provHdr = buildProvenanceHeader(sources[:cut], target, lcaSpec)
+		}
+	}
 
 	var hdr strings.Builder
 	hdr.WriteString(provHdr)
@@ -1146,10 +1254,17 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	}
 	baseShortSel := transmuteSelector(primary.raw.Harness, primary.raw.ID)
 	dateStr := sessionDateRFC3339(primary.sliced)
+	cleanGoal := cleanSingleLine(opts.Goal)
 
 	if len(sources) == 1 {
 		fmt.Fprintf(&hdr, "You are continuing a %s session (%s, updated %s) in %s.\n",
 			cleanSingleLine(harness), cleanSingleLine(baseShortSel), dateStr, cleanSingleLine(target))
+		if spineFilePath != "" {
+			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
+		}
+		if cleanGoal != "" {
+			fmt.Fprintf(&hdr, "Goal: %s\n", clipRunes(cleanGoal, 240))
+		}
 		if primary.atTurn > 0 {
 			fmt.Fprintf(&hdr, "Forked at: turn %d of %d\n", primary.atTurn, primary.totalTurns)
 		}
@@ -1164,33 +1279,49 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 				fmt.Fprintf(&hdr, "Source URL: %s\n", safeURL)
 			}
 		}
-		if spineFilePath != "" {
-			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
-		}
 		if safePath := cleanHeaderPath(primary.transcriptPath); safePath != "" {
 			fmt.Fprintf(&hdr, "Transcript file: %s\n", safePath)
 		}
 	} else {
-		labels := make([]string, 0, len(sources))
-		for _, src := range sources {
+		const maxPointerSources = 4
+		labelLimit := len(sources)
+		if pointerMode && labelLimit > maxPointerSources {
+			labelLimit = maxPointerSources
+		}
+		labels := make([]string, 0, labelLimit+1)
+		for _, src := range sources[:labelLimit] {
 			labels = append(labels, fmt.Sprintf("%s=%s", src.label, cleanSingleLine(src.shortSel)))
+		}
+		if len(sources) > labelLimit {
+			labels = append(labels, fmt.Sprintf("+%d more", len(sources)-labelLimit))
 		}
 		fmt.Fprintf(&hdr, "You are synthesizing %d sessions (%s) in %s.\n",
 			len(sources), strings.Join(labels, ", "), cleanSingleLine(target))
-		for _, src := range sources {
-			title := clipRunes(cleanSingleLine(src.raw.Title), 90)
+		if spineFilePath != "" {
+			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
+		}
+		if cleanGoal != "" {
+			fmt.Fprintf(&hdr, "Goal: %s\n", clipRunes(cleanGoal, 240))
+		}
+		shownSources := sources
+		if pointerMode && len(sources) > maxPointerSources {
+			shownSources = sources[:maxPointerSources]
+		}
+		titleCap := 90
+		if pointerMode && len(sources) > maxPointerSources {
+			titleCap = 52
+		}
+		for _, src := range shownSources {
+			title := clipRunes(cleanSingleLine(src.raw.Title), titleCap)
 			if title != "" {
 				fmt.Fprintf(&hdr, "Source %s (%s): %s\n", src.label, cleanSingleLine(src.shortSel), title)
 			} else {
 				fmt.Fprintf(&hdr, "Source %s: %s\n", src.label, cleanSingleLine(src.shortSel))
 			}
 		}
-		if spineFilePath != "" {
-			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
+		if len(sources) > len(shownSources) {
+			fmt.Fprintf(&hdr, "(+%d more sources in @spine)\n", len(sources)-len(shownSources))
 		}
-	}
-	if goal := cleanSingleLine(opts.Goal); goal != "" {
-		fmt.Fprintf(&hdr, "Goal: %s\n", clipRunes(goal, 240))
 	}
 	if baseShortSel != "" {
 		if pointerMode {
@@ -1781,7 +1912,7 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	// returning any 422 status so blocked sessions never leak an existence oracle.
 	for _, item := range requested {
 		ent := findCatalogEntry(snap, item.harness, item.id)
-		if ent == nil || gate.blocked(ent) {
+		if ent == nil || gate.blocked(ent) || srcpkg.ExcludedProject(ent.meta.Project) {
 			return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
 		}
 		pointerPath := ""
@@ -1861,6 +1992,9 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		if len(full.Touched) == 0 && len(ent.meta.Touched) > 0 {
 			full.Touched = ent.meta.Touched
 		}
+		if srcpkg.ExcludedProject(full.Project) || srcpkg.HarnessExcluded(full.Harness) {
+			return OpenResponse{}, http.StatusNotFound, errors.New("session not found")
+		}
 		if sources[i].atTurn > 0 {
 			if _, _, serr := SliceSessionAtTurn(full, sources[i].atTurn); serr != nil {
 				return OpenResponse{}, http.StatusUnprocessableEntity, serr
@@ -1891,6 +2025,7 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		AtTurn:         primary.atTurn,
 		Goal:           req.Goal,
 		MergeSources:   mergeSources,
+		Fresh:          req.Fresh,
 	}
 	spinePath, spineErr := WriteTransmuteSpineFile(primary.full, opts)
 	if spineErr == nil && spinePath != "" {
