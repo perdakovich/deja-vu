@@ -15,6 +15,7 @@ type parsedTopic struct {
 	slug         string
 	title        string
 	domain       string
+	board        string
 	updatedTime  time.Time
 	updatedStr   string
 	c1Summary    string
@@ -201,6 +202,10 @@ func parseTopicMetaLine(t *parsedTopic, line string) {
 		}
 	case "domain":
 		t.domain = safeLine(val)
+	case "board":
+		if b := normalizeTopicBoard(val); b != "" {
+			t.board = b
+		}
 	case "updated":
 		if parsed, ok := parseTopicTime(val); ok {
 			t.updatedTime = parsed
@@ -419,6 +424,7 @@ func topicCardFromSummary(ts TopicSummary) *TopicCard {
 		Title:         ts.Title,
 		Kind:          ts.Kind,
 		Domain:        ts.Domain,
+		Board:         ts.Board,
 		Updated:       ts.LastActive,
 		EpisodeCount:  ts.EpisodeCount,
 		SubsumedTags:  slices.Clone(ts.SubsumedTags),
@@ -482,6 +488,7 @@ func (c *catalogSnapshot) buildTopicCard(t parsedTopic) *TopicCard {
 		Title:         t.title,
 		Kind:          "curated",
 		Domain:        t.domain,
+		Board:         t.board,
 		Updated:       t.updatedStr,
 		EpisodeCount:  episodeCount,
 		SubsumedTags:  subsumed,
@@ -681,4 +688,24 @@ func containsBoundedPhrase(haystack, alias string, requireRight bool) bool {
 
 func isAlphaNumRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func normalizeTopicBoard(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), "`\"'")
+	if fields := strings.Fields(s); len(fields) > 0 {
+		s = strings.Trim(fields[0], "`\"',;()[]{}")
+	}
+	s = strings.TrimSpace(strings.TrimLeft(s, "#"))
+	if s == "" || strings.ContainsAny(s, "<>/\\") {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "none", "n/a", "-", "off", "false":
+		return ""
+	}
+	clean := safePath(s)
+	if clean == "" {
+		return ""
+	}
+	return "#" + clean
 }

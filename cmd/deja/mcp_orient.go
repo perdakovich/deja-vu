@@ -283,7 +283,8 @@ func computeOrientForClient(dir, cwd, project, sid string, limit int, activation
 	coupled := orientCoChangePairsForClient(dir, scope, cwd, files, activation, clientName)
 	fixes := orientProjectFixesForClient(dir, scope, cwd, activation, clientName)
 	corrections := orientProjectCorrectionsForClient(dir, scope, activation, clientName)
-	text, count := renderOrientSections(where, recoveryText, deferredText, repoEntries, cmds, files, limit, coupled, fixes, corrections)
+	topicIndex := orientWikiTopicsForClient(cwd, activation, clientName)
+	text, count := renderOrientSections(where, recoveryText, deferredText, repoEntries, topicIndex, cmds, files, limit, coupled, fixes, corrections)
 	if !framed {
 		text = unwrapOrientFrame(text)
 	}
@@ -306,7 +307,7 @@ func cutOrientFrame(s string) (string, string, bool) {
 	return "", s, false
 }
 
-func renderOrientSections(where, recoveryText, deferredText string, repoEntries []sources.RepoEntry, cmds []howEntry, files []orientFile, limit int, coupled, fixes, corrections []string) (string, int) {
+func renderOrientSections(where, recoveryText, deferredText string, repoEntries []sources.RepoEntry, topicIndex string, cmds []howEntry, files []orientFile, limit int, coupled, fixes, corrections []string) (string, int) {
 	var b strings.Builder
 	if recoveryText != "" {
 		b.WriteString(recoveryText + "\n\n")
@@ -329,6 +330,9 @@ func renderOrientSections(where, recoveryText, deferredText string, repoEntries 
 			}
 			fmt.Fprintf(&b, "- [%s] %s\n", e.Kind, search.SafeLine(e.Text))
 		}
+	}
+	if topicIndex != "" {
+		fmt.Fprintln(&b, topicIndex)
 	}
 	if len(cmds) > 0 {
 		fmt.Fprintln(&b, "commands, by how many sessions ran them:")
@@ -410,6 +414,90 @@ func orientRepoMemory(cwd, act string) []sources.RepoEntry {
 		return entries[i].Date > entries[j].Date
 	})
 	return entries
+}
+
+func orientWikiTopicsForClient(cwd, activation, clientName string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	root := sources.RepoRoot(cwd)
+	if root == "" {
+		return ""
+	}
+	pol := policy.Load()
+	if !wikiTopicRepoAllowed(pol, activation, clientName, root) {
+		return ""
+	}
+	topicsDir := filepath.Join(root, "wiki", "topics")
+	entries, err := os.ReadDir(topicsDir)
+	if err != nil {
+		return ""
+	}
+	type item struct {
+		slug  string
+		board string
+	}
+	var cards []item
+	for i, de := range entries {
+		if i >= 64 || de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		low := strings.ToLower(name)
+		if !strings.HasSuffix(low, ".md") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") ||
+			low == "readme.md" || low == "index.md" {
+			continue
+		}
+		raw, err := readBoundedTopicFile(filepath.Join(topicsDir, name))
+		if err != nil || raw == "" {
+			continue
+		}
+		slug := search.SafePath(strings.TrimSuffix(name, filepath.Ext(name)))
+		if slug == "" {
+			continue
+		}
+		cards = append(cards, item{slug: slug, board: parseWikiTopicBoard(raw)})
+	}
+	if len(cards) == 0 {
+		return ""
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].slug < cards[j].slug })
+	if len(cards) <= 8 {
+		parts := make([]string, 0, len(cards))
+		for _, c := range cards {
+			if c.board != "" {
+				parts = append(parts, c.slug+" [Board: "+c.board+"]")
+			} else {
+				parts = append(parts, c.slug)
+			}
+		}
+		return "wiki/topics/ index: " + strings.Join(parts, ", ")
+	}
+	byBoard := map[string][]string{}
+	var boards []string
+	var unmapped []string
+	for _, c := range cards {
+		if c.board == "" {
+			unmapped = append(unmapped, c.slug)
+			continue
+		}
+		if len(byBoard[c.board]) == 0 {
+			boards = append(boards, c.board)
+		}
+		byBoard[c.board] = append(byBoard[c.board], c.slug)
+	}
+	if len(boards) == 0 {
+		return truncateToolLine("wiki/topics/ index: "+strings.Join(unmapped, ", "), 320)
+	}
+	sort.Strings(boards)
+	groups := make([]string, 0, len(boards)+1)
+	for _, b := range boards {
+		groups = append(groups, b+" ("+strings.Join(byBoard[b], ", ")+")")
+	}
+	if len(unmapped) > 0 {
+		groups = append(groups, "unmapped ("+strings.Join(unmapped, ", ")+")")
+	}
+	return truncateToolLine("wiki/topics/ index: "+strings.Join(groups, " · "), 560)
 }
 
 const orientRecentCommandWindow = 30 * 24 * time.Hour

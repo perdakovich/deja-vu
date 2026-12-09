@@ -176,6 +176,7 @@ type TopicSummary struct {
 	Title            string         `json:"title"`
 	Kind             string         `json:"kind"`                        // "curated" | "emergent"
 	Domain           string         `json:"domain,omitempty"`            // e.g. "infra", "code", "research", or 5C Domain
+	Board            string         `json:"board,omitempty"`             // normalized Phorge board tag, e.g. "#gb"
 	Query            string         `json:"query"`                       // always "+topic:<slug>"
 	Summary          string         `json:"summary"`                     // 1-line C1 summary or newest settled exemplar
 	LatestConclusion string         `json:"latest_conclusion,omitempty"` // newest substantive meta.Settled
@@ -252,6 +253,7 @@ type TopicCard struct {
 	Title         string         `json:"title"`
 	Kind          string         `json:"kind,omitempty"`
 	Domain        string         `json:"domain"`
+	Board         string         `json:"board,omitempty"`
 	Updated       string         `json:"updated"`
 	EpisodeCount  int            `json:"episode_count,omitempty"`
 	C1Summary     string         `json:"c1_summary"`

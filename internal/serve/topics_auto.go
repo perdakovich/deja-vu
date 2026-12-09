@@ -389,6 +389,7 @@ func topicContainsText(ts TopicSummary, needle string) bool {
 	if containsFoldFast(ts.Slug, needle) ||
 		containsFoldFast(ts.Title, needle) ||
 		containsFoldFast(ts.Domain, needle) ||
+		containsFoldFast(ts.Board, needle) ||
 		containsFoldFast(ts.Summary, needle) ||
 		containsFoldFast(ts.LatestConclusion, needle) {
 		return true
@@ -1898,8 +1899,10 @@ func materializeTopicSummary(
 	activityScore = math.Round(activityScore*10.0) / 10.0
 
 	curatedUpdated := ""
+	board := ""
 	if cand.curated != nil {
 		curatedUpdated = cand.curated.updatedStr
+		board = cand.curated.board
 	}
 
 	var driftEps []DriftEpisode
@@ -1929,6 +1932,7 @@ func materializeTopicSummary(
 		Title:            safeLine(cand.title),
 		Kind:             cand.kind,
 		Domain:           safeLine(cand.domain),
+		Board:            board,
 		Query:            "+topic:" + cand.slug,
 		Summary:          safeLine(summary),
 		LatestConclusion: safeLine(latestConclusion),

@@ -149,6 +149,10 @@ func collectPromptDirectAdvisories(dir, cwd, sessionID, asked string, readOnly, 
 	if rmLine, rmTok := promptRepoMemoryLine(cwd, asked, seen); rmLine != "" {
 		items = append(items, promptAdvisoryItem{line: rmLine, tokens: nonEmptyTokens(rmTok)})
 	}
+	wtLine, wtCard, wtToks := promptWikiTopicLine(cwd, asked, seen)
+	if wtLine != "" {
+		items = append(items, promptAdvisoryItem{line: wtLine, tokens: nonEmptyTokens(wtToks...)})
+	}
 	if fxLine, fxTok := promptErrorFixLine(dir, cwd, asked, seen); fxLine != "" {
 		items = append(items, promptAdvisoryItem{line: fxLine, tokens: nonEmptyTokens(fxTok)})
 	}
@@ -158,6 +162,15 @@ func collectPromptDirectAdvisories(dir, cwd, sessionID, asked string, readOnly, 
 	}
 	namedSourceFile := false
 	if fbLine, fbToks := promptFileBriefLineIn(dir, cwd, asked, seen, skip); fbLine != "" {
+		if wtCard != "" && strings.Contains(fbLine, wikiTopicLabelPrefix+wtCard) {
+			filtered := items[:0]
+			for _, it := range items {
+				if it.line != wtLine {
+					filtered = append(filtered, it)
+				}
+			}
+			items = filtered
+		}
 		items = append(items, promptAdvisoryItem{line: fbLine, tokens: nonEmptyTokens(fbToks...)})
 		if head, _, _ := strings.Cut(fbLine, " — "); isLocalizableSourcePath(head, filepath.Base(head)) {
 			namedSourceFile = true
@@ -644,6 +657,25 @@ func promptRepoMemoryLine(cwd, asked string, seen map[string]bool) (string, stri
 		return line, tok
 	}
 	return "", ""
+}
+
+func promptWikiTopicLine(cwd, asked string, seen map[string]bool) (string, string, []string) {
+	pol := policy.Load()
+	used := func(candidate string) bool {
+		if len(seen) == 0 {
+			return false
+		}
+		pTok := "prompt:wt:" + shortHash(candidate)
+		tTok := "tool:" + shortHash(dedupeFact(candidate))
+		return seen[pTok] || seen[tTok]
+	}
+	line, cardName, ok := wikiTopicDecisionForPrompt(cwd, asked, pol, used)
+	if !ok || line == "" {
+		return "", "", nil
+	}
+	pTok := "prompt:wt:" + shortHash(line)
+	tTok := "tool:" + shortHash(dedupeFact(line))
+	return line, cardName, []string{pTok, tTok}
 }
 
 func promptErrorFixLine(dir, cwd, asked string, seen map[string]bool) (string, string) {

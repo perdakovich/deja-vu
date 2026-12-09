@@ -3,14 +3,19 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
-const wikiTopicLabelPrefix = " — in wiki/topics/"
+const (
+	wikiTopicLabelPrefix  = " — in wiki/topics/"
+	wikiTopicPromptPrefix = "topic wiki/topics/"
+)
 
 type wikiC3Item struct {
 	title string
@@ -64,7 +69,11 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 	if len(items) == 0 {
 		return "", false
 	}
-	prefix := wikiTopicLabelPrefix + cardName + ": [C3] "
+	boardTag := ""
+	if b := parseWikiTopicBoard(rawCard); b != "" {
+		boardTag = " [Board: " + b + "]"
+	}
+	prefix := wikiTopicLabelPrefix + cardName + boardTag + ": [C3] "
 	isTest := isTestFilePath(path)
 	for _, item := range items {
 		isGate := strings.Contains(strings.ToLower(item.title), "verification gate")
@@ -208,10 +217,75 @@ func readBoundedTopicFile(p string) (string, error) {
 	return string(b), nil
 }
 
+func parseWikiTopicBoard(rawCard string) string {
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			break
+		}
+		k, v, ok := strings.Cut(trim, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "board") {
+			continue
+		}
+		if b := normalizeWikiBoardSlug(v); b != "" {
+			return b
+		}
+	}
+	return ""
+}
+
+func normalizeWikiBoardSlug(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), "`\"'")
+	if fields := strings.Fields(s); len(fields) > 0 {
+		s = strings.Trim(fields[0], "`\"',;()[]{}")
+	}
+	s = strings.TrimSpace(strings.TrimLeft(s, "#"))
+	if s == "" || strings.ContainsAny(s, "<>/\\") {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "none", "n/a", "-", "off", "false":
+		return ""
+	}
+	clean := search.SafePath(s)
+	if clean == "" {
+		return ""
+	}
+	return "#" + clean
+}
+
+func expandWikiTilde(line, homeSlash string) string {
+	if homeSlash == "" || !strings.Contains(line, "~/") {
+		return line
+	}
+	homeSlash = strings.TrimRight(homeSlash, "/")
+	var b strings.Builder
+	b.Grow(len(line) + len(homeSlash))
+	for i := 0; i < len(line); i++ {
+		if line[i] == '~' && i+1 < len(line) && line[i+1] == '/' && (i == 0 || isSubpathBoundary(line[i-1], true) || line[i-1] == '=') {
+			b.WriteString(homeSlash)
+			continue
+		}
+		b.WriteByte(line[i])
+	}
+	return b.String()
+}
+
 func scoreTopicC4Match(markdown, rootSlash, subPrefix string) int {
 	inC4 := false
 	best := 0
 	absNeedle := rootSlash + "/" + subPrefix
+	rootBase := ""
+	if rootSlash != "" {
+		rootBase = filepath.Base(filepath.FromSlash(rootSlash))
+		if rootBase == "." || rootBase == "/" {
+			rootBase = ""
+		}
+	}
+	homeSlash := ""
+	if h := strings.TrimSpace(sources.Home()); h != "" {
+		homeSlash = filepath.ToSlash(filepath.Clean(h))
+	}
 	for line := range strings.SplitSeq(markdown, "\n") {
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "## ") {
@@ -222,17 +296,21 @@ func scoreTopicC4Match(markdown, rootSlash, subPrefix string) int {
 		if !inC4 || trim == "" || trim == "---" {
 			continue
 		}
+		norm := expandWikiTilde(trim, homeSlash)
 		matched := false
-		if rootSlash != "" && containsBoundedSubpath(trim, absNeedle) {
+		if rootSlash != "" && containsBoundedSubpath(norm, absNeedle) {
 			matched = true
-		} else if !strings.Contains(trim, "file:///") && containsBoundedSubpath(trim, subPrefix) {
+		} else if rootBase != "" && strings.Contains(trim, "~/") &&
+			(containsBoundedSubpath(trim, "~/Projects/"+rootBase+"/"+subPrefix) || containsBoundedSubpath(trim, "~/"+rootBase+"/"+subPrefix)) {
+			matched = true
+		} else if !strings.Contains(norm, "file:///") && containsBoundedSubpath(norm, subPrefix) {
 			matched = true
 		}
 		if !matched {
 			continue
 		}
 		low := strings.ToLower(trim)
-		if strings.Contains(low, "subsystem root") || strings.Contains(low, "package root") {
+		if strings.Contains(low, "subsystem root") || strings.Contains(low, "package root") || strings.Contains(low, "source root") || strings.Contains(low, "repository root") {
 			if best < 2 {
 				best = 2
 			}
@@ -407,4 +485,360 @@ func appendUniqueString(list []string, s string) []string {
 		}
 	}
 	return append(list, s)
+}
+
+var promptTopicCueWords = map[string]bool{
+	"topic": true, "topics": true,
+	"топик": true, "топика": true, "топику": true, "топиком": true, "топике": true, "топики": true,
+}
+
+var genericPromptTopicWords = map[string]bool{
+	"audio": true, "browser": true, "bridge": true, "client": true,
+	"comprehension": true, "config": true, "daemon": true, "desktop": true,
+	"doctor": true, "go": true, "guard": true, "health": true, "memory": true,
+	"plugin": true, "proxy": true, "router": true, "search": true,
+	"server": true, "status": true, "system": true, "ui": true, "window": true,
+}
+
+type promptTopicToken struct {
+	low  string
+	cued bool
+}
+
+func extractPromptTopicTokens(asked string) ([]promptTopicToken, bool) {
+	var out []promptTopicToken
+	anyCue := false
+	prevCue := false
+	for _, raw := range promptPathTokens(asked) {
+		lowRaw := strings.ToLower(strings.Trim(raw, "\"'`(),;!?[]{}<>"))
+		if lowRaw == "" {
+			continue
+		}
+		for _, pfx := range []string{"+topic:", "topic:"} {
+			if after, ok := strings.CutPrefix(lowRaw, pfx); ok {
+				val := strings.Trim(after, "\"'`(),:;!?[]{}<>.~#")
+				anyCue = true
+				if val != "" && !strings.Contains(val, "/") {
+					out = append(out, promptTopicToken{low: val, cued: true})
+					prevCue = false
+				} else {
+					prevCue = true
+				}
+				lowRaw = ""
+				break
+			}
+		}
+		if lowRaw == "" {
+			continue
+		}
+		if strings.HasPrefix(lowRaw, "http://") || strings.HasPrefix(lowRaw, "https://") || strings.HasPrefix(lowRaw, "file://") {
+			prevCue = false
+			continue
+		}
+		if strings.Contains(lowRaw, "/") {
+			prevCue = false
+			continue
+		}
+		clean := strings.Trim(lowRaw, "\"'`(),:;!?[]{}<>.~")
+		if strings.HasPrefix(clean, "#") && len(clean) > 1 {
+			trimmedHash := strings.TrimLeft(clean, "#")
+			r, _ := utf8.DecodeRuneInString(trimmedHash)
+			if r != utf8.RuneError && (r < '0' || r > '9') {
+				clean = trimmedHash
+			}
+		}
+		if clean == "" {
+			prevCue = false
+			continue
+		}
+		if promptTopicCueWords[clean] {
+			anyCue = true
+			prevCue = true
+			continue
+		}
+		out = append(out, promptTopicToken{low: clean, cued: prevCue})
+		prevCue = false
+	}
+	return out, anyCue
+}
+
+func resolvePromptTopicsDir(cwd string, pol policy.Policy, clientName string) (topicsDir, cwdRoot string, inRepo bool) {
+	if strings.TrimSpace(cwd) != "" {
+		cwdRoot = sources.RepoRoot(cwd)
+		if cwdRoot != "" && !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, cwdRoot) {
+			return "", cwdRoot, false
+		}
+		if cwdRoot != "" {
+			cand := filepath.Join(cwdRoot, "wiki", "topics")
+			if st, err := os.Stat(cand); err == nil && st.IsDir() {
+				return cand, cwdRoot, true
+			}
+		}
+	}
+	var fallback string
+	if env, ok := os.LookupEnv(envTopicsDir); ok {
+		if isDisabledDirSetting(env) {
+			return "", cwdRoot, false
+		}
+		fallback = existingDir(strings.TrimSpace(env))
+	} else if home := strings.TrimSpace(sources.Home()); home != "" {
+		fallback = existingDir(filepath.Join(home, "Projects", "beanp", "wiki", "topics"))
+	}
+	if fallback == "" {
+		return "", cwdRoot, false
+	}
+	if topicsRoot := sources.RepoRoot(fallback); topicsRoot != "" && !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, topicsRoot) {
+		return "", cwdRoot, false
+	}
+	return fallback, cwdRoot, false
+}
+
+func wikiTopicRepoAllowed(pol policy.Policy, activation, clientName, root string) bool {
+	proj := sources.RepoMemoryProject(root)
+	if !pol.Allows(activation, proj) {
+		return false
+	}
+	if !clientAllowsProjectStrict(pol, clientName, proj) {
+		rs, _ := resolveQueryScope(QueryScopeInput{CWD: root, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, rs.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWikiTopicSlugsAndAliases(fileSlug, rawCard string) (primary []string, aliases []string) {
+	addKey := func(dst []string, raw string) []string {
+		s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "`\"'"))
+		if s == "" || strings.ContainsAny(s, "<>/\\") {
+			return dst
+		}
+		dst = appendUniqueString(dst, s)
+		if !strings.Contains(s, " ") {
+			dst = appendUniqueString(dst, strings.ReplaceAll(s, "_", "-"))
+			dst = appendUniqueString(dst, strings.ReplaceAll(s, "-", "_"))
+		}
+		return dst
+	}
+	primary = addKey(primary, fileSlug)
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			break
+		}
+		k, v, ok := strings.Cut(trim, ":")
+		if !ok {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "topic":
+			primary = addKey(primary, val)
+		case "aliases":
+			for item := range strings.SplitSeq(val, ",") {
+				aliases = addKey(aliases, item)
+			}
+		}
+	}
+	return primary, aliases
+}
+
+func topicCardMatchesRepoRoot(rawCard, fileSlug, cwdRoot string) bool {
+	if cwdRoot == "" {
+		return false
+	}
+	rootSlash := filepath.ToSlash(filepath.Clean(cwdRoot))
+	repoBase := strings.ToLower(filepath.Base(cwdRoot))
+	slugLow := strings.ToLower(fileSlug)
+	if repoBase != "" && (slugLow == repoBase ||
+		(len(slugLow) >= 3 && (strings.HasPrefix(repoBase, slugLow+"-") || strings.HasPrefix(slugLow, repoBase+"-")))) {
+		return true
+	}
+	homeSlash := ""
+	if h := strings.TrimSpace(sources.Home()); h != "" {
+		homeSlash = filepath.ToSlash(filepath.Clean(h))
+	}
+	inC4 := false
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			low := strings.ToLower(trim)
+			inC4 = strings.HasPrefix(low, "## 4.") || strings.Contains(low, "(c4)") || strings.Contains(low, "connections")
+			continue
+		}
+		if !inC4 || trim == "" || trim == "---" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(trim), "sibling topic") {
+			continue
+		}
+		norm := expandWikiTilde(trim, homeSlash)
+		if containsBoundedSubpath(norm, rootSlash) {
+			return true
+		}
+	}
+	return false
+}
+
+func scorePromptTopicKey(toks []promptTopicToken, key string, baseScore int) (score, pos int) {
+	if key == "" || utf8.RuneCountInString(key) < 2 {
+		return 0, 0
+	}
+	if strings.Contains(key, " ") {
+		parts := strings.Fields(key)
+		if len(parts) < 2 || len(toks) < len(parts) {
+			return 0, 0
+		}
+		for i := 0; i <= len(toks)-len(parts); i++ {
+			ok := true
+			for j, p := range parts {
+				if toks[i+j].low != p {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			sc := baseScore + 20
+			if toks[i].cued {
+				sc = 310
+			}
+			return sc, i
+		}
+		return 0, 0
+	}
+	if promptTopicCueWords[key] {
+		return 0, 0
+	}
+	for i, pt := range toks {
+		if pt.low != key {
+			continue
+		}
+		if genericPromptTopicWords[key] && !pt.cued {
+			continue
+		}
+		sc := baseScore
+		if strings.ContainsAny(key, "-_") {
+			sc += 15
+		}
+		if pt.cued {
+			sc = 300 + (baseScore / 10)
+		}
+		return sc, i
+	}
+	return 0, 0
+}
+
+func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(string) bool) (string, string, bool) {
+	if strings.TrimSpace(asked) == "" {
+		return "", "", false
+	}
+	toks, anyCue := extractPromptTopicTokens(asked)
+	if len(toks) == 0 {
+		return "", "", false
+	}
+	clientName := activeClientForPolicy()
+	topicsDir, cwdRoot, inRepo := resolvePromptTopicsDir(cwd, pol, clientName)
+	if topicsDir == "" {
+		return "", "", false
+	}
+	entries, err := os.ReadDir(topicsDir)
+	if err != nil {
+		return "", "", false
+	}
+	type topicMatch struct {
+		cardName string
+		rawCard  string
+		score    int
+		pos      int
+		keyLen   int
+	}
+	lowAsked := strings.ToLower(asked)
+	var matches []topicMatch
+	for i, de := range entries {
+		if i >= 64 || de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		lowName := strings.ToLower(name)
+		if !strings.HasSuffix(lowName, ".md") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") ||
+			lowName == "readme.md" || lowName == "index.md" {
+			continue
+		}
+		if strings.Contains(lowAsked, "wiki/topics/"+lowName) {
+			continue
+		}
+		rawCard, err := readBoundedTopicFile(filepath.Join(topicsDir, name))
+		if err != nil || rawCard == "" {
+			continue
+		}
+		fileSlug := strings.TrimSuffix(name, filepath.Ext(name))
+		if !inRepo && cwdRoot != "" && !anyCue && !topicCardMatchesRepoRoot(rawCard, fileSlug, cwdRoot) {
+			continue
+		}
+		primary, aliases := parseWikiTopicSlugsAndAliases(fileSlug, rawCard)
+		bestScore, bestPos, bestKeyLen := 0, len(toks), 0
+		for _, k := range primary {
+			if sc, pos := scorePromptTopicKey(toks, k, 200); sc > bestScore || (sc > 0 && sc == bestScore && (pos < bestPos || (pos == bestPos && len(k) > bestKeyLen))) {
+				bestScore, bestPos, bestKeyLen = sc, pos, len(k)
+			}
+		}
+		for _, k := range aliases {
+			if sc, pos := scorePromptTopicKey(toks, k, 100); sc > bestScore || (sc > 0 && sc == bestScore && (pos < bestPos || (pos == bestPos && len(k) > bestKeyLen))) {
+				bestScore, bestPos, bestKeyLen = sc, pos, len(k)
+			}
+		}
+		if bestScore == 0 {
+			continue
+		}
+		if !inRepo && cwdRoot == "" && bestScore < 300 && !strings.ContainsAny(fileSlug, "-_") && !anyCue {
+			continue
+		}
+		matches = append(matches, topicMatch{
+			cardName: name,
+			rawCard:  rawCard,
+			score:    bestScore,
+			pos:      bestPos,
+			keyLen:   bestKeyLen,
+		})
+	}
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		if matches[i].pos != matches[j].pos {
+			return matches[i].pos < matches[j].pos
+		}
+		if matches[i].keyLen != matches[j].keyLen {
+			return matches[i].keyLen > matches[j].keyLen
+		}
+		return matches[i].cardName < matches[j].cardName
+	})
+	for _, m := range matches {
+		items := parseWikiTopicC3(m.rawCard)
+		if len(items) == 0 {
+			continue
+		}
+		overview := formatWikiTopicC3Overview(items, toolHookDecisionBudget)
+		if overview == "" {
+			continue
+		}
+		boardTag := ""
+		if b := parseWikiTopicBoard(m.rawCard); b != "" {
+			boardTag = " [Board: " + b + "]"
+		}
+		line := wikiTopicPromptPrefix + m.cardName + boardTag + ": [C3] " + overview
+		if used != nil && used(line) {
+			continue
+		}
+		return line, m.cardName, true
+	}
+	return "", "", false
 }
