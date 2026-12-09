@@ -1593,6 +1593,15 @@ func (h *sidecarHandle) sessionMeanVectors(dir string, wantedKeys map[string]boo
 	return out
 }
 
+func (h *sidecarHandle) clearMeanVecCache() {
+	if h == nil {
+		return
+	}
+	h.meanVecMu.Lock()
+	h.meanVecCache = nil
+	h.meanVecMu.Unlock()
+}
+
 // loadDJV2SessionMeanVectors computes L2-normalized mean episode vectors from
 // Path(dir) (+ WALPath(dir)) strictly for session keys in wantedKeys using a
 // single sequential buffered pass (zero per-vid ReadAt syscalls).

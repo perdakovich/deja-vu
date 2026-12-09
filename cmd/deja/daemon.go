@@ -23,7 +23,25 @@ import (
 	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
-const daemonActivityReloadDebounce = 250 * time.Millisecond
+const (
+	daemonActivityReloadDebounce = 250 * time.Millisecond
+	daemonIdleCacheTrimDelay     = 8 * time.Second
+)
+
+func trimDaemonIdleCaches(dir string, eng *serve.Engine) {
+	if eng != nil {
+		eng.TrimIdleCaches()
+	}
+	repoSymbolMapCache.Clear()
+	fileSessionDFCache.Clear()
+	orientTreeCache.Clear()
+	projectNamesCache.Clear()
+	repoRemoteWordsCache.Clear()
+	codexRolloutCache.Clear()
+	index.TrimCaches(dir)
+	runtime.GC()
+	debug.FreeOSMemory()
+}
 
 type daemonOptions struct {
 	addr         string
@@ -364,8 +382,44 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	runtime.GC()
 	debug.FreeOSMemory()
 
+	var (
+		lastReloadCheckNs atomic.Int64
+		idleMu            sync.Mutex
+		idleGen           uint64
+		idleTimer         *time.Timer
+		daemonClosed      atomic.Bool
+	)
+	scheduleIdleTrim := func() {
+		if daemonClosed.Load() {
+			return
+		}
+		idleMu.Lock()
+		idleGen++
+		gen := idleGen
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+		idleTimer = time.AfterFunc(daemonIdleCacheTrimDelay, func() {
+			idleMu.Lock()
+			same := !daemonClosed.Load() && idleGen == gen
+			idleMu.Unlock()
+			if same {
+				trimDaemonIdleCaches(dir, eng)
+			}
+		})
+		idleMu.Unlock()
+	}
+
 	rollback = false
 	defer func() {
+		daemonClosed.Store(true)
+		idleMu.Lock()
+		idleGen++
+		if idleTimer != nil {
+			idleTimer.Stop()
+			idleTimer = nil
+		}
+		idleMu.Unlock()
 		if serveLn != nil {
 			_ = serveLn.Close()
 		}
@@ -381,8 +435,8 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		}
 	}()
 
-	var lastReloadCheckNs atomic.Int64
 	notifyActivity := func() {
+		scheduleIdleTrim()
 		if eng == nil {
 			return
 		}
@@ -395,6 +449,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 			_ = eng.TriggerReloadIfStaleAsync()
 		}
 	}
+	scheduleIdleTrim()
 
 	if !opts.readOnly {
 		stopFresh := index.KeepFresh(dir, mcpFreshEvery, func() {
@@ -445,7 +500,11 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	)
 
 	if serveLn != nil {
-		var h http.Handler = serve.NewHandler(eng, serveToken)
+		baseServe := serve.NewHandler(eng, serveToken)
+		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			scheduleIdleTrim()
+			baseServe.ServeHTTP(w, r)
+		})
 		if hook := daemonServeHook; hook != nil {
 			h = hook(h)
 		}

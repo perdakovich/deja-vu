@@ -76,6 +76,7 @@ type mcpServer struct {
 	// contextOnly serves the External Context profile instead of deja's tool.
 	contextOnly bool
 	handler     func(string, rpcRequest) (any, int, string)
+	onDone      func()
 
 	mu      sync.Mutex
 	werr    error
@@ -244,6 +245,9 @@ func (s *mcpServer) run(req rpcRequest, w *mcpWork) {
 	result, code, msg := s.handle(req)
 	<-s.slots
 
+	if s.onDone != nil {
+		defer s.onDone()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := mcpCallKey(req)

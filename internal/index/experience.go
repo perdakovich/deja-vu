@@ -463,10 +463,13 @@ func sortExperienceItems(items []ExperienceItem) {
 
 var (
 	experienceWriteMu      sync.Mutex
+	experienceReadMu       sync.Mutex
 	experienceRecordScans  atomic.Int64
 	experienceRegexEvals   atomic.Int64
 	experienceGlossRedacts atomic.Int64
 )
+
+var experienceMemoIdle = 8 * time.Second
 
 var experienceMemo struct {
 	mu             sync.Mutex
@@ -478,6 +481,41 @@ var experienceMemo struct {
 	sidecarModNano int64
 	sessionLen     int
 	cache          experienceSidecar
+	gen            uint64
+	timer          *time.Timer
+}
+
+func stopExperienceMemoTimerLocked() {
+	experienceMemo.gen++
+	if experienceMemo.timer != nil {
+		experienceMemo.timer.Stop()
+		experienceMemo.timer = nil
+	}
+}
+
+func scheduleExperienceMemoEvictLocked() {
+	if experienceMemoIdle <= 0 || experienceMemo.cache.Sessions == nil {
+		return
+	}
+	experienceMemo.gen++
+	gen := experienceMemo.gen
+	if experienceMemo.timer != nil {
+		experienceMemo.timer.Stop()
+	}
+	experienceMemo.timer = time.AfterFunc(experienceMemoIdle, func() {
+		experienceMemo.mu.Lock()
+		evicted := false
+		if experienceMemo.gen == gen && experienceMemo.cache.Sessions != nil {
+			experienceMemo.dir = ""
+			experienceMemo.cache = experienceSidecar{}
+			experienceMemo.timer = nil
+			evicted = true
+		}
+		experienceMemo.mu.Unlock()
+		if evicted {
+			scavengeIdleHeap()
+		}
+	})
 }
 
 var (
@@ -599,6 +637,7 @@ func extractDirtyExperienceSessions(dir string, m Manifest, dirty map[string]boo
 func invalidateExperienceMemo(dir string) {
 	experienceMemo.mu.Lock()
 	if dir == "" || experienceMemo.dir == dir {
+		stopExperienceMemoTimerLocked()
 		experienceMemo.dir = ""
 		experienceMemo.cache = experienceSidecar{}
 	}
@@ -683,6 +722,7 @@ func lookupExperienceMemo(dir string, m Manifest, projects []string, pol policy.
 	if !cacheSatisfiesExperienceQuery(experienceMemo.cache, m, projects, pol, excluded) {
 		return experienceSidecar{}, false
 	}
+	scheduleExperienceMemoEvictLocked()
 	return experienceMemo.cache, true
 }
 
@@ -696,6 +736,7 @@ func reusableMemoSessions(dir string, m Manifest, scExists bool, scSize, scMod i
 		(scExists && (experienceMemo.sidecarSize != scSize || experienceMemo.sidecarModNano != scMod)) {
 		return nil
 	}
+	scheduleExperienceMemoEvictLocked()
 	return experienceMemo.cache.Sessions
 }
 
@@ -709,6 +750,7 @@ func storeExperienceMemo(dir string, m Manifest, scExists bool, scSize, scMod in
 	experienceMemo.sidecarModNano = scMod
 	experienceMemo.sessionLen = len(m.Sessions)
 	experienceMemo.cache = cache
+	scheduleExperienceMemoEvictLocked()
 	experienceMemo.mu.Unlock()
 }
 
@@ -797,11 +839,18 @@ func loadOrUpdateExperienceCacheMode(dir string, m Manifest, projects []string, 
 		return memo, false
 	}
 
+	experienceReadMu.Lock()
+	if memo, ok := lookupExperienceMemo(dir, m, projects, pol, excluded, persist, scExists, scSize, scMod); ok {
+		experienceReadMu.Unlock()
+		return memo, false
+	}
 	disk, diskReusable, diskFresh := readExperienceSidecarState(sidecarPath, recordsPath, m, recSize)
 	if diskFresh && cacheSatisfiesExperienceQuery(disk, m, projects, pol, excluded) {
 		storeExperienceMemo(dir, m, scExists, scSize, scMod, disk)
+		experienceReadMu.Unlock()
 		return disk, false
 	}
+	experienceReadMu.Unlock()
 
 	capped := false
 	if maxDirty > 0 && persist {

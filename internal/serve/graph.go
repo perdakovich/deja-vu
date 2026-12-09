@@ -202,7 +202,7 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 			Weight:       episodeWeight(ent),
 			ChildCount:   childCnt,
 			TouchedCount: len(ent.touchedSafe),
-			HasEdits:     ent.facetSet["kind:edits"],
+			HasEdits:     ent.hasFacet("kind:edits"),
 			TurnCount:    turnCnt,
 			TransmuteOp:  transOp,
 			ParentCount:  parentCnt,
@@ -484,7 +484,7 @@ func (e *Engine) isPromptEditRevision(snap *catalogSnapshot, prev, next *catalog
 			return true
 		}
 	}
-	if !prev.facetSet["kind:edits"] && !prev.meta.RanCommand && prev.meta.Counted > 0 && prev.meta.Counted <= 2 {
+	if !prev.hasFacet("kind:edits") && !prev.meta.RanCommand && prev.meta.Counted > 0 && prev.meta.Counted <= 2 {
 		return true
 	}
 	if e != nil && snap != nil && prev.meta.Path != "" && (prev.meta.Counted <= 6 || prev.meta.Words < 400) {
@@ -648,10 +648,10 @@ func entryMatchesFocusLane(ent *catalogEntry, baseLane, focusLane string, snap *
 	}
 	switch strings.ToLower(ns) {
 	case "repo":
-		return strings.EqualFold(baseLane, "repo:"+val) || ent.facetSet["repo:"+strings.ToLower(val)] || strings.EqualFold(baseLane, "topic:"+val)
+		return strings.EqualFold(baseLane, "repo:"+val) || ent.hasFacet("repo:"+strings.ToLower(val)) || strings.EqualFold(baseLane, "topic:"+val)
 	case "topic":
 		cleanVal := strings.TrimPrefix(strings.ToLower(val), "#")
-		return strings.EqualFold(topicSlug, cleanVal) || strings.EqualFold(baseLane, "topic:"+cleanVal) || ent.facetSet["topic:"+cleanVal] || strings.EqualFold(baseLane, "repo:"+cleanVal)
+		return strings.EqualFold(topicSlug, cleanVal) || strings.EqualFold(baseLane, "topic:"+cleanVal) || ent.hasFacet("topic:"+cleanVal) || strings.EqualFold(baseLane, "repo:"+cleanVal)
 	case "domain", "board":
 		if strings.HasPrefix(val, "#") {
 			return strings.EqualFold(board, val)
@@ -803,7 +803,7 @@ func (e *Engine) buildMacroTopicGraph(
 			for _, tf := range ent.touchedSafe {
 				touchedSet[tf] = true
 			}
-			if ent.facetSet["kind:edits"] {
+			if ent.hasFacet("kind:edits") {
 				hasEdits = true
 			}
 			weightSum += episodeWeight(ent)
@@ -1152,7 +1152,7 @@ func (e *Engine) buildSessionTurnDAG(
 			endSeq = spineTurns[idx+1].UserSeq
 		}
 		hasEdits, hadError, editedFiles := summarizeTurnSpanEffects(ent, pol, dirCache, rawMsgs, redactedMsgs, max(0, st.UserSeq), min(endSeq, len(rawMsgs)))
-		if totalTurns == 1 && !hasEdits && ent.facetSet["kind:edits"] {
+		if totalTurns == 1 && !hasEdits && ent.hasFacet("kind:edits") {
 			for _, tf := range ent.touchedSafe {
 				if len(editedFiles) >= 4 {
 					break
@@ -1819,18 +1819,18 @@ func laneIDForEntry(ent *catalogEntry, snap *catalogSnapshot) string {
 		return "repo:" + ent.primaryRepo
 	}
 	if snap != nil {
-		if snap.autoTopics != nil && len(ent.facetSet) > 0 {
+		if snap.autoTopics != nil && ent.hasAnyFacets() {
 			bestSlug := ""
 			bestCurated := false
 			bestCount := int(^uint(0) >> 1)
-			for f := range ent.facetSet {
+			ent.eachFacet(func(f string) {
 				slug, ok := strings.CutPrefix(f, "topic:")
 				if !ok || slug == "" {
-					continue
+					return
 				}
 				ts, exists := snap.autoTopics.bySlug[slug]
 				if !exists {
-					continue
+					return
 				}
 				isCur := ts.Kind == "curated"
 				if bestSlug == "" || (isCur && !bestCurated) || (isCur == bestCurated && (ts.EpisodeCount < bestCount || (ts.EpisodeCount == bestCount && slug < bestSlug))) {
@@ -1838,7 +1838,7 @@ func laneIDForEntry(ent *catalogEntry, snap *catalogSnapshot) string {
 					bestCurated = isCur
 					bestCount = ts.EpisodeCount
 				}
-			}
+			})
 			if bestSlug != "" {
 				return "topic:" + bestSlug
 			}

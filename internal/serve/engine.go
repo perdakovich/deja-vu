@@ -52,10 +52,8 @@ type catalogEntry struct {
 	sharedFrom     string
 	primaryRepo    string
 	commands       []string
-	factCmds       []index.SessionCommand
 	touchedSafe    []string
 	touchedLow     []string
-	touchedBaseLow []string
 	glueFiles      []string
 	glueFilesReady bool
 	cmdsLow        []string
@@ -65,10 +63,38 @@ type catalogEntry struct {
 	projectLow     string
 	noteLow        string
 	facets         []string
-	facetSet       map[string]bool
+	facetSet       map[string]bool // optional override used only in synthetic unit tests
 	parentKey      string
 	collapsedUnder string
 	childEntries   []*catalogEntry
+}
+
+func (e *catalogEntry) hasFacet(tok string) bool {
+	if e == nil {
+		return false
+	}
+	if len(e.facetSet) > 0 && e.facetSet[tok] {
+		return true
+	}
+	return slices.Contains(e.facets, tok)
+}
+
+func (e *catalogEntry) hasAnyFacets() bool {
+	return e != nil && (len(e.facets) > 0 || len(e.facetSet) > 0)
+}
+
+func (e *catalogEntry) eachFacet(fn func(string)) {
+	if e == nil {
+		return
+	}
+	for _, f := range e.facets {
+		fn(f)
+	}
+	for f := range e.facetSet {
+		if !slices.Contains(e.facets, f) {
+			fn(f)
+		}
+	}
 }
 
 type catalogSnapshot struct {
@@ -207,6 +233,7 @@ func (e *Engine) Close() error {
 	}
 	retErr := prevVec.retire()
 	embed.EvictMmapCache(e.cfg.IndexDir)
+	index.TrimCaches(e.cfg.IndexDir)
 	return retErr
 }
 
@@ -300,6 +327,7 @@ func (e *Engine) purgeForVaultLock() {
 		_ = prevVec.retire()
 	}
 	embed.EvictMmapCache(e.cfg.IndexDir)
+	index.TrimCaches(e.cfg.IndexDir)
 }
 
 // ReloadIfStale checks the index manifest, topics directory, policy file, and
@@ -500,11 +528,8 @@ func (e *Engine) snapshot() *catalogSnapshot {
 }
 
 func (e *Engine) clearCaches() {
+	e.TrimIdleCaches()
 	e.cacheMu.Lock()
-	e.searchCache = nil
-	e.sessionCache = nil
-	e.sessionCacheBytes = 0
-	e.snippetCache = nil
 	e.notesCacheStamp = ""
 	e.notesCacheResp = NotesRecallsResponse{}
 	e.notesCacheOK = false
@@ -513,6 +538,26 @@ func (e *Engine) clearCaches() {
 	e.glueStamp = ""
 	e.glueState = nil
 	e.glueMu.Unlock()
+}
+
+// TrimIdleCaches releases transient per-query transcript, snippet, and cosine
+// caches while preserving the warm session catalog and ThoughtDAG glue index.
+func (e *Engine) TrimIdleCaches() {
+	if e == nil {
+		return
+	}
+	e.cacheMu.Lock()
+	e.searchCache = nil
+	e.sessionCache = nil
+	e.sessionCacheBytes = 0
+	e.snippetCache = nil
+	e.cacheMu.Unlock()
+	e.semMu.Lock()
+	e.semCosineCache = nil
+	e.semMu.Unlock()
+	if snap := e.snapshot(); snap != nil && snap.vec != nil {
+		snap.vec.clearMeanVecCache()
+	}
 }
 
 func (e *Engine) clearSearchAndSnippetCaches(next *catalogSnapshot) {
@@ -675,22 +720,46 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 		return 0
 	})
 
+	entriesBacking := make([]catalogEntry, len(keptMetas))
 	entries := make([]*catalogEntry, 0, len(keptMetas))
+	idBacking := make([]*catalogEntry, len(keptMetas))
 	byKey := make(map[string]*catalogEntry, len(keptMetas))
 	byID := make(map[string][]*catalogEntry, len(keptMetas))
 	harnessNames := make([]string, 0, 12)
 	harnessSeen := make(map[string]bool, 12)
+	strPool := make(map[string]string, 4096)
+	intern := func(s string) string {
+		if s == "" || len(s) > 256 {
+			return s
+		}
+		if v, ok := strPool[s]; ok {
+			return v
+		}
+		// Detach substring views into a compact string before interning.
+		cloned := strings.Clone(s)
+		strPool[cloned] = cloned
+		return cloned
+	}
 
-	for _, meta := range keptMetas {
-		entry := buildCatalogEntry(meta, facts[meta.Key()])
+	for i, meta := range keptMetas {
+		entriesBacking[i] = *buildCatalogEntryInterned(meta, facts[meta.Key()], intern)
+		entry := &entriesBacking[i]
 		entries = append(entries, entry)
 		byKey[entry.key] = entry
-		byID[meta.ID] = append(byID[meta.ID], entry)
-		if meta.Harness != "" && !harnessSeen[meta.Harness] {
-			harnessSeen[meta.Harness] = true
-			harnessNames = append(harnessNames, meta.Harness)
+		if cur, exists := byID[entry.meta.ID]; exists {
+			byID[entry.meta.ID] = append(cur, entry)
+		} else {
+			idBacking[i] = entry
+			byID[entry.meta.ID] = idBacking[i : i+1 : i+1]
+		}
+		if entry.meta.Harness != "" && !harnessSeen[entry.meta.Harness] {
+			harnessSeen[entry.meta.Harness] = true
+			harnessNames = append(harnessNames, entry.meta.Harness)
 		}
 	}
+	metas = nil
+	keptMetas = nil
+	facts = nil
 
 	buildLineage(entries)
 
@@ -707,12 +776,11 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 			effectiveMeta, effectiveCmds = rollupChildSignalsForFacets(ent)
 		}
 		facets, primaryRepo := extractSessionFacets(effectiveMeta, effectiveCmds, ent.isSpawned, ent.isPreserved, len(ent.childEntries), rules)
-		ent.facets = facets
-		ent.primaryRepo = primaryRepo
-		ent.facetSet = make(map[string]bool, len(facets))
-		for _, f := range facets {
-			ent.facetSet[f] = true
+		for i, f := range facets {
+			facets[i] = intern(f)
 		}
+		ent.facets = facets
+		ent.primaryRepo = intern(primaryRepo)
 		if ent.isSpawned {
 			collapsedCount++
 		} else {
@@ -745,6 +813,10 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 			preservedCount++
 		}
 	}
+	for _, ent := range entries {
+		ent.meta.ToolCalls = nil
+	}
+	strPool = nil
 
 	curVecStamp := vectorsSidecarStamp(dir)
 	curTopicsStamp := topicsDirStamp(e.cfg.TopicsDir)
@@ -769,8 +841,11 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	}
 	freshVec := vec != nil && (prev == nil || prev.vec != vec)
 	autoTopics := buildAutoTopicsWithSidecar(entries, topics, rules, e.now(), true, vecDir, vec)
-	if freshVec && vec.mmap != nil {
-		vec.mmap.AdviseCold()
+	if vec != nil {
+		vec.clearMeanVecCache()
+		if freshVec && vec.mmap != nil {
+			vec.mmap.AdviseCold()
+		}
 	}
 
 	var noteSigB strings.Builder
@@ -802,6 +877,7 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	for _, t := range topics {
 		topicSlugs = append(topicSlugs, t.slug)
 	}
+	index.TrimCaches(dir)
 	return &catalogSnapshot{
 		stamp:          index.Stamp(dir),
 		topicsStamp:    curTopicsStamp,
@@ -833,41 +909,57 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 }
 
 func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogEntry {
+	return buildCatalogEntryInterned(meta, fact, func(s string) string { return s })
+}
+
+func buildCatalogEntryInterned(meta index.SessionMeta, fact index.SessionFact, intern func(string) string) *catalogEntry {
+	meta.Asked = nil
+	meta.TouchHits = nil
+	meta.Hit = nil
+	meta.Rules = nil
+	meta.Revokes = nil
+	meta.Planted = nil
+	meta.Copies = nil
+	meta.Kind = intern(meta.Kind)
+	meta.Agent = intern(meta.Agent)
+	meta.Lifecycle = intern(meta.Lifecycle)
+	meta.Harness = intern(meta.Harness)
+	meta.Project = intern(meta.Project)
+	meta.From = intern(meta.From)
+	for i, p := range meta.Touched {
+		meta.Touched[i] = intern(p)
+	}
+	if len(meta.ToolCalls) > 0 {
+		tc := make(map[string]int, len(meta.ToolCalls))
+		for k, v := range meta.ToolCalls {
+			tc[intern(k)] = v
+		}
+		meta.ToolCalls = tc
+	}
 	cmds := make([]string, 0, len(fact.Commands))
 	cmdsLow := make([]string, 0, len(fact.Commands))
-	factCmds := make([]index.SessionCommand, 0, len(fact.Commands))
 	for _, c := range fact.Commands {
-		txt := safeLine(index.BareCommand(c.Text))
+		txt := intern(safeLine(index.BareCommand(c.Text)))
 		if txt == "" {
 			continue
 		}
 		cmds = append(cmds, txt)
-		cmdsLow = append(cmdsLow, strings.ToLower(txt))
-		factCmds = append(factCmds, index.SessionCommand{
-			Text:  txt,
-			Exit:  c.Exit,
-			Known: c.Known,
-		})
+		cmdsLow = append(cmdsLow, intern(strings.ToLower(txt)))
 	}
 	touchedSafe := make([]string, 0, len(meta.Touched))
 	touchedLow := make([]string, 0, len(meta.Touched))
-	touchedBaseLow := make([]string, 0, len(meta.Touched))
 	var glueFiles []string
 	var seenGlue map[string]bool
 	for _, p := range meta.Touched {
-		sp := safePath(p)
+		sp := intern(safePath(p))
 		if sp == "" {
 			continue
 		}
 		touchedSafe = append(touchedSafe, sp)
-		low := strings.ToLower(strings.ReplaceAll(sp, `\`, "/"))
+		low := intern(strings.ToLower(strings.ReplaceAll(sp, `\`, "/")))
 		touchedLow = append(touchedLow, low)
-		if idx := strings.LastIndexByte(low, '/'); idx >= 0 {
-			touchedBaseLow = append(touchedBaseLow, low[idx+1:])
-		} else {
-			touchedBaseLow = append(touchedBaseLow, low)
-		}
 		if fk := canonicalGlueFileKeyFromSafeLow(low); fk != "" {
+			fk = intern(fk)
 			if seenGlue == nil {
 				seenGlue = make(map[string]bool, len(meta.Touched))
 				glueFiles = make([]string, 0, len(meta.Touched))
@@ -879,7 +971,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		}
 	}
 	title, rawTitle := synthesizeTitle(meta, cmds)
-	projSafe := safePath(meta.Project)
+	projSafe := intern(safePath(meta.Project))
 	isNote := meta.IsPromotedNote() || meta.Lifecycle != "" || strings.EqualFold(meta.Harness, model.NotesHarness)
 	canBucket := !meta.IsImported() && !isNote && isBucketableCatalogPathFast(meta.Project, meta.Path)
 	sourceKind := ""
@@ -899,7 +991,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		title:          title,
 		rawTitle:       rawTitle,
 		projectSafe:    projSafe,
-		harnessColor:   harnesscolor.Hex(meta.Harness),
+		harnessColor:   intern(harnesscolor.Hex(meta.Harness)),
 		isSpawned:      isSpawnedSession(meta),
 		isPreserved:    !meta.IsImported() && isPreservedFile(meta),
 		isNote:         isNote,
@@ -907,19 +999,17 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		canTransmute:   canTransmute,
 		canFork:        canFork,
 		sourceKind:     sourceKind,
-		sharedFrom:     safeLine(strings.TrimSpace(meta.From)),
+		sharedFrom:     intern(safeLine(strings.TrimSpace(meta.From))),
 		commands:       cmds,
-		factCmds:       factCmds,
 		touchedSafe:    touchedSafe,
 		touchedLow:     touchedLow,
-		touchedBaseLow: touchedBaseLow,
 		glueFiles:      glueFiles,
 		glueFilesReady: true,
 		cmdsLow:        cmdsLow,
 		titleLow:       strings.ToLower(title),
 		rawTitleLow:    strings.ToLower(rawTitle),
 		settledLow:     strings.ToLower(safeLine(meta.Settled)),
-		projectLow:     strings.ToLower(projSafe),
+		projectLow:     intern(strings.ToLower(projSafe)),
 		noteLow:        strings.ToLower(safeLine(meta.LifecycleNote)),
 	}
 }

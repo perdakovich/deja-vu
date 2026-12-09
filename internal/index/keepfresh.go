@@ -101,6 +101,7 @@ func (k *freshKeeper) check(onStale func(), progress io.Writer) {
 	if err != nil || !ok {
 		return
 	}
+	wasWarm := snapshotIsWarm(k.dir)
 	stale, pending, found, err := staleLocked(k.dir, query.Options{}, progress, func(string) {})
 	stamp := ""
 	if err != nil {
@@ -109,6 +110,10 @@ func (k *freshKeeper) check(onStale func(), progress io.Writer) {
 		stamp = Stamp(k.dir)
 	}
 	unlock()
+	if !wasWarm {
+		TrimCaches(k.dir)
+		scavengeIdleHeap()
+	}
 	k.mu.Lock()
 	cooldown := stale && k.every >= time.Second && k.lastOnStaleStamp == stamp && !k.lastOnStale.IsZero() && time.Since(k.lastOnStale) < 60*time.Second
 	if stale && onStale != nil && !cooldown {

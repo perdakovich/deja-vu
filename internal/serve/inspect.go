@@ -313,6 +313,15 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 
 	safeID := safeSessionID(ent.meta.ID)
 	title := refineTitleFromMessages(ent.title, ent.rawTitle, redactedMsgs)
+	toolCalls := ent.meta.ToolCalls
+	if len(toolCalls) == 0 {
+		toolCalls = full.ToolCalls
+	}
+	if len(toolCalls) == 0 {
+		if m, ok := index.MetaForKey(e.cfg.IndexDir, ent.key); ok {
+			toolCalls = m.ToolCalls
+		}
+	}
 	sanitized := model.Session{
 		ID:         safeID,
 		Harness:    ent.meta.Harness,
@@ -329,7 +338,7 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 		Touched:    slices.Clone(ent.touchedSafe),
 		Model:      full.Model.Clone(),
 		Tokens:     full.Tokens.Clone(),
-		ToolCalls:  ent.meta.ToolCalls,
+		ToolCalls:  toolCalls,
 		ToolErrors: ent.meta.ToolErrors,
 		Messages:   redactedMsgs,
 	}
@@ -378,7 +387,19 @@ func (e *Engine) Inspect(req InspectRequest) (InspectAPIResponse, int, error) {
 	}
 
 	if view == "effects" {
-		enrichEffectsWithExitCodes(base.Effects, ent.factCmds)
+		var factCmds []index.SessionCommand
+		if rawFacts := index.ReadSessionFacts(e.cfg.IndexDir); len(rawFacts) > 0 {
+			for _, c := range rawFacts[ent.key].Commands {
+				if txt := safeLine(index.BareCommand(c.Text)); txt != "" {
+					factCmds = append(factCmds, index.SessionCommand{
+						Text:  txt,
+						Exit:  c.Exit,
+						Known: c.Known,
+					})
+				}
+			}
+		}
+		enrichEffectsWithExitCodes(base.Effects, factCmds)
 		resProj := inspect.BuildSessionProjection(sanitized, targetInfo, inspect.Options{
 			View:   "resources",
 			Filter: opts.Filter,

@@ -275,6 +275,7 @@ func newMCPHTTPHandlerWithActivity(dir string, contextOnly bool, token string, u
 	store := newMCPHTTPSessionStore()
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
+	srv.onDone = onActivity
 	canonDir := canonicalIndexDir(dir)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

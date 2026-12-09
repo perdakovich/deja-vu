@@ -960,6 +960,37 @@ type mmapRegion struct {
 
 	uniqOnce  sync.Once
 	uniqByKey map[string]int
+
+	coldMu    sync.Mutex
+	coldGen   uint64
+	coldTimer *time.Timer
+}
+
+var mmapColdIdle = 4 * time.Second
+
+func (r *mmapRegion) scheduleAdviseCold() {
+	if r == nil || r.adviseCold == nil || mmapColdIdle <= 0 {
+		return
+	}
+	r.coldMu.Lock()
+	r.coldGen++
+	gen := r.coldGen
+	if r.coldTimer != nil {
+		r.coldTimer.Stop()
+	}
+	r.coldTimer = time.AfterFunc(mmapColdIdle, func() {
+		r.coldMu.Lock()
+		same := r.coldGen == gen
+		r.coldMu.Unlock()
+		if !same || !r.retain() {
+			return
+		}
+		defer func() { _ = r.release() }()
+		if r.adviseCold != nil {
+			r.adviseCold()
+		}
+	})
+	r.coldMu.Unlock()
 }
 
 func (r *mmapRegion) retain() bool {
@@ -978,10 +1009,19 @@ func (r *mmapRegion) release() error {
 	if r == nil {
 		return nil
 	}
-	if r.refs.Add(-1) == 0 && r.cleanup != nil {
-		fn := r.cleanup
-		r.cleanup = nil
-		return fn()
+	if r.refs.Add(-1) == 0 {
+		r.coldMu.Lock()
+		r.coldGen++
+		if r.coldTimer != nil {
+			r.coldTimer.Stop()
+			r.coldTimer = nil
+		}
+		r.coldMu.Unlock()
+		if r.cleanup != nil {
+			fn := r.cleanup
+			r.cleanup = nil
+			return fn()
+		}
 	}
 	return nil
 }
@@ -1848,6 +1888,7 @@ func (m *MmapSidecar) SessionMeanVectors(wantedKeys map[string]bool) map[string]
 		return nil
 	}
 	r := m.region
+	defer r.scheduleAdviseCold()
 	dim := r.dim
 	sumsByKey := make(map[string][]float64, min(len(wantedKeys), 256))
 	addNormalized := func(key string, vec []float32) {
@@ -2003,6 +2044,7 @@ func (m *MmapSidecar) maxSessionMatches(query []float32, allowKey func(string) b
 		return nil
 	}
 	r := m.region
+	defer r.scheduleAdviseCold()
 	var qSum, qNormSq float64
 	for _, x := range query {
 		fx := float64(x)
@@ -2338,6 +2380,7 @@ func (m *MmapSidecar) scoreWantedSessions(query []float32, wanted map[string]boo
 		return nil
 	}
 	r := m.region
+	defer r.scheduleAdviseCold()
 	var qSum, qNormSq float64
 	for _, x := range query {
 		fx := float64(x)
@@ -2614,6 +2657,7 @@ func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSideca
 
 func (m *MmapSidecar) maxSessionMatchesWithRole(query []float32, byKey map[string]model.Session, cat *identCatalog, layout bool, roleFilter string) map[string]mmapSessionBest {
 	r := m.region
+	defer r.scheduleAdviseCold()
 	var qSum, qNormSq float64
 	for _, x := range query {
 		fx := float64(x)

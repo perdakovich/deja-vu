@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"os"
 	"path"
@@ -95,7 +96,7 @@ type glueSnapshot struct {
 	stamp             string
 	rawWornByID       map[string]int
 	rawCoOpen         []usage.CoOpenEdge
-	rawTransmuteByVer map[string][]rawTransmuteSpec
+	rawTransmuteByVer map[uint64][]rawTransmuteSpec
 	byShortID         map[string][]*catalogEntry
 	wornByID          map[string]int
 	cites             map[string][]*catalogEntry
@@ -549,7 +550,7 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 
 	var prevWorn map[string]int
 	var prevCoOpen []usage.CoOpenEdge
-	var prevTransmute map[string][]rawTransmuteSpec
+	var prevTransmute map[uint64][]rawTransmuteSpec
 	hasPrevUsage := false
 
 	e.glueMu.Lock()
@@ -597,11 +598,19 @@ func buildGlueSnapshot(snap *catalogSnapshot, indexDir string, now time.Time) *g
 	return buildGlueSnapshotWithUsage(snap, indexDir, usageFileStamp(indexDir), nil, nil, false, nil, now)
 }
 
-func transmuteVerKey(ent *catalogEntry) string {
+func transmuteVerKey(ent *catalogEntry) uint64 {
 	if ent == nil {
-		return ""
+		return 0
 	}
-	return entryVersionKey(ent) + "\x00" + ent.rawTitle + "\x00" + ent.meta.Title + "\x00" + ent.meta.LifecycleNote
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(entryVersionKey(ent)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(ent.rawTitle))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(ent.meta.Title))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(ent.meta.LifecycleNote))
+	return h.Sum64()
 }
 
 func buildGlueSnapshotWithUsage(
@@ -610,7 +619,7 @@ func buildGlueSnapshotWithUsage(
 	cachedWorn map[string]int,
 	cachedCoOpen []usage.CoOpenEdge,
 	hasCachedUsage bool,
-	prevTransmute map[string][]rawTransmuteSpec,
+	prevTransmute map[uint64][]rawTransmuteSpec,
 	now time.Time,
 ) *glueSnapshot {
 	gs := &glueSnapshot{
@@ -627,10 +636,16 @@ func buildGlueSnapshotWithUsage(
 		transmuteOp:  make(map[string]string),
 		parentCount:  make(map[string]int),
 	}
-	for _, ent := range snap.entries {
+	shortBacking := make([]*catalogEntry, len(snap.entries))
+	for i, ent := range snap.entries {
 		if ent.shortID != "" {
 			low := strings.ToLower(ent.shortID)
-			gs.byShortID[low] = append(gs.byShortID[low], ent)
+			if cur, exists := gs.byShortID[low]; exists {
+				gs.byShortID[low] = append(cur, ent)
+			} else {
+				shortBacking[i] = ent
+				gs.byShortID[low] = shortBacking[i : i+1 : i+1]
+			}
 		}
 		if !ent.isSpawned && ent.parentKey != "" {
 			gs.forkChildren[ent.parentKey] = append(gs.forkChildren[ent.parentKey], ent)
@@ -796,7 +811,7 @@ func buildGlueSnapshotWithUsage(
 		return specs
 	}
 
-	nextTransmute := make(map[string][]rawTransmuteSpec, len(snap.entries))
+	nextTransmute := make(map[uint64][]rawTransmuteSpec, len(snap.entries))
 	unseen := make([]*catalogEntry, 0, len(snap.entries))
 	for _, ent := range snap.entries {
 		vk := transmuteVerKey(ent)
@@ -870,6 +885,7 @@ func buildGlueSnapshotWithUsage(
 				}
 			}
 		}
+		index.TrimCaches(indexDir)
 	}
 
 	// Fast 0-I/O metadata pass for synthetic tests or entries whose title carries [deja-transmute:].

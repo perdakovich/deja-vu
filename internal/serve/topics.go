@@ -510,10 +510,10 @@ func isCuratedDriftEpisode(e *catalogEntry, t parsedTopic) bool {
 	if IsWebHarness(e.meta.Harness) {
 		return t.slug == e.meta.Harness
 	}
-	if e.facetSet["repo:"+t.slug] || e.facetSet["host:"+t.slug] || e.primaryRepo == t.slug || slices.Contains(t.c4Repos, e.primaryRepo) {
+	if e.hasFacet("repo:"+t.slug) || e.hasFacet("host:"+t.slug) || e.primaryRepo == t.slug || slices.Contains(t.c4Repos, e.primaryRepo) {
 		return true
 	}
-	return e.facetSet["kind:edits"] || len(e.commands) > 0
+	return e.hasFacet("kind:edits") || len(e.commands) > 0
 }
 
 func isVaultOrTopicCardPath(lowPath, topicSlug string) bool {
@@ -572,11 +572,11 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 		}
 	}
 
-	if e.facetSet["repo:"+t.slug] || e.facetSet["host:"+t.slug] {
+	if e.hasFacet("repo:"+t.slug) || e.hasFacet("host:"+t.slug) {
 		return true
 	}
 	for _, r := range t.c4Repos {
-		if e.facetSet["repo:"+r] {
+		if e.hasFacet("repo:" + r) {
 			return true
 		}
 		needle := "/" + r + "/"
@@ -590,7 +590,7 @@ func entryMatchesTopic(e *catalogEntry, t parsedTopic) bool {
 		}
 	}
 	for _, h := range t.c4Hosts {
-		if e.facetSet["host:"+h] {
+		if e.hasFacet("host:" + h) {
 			return true
 		}
 	}

@@ -4,8 +4,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,7 +18,20 @@ const (
 	maxCachedBucketDirs = 48
 )
 
-var derivedCacheIdle = 30 * time.Second
+var (
+	derivedCacheIdle = 8 * time.Second
+	lastScavengeNs   atomic.Int64
+)
+
+func scavengeIdleHeap() {
+	now := time.Now().UnixNano()
+	prev := lastScavengeNs.Load()
+	if now-prev < int64(3*time.Second) || !lastScavengeNs.CompareAndSwap(prev, now) {
+		return
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+}
 
 // indexSnapshot holds all cached manifest and derived state for one index
 // directory at a single monotonic epoch.
@@ -132,6 +148,9 @@ func (s *snapshotStore) nextEpochLocked() uint64 {
 func (s *snapshotStore) touchLocked(norm string) {
 	if norm == "" {
 		return
+	}
+	if cur := s.byDir[norm]; cur != nil && (cur.manifestOK || cur.hasDerived()) {
+		scheduleDerivedEvictionLocked(norm, cur)
 	}
 	for i, d := range s.order {
 		if d == norm {
@@ -383,11 +402,45 @@ func scheduleDerivedEvictionLocked(norm string, snap *indexSnapshot) {
 	snap.derivedTimer = time.AfterFunc(derivedCacheIdle, func() {
 		snapshots.mu.Lock()
 		cur := snapshots.byDir[norm]
+		evicted := false
 		if cur == snap && cur.derivedGen == gen {
-			cur.clearHeavyDerived()
+			cur.clearAll()
+			evicted = true
 		}
 		snapshots.mu.Unlock()
+		if evicted {
+			dropSubBucketDirCache(norm)
+			scavengeIdleHeap()
+		}
 	})
+}
+
+func snapshotIsWarm(dir string) bool {
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return false
+	}
+	snapshots.mu.Lock()
+	snap := snapshots.byDir[norm]
+	warm := snap != nil && (snap.manifestOK || snap.hasDerived())
+	snapshots.mu.Unlock()
+	return warm
+}
+
+// TrimCaches drops transient in-memory manifest, bucket, and experience caches
+// for dir so a long-running unified daemon never retains duplicate session
+// catalogs across idle periods alongside serve.Engine's own RCU snapshot.
+func TrimCaches(dir string) {
+	norm := normSnapshotDir(dir)
+	if norm != "" {
+		snapshots.mu.Lock()
+		if snap := snapshots.byDir[norm]; snap != nil {
+			snap.clearAll()
+		}
+		snapshots.mu.Unlock()
+		dropSubBucketDirCache(norm)
+	}
+	invalidateExperienceMemo(dir)
 }
 
 func storeCatalogAtEpoch(dir string, wantEpoch uint64, sig string, idx *tokenIndex) bool {

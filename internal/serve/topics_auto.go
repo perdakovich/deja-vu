@@ -526,17 +526,10 @@ func buildAutoTopicsWithSidecar(entries []*catalogEntry, curated []parsedTopic, 
 			tok := "topic:" + c.slug
 			for _, docIdx := range c.docIndices {
 				ent := docs[docIdx].entry
-				if ent.facetSet == nil {
-					ent.facetSet = make(map[string]bool, 4)
-				}
-				if !ent.facetSet[tok] {
+				if ent.facetSet != nil {
 					ent.facetSet[tok] = true
-					ent.facets = append(ent.facets, tok)
-					if !dirtySeen[ent] {
-						dirtySeen[ent] = true
-						dirtyFacets = append(dirtyFacets, ent)
-					}
-				} else if !slices.Contains(ent.facets, tok) {
+				}
+				if !slices.Contains(ent.facets, tok) {
 					ent.facets = append(ent.facets, tok)
 					if !dirtySeen[ent] {
 						dirtySeen[ent] = true
@@ -790,10 +783,10 @@ func discoverStructuralTopics(docs []topicDoc, curated []*topicCandidate) ([]*to
 		if doc.isWebChat || doc.isBoilerplate {
 			continue
 		}
-		for f := range doc.entry.facetSet {
+		doc.entry.eachFacet(func(f string) {
 			ns, val, ok := strings.Cut(f, ":")
 			if !ok || val == "" {
-				continue
+				return
 			}
 			switch ns {
 			case "repo":
@@ -803,7 +796,7 @@ func discoverStructuralTopics(docs []topicDoc, curated []*topicCandidate) ([]*to
 			case "host":
 				addTo(hostDocs, val, i)
 			}
-		}
+		})
 		for _, stem := range doc.dirStems {
 			if !isBlockedEmergentRepo(stem) && !genericSubDirStems[stem] {
 				addTo(dirDocs, stem, i)
@@ -1571,17 +1564,17 @@ func buildEntityTagIndex(docs []topicDoc) map[string]map[int]bool {
 		if doc.isWebChat {
 			continue
 		}
-		for f := range doc.entry.facetSet {
+		doc.entry.eachFacet(func(f string) {
 			ns, val, ok := strings.Cut(f, ":")
 			if !ok || val == "" {
-				continue
+				return
 			}
 			if ns == "repo" && !isBlockedEmergentRepo(val) {
 				add(f, i)
 			} else if ns == "host" {
 				add(f, i)
 			}
-		}
+		})
 		for _, stem := range doc.dirStems {
 			if !isBlockedEmergentRepo(stem) && !genericSubDirStems[stem] {
 				add("dir:"+stem, i)
@@ -1859,17 +1852,17 @@ func materializeTopicSummary(
 			harnessCounts[ent.meta.Harness]++
 		}
 		if allowCLIMeta || doc.isWebChat {
-			for f := range ent.facetSet {
+			ent.eachFacet(func(f string) {
 				ns, val, ok := strings.Cut(f, ":")
 				if !ok || val == "" {
-					continue
+					return
 				}
 				if ns == "repo" && !isBlockedEmergentRepo(val) {
 					repoCounts[val]++
 				} else if ns == "host" {
 					hostCounts[val]++
 				}
-			}
+			})
 			for _, p := range ent.touchedSafe {
 				if sp := shortTouchedPath(p); sp != "" {
 					fileCounts[sp]++
@@ -2075,7 +2068,7 @@ func pickTopicExemplars(
 		}
 		if ent.primaryRepo == cand.slug ||
 			(cand.domain == "code" && slices.Contains(doc.dirStems, cand.slug) && len(doc.dirStems) <= 2) ||
-			(cand.domain == "infra" && ent.facetSet["host:"+cand.slug]) {
+			(cand.domain == "infra" && ent.hasFacet("host:"+cand.slug)) {
 			sc += 5.0
 		}
 		if (cand.domain == "research") == doc.isWebChat {

@@ -1253,7 +1253,7 @@ func matchesFacetAndTimeFilters(ent *catalogEntry, pq ParsedQuery) bool {
 			has = entryMatchesFileFacet(ent, af.Value)
 		} else {
 			tok := af.Namespace + ":" + af.Value
-			has = ent.facetSet[tok]
+			has = ent.hasFacet(tok)
 		}
 		if af.Negated && has {
 			return false
@@ -1290,13 +1290,17 @@ func entryMatchesFileFacet(ent *catalogEntry, rawVal string) bool {
 }
 
 func singleEntryMatchesFileFacet(ent *catalogEntry, pat string) bool {
-	if ent.facetSet["file:"+pat] {
+	if ent.hasFacet("file:" + pat) {
 		return true
 	}
 	isGlob := strings.ContainsAny(pat, "*?[")
 	hasSlash := strings.ContainsRune(pat, '/')
 	if !hasSlash {
-		for _, base := range ent.touchedBaseLow {
+		for _, low := range ent.touchedLow {
+			base := low
+			if idx := strings.LastIndexByte(low, '/'); idx >= 0 {
+				base = low[idx+1:]
+			}
 			if base == pat {
 				return true
 			}
@@ -1409,11 +1413,11 @@ func scoreEntryDetailedWithIDF(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		// 1. Touched / Edited File Paths (10x + basename bonus).
 		fileHit := false
 		baseHit := false
-		for i, p := range touched {
+		for _, p := range touched {
 			if containsTermFold(p, term) {
 				fileHit = true
 				baseName := path.Base(strings.ReplaceAll(p, `\`, "/"))
-				if containsTermFold(baseName, term) || (i < len(ent.touchedBaseLow) && containsTermFold(ent.touchedBaseLow[i], term)) {
+				if containsTermFold(baseName, term) {
 					baseHit = true
 				}
 			}
