@@ -31,10 +31,39 @@ const (
 var waitOutSwapWindow = func() { time.Sleep(swapWindowWait) }
 
 var (
-	openRawIndexFile = os.Open
+	openRawIndexFile = openPinnedIndexFile
 	statRawIndexFile = os.Stat
 	readRawIndexDir  = os.ReadDir
 )
+
+// openPinnedIndexFile opens path through an os.OpenRoot dirfd pinned to its
+// owning index directory (confining both <dir>/<file> and <dir>/buckets/<file>
+// against symlink substitution and directory-escape races during swapIndexDir).
+func openPinnedIndexFile(path string) (*os.File, error) {
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	rel := filepath.Base(clean)
+	if rel == "" || rel == "." || rel == ".." {
+		return os.Open(path)
+	}
+	if filepath.Base(dir) == "buckets" {
+		parent := filepath.Dir(dir)
+		if parent != "" && parent != dir {
+			dir = parent
+			rel = filepath.Join("buckets", rel)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	f, openErr := root.Open(rel)
+	_ = root.Close()
+	if openErr != nil {
+		return nil, openErr
+	}
+	return f, nil
+}
 
 func isSwapTransient(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || renameHeldOpen(err)

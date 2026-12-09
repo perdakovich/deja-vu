@@ -933,8 +933,9 @@ func readDJV3File(path string) (Sidecar, error) {
 // --- Unified Zero-Heap Ref-Counted MmapSidecar (DJV3, DJV2, DJV1 + WAL) ---
 
 type mmapRegion struct {
-	refs    atomic.Int32
-	cleanup func() error
+	refs       atomic.Int32
+	adviseCold func()
+	cleanup    func() error
 
 	format      string // "DJV3", "DJV2", "DJV1"
 	version     uint16
@@ -1026,6 +1027,29 @@ func invalidateMmapMemo() {
 	}
 }
 
+// EvictMmapCache drops any memoized MmapSidecar reference for dir so that once
+// all active handles close, the underlying file mapping unmaps immediately.
+func EvictMmapCache(dir string) {
+	want := Path(dir)
+	var old *mmapRegion
+	mmapMemo.Lock()
+	if mmapMemo.path == want {
+		mmapMemo.path = ""
+		mmapMemo.enc = false
+		mmapMemo.walExists, mmapMemo.walSize, mmapMemo.walMod = false, 0, time.Time{}
+		old = mmapMemo.region
+		mmapMemo.region = nil
+		if mmapMemo.timer != nil {
+			mmapMemo.timer.Stop()
+			mmapMemo.timer = nil
+		}
+	}
+	mmapMemo.Unlock()
+	if old != nil {
+		_ = old.release()
+	}
+}
+
 func touchMmapMemoLocked() {
 	if mmapMemo.timer != nil {
 		mmapMemo.timer.Stop()
@@ -1060,8 +1084,9 @@ func openMmapRegion(dir string) (*mmapRegion, error) {
 func openMmapRegionWithDEK(dir string, dek []byte) (*mmapRegion, error) {
 	enc := len(dek) > 0
 	var (
-		data    []byte
-		cleanup func() error
+		data       []byte
+		adviseCold func()
+		cleanup    func() error
 	)
 	if enc {
 		f, err := os.Open(Path(dir))
@@ -1086,7 +1111,7 @@ func openMmapRegionWithDEK(dir string, dek []byte) (*mmapRegion, error) {
 		}
 	} else {
 		var err error
-		data, cleanup, err = mmapReadFile(Path(dir))
+		data, adviseCold, cleanup, err = mmapReadFileWithCold(Path(dir))
 		if err != nil {
 			return nil, err
 		}
@@ -1096,7 +1121,7 @@ func openMmapRegionWithDEK(dir string, dek []byte) (*mmapRegion, error) {
 		return nil, errors.New("invalid vector sidecar")
 	}
 
-	reg := &mmapRegion{cleanup: cleanup}
+	reg := &mmapRegion{adviseCold: adviseCold, cleanup: cleanup}
 	reg.refs.Store(1)
 
 	switch [4]byte(data[:4]) {
@@ -1431,6 +1456,24 @@ func (m *MmapSidecar) UniqueCount() int {
 		return 0
 	}
 	return m.region.uniqueVecs
+}
+
+// AdviseCold hints the OS kernel to drop clean file-backed page-table PTEs for
+// this read-only sidecar mapping (for example after one-shot startup mean-vector
+// scans), keeping steady-state RSS minimal while leaving the VMA valid and
+// refcount-pinned against concurrent Munmap. It is a no-op on heap/encrypted
+// buffers and on Windows.
+func (m *MmapSidecar) AdviseCold() {
+	if m == nil || m.closed.Load() || m.region == nil || m.region.adviseCold == nil {
+		return
+	}
+	if !m.region.retain() {
+		return
+	}
+	defer func() { _ = m.region.release() }()
+	if !m.closed.Load() && m.region.adviseCold != nil {
+		m.region.adviseCold()
+	}
 }
 
 func (r *mmapRegion) baseOffsetAt(i int) int64 {

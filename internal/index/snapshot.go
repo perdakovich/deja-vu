@@ -6,10 +6,16 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 )
 
 // maxCachedSnapshots bounds how many distinct index directories stay warm in memory.
-const maxCachedSnapshots = 4
+const (
+	maxCachedSnapshots  = 4
+	maxCachedBucketDirs = 48
+)
+
+var derivedCacheIdle = 30 * time.Second
 
 // indexSnapshot holds all cached manifest and derived state for one index
 // directory at a single monotonic epoch.
@@ -31,7 +37,11 @@ type indexSnapshot struct {
 	catalogIdx *tokenIndex
 	catalogOK  bool
 
-	byPath map[string]*cachedBucketDir
+	byPath      map[string]*cachedBucketDir
+	byPathOrder []string
+
+	derivedGen   uint64
+	derivedTimer *time.Timer
 
 	cooccurStat os.FileInfo
 	cooccurMap  map[string][]string
@@ -46,9 +56,23 @@ type indexSnapshot struct {
 	fileCountOK     bool
 }
 
-func (s *indexSnapshot) clearDerived() {
+func (s *indexSnapshot) stopDerivedTimer() {
+	s.derivedGen++
+	if s.derivedTimer != nil {
+		s.derivedTimer.Stop()
+		s.derivedTimer = nil
+	}
+}
+
+func (s *indexSnapshot) clearHeavyDerived() {
+	s.stopDerivedTimer()
 	s.catalogSig, s.catalogIdx, s.catalogOK = "", nil, false
 	s.byPath = nil
+	s.byPathOrder = nil
+}
+
+func (s *indexSnapshot) clearDerived() {
+	s.clearHeavyDerived()
 	s.cooccurStat, s.cooccurMap = nil, nil
 	s.fixesFI, s.fixesPairs, s.fixesOK = nil, nil, false
 	s.fileCountTarget, s.fileCountMtime, s.fileCount, s.fileCountOK = "", 0, 0, false
@@ -123,6 +147,9 @@ func (s *snapshotStore) touchLocked(norm string) {
 	for len(s.order) > maxCachedSnapshots {
 		oldest := s.order[0]
 		s.order = s.order[1:]
+		if evicted := s.byDir[oldest]; evicted != nil {
+			evicted.stopDerivedTimer()
+		}
 		delete(s.byDir, oldest)
 	}
 }
@@ -196,6 +223,9 @@ func moveSnapshot(tmp, dir string) {
 	var srcSnap *indexSnapshot
 	if src != "" {
 		srcSnap = snapshots.byDir[src]
+		if srcSnap != nil {
+			srcSnap.stopDerivedTimer()
+		}
 		delete(snapshots.byDir, src)
 		if i := slices.Index(snapshots.order, src); i >= 0 {
 			snapshots.order = slices.Delete(snapshots.order, i, i+1)
@@ -243,6 +273,11 @@ func resetAllSnapshots() {
 	resetRecordOffsetsCache()
 	resetTermDFCache()
 	snapshots.mu.Lock()
+	for _, snap := range snapshots.byDir {
+		if snap != nil {
+			snap.stopDerivedTimer()
+		}
+	}
 	snapshots.order = nil
 	snapshots.byDir = map[string]*indexSnapshot{}
 	snapshots.mu.Unlock()
@@ -336,6 +371,25 @@ func storeManifestAtEpoch(dir string, wantEpoch uint64, fi, si os.FileInfo, m Ma
 	return true
 }
 
+func scheduleDerivedEvictionLocked(norm string, snap *indexSnapshot) {
+	if snap == nil || derivedCacheIdle <= 0 {
+		return
+	}
+	snap.derivedGen++
+	gen := snap.derivedGen
+	if snap.derivedTimer != nil {
+		snap.derivedTimer.Stop()
+	}
+	snap.derivedTimer = time.AfterFunc(derivedCacheIdle, func() {
+		snapshots.mu.Lock()
+		cur := snapshots.byDir[norm]
+		if cur == snap && cur.derivedGen == gen {
+			cur.clearHeavyDerived()
+		}
+		snapshots.mu.Unlock()
+	})
+}
+
 func storeCatalogAtEpoch(dir string, wantEpoch uint64, sig string, idx *tokenIndex) bool {
 	norm := normSnapshotDir(dir)
 	if norm == "" {
@@ -348,6 +402,7 @@ func storeCatalogAtEpoch(dir string, wantEpoch uint64, sig string, idx *tokenInd
 		return false
 	}
 	snap.catalogSig, snap.catalogIdx, snap.catalogOK = sig, idx, true
+	scheduleDerivedEvictionLocked(norm, snap)
 	snapshots.touchLocked(norm)
 	return true
 }
@@ -369,7 +424,16 @@ func storeBucketDirAtEpoch(dir string, wantEpoch uint64, p string, d *cachedBuck
 	if snap.byPath == nil {
 		snap.byPath = map[string]*cachedBucketDir{}
 	}
+	if _, exists := snap.byPath[p]; !exists {
+		for len(snap.byPathOrder) >= maxCachedBucketDirs {
+			evict := snap.byPathOrder[0]
+			snap.byPathOrder = snap.byPathOrder[1:]
+			delete(snap.byPath, evict)
+		}
+		snap.byPathOrder = append(snap.byPathOrder, p)
+	}
 	snap.byPath[p] = d
+	scheduleDerivedEvictionLocked(norm, snap)
 	snapshots.touchLocked(norm)
 	return true
 }

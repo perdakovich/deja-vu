@@ -41,7 +41,7 @@ func postingsRung(dir string, m Manifest, o query.Options, ranking *relevanceOnc
 	if err != nil {
 		return hit, nil, fmt.Errorf("postings: %w", err)
 	}
-	if len(hit.posts) > 0 {
+	if len(hit.posts) > 0 || o.ExactOnly {
 		return hit, nil, nil
 	}
 	if skipConjunctiveNL(m, o, keys) {

@@ -155,6 +155,11 @@ type Options struct {
 	// is set, leaving their text empty for callers like `deja stats` that count
 	// turns by date without inspecting tool output text.
 	StubToolOutput bool `json:"-"`
+	// ExactOnly stops retrieval after the exact postings rung without escalating
+	// to fuzzy, stem, substring, or relevance fallback tiers. Callers probing
+	// machine-generated markers (such as `[deja-transmute:`) set it so a zero
+	// hit returns in sub-millisecond time without unpacking the fuzzy token index.
+	ExactOnly bool `json:"-"`
 }
 
 // Clock returns Now when set, the timestamp in DEJA_NOW when valid (RFC3339,

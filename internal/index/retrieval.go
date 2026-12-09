@@ -33,7 +33,7 @@ func SearchDetailed(dir string, o query.Options) (SearchResult, error) {
 	// tier so the loosening is visible. A bare quoted phrase with no words
 	// of its own stays silent — reversed or misremembered phrases must not
 	// dissolve into bag-of-words matches.
-	if canLoosenEmbeddedQuotes(o.Query) {
+	if !o.ExactOnly && canLoosenEmbeddedQuotes(o.Query) {
 		o2 := o
 		o2.Query = strings.ReplaceAll(o.Query, "\"", " ")
 		r2, err2 := searchDetailedOnce(dir, o2)
@@ -51,7 +51,9 @@ func SearchDetailed(dir string, o query.Options) (SearchResult, error) {
 			return registerSearchContext(dir, o, r2), nil
 		}
 	}
-	r = withDirectorySessions(dir, o, r)
+	if !o.ExactOnly {
+		r = withDirectorySessions(dir, o, r)
+	}
 	return registerSearchContext(dir, o, r), nil
 }
 
@@ -165,6 +167,9 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 	}
 	posts, fallbackVariants, fallbackTier := hit.posts, hit.variants, hit.tier
 	if len(posts) == 0 {
+		if o.ExactOnly {
+			return SearchResult{Tier: query.TierExact}, nil
+		}
 		if hit.used {
 			return noPostingsLadder(ranking, dir, m, o)
 		}
@@ -204,6 +209,9 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 		}
 	}
 	if err == nil && len(ss) == 0 {
+		if o.ExactOnly {
+			return SearchResult{Tier: query.TierExact}, nil
+		}
 		if !skipConjunctiveNL(m, o, queryKeys(o.Query)) {
 			if res, done, ferr := wordLadder(ranking, dir, m, o); done {
 				return res, ferr
@@ -223,6 +231,9 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 	}
 	if err != nil {
 		return SearchResult{}, err
+	}
+	if o.ExactOnly {
+		return SearchResult{Sessions: ss, Tier: fallbackTier, Variants: fallbackVariants, Unread: unread}, nil
 	}
 	res := withRelevanceTail(ranking, dir, m, o, SearchResult{Sessions: ss, Tier: fallbackTier, Variants: fallbackVariants, Unread: unread})
 	// What o.PoolScope asked for is read after this search settled its own
@@ -317,7 +328,7 @@ func withRelevanceTail(once *relevanceOnce, dir string, m Manifest, o query.Opti
 	// than two informative words, which is exactly the set that wants its
 	// strict answer left alone.
 	oTail := o
-	if canLoosenEmbeddedQuotes(o.Query) {
+	if !o.ExactOnly && canLoosenEmbeddedQuotes(o.Query) {
 		oTail.Query = strings.ReplaceAll(o.Query, "\"", " ")
 	}
 	rel, err := once.get(dir, m, oTail)
