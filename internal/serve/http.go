@@ -329,6 +329,10 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			MaxLanes:       parseQueryInt(q.Get("max_lanes")),
 			MaxNodes:       parseQueryInt(q.Get("max_nodes")),
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
+			Zoom:           q.Get("zoom"),
+			FocusLane:      q.Get("focus_lane"),
+			FocusHarness:   q.Get("focus_harness"),
+			FocusID:        q.Get("focus_id"),
 		}
 		writeJSONRequest(w, r, http.StatusOK, e.Graph(req), isHead)
 	case "/api/notes":

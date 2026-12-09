@@ -21,30 +21,38 @@ type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string
 
 // OpenItem identifies one session in a batch POST /api/open request.
 type OpenItem struct {
-	Harness string `json:"harness"` // optional if id unique; if set, must match safeIDPattern
-	ID      string `json:"id"`      // required; must match safeIDPattern
+	Harness string `json:"harness"`           // optional if id unique; if set, must match safeIDPattern
+	ID      string `json:"id"`                // required; must match safeIDPattern
+	AtTurn  int    `json:"at_turn,omitempty"` // optional 1-based turn cutoff for transmute fork/merge
 }
 
 // OpenRequest is the wire payload for POST /api/open.
 type OpenRequest struct {
-	Harness string     `json:"harness"`         // optional if id unique; if set, must match safeIDPattern
-	ID      string     `json:"id"`              // required unless target=="bucket"|"bucket-lf" with non-empty ids/items
-	IDs     []string   `json:"ids,omitempty"`   // optional multi-session basket ("<id>" or "<harness>:<id>")
-	Items   []OpenItem `json:"items,omitempty"` // optional multi-session basket ({harness, id} items from web UI)
-	Target  string     `json:"target"`          // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
-	To      string     `json:"to,omitempty"`    // optional target agent for target=="transmute" (defaults to "antigravity")
+	Harness  string     `json:"harness"`            // optional if id unique; if set, must match safeIDPattern
+	ID       string     `json:"id"`                 // required unless target=="bucket"|"bucket-lf"|"transmute" with non-empty ids/items
+	IDs      []string   `json:"ids,omitempty"`      // optional multi-session basket ("<id>" or "<harness>:<id>")
+	Items    []OpenItem `json:"items,omitempty"`    // optional multi-session basket ({harness, id, at_turn} items from web UI)
+	Target   string     `json:"target"`             // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
+	To       string     `json:"to,omitempty"`       // optional target agent for target=="transmute" (defaults to "antigravity")
+	AtTurn   int        `json:"at_turn,omitempty"`  // optional 1-based turn cutoff for target=="transmute"
+	Goal     string     `json:"goal,omitempty"`     // optional next-task directive for target=="transmute"
+	Launcher string     `json:"launcher,omitempty"` // optional "auto" (default), "herdr", or "terminal"
+	Fresh    bool       `json:"fresh,omitempty"`    // allow same-harness whole-session fresh handoff when true
 }
 
 // OpenResponse is the wire payload returned by POST /api/open.
 type OpenResponse struct {
 	OK              bool   `json:"ok"`
 	Action          string `json:"action"` // "spawned" | "focused" | "opened" | "transmuted" | "bucketed"
-	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "bucket" | "bucket-lf"
+	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "herdr" | "bucket" | "bucket-lf"
 	Label           string `json:"label"`
 	Harness         string `json:"harness"`
 	ID              string `json:"id"`
 	ShortID         string `json:"short_id"`
 	PaneID          string `json:"pane_id,omitempty"`
+	TabID           string `json:"tab_id,omitempty"`
+	WorkspaceID     string `json:"workspace_id,omitempty"`
+	SpinePath       string `json:"spine_path,omitempty"`
 	WebURL          string `json:"web_url,omitempty"`
 	Container       string `json:"container,omitempty"`
 	Mode            string `json:"mode,omitempty"` // "direct" | "symlink" for bucket targets
@@ -62,9 +70,13 @@ type LaunchSpec struct {
 	ID                string
 	ShortID           string
 	Target            string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
+	Launcher          string   // ""|"auto" (default), "herdr", or "terminal"
 	WorkDir           string   // validated existing absolute dir (or "")
-	Argv              []string // raw argv without shell interpolation
-	Title             string   // terminal window title
+	Argv              []string // raw argv without shell interpolation (for terminal / st)
+	AgentKind         string   // Herdr agent.start kind ("agy", "claude", "codex", etc.)
+	AgentArgs         []string // Herdr agent.start args without leading executable name
+	Title             string   // terminal window title (st fallback only; omitted on Herdr tab.create)
+	SpinePath         string   // optional 0600 lossless spine file path for target=="transmute"
 	WebURL            string   // validated http/https URL
 	Container         string   // optional Firefox cookieStoreId
 	PointerPath       string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
@@ -125,6 +137,10 @@ type GraphRequest struct {
 	MaxLanes       int // default 10
 	MaxNodes       int // default 180
 	IncludeSpawned bool
+	Zoom           string // ""|"l1" (default), "l0" (macro domains), "l2" (micro session turn/compaction DAG)
+	FocusLane      string // optional lane filter ("domain:<slug>", "topic:<slug>", "repo:<slug>")
+	FocusHarness   string // optional harness hint for Zoom=="l2"
+	FocusID        string // target session ID for Zoom=="l2"
 }
 
 // MetaResponse is the wire payload for GET /api/meta.
@@ -464,45 +480,106 @@ type InspectAPIResponse struct {
 	Citations       []CitationItem   `json:"citations,omitempty"`
 }
 
+// GraphBreadcrumb represents one clickable zoom ancestor in the graph breadcrumb bar.
+type GraphBreadcrumb struct {
+	Zoom         string `json:"zoom"`                    // "l0" | "l1" | "l2"
+	Label        string `json:"label"`                   // display label
+	FocusLane    string `json:"focus_lane,omitempty"`    // optional lane scope
+	FocusHarness string `json:"focus_harness,omitempty"` // optional harness scope
+	FocusID      string `json:"focus_id,omitempty"`      // optional session scope
+}
+
+// GraphTurnChild describes a child subagent or forked/transmuted session branching off a specific turn.
+type GraphTurnChild struct {
+	ID      string `json:"id"`
+	ShortID string `json:"short_id"`
+	Harness string `json:"harness"`
+	Title   string `json:"title"`
+	Kind    string `json:"kind"` // "subagent" | "fork" | "transmute" | "merge"
+}
+
+// GraphTurnNode represents one turn or compaction checkpoint in the L2 session DAG.
+type GraphTurnNode struct {
+	Turn        int              `json:"turn"`                  // 1-based spine turn index (0 for standalone compaction node)
+	NodeID      string           `json:"node_id"`               // "t:1" or "c:1"
+	Kind        string           `json:"kind"`                  // "turn" | "compaction"
+	Time        string           `json:"time,omitempty"`        // RFC3339 timestamp if recorded
+	UserText    string           `json:"user_text,omitempty"`   // redacted, clipped user prompt preview
+	AssistText  string           `json:"assist_text,omitempty"` // redacted, thinking-stripped assistant answer preview
+	Summary     string           `json:"summary,omitempty"`     // redacted compaction checkpoint preview
+	ToolCalls   int              `json:"tool_calls,omitempty"`
+	HasEdits    bool             `json:"has_edits,omitempty"`
+	HadError    bool             `json:"had_error,omitempty"`
+	EditedFiles []string         `json:"edited_files,omitempty"`
+	Forks       []GraphTurnChild `json:"forks,omitempty"`
+}
+
 // GraphResponse is the wire payload for GET /api/graph.
 type GraphResponse struct {
-	DateStart string      `json:"date_start"`
-	DateEnd   string      `json:"date_end"`
-	Lanes     []GraphLane `json:"lanes"`
-	Nodes     []GraphNode `json:"nodes"`
-	Edges     []GraphEdge `json:"edges"`
+	Zoom            string            `json:"zoom,omitempty"` // "l0" | "l1" | "l2"
+	FocusLane       string            `json:"focus_lane,omitempty"`
+	FocusHarness    string            `json:"focus_harness,omitempty"`
+	FocusID         string            `json:"focus_id,omitempty"`
+	FocusShortID    string            `json:"focus_short_id,omitempty"`
+	FocusTitle      string            `json:"focus_title,omitempty"`
+	FocusProject    string            `json:"focus_project,omitempty"`
+	CanTransmute    bool              `json:"can_transmute,omitempty"`
+	Breadcrumbs     []GraphBreadcrumb `json:"breadcrumbs,omitempty"`
+	DateStart       string            `json:"date_start"`
+	DateEnd         string            `json:"date_end"`
+	Lanes           []GraphLane       `json:"lanes"`
+	Nodes           []GraphNode       `json:"nodes"`
+	Edges           []GraphEdge       `json:"edges"`
+	Turns           []GraphTurnNode   `json:"turns,omitempty"`
+	TotalTurns      int               `json:"total_turns,omitempty"`
+	CompactionCount int               `json:"compaction_count,omitempty"`
 }
 
 // GraphLane is one horizontal swimlane row in the interactive SVG timeline.
 type GraphLane struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Count     int    `json:"count"`
-	TopicSlug string `json:"topic_slug"`
-	Bins      []int  `json:"bins"`
+	ID         string `json:"id"`
+	Label      string `json:"label"`
+	Count      int    `json:"count"`
+	TopicSlug  string `json:"topic_slug"`
+	Domain     string `json:"domain,omitempty"`
+	Board      string `json:"board,omitempty"`
+	ForkCount  int    `json:"fork_count,omitempty"`
+	MergeCount int    `json:"merge_count,omitempty"`
+	Bins       []int  `json:"bins"`
 }
 
-// GraphNode is one episode plotted onto a swimlane.
+// GraphNode is one episode (L1) or domain cluster (L0) plotted onto a swimlane.
 type GraphNode struct {
-	ID           string `json:"id"`
-	ShortID      string `json:"short_id"`
-	Harness      string `json:"harness"`
-	HarnessColor string `json:"harness_color"`
-	Lane         string `json:"lane"`
-	Title        string `json:"title"`
-	Updated      string `json:"updated"`
-	Day          string `json:"day"`
-	Weight       int    `json:"weight"`
-	ChildCount   int    `json:"child_count"`
-	TouchedCount int    `json:"touched_count"`
-	HasEdits     bool   `json:"has_edits"`
+	ID              string `json:"id"`
+	ShortID         string `json:"short_id"`
+	Harness         string `json:"harness"`
+	HarnessColor    string `json:"harness_color"`
+	Lane            string `json:"lane"`
+	Title           string `json:"title"`
+	Updated         string `json:"updated"`
+	Day             string `json:"day"`
+	Weight          int    `json:"weight"`
+	ChildCount      int    `json:"child_count"`
+	TouchedCount    int    `json:"touched_count"`
+	HasEdits        bool   `json:"has_edits"`
+	TurnCount       int    `json:"turn_count,omitempty"`
+	CompactionCount int    `json:"compaction_count,omitempty"`
+	TransmuteOp     string `json:"transmute_op,omitempty"` // ""|"handoff"|"fork"|"merge"
+	ParentCount     int    `json:"parent_count,omitempty"`
+	RevCount        int    `json:"rev_count,omitempty"` // collapsed 1-turn edit-fork revisions
+	CanTransmute    bool   `json:"can_transmute,omitempty"`
+	Subtrack        int    `json:"subtrack,omitempty"`
 }
 
-// GraphEdge connects related episodes by lineage or file continuation.
+// GraphEdge connects related episodes (L1), domains (L0), or turns (L2).
 type GraphEdge struct {
-	FromID string `json:"from_id"`
-	ToID   string `json:"to_id"`
-	Kind   string `json:"kind"` // "lineage", "continuation", "citation", or "glue"
+	FromID   string `json:"from_id"`
+	ToID     string `json:"to_id"`
+	Kind     string `json:"kind"`                // "lineage", "foster", "merge", "continuation", "citation", or "glue"
+	FromTurn int    `json:"from_turn,omitempty"` // 1-based source turn anchor when forked/transmuted at @T<N>
+	Causal   bool   `json:"causal,omitempty"`    // true for hard causal edges (lineage/foster/merge), false for associative
+	Op       string `json:"op,omitempty"`        // "fork" | "handoff" | "merge" | "subagent" | "prefix_fork"
+	Weight   int    `json:"weight,omitempty"`    // cross-domain bridge count at L0
 }
 
 // NotesRecallsResponse is the wire payload for GET /api/notes.
