@@ -153,7 +153,7 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "--list --dry-run --session --sessions-from --project --before --unforget --all-matches --defer-rebuild --json" -- "$cur") )
             fi
             ;;
-        handoff|transmute)
+        handoff)
             if [[ "$prev" == "--to" ]]; then
                 COMPREPLY=( $(compgen -W "%HANDOFF_TARGETS%" -- "$cur") )
             elif [[ "$prev" == "--harness" ]]; then
@@ -162,6 +162,19 @@ _deja_completion() {
                 COMPREPLY=()
             else
                 COMPREPLY=( $(compgen -W "--to --project --harness --exec" -- "$cur") )
+            fi
+            ;;
+        transmute)
+            if [[ "$prev" == "--to" ]]; then
+                COMPREPLY=( $(compgen -W "%HANDOFF_TARGETS%" -- "$cur") )
+            elif [[ "$prev" == "--harness" ]]; then
+                COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
+            elif [[ "$prev" == "--launcher" ]]; then
+                COMPREPLY=( $(compgen -W "auto herdr terminal" -- "$cur") )
+            elif [[ "$prev" == "--project" || "$prev" == "--at-turn" || "$prev" == "--merge" || "$prev" == "--goal" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--to --project --harness --exec --at-turn --merge --goal --spine-file --herdr --launcher --fresh" -- "$cur") )
             fi
             ;;
         status)
@@ -561,8 +574,11 @@ _deja() {
     forget)
       _arguments '--list[list tombstones]' '--dry-run[show changes without applying]' '*--session=[session ID prefix]:session:' '--sessions-from=[file or - for stdin]:file:_files' '--project=[project substring]:project:' '--before=[duration or date]:time:' '--unforget=[tombstone ID]:ID:' '--all-matches[act on every match]' '--defer-rebuild[write tombstones and defer index rebuild]' '--json[JSON output]'
       ;;
-    handoff|transmute)
+    handoff)
       _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS%)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '1:session ID prefix:'
+      ;;
+    transmute)
+      _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS%)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '--at-turn=[slice session at 1-based turn]:turn:' '*--merge=[additional session selector to synthesize]:selector:' '--goal=[next-task directive]:text:' '--spine-file[write 0600 lossless spine bundle]' '--herdr[spawn a new Herdr tab over UDS]' '--launcher=[launcher backend]:launcher:(auto herdr terminal)' '--fresh[allow same-harness fresh continuation]' '1:session ID prefix:'
       ;;
     status)
       _arguments '--harness=[scope wiring check to one harness]:harness:($harnesses)' '--json[print JSON]'
@@ -812,6 +828,13 @@ complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l to -r -a 
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from handoff transmute' -l exec
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l at-turn -r -d 'Slice session at 1-based turn'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l merge -r -d 'Additional session selector to synthesize'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l goal -r -d 'Next-task directive'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l spine-file -d 'Write 0600 lossless spine bundle'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l herdr -d 'Spawn a new Herdr tab over UDS'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l launcher -r -a 'auto herdr terminal' -d 'Launcher backend'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l fresh -d 'Allow same-harness fresh continuation'
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l plain
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l once
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l strict
@@ -1034,11 +1057,18 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -in @('--session', '--sessions-from', '--project', '--before', '--unforget')) { @() }
                 else { @('--list', '--dry-run', '--session', '--sessions-from', '--project', '--before', '--unforget', '--all-matches', '--defer-rebuild', '--json') }
             }
-            { $_ -in @('handoff', 'transmute') } {
+            'handoff' {
                 if ($previous -eq '--to') { $handoffTargets }
                 elseif ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -eq '--project') { @() }
                 else { @('--to', '--project', '--harness', '--exec') }
+            }
+            'transmute' {
+                if ($previous -eq '--to') { $handoffTargets }
+                elseif ($previous -eq '--harness') { $harnesses }
+                elseif ($previous -eq '--launcher') { @('auto', 'herdr', 'terminal') }
+                elseif ($previous -in @('--project', '--at-turn', '--merge', '--goal')) { @() }
+                else { @('--to', '--project', '--harness', '--exec', '--at-turn', '--merge', '--goal', '--spine-file', '--herdr', '--launcher', '--fresh') }
             }
             'status' {
                 if ($previous -eq '--harness') { $harnesses }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/serve"
 )
 
 func TestTransmuteCLICarveAndCrossHarness(t *testing.T) {
@@ -252,5 +254,170 @@ func TestDefaultTransmuteExecRunnerUsesExecInteractive(t *testing.T) {
 	execInteractive = func(string, []string) error { return boom }
 	if err := defaultTransmuteExecRunner(spec); !errors.Is(err, boom) {
 		t.Fatalf("error = %v, want %v", err, boom)
+	}
+}
+
+type fakeCLILauncher struct {
+	specs []serve.LaunchSpec
+	resp  serve.OpenResponse
+	err   error
+}
+
+func (f *fakeCLILauncher) Launch(_ context.Context, spec serve.LaunchSpec) (serve.OpenResponse, error) {
+	f.specs = append(f.specs, spec)
+	if f.err != nil {
+		return serve.OpenResponse{}, f.err
+	}
+	return f.resp, nil
+}
+
+func TestTransmuteV2CLISliceMergeSpineFileAndHerdrLauncher(t *testing.T) {
+	tmp := hermeticEnv(t)
+	spineDir := filepath.Join(tmp, "transmute-spines")
+	t.Setenv("DEJA_TRANSMUTE_DIR", spineDir)
+	now := time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC)
+
+	projDir := filepath.Join(tmp, "work", "deja-v2")
+	secretProjDir := filepath.Join(tmp, "work", "secret-v2")
+	claudeRoot := filepath.Join(tmp, "claude")
+	encProj := filepath.Join(claudeRoot, strings.ReplaceAll(projDir, string(filepath.Separator), "-"))
+	encSecret := filepath.Join(claudeRoot, strings.ReplaceAll(secretProjDir, string(filepath.Separator), "-"))
+	for _, d := range []string{projDir, secretProjDir, encProj, encSecret} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DEJA_CLAUDE_ROOT", claudeRoot)
+
+	writeLines := func(path string, lines ...string) {
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLines(filepath.Join(encProj, "v2branchA.jsonl"),
+		`{"type":"user","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Format(time.RFC3339)+`","message":{"role":"user","content":"Shared T1: design UDS tab launcher"}}`,
+		`{"type":"assistant","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"`+filepath.Join(projDir, "open.go")+`","old_string":"a","new_string":"b"}}]}}`,
+		`{"type":"assistant","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(2*time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":"Shared A1: inspected open.go."}}`,
+		`{"type":"user","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(3*time.Minute).Format(time.RFC3339)+`","message":{"role":"user","content":"Branch A T2: retry agent_pane_busy"}}`,
+		`{"type":"assistant","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(4*time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":"Branch A A2: 80ms poll up to 3.5s."}}`,
+		`{"type":"user","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(5*time.Minute).Format(time.RFC3339)+`","message":{"role":"user","content":"Branch A T3: FUTURE_TURN_EXCLUDED"}}`,
+		`{"type":"assistant","sessionId":"v2branchA","cwd":"`+projDir+`","timestamp":"`+now.Add(6*time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":"Branch A A3: FUTURE_ANSWER_EXCLUDED"}}`,
+	)
+	writeLines(filepath.Join(encProj, "v2branchB.jsonl"),
+		`{"type":"user","sessionId":"v2branchB","cwd":"`+projDir+`","timestamp":"`+now.Format(time.RFC3339)+`","message":{"role":"user","content":"Shared T1: design UDS tab launcher"}}`,
+		`{"type":"assistant","sessionId":"v2branchB","cwd":"`+projDir+`","timestamp":"`+now.Add(time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"`+filepath.Join(projDir, "open.go")+`","old_string":"a","new_string":"c"}}]}}`,
+		`{"type":"assistant","sessionId":"v2branchB","cwd":"`+projDir+`","timestamp":"`+now.Add(2*time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":"Shared A1: inspected open.go."}}`,
+		`{"type":"user","sessionId":"v2branchB","cwd":"`+projDir+`","timestamp":"`+now.Add(3*time.Minute).Format(time.RFC3339)+`","message":{"role":"user","content":"Branch B T2: close orphan tab on failure"}}`,
+		`{"type":"assistant","sessionId":"v2branchB","cwd":"`+projDir+`","timestamp":"`+now.Add(4*time.Minute).Format(time.RFC3339)+`","message":{"role":"assistant","content":"Branch B A2: tab.close cleanup wired."}}`,
+	)
+	writeLines(filepath.Join(encSecret, "v2secret.jsonl"),
+		`{"type":"user","sessionId":"v2secret","cwd":"`+secretProjDir+`","timestamp":"`+now.Format(time.RFC3339)+`","message":{"role":"user","content":"FORBIDDEN_MERGE_SOURCE"}}`,
+	)
+
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	// 1. Fork slicing via @T2 shorthand + --goal + --spine-file emits < 2 KiB seed and 0600 spine bundle.
+	forkOut, err := captureRun(t, "transmute", "v2branchA@T2", "--goal", "ship clean retry loop", "--spine-file")
+	if err != nil {
+		t.Fatalf("transmute v2branchA@T2 --spine-file: %v", err)
+	}
+	if len(forkOut) > 2048 {
+		t.Errorf("fork --spine-file seed len = %d, want <= 2048", len(forkOut))
+	}
+	if !strings.HasPrefix(forkOut, "[deja-transmute: v2 op=fork src=claude:v2branchA@T2 to=antigravity]\n") {
+		first, _, _ := strings.Cut(forkOut, "\n")
+		t.Errorf("unexpected fork provenance header: %q", first)
+	}
+	if strings.Contains(forkOut, "FUTURE_TURN_EXCLUDED") || strings.Contains(forkOut, "FUTURE_ANSWER_EXCLUDED") {
+		t.Errorf("fork @T2 leaked Turn 3:\n%s", forkOut)
+	}
+	if !strings.Contains(forkOut, "Goal: ship clean retry loop") || !strings.Contains(forkOut, "@"+spineDir) {
+		t.Errorf("fork seed missing Goal or @spineDir pointer:\n%s", forkOut)
+	}
+	spineEntries, err := os.ReadDir(spineDir)
+	if err != nil || len(spineEntries) == 0 {
+		t.Fatalf("expected written spine file in %s: entries=%d err=%v", spineDir, len(spineEntries), err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, serr := spineEntries[0].Info(); serr != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("spine file perm = %v err=%v, want 0600", fi.Mode().Perm(), serr)
+		}
+	}
+
+	// 2. Multi-session --merge with LCA delta + contested files.
+	mergeOut, err := captureRun(t, "transmute", "v2branchA", "--at-turn", "2", "--merge", "claude:v2branchB@T2", "--fresh")
+	if err != nil {
+		t.Fatalf("transmute --merge failed: %v", err)
+	}
+	if !strings.HasPrefix(mergeOut, "[deja-transmute: v2 op=merge src=claude:v2branchA@T2,claude:v2branchB@T2 lca=claude:v2branchA@T1 to=antigravity]\n") {
+		first, _, _ := strings.Cut(mergeOut, "\n")
+		t.Errorf("unexpected merge provenance header: %q", first)
+	}
+	for _, want := range []string{"Contested Files", "open.go", "Shared Ancestry (T1..T1)", "80ms poll up to 3.5s.", "tab.close cleanup wired."} {
+		if !strings.Contains(mergeOut, want) {
+			t.Errorf("merge stdout seed missing %q:\n%s", want, mergeOut)
+		}
+	}
+
+	// 3. --herdr routes through transmuteDesktopLauncher with Launcher="herdr", AgentKind="agy", and < 2 KiB seed.
+	fakeLauncher := &fakeCLILauncher{
+		resp: serve.OpenResponse{OK: true, Action: "transmuted", Target: "herdr", PaneID: "w5:p7", TabID: "t7"},
+	}
+	origDesktop := transmuteDesktopLauncher
+	transmuteDesktopLauncher = func() serve.Launcher { return fakeLauncher }
+	t.Cleanup(func() { transmuteDesktopLauncher = origDesktop })
+
+	if _, err := captureRun(t, "transmute", "v2branchA@T2", "--merge", "v2branchB@T2", "--herdr"); err != nil {
+		t.Fatalf("transmute --herdr failed: %v", err)
+	}
+	if len(fakeLauncher.specs) != 1 {
+		t.Fatalf("expected 1 desktop launcher call for --herdr, got %d", len(fakeLauncher.specs))
+	}
+	hSpec := fakeLauncher.specs[0]
+	if hSpec.Launcher != "herdr" || hSpec.AgentKind != "agy" || hSpec.WorkDir != projDir || hSpec.SpinePath == "" || len(hSpec.AgentArgs) != 2 || len(hSpec.AgentArgs[1]) > 2048 {
+		t.Fatalf("unexpected --herdr LaunchSpec: %+v", hSpec)
+	}
+
+	// 4. --launcher terminal --exec routes through desktop launcher with Launcher="terminal".
+	fakeLauncher.specs = nil
+	if _, err := captureRun(t, "transmute", "v2branchA", "--launcher", "terminal", "--exec"); err != nil {
+		t.Fatalf("transmute --launcher terminal --exec failed: %v", err)
+	}
+	if len(fakeLauncher.specs) != 1 || fakeLauncher.specs[0].Launcher != "terminal" {
+		t.Fatalf("unexpected --launcher terminal spec: %+v", fakeLauncher.specs)
+	}
+
+	// 5. Excluded project on --merge target must be refused cleanly.
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "secret-v2")
+	var exBuf bytes.Buffer
+	if rerr := runTransmute(dir, []string{"v2branchA", "--merge", "v2secret"}, &exBuf); rerr == nil || !strings.Contains(rerr.Error(), "exclude") {
+		t.Errorf("expected exclude error on --merge v2secret, got %v", rerr)
+	}
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+
+	// 6. Flag refusals & `deja handoff` isolation (handoff must still reject transmute-only flags).
+	for _, badArgs := range [][]string{
+		{"v2branchA", "--at-turn", "0"},
+		{"v2branchA", "--at-turn", "-2"},
+		{"v2branchA", "--at-turn", "abc"},
+		{"v2branchA", "--at-turn", "99"},
+		{"v2branchA@T1", "--at-turn", "2"},
+		{"v2branchA@T0"},
+		{"v2branchA", "--merge", ""},
+		{"v2branchA", "--goal", "   "},
+		{"v2branchA", "--launcher", "tmux"},
+		{"v2branchA", "--herdr", "--launcher", "terminal"},
+	} {
+		var buf bytes.Buffer
+		if rerr := runTransmute(dir, badArgs, &buf); rerr == nil {
+			t.Errorf("runTransmute(%v) succeeded, want error", badArgs)
+		}
+	}
+	var hoBuf bytes.Buffer
+	if herr := runHandoff(dir, []string{"v2branchA", "--at-turn", "1"}, &hoBuf); herr == nil || !strings.Contains(herr.Error(), "unknown flag") {
+		t.Errorf("runHandoff should reject --at-turn as unknown flag, got %v", herr)
 	}
 }

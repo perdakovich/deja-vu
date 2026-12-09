@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,10 @@ type transmuteExecSpec struct {
 	WorkDir string
 }
 
-var transmuteExecRunner = defaultTransmuteExecRunner
+var (
+	transmuteExecRunner      = defaultTransmuteExecRunner
+	transmuteDesktopLauncher = func() serve.Launcher { return serve.NewDesktopLauncher() }
+)
 
 func defaultTransmuteExecRunner(spec transmuteExecSpec) error {
 	if len(spec.Argv) == 0 {
@@ -45,10 +49,10 @@ func defaultTransmuteExecRunner(spec transmuteExecSpec) error {
 	return execInteractive(spec.WorkDir, argv)
 }
 
-// runTransmute packages any indexed session (notably .crv gemini-web / ai-mode
-// threads and cross-harness sessions) into a compact IR continuation seed with
-// spine + verbatim tail + direct transcript file pointer, defaulting --to
-// antigravity (`agy -i`).
+// runTransmute packages one or more indexed sessions (including .crv web
+// threads, turn-level forks via --at-turn / @T<N>, and multi-session LCA merges
+// via repeatable --merge) into a v2 continuation seed, defaulting --to
+// antigravity (`agy -i`) and supporting direct Herdr UDS tab spawning (--herdr).
 func runTransmute(dir string, args []string, stdout io.Writer) error {
 	p, err := parseHandoverArgs("transmute", "antigravity", "transmute", transmuteFlags, true, dir, args)
 	if err != nil {
@@ -61,6 +65,38 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	if s.IsPromotedNote() || strings.EqualFold(s.Harness, model.NotesHarness) {
 		return errors.New("transmute: promoted notes cannot be transmuted as sessions")
 	}
+	if p.atTurn > 0 {
+		if _, _, serr := serve.SliceSessionAtTurn(s, p.atTurn); serr != nil {
+			return fmt.Errorf("transmute: %w", serr)
+		}
+	}
+
+	allSessions := make([]model.Session, 0, 1+len(p.merges))
+	allSessions = append(allSessions, s)
+	var mergeSources []serve.TransmuteSource
+	for _, m := range p.merges {
+		ms, merr := resolveHandoverSession(dir, handoverArgs{
+			prefix:      m.prefix,
+			harness:     m.harness,
+			rawSelector: m.rawSelector,
+		}, "transmute", "transmute")
+		if merr != nil {
+			return merr
+		}
+		if ms.IsPromotedNote() || strings.EqualFold(ms.Harness, model.NotesHarness) {
+			return errors.New("transmute: promoted notes cannot be transmuted as sessions")
+		}
+		if m.atTurn > 0 {
+			if _, _, serr := serve.SliceSessionAtTurn(ms, m.atTurn); serr != nil {
+				return fmt.Errorf("transmute: %s: %w", m.rawSelector, serr)
+			}
+		}
+		mergeSources = append(mergeSources, serve.TransmuteSource{
+			Session: ms,
+			AtTurn:  m.atTurn,
+		})
+		allSessions = append(allSessions, ms)
+	}
 
 	age := "unknown age"
 	if !s.Updated.IsZero() {
@@ -70,21 +106,51 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	if projLabel == "" {
 		projLabel = s.Harness
 	}
-	fmt.Fprintf(os.Stderr, "deja: transmuting %s · %s · %s -> %s (%s)\n", s.Harness, projLabel, digest.Short(s.ID), p.target, age)
+	if len(mergeSources) > 0 {
+		fmt.Fprintf(os.Stderr, "deja: transmuting %d sessions (%s · %s +%d) -> %s (%s)\n",
+			len(allSessions), s.Harness, digest.Short(s.ID), len(mergeSources), p.target, age)
+	} else if p.atTurn > 0 {
+		fmt.Fprintf(os.Stderr, "deja: transmuting %s · %s · %s@T%d -> %s (%s)\n",
+			s.Harness, projLabel, digest.Short(s.ID), p.atTurn, p.target, age)
+	} else {
+		fmt.Fprintf(os.Stderr, "deja: transmuting %s · %s · %s -> %s (%s)\n",
+			s.Harness, projLabel, digest.Short(s.ID), p.target, age)
+	}
 	if p.target == "openclaw" {
 		if _, note := openclawTUI(); note != "" {
 			fmt.Fprintf(os.Stderr, "deja: %s\n", note)
 		}
 	}
 
-	seed := serve.BuildTransmuteSeed(s, serve.TransmuteOptions{Target: p.target})
-	usage.RecordDigestPolicyFrom(dir, usage.KindHandoff, seed, "", 1, rawSize([]model.Session{s}), projectsOf(s), "")
+	opts := serve.TransmuteOptions{
+		Target:       p.target,
+		AtTurn:       p.atTurn,
+		Goal:         p.goal,
+		MergeSources: mergeSources,
+	}
+	useDesktopLauncher := p.herdr || p.launcher == "herdr" || p.launcher == "terminal"
+	if p.spineFile || p.doExec || useDesktopLauncher {
+		spinePath, serr := serve.WriteTransmuteSpineFile(s, opts)
+		if serr != nil {
+			if p.spineFile {
+				return fmt.Errorf("transmute: write spine file: %w", serr)
+			}
+		} else {
+			opts.SpinePath = spinePath
+		}
+	}
+
+	seed := serve.BuildTransmuteSeed(s, opts)
+	usage.RecordDigestPolicyFrom(dir, usage.KindHandoff, seed, "", len(allSessions), rawSize(allSessions), transmuteProjectsOf(allSessions), "")
 
 	if !p.doExec {
 		printSanitized(stdout, seed)
 		selArg := p.rawSelector
 		if selArg == "" && p.prefix != "" {
 			selArg = p.prefix
+		}
+		if p.atTurn > 0 && selArg != "" {
+			selArg = fmt.Sprintf("%s@T%d", selArg, p.atTurn)
 		}
 		toFlag := ""
 		if p.targetSet && p.target != "antigravity" {
@@ -106,6 +172,54 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		return nil
 	}
 
+	workDir := ""
+	for _, sess := range allSessions {
+		if wd := transmuteWorkDir(sess); wd != "" {
+			workDir = wd
+			break
+		}
+	}
+
+	if useDesktopLauncher {
+		mode := p.launcher
+		if mode == "" && p.herdr {
+			mode = "herdr"
+		}
+		_, shortBin, termArgv, ok := serve.TransmuteTargetArgv(p.target, seed)
+		agentKind, agentArgs, herdrOK := serve.TransmuteHerdrAgent(p.target, seed)
+		if mode == "herdr" && (!ok || !herdrOK) {
+			return fmt.Errorf("transmute: target %q is not supported by Herdr agent.start", p.target)
+		}
+		if !ok || len(termArgv) == 0 {
+			return fmt.Errorf("don't know how to transmute to %q", p.target)
+		}
+		title := fmt.Sprintf("deja: %s %s -> %s", s.Harness, digest.Short(s.ID), shortBin)
+		if len(allSessions) > 1 {
+			title = fmt.Sprintf("deja: merge %d sessions -> %s", len(allSessions), shortBin)
+		}
+		resp, lerr := transmuteDesktopLauncher().Launch(context.Background(), serve.LaunchSpec{
+			Harness:   s.Harness,
+			ID:        s.ID,
+			ShortID:   digest.Short(s.ID),
+			Target:    "transmute",
+			Launcher:  mode,
+			WorkDir:   workDir,
+			Argv:      termArgv,
+			AgentKind: agentKind,
+			AgentArgs: agentArgs,
+			Title:     title,
+			SpinePath: opts.SpinePath,
+			Count:     len(allSessions),
+		})
+		if lerr != nil {
+			return fmt.Errorf("transmute: %w", lerr)
+		}
+		if resp.Target == "herdr" && resp.PaneID != "" {
+			fmt.Fprintf(os.Stderr, "deja: spawned Herdr pane %s\n", resp.PaneID)
+		}
+		return nil
+	}
+
 	argv, ok := handoffArgv(p.target, seed)
 	if !ok || len(argv) == 0 {
 		return fmt.Errorf("don't know how to transmute to %q", p.target)
@@ -113,8 +227,22 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	return transmuteExecRunner(transmuteExecSpec{
 		Target:  p.target,
 		Argv:    argv,
-		WorkDir: transmuteWorkDir(s),
+		WorkDir: workDir,
 	})
+}
+
+func transmuteProjectsOf(sessions []model.Session) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range sessions {
+		for _, p := range projectsOf(s) {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 func transmuteWorkDir(s model.Session) string {

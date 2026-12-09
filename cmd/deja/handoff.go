@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +17,19 @@ import (
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/redact"
+	"github.com/vshulcz/deja-vu/internal/serve"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
 const handoffBudget = 6 * 1024
+
+type handoverMergeItem struct {
+	rawSelector string
+	harness     string
+	prefix      string
+	atTurn      int
+}
 
 // handoverArgs holds parsed CLI arguments shared by `deja handoff` and `deja transmute`.
 type handoverArgs struct {
@@ -32,14 +41,26 @@ type handoverArgs struct {
 	prefix      string
 	rawSelector string
 	doExec      bool
+	atTurn      int
+	merges      []handoverMergeItem
+	goal        string
+	spineFile   bool
+	herdr       bool
+	launcher    string
+	fresh       bool
 }
 
 func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string, splitHarnesses bool, dir string, args []string) (handoverArgs, error) {
 	out := handoverArgs{target: defaultTarget}
-	args = splitKnownValueFlags(args, "--to", "--project", "--harness")
+	isTransmute := cmdName == "transmute"
+	if isTransmute {
+		args = splitKnownValueFlags(args, "--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher")
+	} else {
+		args = splitKnownValueFlags(args, "--to", "--project", "--harness")
+	}
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--to":
+		switch {
+		case args[i] == "--to":
 			// Empty as well as absent: an empty value fell through the
 			// `target != ""` gate below and printed the paste-only handoff, so
 			// a scripted `--to "$AGENT"` with the variable unset read like a
@@ -50,13 +71,13 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 			out.target = args[i+1]
 			out.targetSet = true
 			i++
-		case "--project":
+		case args[i] == "--project":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return handoverArgs{}, fmt.Errorf("%s: --project needs a project name", cmdName)
 			}
 			out.project = args[i+1]
 			i++
-		case "--harness":
+		case args[i] == "--harness":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return handoverArgs{}, fmt.Errorf("%s: --harness needs a source name", cmdName)
 			}
@@ -69,8 +90,86 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 			}
 			out.harness = candH
 			i++
-		case "--exec":
+		case args[i] == "--exec":
 			out.doExec = true
+		case isTransmute && args[i] == "--at-turn":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, fmt.Errorf("%s: --at-turn needs a positive turn number (>= 1)", cmdName)
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || n <= 0 {
+				return handoverArgs{}, fmt.Errorf("%s: --at-turn needs a positive turn number (>= 1), got %q", cmdName, args[i+1])
+			}
+			if out.atTurn > 0 && out.atTurn != n {
+				return handoverArgs{}, fmt.Errorf("%s: --at-turn %d conflicts with selector turn @T%d", cmdName, n, out.atTurn)
+			}
+			out.atTurn = n
+			i++
+		case isTransmute && args[i] == "--merge":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, fmt.Errorf("%s: --merge needs a session selector", cmdName)
+			}
+			rawM := strings.TrimPrefix(strings.TrimSpace(args[i+1]), "deja://session/")
+			if p0, p1, hasSlash := strings.Cut(rawM, "/"); hasSlash && p0 != "" && p1 != "" {
+				rawM = p0 + ":" + p1
+			}
+			cleanM, turnM, terr := serve.ParseTransmuteTurnSelector(rawM)
+			if terr != nil {
+				return handoverArgs{}, fmt.Errorf("%s: %w", cmdName, terr)
+			}
+			selM, serr := cliarg.ParseSelector(cleanM)
+			if serr != nil || strings.TrimSpace(selM.Clean) == "" {
+				return handoverArgs{}, fmt.Errorf("%s: --merge needs a session selector", cmdName)
+			}
+			item := handoverMergeItem{
+				rawSelector: selM.Clean,
+				prefix:      selM.Clean,
+				atTurn:      turnM,
+			}
+			if selM.Harness != "" {
+				candH := selM.Harness
+				if checkHarness(&candH) == nil {
+					item.harness = candH
+					item.prefix = selM.ID
+				}
+			}
+			out.merges = append(out.merges, item)
+			i++
+		case isTransmute && args[i] == "--goal":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, fmt.Errorf("%s: --goal needs directive text", cmdName)
+			}
+			out.goal = strings.TrimSpace(args[i+1])
+			i++
+		case isTransmute && args[i] == "--spine-file":
+			out.spineFile = true
+		case isTransmute && args[i] == "--herdr":
+			if out.launcher == "terminal" {
+				return handoverArgs{}, fmt.Errorf("%s: --herdr conflicts with --launcher terminal", cmdName)
+			}
+			out.herdr = true
+			out.launcher = "herdr"
+			out.doExec = true
+		case isTransmute && args[i] == "--launcher":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, fmt.Errorf("%s: --launcher takes auto, herdr, or terminal", cmdName)
+			}
+			mode := strings.ToLower(strings.TrimSpace(args[i+1]))
+			switch mode {
+			case "auto", "herdr", "terminal":
+			default:
+				return handoverArgs{}, fmt.Errorf("%s: --launcher takes auto, herdr, or terminal, not %q", cmdName, args[i+1])
+			}
+			if out.herdr && mode == "terminal" {
+				return handoverArgs{}, fmt.Errorf("%s: --herdr conflicts with --launcher terminal", cmdName)
+			}
+			out.launcher = mode
+			if mode == "herdr" {
+				out.doExec = true
+			}
+			i++
+		case isTransmute && args[i] == "--fresh":
+			out.fresh = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				return handoverArgs{}, unknownFlag(cmdName, args[i], knownFlags)
@@ -81,6 +180,19 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 				if p0, p1, hasSlash := strings.Cut(raw, "/"); hasSlash && p0 != "" && p1 != "" {
 					raw = p0 + ":" + p1
 				}
+			}
+			if isTransmute {
+				cleanSel, parsedTurn, terr := serve.ParseTransmuteTurnSelector(raw)
+				if terr != nil {
+					return handoverArgs{}, fmt.Errorf("%s: %w", cmdName, terr)
+				}
+				if parsedTurn > 0 {
+					if out.atTurn > 0 && out.atTurn != parsedTurn {
+						return handoverArgs{}, fmt.Errorf("%s: --at-turn %d conflicts with selector %q", cmdName, out.atTurn, args[i])
+					}
+					out.atTurn = parsedTurn
+				}
+				raw = cleanSel
 			}
 			sel, serr := cliarg.ParseSelector(raw)
 			if serr != nil {

@@ -186,7 +186,15 @@ func flagShaped(a string) bool {
 // flagsOfOtherCommands names the command each flag belongs to, for the tokens
 // that are real deja flags somewhere but not here. Only exact matches: a query
 // may legitimately start with a dash, and `--` still ends option parsing.
-var flagsOfOtherCommands = buildFlagsOfOtherCommands()
+var flagsOfOtherCommands = func() map[string]string {
+	m := buildFlagsOfOtherCommands()
+	for _, f := range transmuteFlags {
+		if m[f] == "" {
+			m[f] = "transmute"
+		}
+	}
+	return m
+}()
 
 // searchFlags is every flag the bare search form accepts, for the typo check.
 // The flags each converted command takes, in the order its own parser lists
@@ -211,12 +219,16 @@ var (
 	restoreFlags   = []string{"--force", "--span", "--out", "--all"}
 	promoteFlags   = []string{"--state", "--note", "--to", "--tag", "--repo"}
 	handoffFlags   = []string{"--to", "--project", "--harness", "--exec"}
-	transmuteFlags = []string{"--to", "--project", "--harness", "--exec"}
-	statusFlags    = []string{"--json", "--harness"}
-	trailFlags     = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}
-	auditFlags     = []string{"--json", "--secrets", "--fail-on-secrets"}
-	recapFlags     = []string{"--json", "--since", "--limit"}
-	testsFlags     = []string{"--json", "--limit"}
+	transmuteFlags = []string{
+		"--to", "--project", "--harness", "--exec",
+		"--at-turn", "--merge", "--goal", "--spine-file",
+		"--herdr", "--launcher", "--fresh",
+	}
+	statusFlags = []string{"--json", "--harness"}
+	trailFlags  = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}
+	auditFlags  = []string{"--json", "--secrets", "--fail-on-secrets"}
+	recapFlags  = []string{"--json", "--since", "--limit"}
+	testsFlags  = []string{"--json", "--limit"}
 )
 
 var searchFlags = []string{
