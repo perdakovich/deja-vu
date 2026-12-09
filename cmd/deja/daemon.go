@@ -1,0 +1,510 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/query"
+	"github.com/vshulcz/deja-vu/internal/serve"
+)
+
+const daemonActivityReloadDebounce = 250 * time.Millisecond
+
+type daemonOptions struct {
+	addr         string
+	addrSet      bool
+	httpAddr     string
+	httpSet      bool
+	unixSocket   string
+	unixSet      bool
+	noOpen       bool
+	readOnly     bool
+	topicsDir    string
+	topicsDirSet bool
+	contextOnly  bool
+}
+
+type daemonBoundAddrs struct {
+	ServeURL    string
+	MCPHTTPAddr string
+	UnixSocket  string
+}
+
+// daemonServeHook wraps the :8071 HTTP handler inside tests (for example, to
+// inject a panicking route and verify per-transport recover() isolation).
+var daemonServeHook func(http.Handler) http.Handler
+
+func isDisabledListenerSetting(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "none", "0", "false":
+		return true
+	}
+	return false
+}
+
+func parseDaemonFlags(args []string) (daemonOptions, error) {
+	opts := daemonOptions{
+		addr:       serveDefaultAddr,
+		httpAddr:   defaultDaemonAddr,
+		unixSocket: defaultDaemonUnixSocketPath(),
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--no-open", a == "-no-open":
+			opts.noOpen = true
+		case a == "--read-only", a == "-read-only":
+			opts.readOnly = true
+		case a == "--context-search", a == "-context-search":
+			opts.contextOnly = true
+		case a == "--addr", a == "-addr":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+			}
+			i++
+			v := strings.TrimSpace(args[i])
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.addr = ""
+			} else {
+				opts.addr = v
+			}
+			opts.addrSet = true
+		case strings.HasPrefix(a, "--addr="), strings.HasPrefix(a, "-addr="):
+			_, raw, _ := strings.Cut(a, "=")
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.addr = ""
+			} else {
+				opts.addr = v
+			}
+			opts.addrSet = true
+		case a == "--http", a == "-http":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
+			}
+			i++
+			v := strings.TrimSpace(args[i])
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.httpAddr = ""
+			} else {
+				opts.httpAddr = v
+			}
+			opts.httpSet = true
+		case strings.HasPrefix(a, "--http="), strings.HasPrefix(a, "-http="):
+			_, raw, _ := strings.Cut(a, "=")
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.httpAddr = ""
+			} else {
+				opts.httpAddr = v
+			}
+			opts.httpSet = true
+		case a == "--unix-socket", a == "-unix-socket":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
+			}
+			i++
+			v := strings.TrimSpace(args[i])
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.unixSocket = ""
+			} else {
+				opts.unixSocket = v
+			}
+			opts.unixSet = true
+		case strings.HasPrefix(a, "--unix-socket="), strings.HasPrefix(a, "-unix-socket="):
+			_, raw, _ := strings.Cut(a, "=")
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
+			}
+			if isDisabledListenerSetting(v) {
+				opts.unixSocket = ""
+			} else {
+				opts.unixSocket = v
+			}
+			opts.unixSet = true
+		case a == "--topics-dir", a == "-topics-dir":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return daemonOptions{}, errors.New("daemon: --topics-dir needs a path")
+			}
+			i++
+			opts.topicsDir = strings.TrimSpace(args[i])
+			opts.topicsDirSet = true
+		case strings.HasPrefix(a, "--topics-dir="), strings.HasPrefix(a, "-topics-dir="):
+			_, raw, _ := strings.Cut(a, "=")
+			opts.topicsDir = strings.TrimSpace(raw)
+			opts.topicsDirSet = true
+		case strings.HasPrefix(a, "-"):
+			return daemonOptions{}, unknownFlag("daemon", a, daemonFlags)
+		default:
+			return daemonOptions{}, fmt.Errorf("daemon: unexpected argument %q", a)
+		}
+	}
+	if !opts.unixSet && len(opts.unixSocket) > 100 && (opts.addr != "" || opts.httpAddr != "") {
+		// Deeply nested temporary HOME directories can exceed sockaddr_un's
+		// 104-byte limit on macOS when --unix-socket was not explicitly requested.
+		opts.unixSocket = ""
+	}
+	if opts.addr == "" && opts.httpAddr == "" && opts.unixSocket == "" {
+		return daemonOptions{}, errors.New("daemon: at least one listener (--addr, --http, or --unix-socket) must be enabled")
+	}
+	return opts, nil
+}
+
+type recoverResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *recoverResponseWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *recoverResponseWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *recoverResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *recoverResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func withTransportRecover(label string, next http.Handler) http.Handler {
+	if next == nil {
+		return http.NotFoundHandler()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &recoverResponseWriter{ResponseWriter: w}
+		defer func() {
+			if rec := recover(); rec != nil {
+				fmt.Fprintf(os.Stderr, "deja daemon [%s]: recovered panic on %s %s: %v\n", label, r.Method, r.URL.Path, rec)
+				if !rw.wroteHeader {
+					rw.Header().Set("Content-Type", "application/json")
+					rw.WriteHeader(http.StatusInternalServerError)
+					_, _ = io.WriteString(rw, `{"error":"internal server error"}`+"\n")
+				}
+			}
+		}()
+		next.ServeHTTP(rw, r)
+	})
+}
+
+func formatDaemonBanner(sessions int, bound daemonBoundAddrs) string {
+	var parts []string
+	if bound.ServeURL != "" {
+		parts = append(parts, "ui="+bound.ServeURL)
+	}
+	if bound.MCPHTTPAddr != "" {
+		parts = append(parts, "mcp=http://"+bound.MCPHTTPAddr+"/mcp")
+	}
+	if bound.UnixSocket != "" {
+		parts = append(parts, "unix="+bound.UnixSocket)
+	}
+	return fmt.Sprintf("deja: daemon serving %d session%s (%s)\n",
+		sessions, pluralS(sessions), strings.Join(parts, ", "))
+}
+
+func runDaemon(dir string, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return daemonUntil(dir, args, os.Stdout, ctx.Done(), nil)
+}
+
+func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{}, onReady func(daemonBoundAddrs)) error {
+	opts, err := parseDaemonFlags(args)
+	if err != nil {
+		return err
+	}
+
+	serveToken := strings.TrimSpace(os.Getenv(envServeToken))
+	mcpToken := strings.TrimSpace(os.Getenv("DEJA_MCP_TOKEN"))
+	if opts.addr != "" {
+		if err := validateServeBind(opts.addr, serveToken); err != nil {
+			return err
+		}
+	}
+	if opts.httpAddr != "" {
+		if err := validateMCPHTTPBind(opts.httpAddr, mcpToken); err != nil {
+			return err
+		}
+	}
+	var sockPath string
+	if opts.unixSocket != "" {
+		sockPath, err = expandMCPSocketPath(opts.unixSocket)
+		if err != nil {
+			return err
+		}
+	}
+
+	var (
+		lc            net.ListenConfig
+		serveLn       net.Listener
+		mcpLn         net.Listener
+		unixLn        net.Listener
+		unixBoundInfo os.FileInfo
+		cleanups      []func()
+		rollback      = true
+	)
+	defer func() {
+		if rollback {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				cleanups[i]()
+			}
+		}
+	}()
+
+	if opts.addr != "" {
+		serveLn, err = lc.Listen(context.Background(), "tcp", opts.addr)
+		if err != nil {
+			return err
+		}
+		cleanups = append(cleanups, func() { _ = serveLn.Close() })
+	}
+	if opts.httpAddr != "" {
+		mcpLn, err = lc.Listen(context.Background(), "tcp", opts.httpAddr)
+		if err != nil {
+			return err
+		}
+		cleanups = append(cleanups, func() { _ = mcpLn.Close() })
+	}
+	if sockPath != "" {
+		unixLn, unixBoundInfo, err = prepareMCPUnixSocket(sockPath)
+		if err != nil {
+			return err
+		}
+		cleanups = append(cleanups, func() {
+			_ = unixLn.Close()
+			cleanupMCPUnixSocket(sockPath, unixBoundInfo)
+		})
+	}
+
+	if dir == "" {
+		dir = index.DefaultDir()
+	}
+	if !opts.readOnly {
+		_ = refreshWiringAfterUpgrade()
+		if err := index.EnsureForSearch(dir, query.Options{All: true}, false, os.Stderr); err != nil {
+			if !staleUnwritableIndex(dir, err) {
+				return ensureError(dir, err)
+			}
+		}
+	}
+
+	var eng *serve.Engine
+	var sessions int
+	if serveLn != nil {
+		eng, err = serve.NewEngine(serve.Config{
+			IndexDir:     dir,
+			TopicsDir:    resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
+			FacetsConfig: resolveFacetsConfig(),
+			ReadOnly:     opts.readOnly,
+			Token:        serveToken,
+			Resume:       serveResumeResolver,
+			Open:         serveOpenResolver,
+			Launcher:     serveLauncher,
+		})
+		if err != nil {
+			return err
+		}
+		sessions = eng.SessionCount()
+	} else if ov, ovErr := index.OverviewServable(dir); ovErr == nil {
+		sessions = ov.Sessions
+	}
+
+	// Return transient boot HeapIdle spans to the OS immediately so steady-state
+	// VmRSS starts at its compact warm footprint (< 95 MiB).
+	runtime.GC()
+	debug.FreeOSMemory()
+
+	rollback = false
+	defer func() {
+		if serveLn != nil {
+			_ = serveLn.Close()
+		}
+		if mcpLn != nil {
+			_ = mcpLn.Close()
+		}
+		if unixLn != nil {
+			_ = unixLn.Close()
+			cleanupMCPUnixSocket(sockPath, unixBoundInfo)
+		}
+		if eng != nil {
+			_ = eng.Close()
+		}
+	}()
+
+	var lastReloadCheckNs atomic.Int64
+	notifyActivity := func() {
+		if eng == nil {
+			return
+		}
+		nowNs := time.Now().UnixNano()
+		prevNs := lastReloadCheckNs.Load()
+		if nowNs-prevNs < int64(daemonActivityReloadDebounce) {
+			return
+		}
+		if lastReloadCheckNs.CompareAndSwap(prevNs, nowNs) {
+			_ = eng.TriggerReloadIfStaleAsync()
+		}
+	}
+
+	if !opts.readOnly {
+		stopFresh := index.KeepFresh(dir, mcpFreshEvery, func() {
+			if !warmupRunning(dir) {
+				requestWarmup(dir)
+			}
+			if eng != nil {
+				_ = eng.TriggerReloadIfStaleAsync()
+			}
+		}, mcpProgress())
+		defer stopFresh()
+	}
+
+	var bound daemonBoundAddrs
+	if serveLn != nil {
+		bound.ServeURL = serveListenURL(serveLn.Addr().String(), opts.addr)
+	}
+	if mcpLn != nil {
+		bound.MCPHTTPAddr = mcpLn.Addr().String()
+	}
+	if unixLn != nil {
+		bound.UnixSocket = sockPath
+	}
+
+	if stdout != nil {
+		fmt.Fprint(stdout, formatDaemonBanner(sessions, bound))
+	}
+	if onReady != nil {
+		onReady(bound)
+	}
+
+	childStop := make(chan struct{})
+	var closeChildOnce sync.Once
+	triggerStop := func() {
+		closeChildOnce.Do(func() {
+			close(childStop)
+		})
+	}
+
+	var (
+		serveHTTP *http.Server
+		mcpHTTP   *http.Server
+		srvWG     sync.WaitGroup
+		errCh     = make(chan error, 3)
+	)
+
+	if serveLn != nil {
+		var h http.Handler = serve.NewHandler(eng, serveToken)
+		if hook := daemonServeHook; hook != nil {
+			h = hook(h)
+		}
+		serveHTTP = &http.Server{
+			Handler:           withTransportRecover("serve-http", h),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			if serr := serveHTTP.Serve(serveLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("daemon serve (%s): %w", opts.addr, serr)
+				triggerStop()
+			}
+		}()
+	}
+
+	if mcpLn != nil {
+		mcpHTTP = &http.Server{
+			Handler:           withTransportRecover("mcp-http", newMCPHTTPHandlerWithActivity(dir, opts.contextOnly, mcpToken, false, notifyActivity)),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			if merr := mcpHTTP.Serve(mcpLn); merr != nil && !errors.Is(merr, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("daemon mcp http (%s): %w", opts.httpAddr, merr)
+				triggerStop()
+			}
+		}()
+	}
+
+	if unixLn != nil {
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			if uerr := serveBoundMCPUnixSocket(dir, unixLn, opts.contextOnly, mcpToken, notifyActivity, childStop); uerr != nil {
+				errCh <- fmt.Errorf("daemon unix socket (%s): %w", sockPath, uerr)
+				triggerStop()
+			}
+		}()
+	}
+
+	select {
+	case <-stop:
+		triggerStop()
+	case <-childStop:
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var shutWG sync.WaitGroup
+	if serveHTTP != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			_ = serveHTTP.Shutdown(shutCtx)
+		}()
+	}
+	if mcpHTTP != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			_ = mcpHTTP.Shutdown(shutCtx)
+		}()
+	}
+	shutWG.Wait()
+	srvWG.Wait()
+	close(errCh)
+
+	for lerr := range errCh {
+		if lerr != nil {
+			return lerr
+		}
+	}
+	return nil
+}

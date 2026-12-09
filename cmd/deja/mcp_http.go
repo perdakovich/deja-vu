@@ -268,6 +268,10 @@ func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler 
 }
 
 func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixSocket bool) http.Handler {
+	return newMCPHTTPHandlerWithActivity(dir, contextOnly, token, unixSocket, nil)
+}
+
+func newMCPHTTPHandlerWithActivity(dir string, contextOnly bool, token string, unixSocket bool, onActivity func()) http.Handler {
 	store := newMCPHTTPSessionStore()
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
@@ -305,6 +309,9 @@ func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixS
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			case http.MethodPost:
 				serveMCPHTTPPost(w, r, srv, store)
+				if onActivity != nil {
+					onActivity()
+				}
 			default:
 				w.Header().Set("Allow", "POST, DELETE")
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -324,6 +331,9 @@ func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixS
 				return
 			}
 			serveDaemonCLIPost(w, r, dir, canonDir, unixSocket)
+			if onActivity != nil {
+				onActivity()
+			}
 		default:
 			http.NotFound(w, r)
 		}

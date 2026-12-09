@@ -365,6 +365,17 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "--addr --no-open --read-only --topics-dir" -- "$cur") )
             fi
             ;;
+        daemon)
+            if [[ "$prev" == "--topics-dir" ]]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            elif [[ "$prev" == "--unix-socket" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            elif [[ "$prev" == "--addr" || "$prev" == "--http" ]]; then
+                COMPREPLY=()
+            else
+                COMPREPLY=( $(compgen -W "--addr --http --unix-socket --no-open --read-only --topics-dir --context-search" -- "$cur") )
+            fi
+            ;;
         recap)
             if [[ "$prev" == "--since" || "$prev" == "--limit" ]]; then
                 COMPREPLY=()
@@ -508,6 +519,7 @@ _deja() {
     'brief:recent sessions and what deja served, as text'
     'log:show what deja served to agents'
     'mcp:serve the MCP protocol'
+    'daemon:run unified serve, MCP HTTP, and 0600 Unix socket daemon'
     'remember:store a durable note'
     'restore:hand back a span an agent replaced'
     'resume:reopen a session'
@@ -682,6 +694,9 @@ _deja() {
       ;;
     serve)
       _arguments '--addr=[listen address (default 127.0.0.1:8071)]:address:' '--no-open[do not open the browser]' '--read-only[serve existing index without rebuilding or watching]' '--topics-dir=[directory of Markdown topic cards]:directory:_files -/'
+      ;;
+    daemon)
+      _arguments '--addr=[serve UI listen address (default 127.0.0.1:8071, or off)]:address:' '--http=[MCP Streamable HTTP listen address (default 127.0.0.1:8788, or off)]:address:' '--unix-socket=[MCP 0600 Unix domain socket path (or off)]:path:_files' '--no-open[do not open the browser]' '--read-only[serve existing index without rebuilding or watching]' '--topics-dir=[directory of Markdown topic cards]:directory:_files -/' '--context-search[serve only context_search on MCP]'
       ;;
     recap)
       _arguments '--since=[how far back, a duration like 30d (default 7d)]:duration:' '--limit=[maximum sessions]:count:' '--json[print JSON]'
@@ -946,6 +961,13 @@ complete -c deja -n '__fish_seen_subcommand_from serve' -l addr -x -d 'Listen ad
 complete -c deja -n '__fish_seen_subcommand_from serve' -l no-open -d 'Do not open the browser'
 complete -c deja -n '__fish_seen_subcommand_from serve' -l read-only -d 'Serve existing index without rebuilding or watching'
 complete -c deja -n '__fish_seen_subcommand_from serve' -l topics-dir -r -a '(__fish_complete_directories)' -d 'Directory of Markdown topic cards'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l addr -x -d 'Serve UI listen address (default 127.0.0.1:8071, or off)'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l http -x -d 'MCP Streamable HTTP listen address (default 127.0.0.1:8788, or off)'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l unix-socket -r -F -d 'MCP 0600 Unix domain socket path (or off)'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l no-open -d 'Do not open the browser'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l read-only -d 'Serve existing index without rebuilding or watching'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l topics-dir -r -a '(__fish_complete_directories)' -d 'Directory of Markdown topic cards'
+complete -c deja -n '__fish_seen_subcommand_from daemon' -l context-search -d 'Serve only context_search on MCP'
 complete -c deja -n '__fish_seen_subcommand_from fix tests' -l limit -x -d 'Max results'
 complete -c deja -n '__fish_seen_subcommand_from fix tests' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from friction' -l limit -x -d 'Max results'
@@ -1160,6 +1182,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             'serve' {
                 if ($previous -in @('--addr', '--topics-dir')) { @() }
                 else { @('--addr', '--no-open', '--read-only', '--topics-dir') }
+            }
+            'daemon' {
+                if ($previous -in @('--addr', '--http', '--unix-socket', '--topics-dir')) { @() }
+                else { @('--addr', '--http', '--unix-socket', '--no-open', '--read-only', '--topics-dir', '--context-search') }
             }
             'recap' {
                 if ($previous -in @('--since', '--limit')) { @() }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -312,10 +313,18 @@ func (s *mcpServer) overdue(p *mcpPending) {
 }
 
 // handle answers one request on whichever surface this server serves.
-func (s *mcpServer) handle(req rpcRequest) (any, int, string) {
-	var res any
-	var code int
-	var msg string
+// Any unexpected panic inside a tool handler is recovered here so worker
+// goroutines in s.run always release s.slots, clear s.running, and reply -32603
+// without taking down sibling transports in a unified daemon.
+func (s *mcpServer) handle(req rpcRequest) (res any, code int, msg string) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			fmt.Fprintf(os.Stderr, "deja mcp: recovered handler panic (%s): %v\n", req.Method, rec)
+			res = nil
+			code = -32603
+			msg = "internal server error"
+		}
+	}()
 	withMCPClientSession(req.session, func() {
 		if s.contextOnly {
 			res, code, msg = handleContextMCP(s.dir, req)

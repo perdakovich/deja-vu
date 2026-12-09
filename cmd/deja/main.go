@@ -314,6 +314,7 @@ var commands = map[string]command{
 	"wip":             func(dir string, args []string) error { return runWIP(dir, args, os.Stdout) },
 	"hook-refresh":    func(dir string, _ []string) error { runHookRefresh(dir); return nil },
 	"hook-embed":      func(dir string, _ []string) error { runHookEmbed(dir); return nil },
+	"daemon":          runDaemon,
 	"serve":           runServe,
 	"view":            runView,
 	"audit":           func(dir string, rest []string) error { return runAudit(dir, rest, os.Stdout) },

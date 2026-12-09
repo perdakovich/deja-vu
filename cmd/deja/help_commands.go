@@ -376,6 +376,18 @@ var helpEntries = []helpEntry{
 		desc:     "the MCP server, on stdio, HTTP, or Unix socket",
 		more:     "deja install wires it into each agent on stdio; --http <addr> serves Streamable HTTP on <addr> (non-loopback addresses require DEJA_MCP_TOKEN); --unix-socket <path> serves raw JSON-RPC, Content-Length framing, and Streamable HTTP over a 0600 Unix domain socket. --context-search serves only context_search, Qwen Code's External Context MCP Profile v1. A tool call still running after 20 s is answered with a note; DEJA_MCP_DEADLINE sets that in seconds, 0 turns it off.",
 		examples: []string{"deja mcp < requests.jsonl", "deja mcp --http 127.0.0.1:8788", "deja mcp --unix-socket ~/.deja/mcp.sock"}},
+	{name: "daemon", group: groupAgents,
+		usage: []string{
+			"deja daemon [--addr <host:port>|off] [--http <host:port>|off]",
+			"    [--unix-socket <path>|off] [--read-only] [--no-open]",
+			"    [--topics-dir <dir>] [--context-search]",
+		},
+		desc: "unified serve, MCP HTTP, and 0600 Unix socket daemon",
+		more: "Runs the local web UI (:8071), Streamable HTTP MCP and /cli (:8788), and a 0600 Unix domain socket in one RCU process sharing one session catalog and ref-counted vector mmap. Pass off to disable an individual listener; non-loopback --addr requires DEJA_SERVE_TOKEN and non-loopback --http requires DEJA_MCP_TOKEN.",
+		examples: []string{
+			"deja daemon --read-only --no-open",
+			"deja daemon --addr 127.0.0.1:8071 --http 127.0.0.1:8788 --unix-socket ~/.local/state/deja/mcp.sock",
+		}},
 	{name: "statusline", group: groupAgents,
 		usage:    []string{"deja statusline"},
 		desc:     "one line for an agent's status bar",

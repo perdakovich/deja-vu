@@ -101,6 +101,18 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name: "daemon",
+		Flags: []FlagSpec{
+			{Name: "--addr", TakesValue: true},
+			{Name: "--http", TakesValue: true},
+			{Name: "--unix-socket", TakesValue: true},
+			{Name: "--no-open"},
+			{Name: "--read-only"},
+			{Name: "--topics-dir", TakesValue: true},
+			{Name: "--context-search"},
+		},
+	},
+	{
 		Name: "delete",
 		Flags: []FlagSpec{
 			{Name: "--dry-run"},
@@ -638,6 +650,9 @@ var primaryFlagOwners = map[string]string{
 	"--kind":             "repo add",
 	"--yes":              "delete",
 	"--quiet":            "index",
+	"--addr":             "serve",
+	"--read-only":        "serve",
+	"--topics-dir":       "serve",
 	"--context-search":   "mcp",
 	"--http":             "mcp",
 	"--unix-socket":      "mcp",

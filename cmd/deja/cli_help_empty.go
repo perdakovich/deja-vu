@@ -206,6 +206,7 @@ var (
 	doctorFlags    = []string{"--json", "--offline", "--deep", "--all"}
 	viewFlags      = []string{"--out", "--no-open"}
 	serveFlags     = []string{"--addr", "--no-open", "--read-only", "--topics-dir"}
+	daemonFlags    = []string{"--addr", "--http", "--unix-socket", "--no-open", "--read-only", "--topics-dir", "--context-search"}
 	logFlags       = []string{"--json", "--jsonl", "--last"}
 	rememberFlags  = []string{"--project", "--tag", "--repo"}
 	restoreFlags   = []string{"--force", "--span", "--out", "--all"}

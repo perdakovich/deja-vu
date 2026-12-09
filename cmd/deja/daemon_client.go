@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -68,6 +70,54 @@ func daemonAddr() string {
 		return v
 	}
 	return defaultDaemonAddr
+}
+
+// resolveExistingAncestors canonicalizes symlinks on the deepest existing
+// ancestor of dir while preserving trailing non-existent components verbatim.
+func resolveExistingAncestors(dir string) string {
+	cur := filepath.Clean(dir)
+	var suffix []string
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+				cur = resolved
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+	slices.Reverse(suffix)
+	for _, part := range suffix {
+		cur = filepath.Join(cur, part)
+	}
+	return filepath.Clean(cur)
+}
+
+// defaultDaemonUnixSocketPath returns the default 0600 Unix domain socket path
+// used by `deja daemon` and probed by `tryDaemonCLI` on Unix systems
+// ($XDG_STATE_HOME/deja/mcp.sock or ~/.local/state/deja/mcp.sock). On Windows
+// or when no absolute home/state directory is configured it returns "".
+func defaultDaemonUnixSocketPath() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	var stateRoot string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		stateRoot = xdg
+	} else if home := strings.TrimSpace(os.Getenv("HOME")); home != "" && filepath.IsAbs(home) {
+		stateRoot = filepath.Join(home, ".local", "state")
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.IsAbs(home) {
+		stateRoot = filepath.Join(home, ".local", "state")
+	}
+	if stateRoot == "" {
+		return ""
+	}
+	return filepath.Join(resolveExistingAncestors(stateRoot), "deja", "mcp.sock")
 }
 
 // daemonEnvOverrideActive reports whether process-local policy, client, or
@@ -130,10 +180,6 @@ func tryDaemonCLI(dir, cwd, command string, args []string, stdin string, stdout,
 	if wantDir == "" {
 		return false, nil
 	}
-	addr := daemonAddr()
-	if !isLoopbackHost(hostFromHostPort(addr)) {
-		return false, nil
-	}
 
 	payload, err := json.Marshal(daemonCLIRequest{
 		Command:  command,
@@ -146,11 +192,49 @@ func tryDaemonCLI(dir, cwd, command string, args []string, stdin string, stdout,
 		return false, nil
 	}
 
+	explicitAddr := strings.TrimSpace(os.Getenv(envDejaDaemonAddr))
+	if explicitAddr != "" {
+		if sock, ok := strings.CutPrefix(explicitAddr, "unix://"); ok {
+			handled, _, runErr := doDaemonCLIPost("unix", strings.TrimSpace(sock), "http://localhost/cli", wantDir, payload, stdout, stderr)
+			return handled, runErr
+		}
+		if runtime.GOOS != "windows" && filepath.IsAbs(explicitAddr) {
+			handled, _, runErr := doDaemonCLIPost("unix", explicitAddr, "http://localhost/cli", wantDir, payload, stdout, stderr)
+			return handled, runErr
+		}
+		if !isLoopbackHost(hostFromHostPort(explicitAddr)) {
+			return false, nil
+		}
+		handled, _, runErr := doDaemonCLIPost("tcp", explicitAddr, "http://"+explicitAddr+"/cli", wantDir, payload, stdout, stderr)
+		return handled, runErr
+	}
+
+	if sock := defaultDaemonUnixSocketPath(); sock != "" {
+		if fi, statErr := os.Lstat(sock); statErr == nil && fi.Mode()&os.ModeSymlink == 0 && isSocketMode(fi.Mode()) {
+			handled, mismatch, runErr := doDaemonCLIPost("unix", sock, "http://localhost/cli", wantDir, payload, stdout, stderr)
+			if handled || mismatch {
+				return handled, runErr
+			}
+		}
+	}
+
+	addr := defaultDaemonAddr
+	if !isLoopbackHost(hostFromHostPort(addr)) {
+		return false, nil
+	}
+	handled, _, runErr := doDaemonCLIPost("tcp", addr, "http://"+addr+"/cli", wantDir, payload, stdout, stderr)
+	return handled, runErr
+}
+
+func doDaemonCLIPost(network, target, reqURL, wantDir string, payload []byte, stdout, stderr io.Writer) (handled bool, indexMismatch bool, err error) {
+	if target == "" {
+		return false, false, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), daemonCallTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/cli", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
 	if err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(headerDejaIndexDir, wantDir)
@@ -160,28 +244,33 @@ func tryDaemonCLI(dir, cwd, command string, args []string, stdin string, stdout,
 
 	dialer := &net.Dialer{Timeout: daemonDialTimeout}
 	tr := &http.Transport{
-		Proxy:             nil,
-		DialContext:       dialer.DialContext,
+		Proxy: nil,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(dialCtx, network, target)
+		},
 		DisableKeepAlives: true,
 	}
 	client := &http.Client{Transport: tr, Timeout: daemonCallTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusConflict {
+		return false, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return false, nil
+		return false, false, nil
 	}
 	gotDir := canonicalIndexDir(resp.Header.Get(headerDejaIndexDir))
 	if gotDir == "" || gotDir != wantDir {
-		return false, nil
+		return false, true, nil
 	}
 
 	var res daemonCLIResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, mcpMaxFrame)).Decode(&res); err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	if res.Stderr != "" && stderr != nil {
 		_, _ = io.WriteString(stderr, res.Stderr)
@@ -190,7 +279,7 @@ func tryDaemonCLI(dir, cwd, command string, args []string, stdin string, stdout,
 		_, _ = io.WriteString(stdout, res.Stdout)
 	}
 	if res.Error != "" {
-		return true, errors.New(res.Error)
+		return true, false, errors.New(res.Error)
 	}
-	return true, nil
+	return true, false, nil
 }
