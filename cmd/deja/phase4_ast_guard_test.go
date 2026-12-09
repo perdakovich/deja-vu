@@ -310,6 +310,7 @@ func TestMCPAndCLIScopeHelpersUseExplicitStrictClient(t *testing.T) {
 		"mcp_orient.go:orientFiles":                           true,
 		"mcp_orient.go:orientFilesWithTree":                   true,
 		"mcp_orient.go:orientRecurringCommands":               true,
+		"mcp_orient.go:orientDigestBlock":                     true,
 		"mcp_orient.go:orientCoChangePairs":                   true,
 		"mcp_orient.go:orientProjectFixes":                    true,
 		"mcp_orient.go:orientProjectCorrections":              true,

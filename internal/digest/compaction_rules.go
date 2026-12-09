@@ -89,6 +89,7 @@ var (
 		`)`)
 	standingNumRefusalRE       = regexp.MustCompile(`(?i)^\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?:[.)、．]|\s+иде[ияй])?\s*(?:нет|не\s+надо|не\s+буду|не\s+нужно|мимо|отбой|no|don't|won't|skip|不要|不用|不需要|不做|算了|跳过|いいえ|いや|やらない|しない|スキップ)(?:$|[^\p{L}]|[，,、：:\s])(.*)$`)
 	standingDirectRefusalRE    = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)(?:[,，、.。:：!！\s]+)(.+)$`)
+	standingBareRefusalWordRE  = regexp.MustCompile(`(?i)^\s*(?:нет|не-а|не\s+надо|не\s+буду|не\s+нужно|не\s+стоит|отбой|no|nope|nah|不用|不要|不需要|算了|いいえ|いや)\s*$`)
 	standingContrastivePrefRE  = regexp.MustCompile(`(?i)(?:\b(?:instead\s+of|rather\s+than)\b|(?:^|[^\p{L}])(?:вместо|а\s+не)(?:$|[^\p{L}])|ではなく|じゃなく)`)
 	standingPositiveReminderRE = regexp.MustCompile(`(?i)(?:(?:^|[^\p{L}])(?:(?:don't|dont|do\s+not|never)\s+forget\b|не\s+забывай\p{L}*)|(?:不要|别|千万不要|千万别)忘(?:记|了)|忘れないで)`)
 	standingSubClauseSplitRE   = regexp.MustCompile(`[,;，；]+`)
@@ -309,16 +310,21 @@ func standingLinesWithContext(prevAssistant, text string) []string {
 		foldedH := cjkfold.String(h)
 		lowH := strings.ToLower(foldedH)
 		matchedEnt := false
+		mentionedAnyEnt := false
 		if !strings.HasPrefix(h, "Do not suggest ") && !IsBareRefusalBody(h) {
 			for _, ent := range entities {
-				if entityRefusedInStandingLine(foldedH, lowH, ent) {
-					h = "Do not suggest " + ent + ": " + h
-					matchedEnt = true
-					break
+				lowEnt := strings.ToLower(ent)
+				if entityMatchesStandingClause(lowH, ent, lowEnt, strings.TrimPrefix(lowEnt, "/")) {
+					mentionedAnyEnt = true
+					if entityRefusedInStandingLine(foldedH, lowH, ent) {
+						h = "Do not suggest " + ent + ": " + h
+						matchedEnt = true
+						break
+					}
 				}
 			}
 		}
-		if !matchedEnt && !strings.HasPrefix(h, "Do not suggest ") && standingDirectRefusalRE.MatchString(foldedH) && !IsBareRefusalBody(h) {
+		if !matchedEnt && !mentionedAnyEnt && !strings.HasPrefix(h, "Do not suggest ") && standingDirectRefusalRE.MatchString(foldedH) && !IsBareRefusalBody(h) {
 			if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
 				h = "Do not suggest " + target + ": " + h
 			}
@@ -334,19 +340,28 @@ func entityMatchesStandingClause(lowClause, ent, lowEnt, bare string) bool {
 			(strings.Contains(lowClause, "компакт") || strings.Contains(lowClause, "压缩") || strings.Contains(lowClause, "コンパクト") || strings.Contains(lowClause, "圧縮")))))
 }
 
+func splitStandingSubClauses(foldedH string) []string {
+	parts := strings.Split(standingSubClauseSplitRE.ReplaceAllString(foldedH, "\n"), "\n")
+	if len(parts) > 1 && standingBareRefusalWordRE.MatchString(parts[0]) {
+		parts[1] = strings.TrimSpace(parts[0]) + ", " + strings.TrimSpace(parts[1])
+		parts = parts[1:]
+	}
+	return parts
+}
+
 func entityRefusedInStandingLine(foldedH, lowH, ent string) bool {
 	lowEnt := strings.ToLower(ent)
 	bare := strings.TrimPrefix(lowEnt, "/")
 	if !entityMatchesStandingClause(lowH, ent, lowEnt, bare) || standingContrastivePrefRE.MatchString(foldedH) {
 		return false
 	}
-	directRefusal := standingDirectRefusalRE.MatchString(foldedH)
-	for clause := range strings.SplitSeq(standingSubClauseSplitRE.ReplaceAllString(foldedH, "\n"), "\n") {
+	for _, clause := range splitStandingSubClauses(foldedH) {
 		if !entityMatchesStandingClause(strings.ToLower(clause), ent, lowEnt, bare) {
 			continue
 		}
+		hasReminder := standingPositiveReminderRE.MatchString(clause)
 		cleaned := standingPositiveReminderRE.ReplaceAllString(clause, " ")
-		if standingRefusalPolarityRE.MatchString(cleaned) || directRefusal {
+		if standingRefusalPolarityRE.MatchString(cleaned) || (!hasReminder && standingDirectRefusalRE.MatchString(clause)) {
 			return true
 		}
 	}
@@ -397,7 +412,8 @@ func turnPairRules(prevAssistant, userText string) []string {
 		// without repeating the command or using an imperative verb.
 		if len(assistantItems) == 0 && len(standingLines(line)) == 0 {
 			if target := unambiguousProposalTarget(prevAssistant, entities); target != "" {
-				if dm := standingDirectRefusalRE.FindStringSubmatch(cjkfold.String(line)); len(dm) > 1 && hasSubstantiveRefusalReason(dm[1]) {
+				foldedLine := cjkfold.String(line)
+				if dm := standingDirectRefusalRE.FindStringSubmatch(foldedLine); len(dm) > 1 && hasSubstantiveRefusalReason(dm[1]) && !turnPairConflictsWithTarget(foldedLine, target, entities) {
 					rule := "Do not suggest " + target + ": " + line
 					if fitsStanding(rule) {
 						out = append(out, rule)
@@ -407,6 +423,21 @@ func turnPairRules(prevAssistant, userText string) []string {
 		}
 	}
 	return out
+}
+
+func turnPairConflictsWithTarget(foldedLine, target string, entities []string) bool {
+	lowLine := strings.ToLower(foldedLine)
+	lowTarget := strings.ToLower(target)
+	if entityMatchesStandingClause(lowLine, target, lowTarget, strings.TrimPrefix(lowTarget, "/")) {
+		return !entityRefusedInStandingLine(foldedLine, lowLine, target)
+	}
+	for _, ent := range entities {
+		lowEnt := strings.ToLower(ent)
+		if entityMatchesStandingClause(lowLine, ent, lowEnt, strings.TrimPrefix(lowEnt, "/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func unambiguousProposalTarget(text string, entities []string) string {

@@ -876,20 +876,31 @@ func orientFilesWithTreeForClient(dir string, projects []string, cwd, clientName
 // Empty when the project has nothing recurring, because a map of one session's
 // keystrokes is noise sitting in every prompt of every session after it.
 func orientDigestBlock(dir, cwd string, projects []string, activation string) string { //nolint:unparam // forwarded to orientRecurringCommands
+	return orientDigestBlockForClient(dir, cwd, projects, activation, activeClientForPolicy())
+}
+
+func orientDigestBlockForClient(dir, cwd string, projects []string, activation, clientName string) string {
+	pol := policy.Load()
 	if cwd == "" || (!filepath.IsAbs(cwd) && howProjectMatches(cwd, howScope(howCwd(), "", false))) {
 		// The hook is handed the project by the harness and not always the
 		// directory; without one every path stays absolute and the list fills
 		// with files from outside the project.
 		cwd = howCwd()
 	}
-	recurring := orientRecurringCommands(dir, projects, activation)
-	files := orientFiles(dir, projects, cwd)
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+		}
+	}
+	recurring := orientRecurringCommandsFor(dir, projects, activation, clientName)
+	files := orientFilesWithTreeForClient(dir, projects, cwd, clientName, false)
 	if len(recurring) == 0 && len(files) == 0 {
 		return ""
 	}
-	coupled := orientFilterCoupledByRepoMemory(cwd, orientCoChangePairs(dir, projects, cwd, files, activation))
-	fixes := orientProjectFixes(dir, projects, cwd, activation)
-	corrections := orientProjectCorrections(dir, projects, activation)
+	coupled := orientFilterCoupledByRepoMemory(cwd, orientCoChangePairsForClient(dir, projects, cwd, files, activation, clientName))
+	fixes := orientProjectFixesForClient(dir, projects, cwd, activation, clientName)
+	corrections := orientProjectCorrectionsForClient(dir, projects, activation, clientName)
 	var b strings.Builder
 	b.WriteString("What work looks like in this project, from its past sessions:\n")
 	for i, c := range recurring {
@@ -1072,6 +1083,12 @@ func orientCoChangePairsForClient(dir string, projects []string, cwd string, fil
 	pol := policy.Load()
 	if cwd == "" {
 		cwd = howCwd()
+	}
+	if cwd != "" {
+		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: cwd, Activation: activation})
+		if !clientAllowsProjectStrict(pol, clientName, implicitScope.Name()) {
+			cwd = ""
+		}
 	}
 	if len(projects) > 0 && !howProjectMatches(projects[0], howScope(cwd, "", false)) && orientMainRepoRoot(cwd) == "" {
 		cwd = ""
