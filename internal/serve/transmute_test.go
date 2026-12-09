@@ -706,3 +706,196 @@ func TestTransmuteGate2PolicyExcludedLargeMergeAndSymlinkGuards(t *testing.T) {
 	}
 	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
 }
+
+func TestTransmutePerPathPolicyScrubbingLine1EditsAndCompact24UUIDs(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("DEJA_TRANSMUTE_DIR", filepath.Join(tmp, "spines"))
+	polFile := filepath.Join(tmp, "policy.json")
+	polJSON := `{
+		"ignore": ["*ignored-vault*"],
+		"activations": {
+			"search": {"local": true, "imported": true},
+			"mcp": {"local": false, "imported": false}
+		}
+	}`
+	if err := os.WriteFile(polFile, []byte(polJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	vaultDir := filepath.Join(tmp, "Projects", "ignored-vault")
+	pubDir := filepath.Join(tmp, "Projects", "public-app")
+	for _, d := range []string{vaultDir, pubDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blockedFile := "/home/dev/Projects/ignored-vault/secret_config.json"
+	blockedOnDisk := filepath.Join(vaultDir, "secret_config.json")
+	if err := os.WriteFile(blockedOnDisk, []byte(`{"secret":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make blockedOnDisk newer than session timestamp to trigger Working-Tree Drift if unscrubbed!
+	futureTime := time.Now().UTC().Add(time.Minute)
+	_ = os.Chtimes(blockedOnDisk, futureTime, futureTime)
+
+	symlinkInPub := filepath.Join(pubDir, "vault_link.json")
+	if err := os.Symlink(blockedOnDisk, symlinkInPub); err != nil {
+		t.Fatal(err)
+	}
+	allowedFile := filepath.Join(pubDir, "handler.go")
+	if err := os.WriteFile(allowedFile, []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessA := model.Session{
+		Harness: "claude",
+		ID:      "scrub-a-001",
+		Project: "Projects/public-app",
+		Started: now.Add(-5 * time.Minute),
+		Updated: now,
+		Touched: []string{blockedFile, blockedOnDisk, symlinkInPub, allowedFile},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Update handler and check config", Time: now.Add(-4 * time.Minute)},
+			{Role: model.RoleToolOutput, Text: "FAIL: build failed with exit status 1", Time: now.Add(-3 * time.Minute)},
+			{Role: model.RoleEdit, Text: blockedFile + "\nOLD_SPAN_SECRET_LINE2", Time: now.Add(-2 * time.Minute)},
+			{Role: model.RoleEdit, Text: allowedFile + "\nOLD_HANDLER_SPAN_MUST_NOT_LEAK /fake/span/path.go", Time: now.Add(-2 * time.Minute)},
+			{Role: model.RoleWrote, Text: blockedOnDisk + "\ndeadbeefcafebabe01234567", Time: now.Add(-2 * time.Minute)},
+			{Role: model.RoleWrote, Text: allowedFile + "\n0123456789abcdeffedcba98", Time: now.Add(-2 * time.Minute)},
+			{Role: model.RoleFiles, Text: blockedFile + " " + symlinkInPub + " " + allowedFile, Time: now.Add(-1 * time.Minute)},
+			{Role: model.RoleAssistant, Text: "Updated the public handler cleanly.", Time: now},
+		},
+	}
+	sessB := model.Session{
+		Harness: "codex",
+		ID:      "scrub-b-002",
+		Project: "Projects/public-app",
+		Started: now.Add(-5 * time.Minute),
+		Updated: now,
+		Touched: []string{blockedFile, allowedFile},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Review handler", Time: now.Add(-2 * time.Minute)},
+			{Role: model.RoleAssistant, Text: "Handler looks good.", Time: now},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts TransmuteOptions
+	}{
+		{name: "single", opts: TransmuteOptions{Target: "antigravity"}},
+		{name: "sliced", opts: TransmuteOptions{Target: "antigravity", AtTurn: 1}},
+		{name: "contested-merge", opts: TransmuteOptions{Target: "antigravity", MergeSessions: []model.Session{sessB}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spinePath, err := WriteTransmuteSpineFile(sessA, tc.opts)
+			if err != nil {
+				t.Fatalf("WriteTransmuteSpineFile: %v", err)
+			}
+			spineBytes, err := os.ReadFile(spinePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spineText := string(spineBytes)
+
+			seedInline := BuildTransmuteSeed(sessA, tc.opts)
+			optsPtr := tc.opts
+			optsPtr.SpinePath = spinePath
+			seedPtr := BuildTransmuteSeed(sessA, optsPtr)
+
+			for label, text := range map[string]string{
+				"spine":      spineText,
+				"seedInline": seedInline,
+				"seedPtr":    seedPtr,
+			} {
+				for _, forbidden := range []string{
+					"ignored-vault",
+					"secret_config.json",
+					"vault_link.json",
+					"OLD_SPAN_SECRET_LINE2",
+					"OLD_HANDLER_SPAN_MUST_NOT_LEAK",
+					"/fake/span/path.go",
+					"0123456789abcdeffedcba98",
+					"deadbeefcafebabe01234567",
+				} {
+					if strings.Contains(text, forbidden) {
+						t.Errorf("%s leaked %q:\n%s", label, forbidden, text)
+					}
+				}
+			}
+		})
+	}
+
+	// Raw fallback (0 dialogue turns) must skip RoleWrote hex records AND scrub blocked RoleEdit/RoleFiles.
+	rawOnly := model.Session{
+		Harness: "claude",
+		ID:      "scrub-raw-003",
+		Project: "Projects/public-app",
+		Updated: now,
+		Messages: []model.Message{
+			{Role: model.RoleCommand, Text: "$ go test ./...", Time: now},
+			{Role: model.RoleEdit, Text: blockedFile + "\nSECRET_RAW_EDIT", Time: now},
+			{Role: model.RoleWrote, Text: allowedFile + "\n99887766554433221100aabb", Time: now},
+		},
+	}
+	rawSpinePath, err := WriteTransmuteSpineFile(rawOnly, TransmuteOptions{Target: "antigravity"})
+	if err != nil {
+		t.Fatalf("WriteTransmuteSpineFile rawOnly: %v", err)
+	}
+	rawSpineBytes, _ := os.ReadFile(rawSpinePath)
+	rawSeed := BuildTransmuteSeed(rawOnly, TransmuteOptions{Target: "antigravity"})
+	for _, txt := range []string{string(rawSpineBytes), rawSeed} {
+		for _, bad := range []string{"ignored-vault", "secret_config.json", "SECRET_RAW_EDIT", "99887766554433221100aabb"} {
+			if strings.Contains(txt, bad) {
+				t.Errorf("raw fallback leaked %q:\n%s", bad, txt)
+			}
+		}
+	}
+
+	// ActivationMCP must withhold local sessions when policy denies mcp.local (while default ActivationSearch allows).
+	mcpSeed := BuildTransmuteSeed(sessA, TransmuteOptions{Target: "antigravity", Activation: policy.ActivationMCP})
+	if !strings.Contains(mcpSeed, "withheld by policy") || strings.Contains(mcpSeed, "Updated the public handler") {
+		t.Errorf("ActivationMCP failed to withhold denied session:\n%s", mcpSeed)
+	}
+	if _, err := WriteTransmuteSpineFile(sessA, TransmuteOptions{Target: "antigravity", Activation: policy.ActivationMCP}); err == nil {
+		t.Error("WriteTransmuteSpineFile with ActivationMCP succeeded on mcp-denied session, want error")
+	}
+
+	// 24-way Antigravity UUID merge in 2 KiB pointer mode must keep all 24 src= edges in compact shortID form!
+	t.Setenv("DEJA_POLICY_FILE", "")
+	uuidPrimary := model.Session{
+		Harness:  "antigravity",
+		ID:       "5c7b5bd4-c82f-8ca7-3c46-000000000000",
+		Title:    "UUID Branch 00",
+		Updated:  now,
+		Messages: []model.Message{{Role: model.RoleUser, Text: "P0"}, {Role: model.RoleAssistant, Text: "A0"}},
+	}
+	var uuidMerges []TransmuteSource
+	for i := 1; i < 24; i++ {
+		uuidMerges = append(uuidMerges, TransmuteSource{
+			Session: model.Session{
+				Harness:  "antigravity",
+				ID:       fmt.Sprintf("5c7b5bd4-c82f-8ca7-3c46-%012d", i),
+				Title:    fmt.Sprintf("UUID Branch %02d", i),
+				Updated:  now,
+				Messages: []model.Message{{Role: model.RoleUser, Text: "P"}, {Role: model.RoleAssistant, Text: "A"}},
+			},
+			AtTurn: 1,
+		})
+	}
+	ptrSeed24 := BuildTransmuteSeed(uuidPrimary, TransmuteOptions{
+		Target:       "antigravity",
+		AtTurn:       1,
+		SpinePath:    filepath.Join(tmp, "spines", "20261209-uuid-merge24-abcdef012345.md"),
+		MergeSources: uuidMerges,
+	})
+	firstLine24, _, _ := strings.Cut(ptrSeed24, "\n")
+	if len(firstLine24) > 1024 {
+		t.Errorf("24-UUID compact provenance header len = %d, want <= 1024:\n%s", len(firstLine24), firstLine24)
+	}
+	specs24 := extractTransmuteSpecsFromText(ptrSeed24)
+	if len(specs24) != 1 || len(specs24[0].sources) != 24 {
+		t.Fatalf("extractTransmuteSpecsFromText on 24-UUID pointer seed parsed %d specs (%+v), want 1 spec with 24 sources\nheader: %s", len(specs24), specs24, firstLine24)
+	}
+}

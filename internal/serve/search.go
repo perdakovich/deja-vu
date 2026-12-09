@@ -17,6 +17,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
@@ -2166,6 +2167,7 @@ func (e *Engine) buildEpisodeSummaryWithGlue(snap *catalogSnapshot, gs *glueSnap
 		TermURI:        openInfo.TermURI,
 		CanBucket:      canBucket,
 		CanTransmute:   ent.canTransmute,
+		CanFork:        ent.canFork,
 		HasSourceFile:  canBucket,
 		SourceKind:     sourceKind,
 		ReusedCount:    reusedCount,
@@ -3525,6 +3527,16 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 	selectedIdx, capped := selectSessionMessageIndicesWithFocus(len(rawMsgs), isWorkFlags, dialogueMatched, workMatched, maxSessionMessages, effFocus)
 	turnWireCap := computeSessionWireBudgets(selectedIdx, rawMsgs, redactedBodies, matchedSet, effFocus, maxSessionWireTurnBytes)
 
+	var userSeqToSpineTurn map[int]int
+	if len(rawMsgs) > 0 {
+		if spine := inspect.BuildSpine(full); spine != nil && len(spine.Turns) > 0 {
+			userSeqToSpineTurn = make(map[int]int, len(spine.Turns))
+			for _, st := range spine.Turns {
+				userSeqToSpineTurn[st.UserSeq] = st.Turn
+			}
+		}
+	}
+
 	msgs := make([]SessionMessage, 0, len(selectedIdx))
 	matchedTurns := make([]int, 0, min(len(dialogueMatched)+len(workMatched), len(selectedIdx)))
 	dialogueMatchedOut := make([]int, 0, min(len(dialogueMatched), len(selectedIdx)))
@@ -3563,6 +3575,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		}
 		msgs = append(msgs, SessionMessage{
 			TurnIndex:  idx,
+			SpineTurn:  userSeqToSpineTurn[idx],
 			Role:       m.Role,
 			Text:       safeBody,
 			Time:       formatRFC3339(m.Time),
@@ -3636,6 +3649,7 @@ func (e *Engine) SessionWithFocus(harness, id, q string, focusTurn int) (Session
 		TermURI:              openInfo.TermURI,
 		CanBucket:            canBucket,
 		CanTransmute:         ent.canTransmute,
+		CanFork:              ent.canFork,
 		IsNote:               ent.isNote,
 		Lifecycle:            ent.meta.Lifecycle,
 		HasSourceFile:        canBucket,

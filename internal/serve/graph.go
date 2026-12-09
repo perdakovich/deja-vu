@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -349,29 +350,39 @@ func allowedCausalProvenance(ent *catalogEntry, snap *catalogSnapshot, gs *glueS
 }
 
 func (e *Engine) cachedTurnCount(snap *catalogSnapshot, ent *catalogEntry) int {
-	if e == nil || snap == nil || ent == nil {
+	if ent == nil {
 		return 0
 	}
-	sessKey := snap.stamp + "|" + ent.key
-	e.cacheMu.Lock()
-	defer e.cacheMu.Unlock()
-	for i := range e.snippetCache {
-		if strings.HasPrefix(e.snippetCache[i].key, sessKey+"|") && e.snippetCache[i].val.totalTurns > 0 {
-			return e.snippetCache[i].val.totalTurns
+	if e != nil && snap != nil {
+		verKey := entryVersionKey(ent)
+		snipPrefix := verKey + "\x00"
+		fullKey := "full\x00" + verKey
+		e.cacheMu.Lock()
+		for i := range e.snippetCache {
+			if strings.HasPrefix(e.snippetCache[i].key, snipPrefix) && e.snippetCache[i].val.totalTurns > 0 {
+				n := e.snippetCache[i].val.totalTurns
+				e.cacheMu.Unlock()
+				return n
+			}
 		}
-	}
-	for i := range e.sessionCache {
-		if e.sessionCache[i].key == sessKey && e.sessionCache[i].ok {
-			cnt := 0
-			for _, m := range e.sessionCache[i].session.Messages {
-				if m.Role == model.RoleUser {
-					cnt++
+		for i := range e.sessionCache {
+			if e.sessionCache[i].key == fullKey && e.sessionCache[i].ok {
+				cnt := 0
+				for _, m := range e.sessionCache[i].session.Messages {
+					if m.Role == model.RoleUser {
+						cnt++
+					}
+				}
+				if cnt > 0 {
+					e.cacheMu.Unlock()
+					return cnt
 				}
 			}
-			if cnt > 0 {
-				return cnt
-			}
 		}
+		e.cacheMu.Unlock()
+	}
+	if ent.meta.Counted > 0 {
+		return ent.meta.Counted
 	}
 	return 0
 }
@@ -1008,17 +1019,26 @@ func (e *Engine) buildSessionTurnDAG(
 
 	// Map policy-allowed fork/transmute/subagent children (allowed by BOTH search and inspect) to exact 1-based spine turn T_k.
 	forksByTurn := make(map[int][]GraphTurnChild)
-	seenForkChild := make(map[string]bool)
-	attachFork := func(turnNum int, ch *catalogEntry, kind string) {
-		if ch == nil || ch.key == ent.key || seenForkChild[ch.key] || isL2Blocked(ch) {
+	seenForkAtTurn := make(map[string]bool)
+	seenAnyForkChild := make(map[string]bool)
+	attachFork := func(turnNum int, ch *catalogEntry, kind string, allowMultiTurn bool) {
+		if ch == nil || ch.key == ent.key || isL2Blocked(ch) {
 			return
 		}
-		seenForkChild[ch.key] = true
+		if !allowMultiTurn && seenAnyForkChild[ch.key] {
+			return
+		}
 		if turnNum < 1 {
 			turnNum = max(1, totalTurns)
 		} else if totalTurns > 0 && turnNum > totalTurns {
 			turnNum = totalTurns
 		}
+		turnKey := ch.key + "@" + strconv.Itoa(turnNum)
+		if seenForkAtTurn[turnKey] {
+			return
+		}
+		seenForkAtTurn[turnKey] = true
+		seenAnyForkChild[ch.key] = true
 		childTitle := sanitizeL2Title(ch.rawTitle)
 		if childTitle == "" {
 			childTitle = sanitizeL2Title(ch.title)
@@ -1093,10 +1113,10 @@ func (e *Engine) buildSessionTurnDAG(
 			} else if ce.op == "fork" && ce.to.meta.Harness == ent.meta.Harness {
 				kind = "fork"
 			}
-			attachFork(turnAnchor, ce.to, kind)
+			attachFork(turnAnchor, ce.to, kind, true)
 		}
 		for _, fc := range gs.forkChildren[ent.key] {
-			attachFork(matchTurnForChild(fc), fc, "fork")
+			attachFork(matchTurnForChild(fc), fc, "fork", false)
 		}
 	}
 	for _, ch := range ent.childEntries {
@@ -1104,7 +1124,7 @@ func (e *Engine) buildSessionTurnDAG(
 		if !ch.isSpawned {
 			kind = "fork"
 		}
-		attachFork(matchTurnForChild(ch), ch, kind)
+		attachFork(matchTurnForChild(ch), ch, kind, false)
 	}
 
 	pol := searchGate.pol
@@ -1148,6 +1168,7 @@ func (e *Engine) buildSessionTurnDAG(
 			seq: st.UserSeq,
 			node: GraphTurnNode{
 				Turn:        st.Turn,
+				UserSeq:     st.UserSeq,
 				NodeID:      fmt.Sprintf("t:%d", st.Turn),
 				Kind:        "turn",
 				Time:        ts,
@@ -1368,6 +1389,7 @@ func buildL2MirrorDAG(ent *catalogEntry, laneID string, canTransmute bool, turns
 	}
 	nodes := make([]GraphNode, 0, len(turns)+forkCnt)
 	edges := make([]GraphEdge, 0, len(turns)+forkCnt)
+	seenForkNode := make(map[string]bool, forkCnt)
 	prevNodeID := ""
 	for _, tn := range turns {
 		title := tn.UserText
@@ -1404,17 +1426,20 @@ func buildL2MirrorDAG(ent *catalogEntry, laneID string, canTransmute bool, turns
 
 		for _, fk := range tn.Forks {
 			fkNodeID := "fork:" + fk.ID
-			nodes = append(nodes, GraphNode{
-				ID:           fkNodeID,
-				ShortID:      fk.ShortID,
-				Harness:      fk.Harness,
-				HarnessColor: harnesscolor.Hex(fk.Harness),
-				Lane:         laneID,
-				Title:        clipUTF8GraphPreview(fk.Title, 80),
-				Updated:      tn.Time,
-				Weight:       18,
-				Subtrack:     1,
-			})
+			if !seenForkNode[fkNodeID] {
+				seenForkNode[fkNodeID] = true
+				nodes = append(nodes, GraphNode{
+					ID:           fkNodeID,
+					ShortID:      fk.ShortID,
+					Harness:      fk.Harness,
+					HarnessColor: harnesscolor.Hex(fk.Harness),
+					Lane:         laneID,
+					Title:        clipUTF8GraphPreview(fk.Title, 80),
+					Updated:      tn.Time,
+					Weight:       18,
+					Subtrack:     1,
+				})
+			}
 			edgeKind := "lineage"
 			switch fk.Kind {
 			case "transmute":
@@ -1918,7 +1943,7 @@ func buildGraphEdgesWithGlueAndGate(
 		if ed.FromID == "" || ed.ToID == "" || ed.FromID == ed.ToID {
 			return
 		}
-		k := fmt.Sprintf("%s\x00%s\x00%s\x00%d", ed.FromID, ed.ToID, ed.Kind, ed.FromTurn)
+		k := ed.FromID + "\x00" + ed.ToID + "\x00" + ed.Kind + "\x00" + strconv.Itoa(ed.FromTurn)
 		if !seen[k] {
 			seen[k] = true
 			markPair(ed.FromID, ed.ToID)

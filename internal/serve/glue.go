@@ -346,7 +346,7 @@ func extractTransmuteSpecsFromText(raw string) []rawTransmuteSpec {
 		}
 		afterPrefix := trimmed[len(prefix):]
 		relEnd := strings.IndexByte(afterPrefix, ']')
-		if relEnd < 0 || relEnd > 512 {
+		if relEnd < 0 || relEnd > maxTransmuteHeaderBytes {
 			continue
 		}
 		body := afterPrefix[:relEnd]
@@ -694,10 +694,14 @@ func buildGlueSnapshotWithUsage(
 			seenInSpec := make(map[string]bool, len(spec.sources))
 			for _, src := range spec.sources {
 				srcEnt := resolveCitationTarget(snap, gs.byShortID, src.ref)
-				if srcEnt == nil || srcEnt.key == dst.key || seenInSpec[srcEnt.key] {
+				if srcEnt == nil || srcEnt.key == dst.key {
 					continue
 				}
-				seenInSpec[srcEnt.key] = true
+				specKey := fmt.Sprintf("%s@%d", srcEnt.key, src.fromTurn)
+				if seenInSpec[specKey] {
+					continue
+				}
+				seenInSpec[specKey] = true
 				resolved = append(resolved, resolvedSrc{ent: srcEnt, fromTurn: src.fromTurn})
 			}
 			if len(resolved) == 0 {
@@ -717,7 +721,7 @@ func buildGlueSnapshotWithUsage(
 				chosenOp = effOp
 			}
 			for _, r := range resolved {
-				pk := r.ent.key + "\x00" + dst.key
+				pk := fmt.Sprintf("%s@%d->%s", r.ent.key, r.fromTurn, dst.key)
 				if seenTransmutePair[pk] {
 					continue
 				}
@@ -752,7 +756,7 @@ func buildGlueSnapshotWithUsage(
 		promptRoles := map[string]bool{model.RoleUser: true, "developer": true}
 		hits, err := index.SearchDetailed(indexDir, query.Options{
 			Query:      `"deja-transmute"`,
-			Role:       "dialogue",
+			Role:       model.RoleUser,
 			Window:     0,
 			Activation: "",
 		})

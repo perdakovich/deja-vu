@@ -46,6 +46,7 @@ type catalogEntry struct {
 	isNote         bool
 	canBucket      bool
 	canTransmute   bool
+	canFork        bool
 	sourceKind     string
 	sharedFrom     string
 	primaryRepo    string
@@ -847,6 +848,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		}
 	}
 	canTransmute := !meta.IsImported() && !isNote && !strings.EqualFold(strings.TrimSpace(meta.Harness), "antigravity")
+	canFork := !meta.IsImported() && !isNote
 	return &catalogEntry{
 		key:            meta.Key(),
 		shortID:        digest.Short(safeSessionID(meta.ID)),
@@ -860,6 +862,7 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		isNote:         isNote,
 		canBucket:      canBucket,
 		canTransmute:   canTransmute,
+		canFork:        canFork,
 		sourceKind:     sourceKind,
 		sharedFrom:     safeLine(strings.TrimSpace(meta.From)),
 		commands:       cmds,

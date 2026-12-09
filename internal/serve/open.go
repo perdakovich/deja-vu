@@ -1780,14 +1780,8 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 		if !isHerdrErrorCode(startErr, "agent_pane_busy") || !time.Now().Before(retryDeadline) {
 			break
 		}
-		timer := time.NewTimer(80 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			startErr = ctx.Err()
-		case <-timer.C:
-		}
-		if ctx.Err() != nil {
+		if err := sleepCtx(ctx, 80*time.Millisecond); err != nil {
+			startErr = err
 			break
 		}
 	}
@@ -1809,13 +1803,7 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 			break
 		}
 		if attempt < 7 {
-			timer := time.NewTimer(80 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.C:
-			}
-			if ctx.Err() != nil {
+			if sleepCtx(ctx, 80*time.Millisecond) != nil {
 				break
 			}
 		}
@@ -1838,6 +1826,17 @@ func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, sp
 		WebURL:      spec.WebURL,
 		Count:       spec.Count,
 	}, nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (l *DesktopLauncher) resolveHerdrWorkspaceAffinity(ctx context.Context, sockPath, workDir string) string {

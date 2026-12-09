@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -624,6 +625,46 @@ func TestGraphL2MarathonBudgetSubagentAttachmentAndHTTPQueryParams(t *testing.T)
 	if !foundSubAtT10 {
 		t.Fatalf("expected subagent-t10 preserved and attached to Turn 10 in L2")
 	}
+	for _, tn := range l2.Turns {
+		if tn.Turn >= 2 && tn.UserSeq <= 0 {
+			t.Fatalf("L2 turn %d missing positive UserSeq: %+v", tn.Turn, tn)
+		}
+		if tn.Turn == 305 && tn.UserSeq != 608 {
+			t.Fatalf("L2 turn 305 UserSeq = %d, want 608", tn.UserSeq)
+		}
+	}
+
+	// Verify SessionWithFocus on >500-message capped marathon preserves authoritative SpineTurn == 305 and CanFork == true!
+	sessResp, sessOK, sessErr := eng.SessionWithFocus("claude", "mara305", "", -1)
+	if sessErr != nil || !sessOK || !sessResp.MessagesCapped || !sessResp.CanFork {
+		t.Fatalf("SessionWithFocus(mara305): ok=%v err=%v capped=%v canFork=%v", sessOK, sessErr, sessResp.MessagesCapped, sessResp.CanFork)
+	}
+	lastUserSpineTurn := 0
+	for i := len(sessResp.Messages) - 1; i >= 0; i-- {
+		if sessResp.Messages[i].Role == model.RoleUser {
+			lastUserSpineTurn = sessResp.Messages[i].SpineTurn
+			break
+		}
+	}
+	if lastUserSpineTurn != 305 {
+		t.Fatalf("mara305 capped last user message SpineTurn = %d, want 305", lastUserSpineTurn)
+	}
+	// Focusing middle turn 150 (raw UserSeq = 298) retains it with authoritative SpineTurn == 150!
+	focusResp, focusOK, focusErr := eng.SessionWithFocus("claude", "mara305", "", 298)
+	if focusErr != nil || !focusOK || !focusResp.MessagesCapped {
+		t.Fatalf("SessionWithFocus(mara305, 298): ok=%v err=%v capped=%v", focusOK, focusErr, focusResp.MessagesCapped)
+	}
+	foundTurn150 := false
+	for _, m := range focusResp.Messages {
+		if m.TurnIndex == 298 && m.SpineTurn == 150 {
+			foundTurn150 = true
+			break
+		}
+	}
+	if !foundTurn150 {
+		t.Fatalf("expected focused message TurnIndex=298 to carry SpineTurn=150 in capped response")
+	}
+
 	rawWire, err := json.Marshal(l2)
 	if err != nil {
 		t.Fatal(err)
@@ -1023,5 +1064,136 @@ func TestTransmuteV2ProducerToSemanticZoomGraphConsumerRoundTrip(t *testing.T) {
 	}
 	if !foundT2Fork {
 		t.Fatalf("expected childC3333 in srcA1111 Turn 2 Forks, got L2 turns: %+v", l2.Turns)
+	}
+
+	// 6. Same-session multi-turn synthesis (srcA1111@T1 + srcA1111@T2 -> sameSessMerge) must emit BOTH causal merge edges in L1 and attach to BOTH Turn 1 and Turn 2 Forks in L2!
+	sameSessSeed := BuildTransmuteSeed(fullA, TransmuteOptions{
+		Target: "claude",
+		AtTurn: 1,
+		MergeSources: []TransmuteSource{
+			{Session: fullA, AtTurn: 2},
+		},
+	})
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "sameSessMerge.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "sameSessMerge", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-8 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": sameSessSeed}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "sameSessMerge", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-7 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "Synthesized T1 and T2 from srcA1111."}}),
+	})
+
+	// 7. 12-UUID merge round-trip through 2 KiB pointer-mode BuildTransmuteSeed -> Engine.Graph(Zoom: "l1") must preserve all 12 causal merge edges!
+	uuidIDs := make([]string, 12)
+	uuidSessions := make([]model.Session, 12)
+	for i := 0; i < 12; i++ {
+		uid := fmt.Sprintf("49093a2b-83bc-4462-a406-%012d", i+1)
+		uuidIDs[i] = uid
+		writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, uid+".jsonl"), []string{
+			mustJSON(t, map[string]any{"type": "user", "sessionId": uid, "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-60*time.Minute + time.Duration(i)*time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": fmt.Sprintf("UUID source %d prompt", i+1)}}),
+			mustJSON(t, map[string]any{"type": "assistant", "sessionId": uid, "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-60*time.Minute + time.Duration(i)*time.Minute + 20*time.Second).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": fmt.Sprintf("UUID source %d answer", i+1)}}),
+		})
+		uuidSessions[i] = model.Session{
+			Harness: "claude",
+			ID:      uid,
+			Project: "Projects/deja-vu",
+			Updated: now.Add(-60*time.Minute + time.Duration(i)*time.Minute),
+			Messages: []model.Message{
+				{Role: model.RoleUser, Text: fmt.Sprintf("UUID source %d prompt", i+1)},
+				{Role: model.RoleAssistant, Text: fmt.Sprintf("UUID source %d answer", i+1)},
+			},
+		}
+	}
+	uuidMerges := make([]TransmuteSource, 0, 11)
+	for i := 1; i < 12; i++ {
+		uuidMerges = append(uuidMerges, TransmuteSource{Session: uuidSessions[i], AtTurn: 1})
+	}
+	uuidOpts := TransmuteOptions{
+		Target:       "claude",
+		AtTurn:       1,
+		Goal:         "Synthesize all 12 UUID branches",
+		MergeSources: uuidMerges,
+	}
+	uuidSpine, err := WriteTransmuteSpineFile(uuidSessions[0], uuidOpts)
+	if err != nil {
+		t.Fatalf("WriteTransmuteSpineFile 12-UUID: %v", err)
+	}
+	uuidOpts.SpinePath = uuidSpine
+	uuidSeed := BuildTransmuteSeed(uuidSessions[0], uuidOpts)
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "merge12UUID.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "merge12UUID", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-5 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "user", "content": uuidSeed}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "merge12UUID", "cwd": "/home/dev/Projects/deja-vu", "timestamp": now.Add(-4 * time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "All 12 UUID branches merged."}}),
+	})
+
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure multi-UUID & same-sess: %v", err)
+	}
+	eng2, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng2.Close() })
+
+	// Warm snippet/session cache via Search and verify cachedTurnCount populates TurnCount > 0 on L1 nodes!
+	sr := eng2.Search(SearchRequest{Query: "Herdr"})
+	if len(sr.Episodes) == 0 || !sr.Episodes[0].CanFork {
+		t.Fatalf("expected search hit with CanFork=true, got %+v", sr.Episodes)
+	}
+
+	l1After := eng2.Graph(GraphRequest{Zoom: "l1", MaxNodes: 200})
+	sameSessT1 := false
+	sameSessT2 := false
+	uuidEdgesSeen := make(map[string]bool, 12)
+	srcATurnCount := 0
+	for _, n := range l1After.Nodes {
+		if n.ID == "srcA1111" {
+			srcATurnCount = n.TurnCount
+		}
+	}
+	if srcATurnCount <= 0 {
+		t.Fatalf("expected L1 srcA1111 TurnCount > 0 from cachedTurnCount/meta.Counted, got %d", srcATurnCount)
+	}
+	for _, e := range l1After.Edges {
+		if e.FromID == "srcA1111" && e.ToID == "sameSessMerge" && e.Kind == "merge" && e.Causal {
+			if e.FromTurn == 1 {
+				sameSessT1 = true
+			}
+			if e.FromTurn == 2 {
+				sameSessT2 = true
+			}
+		}
+		if e.ToID == "merge12UUID" && e.Kind == "merge" && e.Causal && e.FromTurn == 1 {
+			uuidEdgesSeen[e.FromID] = true
+		}
+	}
+	if !sameSessT1 || !sameSessT2 {
+		t.Fatalf("expected BOTH srcA1111@T1 and srcA1111@T2 -> sameSessMerge edges in L1 (T1=%v T2=%v), edges=%+v", sameSessT1, sameSessT2, l1After.Edges)
+	}
+	for _, uid := range uuidIDs {
+		if !uuidEdgesSeen[uid] {
+			t.Errorf("12-UUID merge dropped causal L1 merge edge from %s (got %d/12 edges)", uid, len(uuidEdgesSeen))
+		}
+	}
+
+	l2Same := eng2.Graph(GraphRequest{Zoom: "l2", FocusHarness: "claude", FocusID: "srcA1111"})
+	attachedT1 := false
+	attachedT2 := false
+	for _, tn := range l2Same.Turns {
+		for _, fk := range tn.Forks {
+			if fk.ID == "sameSessMerge" && fk.Kind == "merge" {
+				if tn.Turn == 1 {
+					attachedT1 = true
+				}
+				if tn.Turn == 2 {
+					attachedT2 = true
+				}
+			}
+		}
+	}
+	if !attachedT1 || !attachedT2 {
+		t.Fatalf("expected sameSessMerge attached to BOTH Turn 1 and Turn 2 Forks in L2 (T1=%v T2=%v): %+v", attachedT1, attachedT2, l2Same.Turns)
+	}
+	seenNodeIDs := make(map[string]bool, len(l2Same.Nodes))
+	for _, n := range l2Same.Nodes {
+		if seenNodeIDs[n.ID] {
+			t.Fatalf("duplicate L2 GraphNode.ID %q in mirror DAG", n.ID)
+		}
+		seenNodeIDs[n.ID] = true
 	}
 }

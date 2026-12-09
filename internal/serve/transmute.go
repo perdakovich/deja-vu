@@ -69,11 +69,41 @@ type TransmuteOptions struct {
 	MergeSources   []TransmuteSource // optional 1+ additional sessions for A + B -> C synthesis
 	MergeSessions  []model.Session   // convenience shorthand when TranscriptPath/WebURL/AtTurn not needed
 	Fresh          bool              // allow explicit same-harness fresh continuation
+	Activation     string            // optional policy activation (defaults to policy.ActivationSearch)
 }
 
 var transmuteTargetAliases = map[string]string{
 	"":    "antigravity",
 	"agy": "antigravity",
+}
+
+type transmuteTargetSpec struct {
+	bin       string
+	herdrKind string
+	seedFlag  string
+}
+
+var transmuteTargets = map[string]transmuteTargetSpec{
+	"antigravity": {bin: "agy", herdrKind: "agy", seedFlag: "-i"},
+	"claude":      {bin: "claude", herdrKind: "claude"},
+	"codex":       {bin: "codex", herdrKind: "codex"},
+	"gemini":      {bin: "gemini", herdrKind: "gemini", seedFlag: "-i"},
+	"opencode":    {bin: "opencode", herdrKind: "opencode", seedFlag: "--prompt"},
+	"qwen":        {bin: "qwen", herdrKind: "qwen", seedFlag: "-i"},
+	"gigacode":    {bin: "gigacode", seedFlag: "-i"},
+	"copilot":     {bin: "copilot", herdrKind: "copilot", seedFlag: "-i"},
+	"pi":          {bin: "pi", herdrKind: "pi"},
+	"cursor":      {bin: "cursor-agent", herdrKind: "cursor"},
+}
+
+func (sp transmuteTargetSpec) buildArgs(seed string) []string {
+	if strings.HasPrefix(seed, "-") {
+		seed = " " + seed
+	}
+	if sp.seedFlag != "" {
+		return []string{sp.seedFlag, seed}
+	}
+	return []string{seed}
 }
 
 // NormalizeTransmuteTarget canonicalizes a target agent name (defaulting empty
@@ -90,33 +120,15 @@ func NormalizeTransmuteTarget(raw string) string {
 // terminal agents without shell interpolation.
 func TransmuteTargetArgv(rawTarget, seed string) (canonTarget, shortBin string, argv []string, ok bool) {
 	canonTarget = NormalizeTransmuteTarget(rawTarget)
-	if strings.HasPrefix(seed, "-") {
-		seed = " " + seed
-	}
-	switch canonTarget {
-	case "antigravity":
-		return canonTarget, "agy", []string{"agy", "-i", seed}, true
-	case "claude":
-		return canonTarget, "claude", []string{"claude", seed}, true
-	case "codex":
-		return canonTarget, "codex", []string{"codex", seed}, true
-	case "gemini":
-		return canonTarget, "gemini", []string{"gemini", "-i", seed}, true
-	case "opencode":
-		return canonTarget, "opencode", []string{"opencode", "--prompt", seed}, true
-	case "qwen":
-		return canonTarget, "qwen", []string{"qwen", "-i", seed}, true
-	case "gigacode":
-		return canonTarget, "gigacode", []string{"gigacode", "-i", seed}, true
-	case "copilot":
-		return canonTarget, "copilot", []string{"copilot", "-i", seed}, true
-	case "pi":
-		return canonTarget, "pi", []string{"pi", seed}, true
-	case "cursor":
-		return canonTarget, "cursor-agent", []string{"cursor-agent", seed}, true
-	default:
+	sp, exists := transmuteTargets[canonTarget]
+	if !exists || sp.bin == "" {
 		return canonTarget, "", nil, false
 	}
+	args := sp.buildArgs(seed)
+	argv = make([]string, 0, 1+len(args))
+	argv = append(argv, sp.bin)
+	argv = append(argv, args...)
+	return canonTarget, sp.bin, argv, true
 }
 
 // TransmuteHerdrAgent maps a canonical transmute target to Herdr's `agent.start`
@@ -125,31 +137,11 @@ func TransmuteTargetArgv(rawTarget, seed string) (canonTarget, shortBin string, 
 // cleanly to detached terminal execution.
 func TransmuteHerdrAgent(rawTarget, seed string) (herdrKind string, agentArgs []string, ok bool) {
 	canonTarget := NormalizeTransmuteTarget(rawTarget)
-	if strings.HasPrefix(seed, "-") {
-		seed = " " + seed
-	}
-	switch canonTarget {
-	case "antigravity":
-		return "agy", []string{"-i", seed}, true
-	case "claude":
-		return "claude", []string{seed}, true
-	case "codex":
-		return "codex", []string{seed}, true
-	case "gemini":
-		return "gemini", []string{"-i", seed}, true
-	case "opencode":
-		return "opencode", []string{"--prompt", seed}, true
-	case "qwen":
-		return "qwen", []string{"-i", seed}, true
-	case "copilot":
-		return "copilot", []string{"-i", seed}, true
-	case "pi":
-		return "pi", []string{seed}, true
-	case "cursor":
-		return "cursor", []string{seed}, true
-	default:
+	sp, exists := transmuteTargets[canonTarget]
+	if !exists || sp.herdrKind == "" {
 		return "", nil, false
 	}
+	return sp.herdrKind, sp.buildArgs(seed), true
 }
 
 // ParseTransmuteTurnSelector splits an optional `@T<N>` or `@<N>` 1-based turn
@@ -292,7 +284,11 @@ func filterSlicedTouched(origTouched []string, keptMsgs, futureMsgs []model.Mess
 		if m.Role != model.RoleEdit && m.Role != model.RoleWrote && m.Role != model.RoleFiles {
 			continue
 		}
-		for line := range strings.SplitSeq(m.Text, "\n") {
+		scanText := m.Text
+		if m.Role == model.RoleEdit || m.Role == model.RoleWrote {
+			scanText, _, _ = strings.Cut(m.Text, "\n")
+		}
+		for line := range strings.SplitSeq(scanText, "\n") {
 			for tok := range strings.FieldsSeq(line) {
 				tok = strings.Trim(tok, `"'`+"`"+`,;()[]`)
 				if tok != "" && (strings.Contains(tok, "/") || strings.Contains(tok, `\`)) {
@@ -302,6 +298,14 @@ func filterSlicedTouched(origTouched []string, keptMsgs, futureMsgs []model.Mess
 		}
 	}
 	return out
+}
+
+func messageFileScanText(m model.Message) string {
+	if m.Role == model.RoleEdit || m.Role == model.RoleWrote {
+		firstLine, _, _ := strings.Cut(m.Text, "\n")
+		return firstLine
+	}
+	return m.Text
 }
 
 func containsBoundedPath(text, needle string, bareName bool) bool {
@@ -335,10 +339,11 @@ func messagesMentionExactPath(msgs []model.Message, rawPath string) bool {
 	slashP := filepath.ToSlash(p)
 	bare := !strings.Contains(slashP, "/")
 	for _, m := range msgs {
-		if m.Text == "" {
+		txt := messageFileScanText(m)
+		if txt == "" {
 			continue
 		}
-		if containsBoundedPath(m.Text, p, bare) || (slashP != p && containsBoundedPath(m.Text, slashP, bare)) {
+		if containsBoundedPath(txt, p, bare) || (slashP != p && containsBoundedPath(txt, slashP, bare)) {
 			return true
 		}
 	}
@@ -355,7 +360,7 @@ func messagesMentionBasename(msgs []model.Message, rawPath string) bool {
 		return false
 	}
 	for _, m := range msgs {
-		if m.Text != "" && strings.Contains(m.Text, base) {
+		if txt := messageFileScanText(m); txt != "" && strings.Contains(txt, base) {
 			return true
 		}
 	}
@@ -363,22 +368,31 @@ func messagesMentionBasename(msgs []model.Message, rawPath string) bool {
 }
 
 type resolvedTransmuteSource struct {
-	label          string
-	raw            model.Session
-	sliced         model.Session
-	atTurn         int
-	totalTurns     int
-	transcriptPath string
-	webURL         string
-	spine          *inspect.SpineView
-	state          *inspect.StateView
-	shortSel       string
-	provItem       string
+	label           string
+	raw             model.Session
+	sliced          model.Session
+	atTurn          int
+	totalTurns      int
+	transcriptPath  string
+	workDir         string
+	webURL          string
+	spine           *inspect.SpineView
+	state           *inspect.StateView
+	shortSel        string
+	provItem        string
+	compactProvItem string
 }
 
 type contestedFileEntry struct {
 	displayPath string
 	sources     []string
+}
+
+func transmutePolicyActivation(raw string) string {
+	if act := strings.TrimSpace(raw); act != "" {
+		return act
+	}
+	return policy.ActivationSearch
 }
 
 func isTransmutePathBlocked(pol policy.Policy, project, rawPath string, dirCache map[string]string) bool {
@@ -394,14 +408,62 @@ func isTransmutePathBlocked(pol policy.Policy, project, rawPath string, dirCache
 	return pol.IgnoredCached(cleanP, resolvedP, project, dirCache)
 }
 
-func isTransmuteSessionBlocked(pol policy.Policy, s model.Session, transcriptPath string, dirCache map[string]string) bool {
+func isTransmuteFilePathBlocked(pol policy.Policy, project, workDir, rawPath string, dirCache map[string]string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(rawPath), `"'`+"`"+`,;()[]`)
+	if trimmed == "" {
+		return false
+	}
+	if isTransmutePathBlocked(pol, project, trimmed, dirCache) {
+		return true
+	}
+	if workDir != "" && !filepath.IsAbs(trimmed) {
+		if isTransmutePathBlocked(pol, project, filepath.Join(workDir, trimmed), dirCache) {
+			return true
+		}
+	}
+	return false
+}
+
+func scrubFileRoleTokens(pol policy.Policy, project, workDir string, dirCache map[string]string, raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if isTransmuteFilePathBlocked(pol, project, workDir, trimmed, dirCache) {
+		return "", true
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) <= 1 {
+		return trimmed, false
+	}
+	kept := make([]string, 0, len(fields))
+	blockedAny := false
+	for _, tok := range fields {
+		if isTransmuteFilePathBlocked(pol, project, workDir, tok, dirCache) {
+			blockedAny = true
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if len(kept) == 0 {
+		return "", true
+	}
+	if !blockedAny {
+		return trimmed, false
+	}
+	return strings.Join(kept, " "), true
+}
+
+func isTransmuteSessionBlocked(pol policy.Policy, activation string, s model.Session, transcriptPath string, dirCache map[string]string) bool {
 	if srcpkg.HarnessExcluded(s.Harness) {
 		return true
 	}
-	if proj := strings.TrimSpace(s.Project); proj != "" {
-		if srcpkg.ExcludedProject(proj) || !pol.Allows(policy.ActivationSearch, proj) {
-			return true
-		}
+	proj := strings.TrimSpace(s.Project)
+	if !pol.Allows(transmutePolicyActivation(activation), proj) {
+		return true
+	}
+	if proj != "" && srcpkg.ExcludedProject(proj) {
+		return true
 	}
 	if isTransmutePathBlocked(pol, s.Project, s.Path, dirCache) {
 		return true
@@ -412,9 +474,10 @@ func isTransmuteSessionBlocked(pol policy.Policy, s model.Session, transcriptPat
 	return false
 }
 
-func collectTransmuteSources(primary model.Session, opts TransmuteOptions, strict bool) ([]resolvedTransmuteSource, error) {
+func collectTransmuteSources(primary model.Session, opts TransmuteOptions, strict bool) ([]resolvedTransmuteSource, policy.Policy, map[string]string, error) {
 	pol := policy.Load()
 	dirCache := make(map[string]string, 8)
+	act := transmutePolicyActivation(opts.Activation)
 
 	rawList := make([]TransmuteSource, 0, 1+len(opts.MergeSources)+len(opts.MergeSessions))
 	rawList = append(rawList, TransmuteSource{
@@ -431,9 +494,9 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 	out := make([]resolvedTransmuteSource, 0, len(rawList))
 	for _, item := range rawList {
 		s := item.Session
-		if isTransmuteSessionBlocked(pol, s, item.TranscriptPath, dirCache) {
+		if isTransmuteSessionBlocked(pol, act, s, item.TranscriptPath, dirCache) {
 			if strict {
-				return nil, errors.New("session withheld by policy")
+				return nil, pol, dirCache, errors.New("session withheld by policy")
 			}
 			continue
 		}
@@ -444,7 +507,7 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			sliced, totalTurns, err = SliceSessionAtTurn(s, item.AtTurn)
 			if err != nil {
 				if strict {
-					return nil, err
+					return nil, pol, dirCache, err
 				}
 				sp := inspect.BuildSpine(s)
 				if sp != nil {
@@ -454,6 +517,17 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			}
 		} else if sp := inspect.BuildSpine(s); sp != nil {
 			totalTurns = len(sp.Turns)
+		}
+
+		workDir := ResolveSessionWorkDir(s.Path, s.Project)
+		if len(sliced.Touched) > 0 {
+			filteredTouched := make([]string, 0, len(sliced.Touched))
+			for _, p := range sliced.Touched {
+				if !isTransmuteFilePathBlocked(pol, s.Project, workDir, p, dirCache) {
+					filteredTouched = append(filteredTouched, p)
+				}
+			}
+			sliced.Touched = filteredTouched
 		}
 
 		trPath := strings.TrimSpace(item.TranscriptPath)
@@ -485,20 +559,22 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			shortSel = fmt.Sprintf("%s@T%d", shortSel, item.AtTurn)
 		}
 		out = append(out, resolvedTransmuteSource{
-			label:          transmuteSourceLabel(len(out)),
-			raw:            s,
-			sliced:         sliced,
-			atTurn:         item.AtTurn,
-			totalTurns:     totalTurns,
-			transcriptPath: trPath,
-			webURL:         webURL,
-			spine:          spine,
-			state:          state,
-			shortSel:       shortSel,
-			provItem:       formatProvenanceSource(s.Harness, s.ID, item.AtTurn),
+			label:           transmuteSourceLabel(len(out)),
+			raw:             s,
+			sliced:          sliced,
+			atTurn:          item.AtTurn,
+			totalTurns:      totalTurns,
+			transcriptPath:  trPath,
+			workDir:         workDir,
+			webURL:          webURL,
+			spine:           spine,
+			state:           state,
+			shortSel:        shortSel,
+			provItem:        formatProvenanceSourceOpts(s.Harness, s.ID, item.AtTurn, false),
+			compactProvItem: formatProvenanceSourceOpts(s.Harness, s.ID, item.AtTurn, true),
 		})
 	}
-	return out, nil
+	return out, pol, dirCache, nil
 }
 
 func transmuteSourceLabel(idx int) string {
@@ -536,6 +612,10 @@ func sanitizeProvenanceToken(raw, fallback string) string {
 }
 
 func formatProvenanceSource(harness, id string, atTurn int) string {
+	return formatProvenanceSourceOpts(harness, id, atTurn, false)
+}
+
+func formatProvenanceSourceOpts(harness, id string, atTurn int, compact bool) string {
 	h := sanitizeProvenanceToken(harness, "unknown")
 	cleanID := strings.TrimSpace(stripTransmuteControls(id))
 	if !safeIDPattern.MatchString(cleanID) {
@@ -545,6 +625,9 @@ func formatProvenanceSource(harness, id string, atTurn int) string {
 			cleanID = sanitizeProvenanceToken(cleanID, "unknown")
 		}
 	}
+	if compact {
+		cleanID = digest.Short(cleanID)
+	}
 	spec := h + ":" + cleanID
 	if atTurn > 0 {
 		spec = fmt.Sprintf("%s@T%d", spec, atTurn)
@@ -552,9 +635,9 @@ func formatProvenanceSource(harness, id string, atTurn int) string {
 	return spec
 }
 
-func computeTransmuteLCA(sources []resolvedTransmuteSource) (sharedTurns int, lcaSpec string) {
+func computeTransmuteLCA(sources []resolvedTransmuteSource) (sharedTurns int, lcaSpec, compactLCASpec string) {
 	if len(sources) < 2 {
-		return 0, ""
+		return 0, "", ""
 	}
 	minTurns := len(sources[0].spine.Turns)
 	for _, src := range sources[1:] {
@@ -580,7 +663,9 @@ func computeTransmuteLCA(sources []resolvedTransmuteSource) (sharedTurns int, lc
 		sharedTurns = k + 1
 	}
 	if sharedTurns > 0 {
-		return sharedTurns, formatProvenanceSource(sources[0].raw.Harness, sources[0].raw.ID, sharedTurns)
+		return sharedTurns,
+			formatProvenanceSourceOpts(sources[0].raw.Harness, sources[0].raw.ID, sharedTurns, false),
+			formatProvenanceSourceOpts(sources[0].raw.Harness, sources[0].raw.ID, sharedTurns, true)
 	}
 
 	// Check explicit Parent / OrigID lineage edge between sources when turn text diverged at T1.
@@ -597,11 +682,13 @@ func computeTransmuteLCA(sources []resolvedTransmuteSource) (sharedTurns int, lc
 			}
 			if parentSrc, ok := byID[candParentID]; ok {
 				anchorTurn := len(parentSrc.spine.Turns)
-				return 0, formatProvenanceSource(parentSrc.raw.Harness, parentSrc.raw.ID, anchorTurn)
+				return 0,
+					formatProvenanceSourceOpts(parentSrc.raw.Harness, parentSrc.raw.ID, anchorTurn, false),
+					formatProvenanceSourceOpts(parentSrc.raw.Harness, parentSrc.raw.ID, anchorTurn, true)
 			}
 		}
 	}
-	return 0, ""
+	return 0, "", ""
 }
 
 func normalizeTurnPromptForLCA(prompt string) string {
@@ -609,6 +696,10 @@ func normalizeTurnPromptForLCA(prompt string) string {
 }
 
 func buildProvenanceHeader(sources []resolvedTransmuteSource, canonTarget, lcaSpec string) string {
+	return buildProvenanceHeaderOpts(sources, canonTarget, lcaSpec, false)
+}
+
+func buildProvenanceHeaderOpts(sources []resolvedTransmuteSource, canonTarget, lcaSpec string, compact bool) string {
 	op := "handoff"
 	switch {
 	case len(sources) >= 2:
@@ -618,7 +709,11 @@ func buildProvenanceHeader(sources []resolvedTransmuteSource, canonTarget, lcaSp
 	}
 	srcItems := make([]string, 0, len(sources))
 	for _, src := range sources {
-		srcItems = append(srcItems, src.provItem)
+		if compact && src.compactProvItem != "" {
+			srcItems = append(srcItems, src.compactProvItem)
+		} else {
+			srcItems = append(srcItems, src.provItem)
+		}
 	}
 	safeTarget := sanitizeProvenanceToken(canonTarget, "antigravity")
 	if op == "merge" && lcaSpec != "" {
@@ -680,7 +775,7 @@ func computeContestedFiles(sources []resolvedTransmuteSource) []contestedFileEnt
 	return contested
 }
 
-func detectWorkingTreeDrift(sources []resolvedTransmuteSource, maxFiles int) []string {
+func detectWorkingTreeDrift(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxFiles int) []string {
 	if maxFiles <= 0 {
 		maxFiles = 8
 	}
@@ -697,7 +792,10 @@ func detectWorkingTreeDrift(sources []resolvedTransmuteSource, maxFiles int) []s
 		if cutoff.IsZero() {
 			continue
 		}
-		workDir := ResolveSessionWorkDir(src.sliced.Path, src.sliced.Project)
+		workDir := src.workDir
+		if workDir == "" {
+			workDir = ResolveSessionWorkDir(src.sliced.Path, src.sliced.Project)
+		}
 		for _, rawP := range src.sliced.Touched {
 			p := strings.TrimSpace(stripTransmuteControls(rawP))
 			if p == "" {
@@ -710,6 +808,9 @@ func detectWorkingTreeDrift(sources []resolvedTransmuteSource, maxFiles int) []s
 				diskPath = filepath.Join(workDir, p)
 			}
 			if diskPath == "" || seen[diskPath] {
+				continue
+			}
+			if isTransmutePathBlocked(pol, src.sliced.Project, diskPath, dirCache) {
 				continue
 			}
 			fi, err := os.Stat(diskPath)
@@ -731,7 +832,7 @@ func detectWorkingTreeDrift(sources []resolvedTransmuteSource, maxFiles int) []s
 	return drifted
 }
 
-func extractDeadEndLedger(sources []resolvedTransmuteSource, maxEntries int) []string {
+func extractDeadEndLedger(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxEntries int) []string {
 	if maxEntries <= 0 {
 		maxEntries = 6
 	}
@@ -760,7 +861,7 @@ func extractDeadEndLedger(sources []resolvedTransmuteSource, maxEntries int) []s
 			if errLine == "" {
 				continue
 			}
-			fixLine := findSubsequentFixSnippet(msgs, i+1)
+			fixLine := findSubsequentFixSnippet(pol, src.sliced.Project, src.workDir, dirCache, msgs, i+1)
 			formatted := fmt.Sprintf("- %s[err -> fix] %s -> %s", prefix, clipRunes(errLine, 110), clipRunes(fixLine, 120))
 			if addEntry(formatted) {
 				return entries
@@ -815,13 +916,22 @@ func findFailureSnippet(raw string) string {
 	return ""
 }
 
-func findSubsequentFixSnippet(msgs []model.Message, startIdx int) string {
+func findSubsequentFixSnippet(pol policy.Policy, project, workDir string, dirCache map[string]string, msgs []model.Message, startIdx int) string {
 	limit := min(len(msgs), startIdx+5)
 	for j := startIdx; j < limit; j++ {
 		m := msgs[j]
 		switch m.Role {
-		case model.RoleAssistant, model.RoleEdit, model.RoleWrote, model.RoleCommand:
-			if m.Role == model.RoleToolOutput || findFailureSnippet(m.Text) != "" {
+		case model.RoleEdit, model.RoleWrote:
+			firstLine, _, _ := strings.Cut(m.Text, "\n")
+			safePaths, _ := scrubFileRoleTokens(pol, project, workDir, dirCache, firstLine)
+			if safePaths == "" || findFailureSnippet(safePaths) != "" {
+				continue
+			}
+			if txt := cleanSingleLine(safePaths); txt != "" {
+				return txt
+			}
+		case model.RoleAssistant, model.RoleCommand:
+			if findFailureSnippet(m.Text) != "" {
 				continue
 			}
 			if txt := cleanSingleLine(m.Text); txt != "" {
@@ -858,7 +968,7 @@ func resolveTransmuteStateDir() (string, error) {
 // dialogue spine (with LCA delta-decomposition on multi-session merges).
 func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (string, error) {
 	target := NormalizeTransmuteTarget(opts.Target)
-	sources, err := collectTransmuteSources(primary, opts, true)
+	sources, pol, dirCache, err := collectTransmuteSources(primary, opts, true)
 	if err != nil {
 		return "", err
 	}
@@ -871,8 +981,11 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 	}
 	_ = os.Chmod(dir, 0o700)
 
-	sharedTurns, lcaSpec := computeTransmuteLCA(sources)
-	provHdr := buildProvenanceHeader(sources, target, lcaSpec)
+	sharedTurns, lcaSpec, compactLCASpec := computeTransmuteLCA(sources)
+	provHdr := buildProvenanceHeaderOpts(sources, target, lcaSpec, false)
+	if len(provHdr) > maxTransmuteHeaderBytes-16 {
+		provHdr = buildProvenanceHeaderOpts(sources, target, compactLCASpec, true)
+	}
 
 	var doc strings.Builder
 	doc.Grow(8192)
@@ -940,7 +1053,7 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 		}
 	}
 
-	if drifted := detectWorkingTreeDrift(sources, 8); len(drifted) > 0 {
+	if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 8); len(drifted) > 0 {
 		doc.WriteString("\n## Working-Tree Drift Since Turn\n\n")
 		doc.WriteString("These touched files were modified on disk after the sliced session turn; re-read them from disk before editing rather than trusting historical snippets:\n")
 		for _, df := range drifted {
@@ -948,7 +1061,7 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 		}
 	}
 
-	if deadEnds := extractDeadEndLedger(sources, 6); len(deadEnds) > 0 {
+	if deadEnds := extractDeadEndLedger(pol, dirCache, sources, 6); len(deadEnds) > 0 {
 		doc.WriteString("\n## Dead Ends & Constraints Ledger\n\n")
 		for _, de := range deadEnds {
 			doc.WriteString(de)
@@ -985,13 +1098,13 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 		src := sources[0]
 		if len(src.spine.Turns) > 0 {
 			fmt.Fprintf(&doc, "## Full Dialogue Spine (T1..T%d)\n\n", len(src.spine.Turns))
-			writeLosslessSpineTurns(&doc, src.sliced, src.spine.Turns)
+			writeLosslessSpineTurns(&doc, pol, src.sliced.Project, src.workDir, dirCache, src.sliced, src.spine.Turns)
 		} else {
-			writeFallbackRawMessages(&doc, src.sliced.Messages)
+			writeFallbackRawMessages(&doc, pol, src.sliced.Project, src.workDir, dirCache, src.sliced.Messages)
 		}
 	} else if sharedTurns > 0 {
 		fmt.Fprintf(&doc, "## Shared Ancestry (T1..T%d)\n\n", sharedTurns)
-		writeLosslessSpineTurns(&doc, sources[0].sliced, sources[0].spine.Turns[:sharedTurns])
+		writeLosslessSpineTurns(&doc, pol, sources[0].sliced.Project, sources[0].workDir, dirCache, sources[0].sliced, sources[0].spine.Turns[:sharedTurns])
 		for _, src := range sources {
 			delta := src.spine.Turns[sharedTurns:]
 			if len(delta) == 0 {
@@ -999,15 +1112,15 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 				continue
 			}
 			fmt.Fprintf(&doc, "## Source %s Delta (%s, T%d..T%d)\n\n", src.label, cleanSingleLine(src.provItem), sharedTurns+1, len(src.spine.Turns))
-			writeLosslessSpineTurns(&doc, src.sliced, delta)
+			writeLosslessSpineTurns(&doc, pol, src.sliced.Project, src.workDir, dirCache, src.sliced, delta)
 		}
 	} else {
 		for _, src := range sources {
 			fmt.Fprintf(&doc, "## Source %s (%s)\n\n", src.label, cleanSingleLine(src.provItem))
 			if len(src.spine.Turns) > 0 {
-				writeLosslessSpineTurns(&doc, src.sliced, src.spine.Turns)
+				writeLosslessSpineTurns(&doc, pol, src.sliced.Project, src.workDir, dirCache, src.sliced, src.spine.Turns)
 			} else {
-				writeFallbackRawMessages(&doc, src.sliced.Messages)
+				writeFallbackRawMessages(&doc, pol, src.sliced.Project, src.workDir, dirCache, src.sliced.Messages)
 			}
 		}
 	}
@@ -1068,7 +1181,7 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 	return finalPath, nil
 }
 
-func writeLosslessSpineTurns(b *strings.Builder, s model.Session, turns []inspect.SpineTurn) {
+func writeLosslessSpineTurns(b *strings.Builder, pol policy.Policy, project, workDir string, dirCache map[string]string, s model.Session, turns []inspect.SpineTurn) {
 	allTurns := inspect.BuildSpine(s)
 	nextSeqByTurn := map[int]int{}
 	if allTurns != nil {
@@ -1089,7 +1202,7 @@ func writeLosslessSpineTurns(b *strings.Builder, s model.Session, turns []inspec
 		if u != "" {
 			fmt.Fprintf(b, "[T%d · user]\n%s\n\n", t.Turn, u)
 		}
-		if toolLine := summarizeTurnTools(s.Messages, t.UserSeq, nextSeqByTurn[t.Turn], t.ToolCallCount); toolLine != "" {
+		if toolLine := summarizeTurnTools(pol, project, workDir, dirCache, s.Messages, t.UserSeq, nextSeqByTurn[t.Turn], t.ToolCallCount); toolLine != "" {
 			b.WriteString(toolLine)
 			b.WriteString("\n\n")
 		}
@@ -1099,7 +1212,7 @@ func writeLosslessSpineTurns(b *strings.Builder, s model.Session, turns []inspec
 	}
 }
 
-func summarizeTurnTools(msgs []model.Message, startSeq, endSeq, recordedCount int) string {
+func summarizeTurnTools(pol policy.Policy, project, workDir string, dirCache map[string]string, msgs []model.Message, startSeq, endSeq, recordedCount int) string {
 	if startSeq < 0 {
 		startSeq = 0
 	}
@@ -1116,8 +1229,27 @@ func summarizeTurnTools(msgs []model.Message, startSeq, endSeq, recordedCount in
 			if c := clipRunes(cleanSingleLine(strings.TrimPrefix(strings.TrimSpace(m.Text), "$ ")), 70); c != "" {
 				tag = "cmd: " + c
 			}
-		case model.RoleEdit, model.RoleWrote, model.RoleFiles:
-			if f := clipRunes(cleanSingleLine(m.Text), 60); f != "" {
+		case model.RoleEdit, model.RoleWrote:
+			firstLine, _, _ := strings.Cut(m.Text, "\n")
+			safePaths, wasBlocked := scrubFileRoleTokens(pol, project, workDir, dirCache, firstLine)
+			if safePaths == "" {
+				if wasBlocked && recordedCount > 0 {
+					recordedCount--
+				}
+				continue
+			}
+			if f := clipRunes(cleanSingleLine(safePaths), 60); f != "" {
+				tag = m.Role + ": " + f
+			}
+		case model.RoleFiles:
+			safePaths, wasBlocked := scrubFileRoleTokens(pol, project, workDir, dirCache, m.Text)
+			if safePaths == "" {
+				if wasBlocked && recordedCount > 0 {
+					recordedCount--
+				}
+				continue
+			}
+			if f := clipRunes(cleanSingleLine(safePaths), 60); f != "" {
 				tag = m.Role + ": " + f
 			}
 		}
@@ -1138,9 +1270,35 @@ func summarizeTurnTools(msgs []model.Message, startSeq, endSeq, recordedCount in
 	return ""
 }
 
-func writeFallbackRawMessages(b *strings.Builder, msgs []model.Message) {
+func sanitizeRawFallbackMessageText(pol policy.Policy, project, workDir string, dirCache map[string]string, m model.Message) (string, bool) {
+	switch m.Role {
+	case model.RoleWrote:
+		return "", false
+	case model.RoleEdit:
+		firstLine, _, _ := strings.Cut(m.Text, "\n")
+		safePaths, _ := scrubFileRoleTokens(pol, project, workDir, dirCache, firstLine)
+		if safePaths == "" {
+			return "", false
+		}
+		return safePaths, true
+	case model.RoleFiles:
+		safePaths, _ := scrubFileRoleTokens(pol, project, workDir, dirCache, m.Text)
+		if safePaths == "" {
+			return "", false
+		}
+		return safePaths, true
+	default:
+		return m.Text, true
+	}
+}
+
+func writeFallbackRawMessages(b *strings.Builder, pol policy.Policy, project, workDir string, dirCache map[string]string, msgs []model.Message) {
 	for _, m := range msgs {
-		txt := clipUTF8Bytes(cleanTransmuteText(m.Text), maxSpineTurnBytes)
+		rawTxt, ok := sanitizeRawFallbackMessageText(pol, project, workDir, dirCache, m)
+		if !ok {
+			continue
+		}
+		txt := clipUTF8Bytes(cleanTransmuteText(rawTxt), maxSpineTurnBytes)
 		if txt == "" {
 			continue
 		}
@@ -1220,26 +1378,27 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		}
 	}
 
-	pol := policy.Load()
-	dirCache := make(map[string]string, 8)
-	if isTransmuteSessionBlocked(pol, s, opts.TranscriptPath, dirCache) {
+	sources, pol, dirCache, _ := collectTransmuteSources(s, opts, false)
+	if len(sources) == 0 || isTransmuteSessionBlocked(pol, opts.Activation, s, opts.TranscriptPath, dirCache) {
 		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
 	}
-
-	sources, _ := collectTransmuteSources(s, opts, false)
-	if len(sources) == 0 {
-		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
+	sharedTurns, lcaSpec, compactLCASpec := computeTransmuteLCA(sources)
+	provHdr := buildProvenanceHeaderOpts(sources, target, lcaSpec, false)
+	maxFullProvLen := maxTransmuteHeaderBytes - 16
+	if pointerMode && budget >= 1024 && budget/2 < maxFullProvLen {
+		maxFullProvLen = budget / 2
 	}
-	sharedTurns, lcaSpec := computeTransmuteLCA(sources)
-	provHdr := buildProvenanceHeader(sources, target, lcaSpec)
-	if pointerMode && budget >= 1024 && len(provHdr) > budget/2 {
-		// On massive (20..64-way) UUID merges, cap inline argv src= list to half the
-		// pointer budget so line 1 stays valid and leaves room for @spineFilePath,
-		// Goal, capped Source summary, and quoted tail; @spineFilePath carries the
-		// full unclipped provenance header on line 1.
-		maxProvLen := budget / 2
-		for cut := len(sources) - 1; cut >= 2 && len(provHdr) > maxProvLen; cut-- {
-			provHdr = buildProvenanceHeader(sources[:cut], target, lcaSpec)
+	if len(provHdr) > maxFullProvLen {
+		// On large (9..64-way) UUID merges, re-format with compact shortIDs first
+		// (resolved by glue.go via findCatalogEntryWithShort) so a 24-way UUID
+		// merge preserves all 24 src= edges cleanly before falling back to cuts.
+		provHdr = buildProvenanceHeaderOpts(sources, target, compactLCASpec, true)
+		maxCompactProvLen := maxTransmuteHeaderBytes - 16
+		if pointerMode && budget >= 1024 {
+			maxCompactProvLen = min(maxCompactProvLen, max(budget/2, budget*3/5))
+		}
+		for cut := len(sources) - 1; cut >= 2 && len(provHdr) > maxCompactProvLen; cut-- {
+			provHdr = buildProvenanceHeaderOpts(sources[:cut], target, compactLCASpec, true)
 		}
 	}
 
@@ -1390,7 +1549,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		}
 	}
 
-	if drifted := detectWorkingTreeDrift(sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
+	if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
 		driftLine := "Working-tree drift on disk since turn (re-read before editing): " + strings.Join(drifted, ", ")
 		safeDrift := clipUTF8Bytes(neutralizeTransmuteText(driftLine), min(200, (innerBudget-inner.Len())/4))
 		if safeDrift != "" && inner.Len()+len(safeDrift)+2 <= innerBudget {
@@ -1403,7 +1562,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	if pointerMode {
 		maxLedger = 2
 	}
-	if deadEnds := extractDeadEndLedger(sources, maxLedger); len(deadEnds) > 0 && innerBudget-inner.Len() >= 180 {
+	if deadEnds := extractDeadEndLedger(pol, dirCache, sources, maxLedger); len(deadEnds) > 0 && innerBudget-inner.Len() >= 180 {
 		ledgerCap := min(320, (innerBudget-inner.Len())/4)
 		if pointerMode {
 			ledgerCap = min(200, (innerBudget-inner.Len())/4)
@@ -1424,7 +1583,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	}
 
 	if len(sources) == 1 {
-		writeSingleSessionInner(&inner, primary, innerBudget, tailTurns, pointerMode)
+		writeSingleSessionInner(&inner, pol, dirCache, primary, innerBudget, tailTurns, pointerMode)
 	} else {
 		writeMergedSessionsInner(&inner, sources, sharedTurns, innerBudget, tailTurns)
 	}
@@ -1462,7 +1621,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	return res
 }
 
-func writeSingleSessionInner(inner *strings.Builder, src resolvedTransmuteSource, innerBudget, tailTurns int, pointerMode bool) {
+func writeSingleSessionInner(inner *strings.Builder, pol policy.Policy, dirCache map[string]string, src resolvedTransmuteSource, innerBudget, tailTurns int, pointerMode bool) {
 	if src.state != nil && len(src.state.Compactions) > 0 {
 		const compHdr = "## Compacted State\n\n"
 		rem := innerBudget - inner.Len()
@@ -1553,25 +1712,35 @@ func writeSingleSessionInner(inner *strings.Builder, src resolvedTransmuteSource
 			}
 		}
 	} else if len(src.sliced.Messages) > 0 {
+		type cleanRawMsg struct {
+			role string
+			text string
+		}
+		filtered := make([]cleanRawMsg, 0, min(len(src.sliced.Messages), tailTurns*2+4))
+		for _, m := range src.sliced.Messages {
+			rawTxt, ok := sanitizeRawFallbackMessageText(pol, src.sliced.Project, src.workDir, dirCache, m)
+			if !ok {
+				continue
+			}
+			if txt := cleanTransmuteText(rawTxt); txt != "" {
+				filtered = append(filtered, cleanRawMsg{role: m.Role, text: txt})
+			}
+		}
 		const recentHdr = "## Recent Turns\n\n"
-		if inner.Len()+len(recentHdr)+24 <= innerBudget {
+		if len(filtered) > 0 && inner.Len()+len(recentHdr)+24 <= innerBudget {
 			inner.WriteString(recentHdr)
-			for idx := max(0, len(src.sliced.Messages)-tailTurns*2); idx < len(src.sliced.Messages); idx++ {
+			for idx := max(0, len(filtered)-tailTurns*2); idx < len(filtered); idx++ {
 				avail := innerBudget - inner.Len()
 				if avail <= 16 {
 					break
 				}
-				m := src.sliced.Messages[idx]
-				txt := cleanTransmuteText(m.Text)
-				if txt == "" {
-					continue
-				}
-				roleTag := "[" + cleanSingleLine(m.Role) + "] "
+				m := filtered[idx]
+				roleTag := "[" + cleanSingleLine(m.role) + "] "
 				bodyCap := min(600, avail-len(roleTag)-2)
 				if bodyCap <= 8 {
 					break
 				}
-				entry := roleTag + clipUTF8Bytes(txt, bodyCap) + "\n\n"
+				entry := roleTag + clipUTF8Bytes(m.text, bodyCap) + "\n\n"
 				if inner.Len()+len(entry) > innerBudget {
 					break
 				}

@@ -19,6 +19,8 @@ import (
 // resume command and an optional local web URL (for example Antigravity Web).
 type ResumeResolver func(harness, id, path string) (cliCmd string, webURL string)
 
+const maxTransmuteHeaderBytes = 4096
+
 // OpenItem identifies one session in a batch POST /api/open request.
 type OpenItem struct {
 	Harness string `json:"harness"`           // optional if id unique; if set, must match safeIDPattern
@@ -326,6 +328,7 @@ type EpisodeSummary struct {
 	TermURI        string         `json:"term_uri,omitempty"`
 	CanBucket      bool           `json:"can_bucket"`
 	CanTransmute   bool           `json:"can_transmute"`
+	CanFork        bool           `json:"can_fork"`
 	HasSourceFile  bool           `json:"has_source_file"`
 	SourceKind     string         `json:"source_kind,omitempty"`
 	ReusedCount    int            `json:"reused_count,omitempty"`
@@ -392,6 +395,7 @@ type SessionResponse struct {
 	TermURI              string           `json:"term_uri,omitempty"`
 	CanBucket            bool             `json:"can_bucket"`
 	CanTransmute         bool             `json:"can_transmute"`
+	CanFork              bool             `json:"can_fork"`
 	IsNote               bool             `json:"is_note"`
 	Lifecycle            string           `json:"lifecycle,omitempty"`
 	HasSourceFile        bool             `json:"has_source_file"`
@@ -415,6 +419,7 @@ type SessionResponse struct {
 // SessionMessage is one redacted turn returned in SessionResponse.
 type SessionMessage struct {
 	TurnIndex  int      `json:"turn_index"`
+	SpineTurn  int      `json:"spine_turn,omitempty"`
 	Role       string   `json:"role"`
 	Text       string   `json:"text"`
 	Time       string   `json:"time"`
@@ -503,6 +508,7 @@ type GraphTurnChild struct {
 // GraphTurnNode represents one turn or compaction checkpoint in the L2 session DAG.
 type GraphTurnNode struct {
 	Turn        int              `json:"turn"`                  // 1-based spine turn index (0 for standalone compaction node)
+	UserSeq     int              `json:"user_seq,omitempty"`    // 0-based raw transcript message index for ?focus= jumps
 	NodeID      string           `json:"node_id"`               // "t:1" or "c:1"
 	Kind        string           `json:"kind"`                  // "turn" | "compaction"
 	Time        string           `json:"time,omitempty"`        // RFC3339 timestamp if recorded
@@ -552,25 +558,24 @@ type GraphLane struct {
 
 // GraphNode is one episode (L1) or domain cluster (L0) plotted onto a swimlane.
 type GraphNode struct {
-	ID              string `json:"id"`
-	ShortID         string `json:"short_id"`
-	Harness         string `json:"harness"`
-	HarnessColor    string `json:"harness_color"`
-	Lane            string `json:"lane"`
-	Title           string `json:"title"`
-	Updated         string `json:"updated"`
-	Day             string `json:"day"`
-	Weight          int    `json:"weight"`
-	ChildCount      int    `json:"child_count"`
-	TouchedCount    int    `json:"touched_count"`
-	HasEdits        bool   `json:"has_edits"`
-	TurnCount       int    `json:"turn_count,omitempty"`
-	CompactionCount int    `json:"compaction_count,omitempty"`
-	TransmuteOp     string `json:"transmute_op,omitempty"` // ""|"handoff"|"fork"|"merge"
-	ParentCount     int    `json:"parent_count,omitempty"`
-	RevCount        int    `json:"rev_count,omitempty"` // collapsed 1-turn edit-fork revisions
-	CanTransmute    bool   `json:"can_transmute,omitempty"`
-	Subtrack        int    `json:"subtrack,omitempty"`
+	ID           string `json:"id"`
+	ShortID      string `json:"short_id"`
+	Harness      string `json:"harness"`
+	HarnessColor string `json:"harness_color"`
+	Lane         string `json:"lane"`
+	Title        string `json:"title"`
+	Updated      string `json:"updated"`
+	Day          string `json:"day"`
+	Weight       int    `json:"weight"`
+	ChildCount   int    `json:"child_count"`
+	TouchedCount int    `json:"touched_count"`
+	HasEdits     bool   `json:"has_edits"`
+	TurnCount    int    `json:"turn_count,omitempty"`
+	TransmuteOp  string `json:"transmute_op,omitempty"` // ""|"handoff"|"fork"|"merge"
+	ParentCount  int    `json:"parent_count,omitempty"`
+	RevCount     int    `json:"rev_count,omitempty"` // collapsed 1-turn edit-fork revisions
+	CanTransmute bool   `json:"can_transmute,omitempty"`
+	Subtrack     int    `json:"subtrack,omitempty"`
 }
 
 // GraphEdge connects related episodes (L1), domains (L0), or turns (L2).
