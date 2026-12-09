@@ -68,8 +68,9 @@ func mcpHandoffFor(dir, name string, raw json.RawMessage, clientName string) (st
 		sCopy := s
 		sCopy.Path = "" // never expose raw server host paths over MCP
 		seed := serve.BuildTransmuteSeed(sCopy, serve.TransmuteOptions{
-			Target: "antigravity",
-			Budget: handoffBudget,
+			Target:     "antigravity",
+			Budget:     handoffBudget,
+			Activation: policy.ActivationMCP,
 		})
 		return frameRecall(strings.TrimRight(seed, "\n")), 1, nil
 	}

@@ -408,6 +408,24 @@ func TestTransmuteV2CLISliceMergeSpineFileAndHerdrLauncher(t *testing.T) {
 		t.Fatalf("unexpected --launcher terminal spec: %+v", fakeLauncher.specs)
 	}
 
+	// 4a. Same-harness desktop launch (--herdr / --launcher terminal --exec) without --fresh, --at-turn, --merge, or --goal
+	//     must refuse with a clear hint suggesting `deja resume` or `--fresh` / `--at-turn <N>`, and succeed when --fresh is passed!
+	fakeLauncher.specs = nil
+	var sameBuf bytes.Buffer
+	sameErr := runTransmute(dir, []string{"v2branchA", "--to", "claude", "--herdr"}, &sameBuf)
+	if sameErr == nil || !strings.Contains(sameErr.Error(), "deja resume") || !strings.Contains(sameErr.Error(), "--fresh") {
+		t.Fatalf("same-harness --herdr without --fresh = %v, want clear error mentioning deja resume and --fresh", sameErr)
+	}
+	if len(fakeLauncher.specs) != 0 {
+		t.Fatalf("same-harness refusal unexpectedly invoked launcher: %+v", fakeLauncher.specs)
+	}
+	if _, err := captureRun(t, "transmute", "v2branchA", "--to", "claude", "--herdr", "--fresh"); err != nil {
+		t.Fatalf("same-harness --herdr --fresh failed: %v", err)
+	}
+	if len(fakeLauncher.specs) != 1 || fakeLauncher.specs[0].AgentKind != "claude" {
+		t.Fatalf("expected --fresh to launch claude in Herdr, got %+v", fakeLauncher.specs)
+	}
+
 	// 4b. commandSpecs["transmute"] registry parity with transmuteFlags.
 	trSpec, ok := commandSpecFor("transmute")
 	if !ok || !slices.Equal(trSpec.FlagNames(), transmuteFlags) {

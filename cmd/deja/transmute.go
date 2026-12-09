@@ -98,6 +98,18 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		allSessions = append(allSessions, ms)
 	}
 
+	canonTarget := serve.NormalizeTransmuteTarget(p.target)
+	useDesktopLauncher := p.doExec && (p.herdr || p.launcher == "herdr" || p.launcher == "terminal")
+	if useDesktopLauncher &&
+		p.atTurn <= 0 &&
+		len(p.merges) == 0 &&
+		strings.TrimSpace(p.goal) == "" &&
+		!p.fresh &&
+		strings.EqualFold(strings.TrimSpace(s.Harness), canonTarget) {
+		shortID := digest.Short(s.ID)
+		return fmt.Errorf("transmute: session %s is already in %s; use `deja resume %s` to reopen it natively, or pass --fresh / --at-turn <N> to start a fresh continuation", shortID, canonTarget, shortID)
+	}
+
 	age := "unknown age"
 	if !s.Updated.IsZero() {
 		age = humanAge(time.Since(s.Updated))
@@ -129,7 +141,6 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		MergeSources: mergeSources,
 		Fresh:        p.fresh,
 	}
-	useDesktopLauncher := p.doExec && (p.herdr || p.launcher == "herdr" || p.launcher == "terminal")
 	if p.spineFile || p.doExec {
 		spinePath, serr := serve.WriteTransmuteSpineFile(s, opts)
 		if serr != nil {
