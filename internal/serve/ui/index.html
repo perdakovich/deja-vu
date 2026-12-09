@@ -121,6 +121,7 @@
         <div id="basket-bar" class="basket-bar" hidden>
           <span id="basket-summary" class="basket-summary"></span>
           <div class="basket-actions">
+            <button type="button" id="basket-synth-btn" class="ctrl-btn" title="Synthesize pinned sessions in agy">Synthesize ↗</button>
             <button type="button" id="basket-point-btn" class="ctrl-btn ctrl-accent">Point 0</button>
             <button type="button" id="basket-clear-btn" class="filter-clear-btn">Clear</button>
           </div>
@@ -163,15 +164,35 @@
       <div class="graph-toolbar">
         <div class="graph-toolbar-left">
           <h1 class="pane-heading">Timeline</h1>
+          <nav id="graph-breadcrumbs" class="graph-breadcrumbs" aria-label="Zoom path"></nav>
           <span id="graph-summary" class="graph-summary"></span>
         </div>
         <div class="graph-toolbar-right">
-          <div class="seg-group" role="group" aria-label="Time horizon">
+          <div class="seg-group" id="graph-zoom-group" role="group" aria-label="Semantic zoom level">
+            <button type="button" class="seg-btn" id="graph-zoom-l0" data-graph-zoom="l0" title="Macro domains (1)">L0 Domains</button>
+            <button type="button" class="seg-btn is-active" id="graph-zoom-l1" data-graph-zoom="l1" title="Episode swimlanes (2)">L1 Episodes</button>
+            <button type="button" class="seg-btn" id="graph-zoom-l2" data-graph-zoom="l2" title="Session turn DAG (3)" disabled>L2 Turns</button>
+          </div>
+          <button
+            type="button"
+            id="graph-toggle-glue"
+            class="ctrl-btn is-active"
+            aria-pressed="true"
+            title="Toggle associative glue arcs (g)"
+          >Glue</button>
+          <div class="seg-group" id="graph-days-group" role="group" aria-label="Time horizon">
             <button type="button" class="seg-btn" data-days="14">14d</button>
             <button type="button" class="seg-btn" data-days="30">30d</button>
             <button type="button" class="seg-btn is-active" data-days="90">90d</button>
             <button type="button" class="seg-btn" data-days="180">180d</button>
           </div>
+        </div>
+      </div>
+      <div id="graph-synth-bar" class="basket-bar graph-synth-bar" hidden>
+        <span id="graph-synth-summary" class="basket-summary"></span>
+        <div class="basket-actions">
+          <button type="button" id="graph-synth-btn" class="ctrl-btn ctrl-accent" title="Synthesize selected nodes into agy">Synthesize ↗</button>
+          <button type="button" id="graph-synth-clear" class="filter-clear-btn">Clear</button>
         </div>
       </div>
       <div id="graph-legend" class="graph-legend"></div>
@@ -226,6 +247,7 @@
             <span id="reader-open-status" class="open-status-slot" aria-live="polite"></span>
             <button type="button" id="reader-open-btn" class="ctrl-btn ctrl-accent" title="Open session (o)" hidden>Open ↗</button>
             <button type="button" id="reader-transmute-btn" class="ctrl-btn" title="Fork in agy" hidden>agy ↗</button>
+            <button type="button" id="reader-zoom-l2-btn" class="ctrl-btn" title="Drill into L2 Turn DAG">Turns ↘</button>
             <button type="button" id="reader-point-btn" class="ctrl-btn" title="Copy file pointer" hidden>Point</button>
             <button type="button" id="reader-web-link" class="ctrl-btn" title="Open in agy-web" hidden>Web ↗</button>
             <button type="button" id="reader-copy-resume" class="ctrl-btn" title="Copy resume command (c)">Resume</button>

@@ -246,6 +246,10 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"reader-lens-panel",
 		"basket-bar",
 		"basket-point-btn",
+		"graph-breadcrumbs",
+		"graph-zoom-group",
+		"graph-toggle-glue",
+		"graph-synth-bar",
 	} {
 		if !strings.Contains(html, requiredHTML) {
 			t.Errorf("index.html missing required Wave-3/4 element/class %q", requiredHTML)
@@ -327,6 +331,10 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"lens-stage-badge",
 		"svg-edge-citation",
 		"svg-edge-glue",
+		"svg-edge-foster",
+		"svg-edge-merge",
+		"svg-turn-capsule",
+		"turn-fork-btn",
 	} {
 		if !strings.Contains(cleanCSS, "."+sharedClass) {
 			t.Errorf("app.css missing shared v2/v3 selector .%s", sharedClass)

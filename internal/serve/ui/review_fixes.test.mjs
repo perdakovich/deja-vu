@@ -277,12 +277,14 @@ function bootHarness(customFetch, opts = {}) {
     const clsM = /\bclass="([^"]+)"/.exec(attrs);
     const dlM = /\bdata-lens="([^"]+)"/.exec(attrs);
     const dvM = /\bdata-view="([^"]+)"/.exec(attrs);
-    if (idM || dlM || dvM) {
+    const dzM = /\bdata-graph-zoom="([^"]+)"/.exec(attrs);
+    if (idM || dlM || dvM || dzM) {
       const n = new NodeEl(tag);
       if (idM) n.setAttribute('id', idM[1]);
       if (clsM) n.className = clsM[1];
       if (dlM) n.dataset.lens = dlM[1];
       if (dvM) n.dataset.view = dvM[1];
+      if (dzM) n.dataset.graphZoom = dzM[1];
       if (/\bhidden\b/.test(attrs)) n.hidden = true;
       const parent = dlM ? byId.get('reader-lens-bar') || doc.body : doc.body;
       parent.appendChild(n);
@@ -821,4 +823,286 @@ test('H2, H3, M2, M3 & M4: o/c/x reader precedence, stale lens cleanup + error v
   assert.equal(h.byId.get('reader-turns').hidden, false);
   assert.equal(h.byId.get('reader-lens-panel').hidden, true);
   assert.ok(h.byId.get('reader-turns').textContent.includes('could not load session'));
+});
+
+test('T23: 3-Level Semantic Zoom (L0->L1->L2), glue toggle, scoped Ctrl+wheel, turn-level agy @T<k>, and Shift+Click multi-session Synthesize', async () => {
+  const graphRequests = [];
+  const openBodies = [];
+
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 2,
+          terms: [],
+          active_facets: [],
+          facets: {},
+          episodes: [
+            { id: 'trunkA', short_id: 'trunkA', harness: 'claude', title: 'Trunk A', has_source_file: true, can_transmute: true, total_turns: 2, turn_hits: [] },
+            { id: 'forkB', short_id: 'forkB', harness: 'claude', title: 'Fork B', has_source_file: true, can_transmute: true, total_turns: 1, turn_hits: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/graph')) {
+      graphRequests.push(url);
+      const u = new URL('http://127.0.0.1:8071' + url);
+      const zoom = u.searchParams.get('zoom') || 'l1';
+      const focusLane = u.searchParams.get('focus_lane') || '';
+      const focusId = u.searchParams.get('focus_id') || '';
+
+      if (zoom === 'l0') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zoom: 'l0',
+            breadcrumbs: [{ zoom: 'l0', label: 'Domains' }],
+            date_start: '2026-11-10',
+            date_end: '2026-12-09',
+            lanes: [
+              { id: 'domain:#deja', label: '#deja', count: 5, board: '#deja', fork_count: 2, merge_count: 1, bins: new Array(24).fill(1) },
+              { id: 'domain:infra', label: 'infra', count: 3, domain: 'infra', bins: new Array(24).fill(1) },
+            ],
+            nodes: [
+              { id: 'cluster:repo:deja-vu', short_id: 'repo:deja-vu', harness: 'claude', lane: 'domain:#deja', title: 'deja-vu · 5 sessions', updated: '2026-12-09T10:00:00Z', weight: 60, child_count: 5, has_edits: true },
+              { id: 'cluster:repo:apinet', short_id: 'repo:apinet', harness: 'claude', lane: 'domain:infra', title: 'apinet · 3 sessions', updated: '2026-12-08T10:00:00Z', weight: 40, child_count: 3, has_edits: true },
+            ],
+            edges: [{ from_id: 'cluster:repo:apinet', to_id: 'cluster:repo:deja-vu', kind: 'merge', causal: true, weight: 2 }],
+          }),
+        };
+      }
+
+      if (zoom === 'l2') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zoom: 'l2',
+            focus_lane: focusLane || 'repo:deja-vu',
+            focus_harness: 'claude',
+            focus_id: focusId || 'trunkA',
+            focus_short_id: 'trunkA',
+            focus_title: 'Trunk A',
+            can_transmute: true,
+            total_turns: 2,
+            compaction_count: 1,
+            breadcrumbs: [
+              { zoom: 'l0', label: 'Domains' },
+              { zoom: 'l1', label: 'deja-vu', focus_lane: 'repo:deja-vu' },
+              { zoom: 'l2', label: 'trunkA', focus_lane: 'repo:deja-vu', focus_harness: 'claude', focus_id: 'trunkA' },
+            ],
+            lanes: [{ id: 'repo:deja-vu', label: 'Trunk A', count: 2, bins: new Array(24).fill(0) }],
+            nodes: [],
+            edges: [],
+            turns: [
+              { turn: 1, node_id: 't:1', kind: 'turn', time: '2026-12-09T09:00:00Z', user_text: 'Design L0 L1 L2', assist_text: 'Plan ready', tool_calls: 1, has_edits: false },
+              { turn: 0, node_id: 'c:1', kind: 'compaction', time: '2026-12-09T09:15:00Z', summary: 'Compacted phase 1 architecture' },
+              {
+                turn: 2,
+                node_id: 't:2',
+                kind: 'turn',
+                time: '2026-12-09T09:30:00Z',
+                user_text: 'Implement subtracks',
+                assist_text: 'Subtracks shipped',
+                tool_calls: 3,
+                has_edits: true,
+                had_error: true,
+                edited_files: ['internal/serve/graph.go'],
+                forks: [{ id: 'forkB', short_id: 'forkB', harness: 'claude', title: 'Fork B', kind: 'transmute' }],
+              },
+            ],
+          }),
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          zoom: 'l1',
+          focus_lane: focusLane,
+          breadcrumbs: [
+            { zoom: 'l0', label: 'Domains' },
+            { zoom: 'l1', label: focusLane ? 'deja-vu' : 'Episodes', focus_lane: focusLane },
+          ],
+          date_start: '2026-12-08',
+          date_end: '2026-12-09',
+          lanes: [{ id: 'repo:deja-vu', label: 'repo:deja-vu', count: 3, fork_count: 1, merge_count: 1, bins: new Array(24).fill(1) }],
+          nodes: [
+            { id: 'trunkA', short_id: 'trunkA', harness: 'claude', lane: 'repo:deja-vu', title: 'Trunk A', updated: '2026-12-09T08:00:00Z', weight: 50, has_edits: true, rev_count: 2, can_transmute: true, subtrack: 0 },
+            { id: 'forkB', short_id: 'forkB', harness: 'claude', lane: 'repo:deja-vu', title: 'Fork B', updated: '2026-12-09T09:00:00Z', weight: 35, has_edits: false, transmute_op: 'fork', parent_count: 1, can_transmute: true, subtrack: 1 },
+            { id: 'mergeC', short_id: 'mergeC', harness: 'antigravity', lane: 'repo:deja-vu', title: 'Merge C', updated: '2026-12-09T10:00:00Z', weight: 65, has_edits: true, transmute_op: 'merge', parent_count: 2, can_transmute: true, subtrack: 0 },
+          ],
+          edges: [
+            { from_id: 'trunkA', to_id: 'forkB', kind: 'foster', from_turn: 2, causal: true, op: 'fork' },
+            { from_id: 'trunkA', to_id: 'mergeC', kind: 'merge', from_turn: 2, causal: true, op: 'merge' },
+            { from_id: 'forkB', to_id: 'mergeC', kind: 'merge', from_turn: 1, causal: true, op: 'merge' },
+            { from_id: 'trunkA', to_id: 'forkB', kind: 'glue', causal: false },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'trunkA',
+          short_id: 'trunkA',
+          harness: 'claude',
+          title: 'Trunk A',
+          can_transmute: true,
+          messages: [
+            { turn_index: 0, role: 'user', text: 'Design L0 L1 L2', is_work: false, is_match: false, highlights: [] },
+            { turn_index: 1, role: 'assistant', text: 'Plan ready', is_work: false, is_match: false, highlights: [] },
+            { turn_index: 2, role: 'command', text: '$ go test ./...', is_work: true, is_match: false, highlights: [] },
+            { turn_index: 3, role: 'user', text: 'Implement subtracks', is_work: false, is_match: false, highlights: [] },
+            { turn_index: 4, role: 'assistant', text: 'Subtracks shipped', is_work: false, is_match: false, highlights: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, action: 'transmuted', label: 'forked in agy' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  }, { initialURL: '/?view=graph' });
+
+  await h.flush();
+
+  const svg = h.byId.get('swimlane-svg');
+  assert.ok(svg);
+
+  // 1. At L1: causal foster + merge edges AND soft glue edge render; pressing 'g' hides soft glue arcs while keeping causal edges!
+  assert.equal(svg.querySelectorAll('.svg-edge-foster').length, 1);
+  assert.equal(svg.querySelectorAll('.svg-edge-merge').length, 2);
+  assert.equal(svg.querySelectorAll('.svg-edge-glue').length, 1);
+
+  h.doc.dispatchEvent({ type: 'keydown', key: 'g', code: 'KeyG' });
+  await h.flush();
+  assert.equal(svg.querySelectorAll('.svg-edge-glue').length, 0);
+  assert.equal(svg.querySelectorAll('.svg-edge-foster').length, 1);
+  assert.equal(svg.querySelectorAll('.svg-edge-merge').length, 2);
+
+  // 2. Shift+Click multi-select on trunkA and forkB -> Synthesize -> agy posts multi-item transmute payload!
+  const l1Nodes = svg.querySelectorAll('.svg-node-group');
+  assert.equal(l1Nodes.length, 3);
+  l1Nodes[0].click({ shiftKey: true });
+  l1Nodes[1].click({ shiftKey: true });
+  await h.flush();
+
+  const synthBtn = h.byId.get('graph-synth-btn');
+  assert.ok(synthBtn);
+  assert.equal(h.byId.get('graph-synth-bar').hidden, false);
+  synthBtn.click();
+  await h.flush();
+  assert.equal(openBodies.length, 1);
+  assert.equal(openBodies[0].target, 'transmute');
+  assert.equal(openBodies[0].items.length, 2);
+  assert.equal(openBodies[0].items[0].id, 'trunkA');
+  assert.equal(openBodies[0].items[1].id, 'forkB');
+
+  // 3. Switch to L0 via key '1' (while on graph view) -> renders macro clusters; clicking cluster drills into L1 with focus_lane!
+  h.doc.dispatchEvent({ type: 'keydown', key: '1', code: 'Digit1' });
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l0'));
+  const l0Cluster = svg.querySelector('.svg-cluster-group');
+  assert.ok(l0Cluster);
+  l0Cluster.click();
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l1'));
+  assert.ok(graphRequests[graphRequests.length - 1].includes('focus_lane=repo%3Adeja-vu'));
+
+  // 4. Non-ctrl wheel on #swimlane-svg must NOT hijack native scrolling; Ctrl+wheel steps zoom!
+  const plainWheel = { type: 'wheel', deltaY: 120, ctrlKey: false };
+  svg.dispatchEvent(plainWheel);
+  assert.notEqual(plainWheel.defaultPrevented, true);
+
+  // Double-click trunkA at L1 -> drills into L2 Turn & Compaction DAG!
+  const trunkNodeEl = svg.querySelectorAll('.svg-node-group')[0];
+  trunkNodeEl.dispatchEvent({ type: 'dblclick' });
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l2'));
+  assert.ok(graphRequests[graphRequests.length - 1].includes('focus_id=trunkA'));
+
+  // 5. L2 renders T1, Compaction c:1, T2 + right-branching fork pill + 1-click agy @T2 ↗!
+  const turnCapsules = svg.querySelectorAll('.svg-turn-capsule');
+  assert.equal(turnCapsules.length, 3);
+  const forkPills = svg.querySelectorAll('.svg-turn-fork-child');
+  assert.equal(forkPills.length, 1);
+
+  // Clicking T2 syncs right-hand Reader to Turn 2 (raw turn_index 3), and Reader turn header also exposes agy @T2 ↗!
+  turnCapsules[2].click();
+  await h.flush();
+  assert.equal(h.byId.get('turn-reader').hidden, false);
+  const readerTurn3 = h.byId.get('reader-turn-3');
+  assert.ok(readerTurn3);
+  const readerForkBtn = readerTurn3.querySelector('.turn-fork-btn');
+  assert.ok(readerForkBtn);
+  assert.ok(readerForkBtn.textContent.includes('@T2'));
+
+  // Trigger agy @T2 ↗ directly from L2 turn capsule!
+  const svgTurnForkBtns = svg.querySelectorAll('.svg-turn-fork-btn');
+  assert.ok(svgTurnForkBtns.length >= 2);
+  svgTurnForkBtns[svgTurnForkBtns.length - 1].click();
+  await h.flush();
+  const lastOpen = openBodies[openBodies.length - 1];
+  assert.equal(lastOpen.target, 'transmute');
+  assert.equal(lastOpen.id, 'trunkA');
+  assert.equal(lastOpen.at_turn, 2);
+
+  // Trigger agy @T2 ↗ from Reader turn header too, and Shift+Click L2 turn T2 into synthesis tray!
+  readerForkBtn.click();
+  await h.flush();
+  assert.equal(openBodies[openBodies.length - 1].at_turn, 2);
+
+  h.byId.get('graph-synth-clear').click();
+  await h.flush();
+  assert.equal(h.byId.get('graph-synth-bar').hidden, true);
+  turnCapsules[0].click({ shiftKey: true });
+  turnCapsules[2].click({ shiftKey: true });
+  await h.flush();
+  h.byId.get('graph-synth-btn').click();
+  await h.flush();
+  const turnSynthBody = openBodies[openBodies.length - 1];
+  assert.equal(turnSynthBody.target, 'transmute');
+  assert.deepEqual(turnSynthBody.items, [
+    { harness: 'claude', id: 'trunkA', at_turn: 1 },
+    { harness: 'claude', id: 'trunkA', at_turn: 2 },
+  ]);
+
+  // 6. Close reader with Esc, then Ctrl+wheel out L2 -> L1, then breadcrumb Domains -> L0, then history.back() -> L1!
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape' });
+  await h.flush();
+  assert.equal(h.byId.get('turn-reader').hidden, true);
+
+  const ctrlOutWheel = { type: 'wheel', deltaY: 120, ctrlKey: true };
+  svg.dispatchEvent(ctrlOutWheel);
+  assert.equal(ctrlOutWheel.defaultPrevented, true);
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l1'));
+
+  const crumbs = h.byId.get('graph-breadcrumbs').querySelectorAll('.graph-crumb-btn');
+  assert.ok(crumbs.length >= 2);
+  crumbs[0].click();
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l0'));
+
+  h.win.history.back();
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l1'));
+
+  // 7. From Sessions tab Reader, clicking "Turns ↘" (#reader-zoom-l2-btn) switches to Timeline L2!
+  h.byId.get('tab-btn-episodes').click();
+  await h.flush();
+  h.byId.get('episodes-stream').children[0].click();
+  await h.flush();
+  h.byId.get('reader-zoom-l2-btn').click();
+  await h.flush();
+  assert.equal(h.byId.get('view-graph').hidden, false);
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l2'));
 });

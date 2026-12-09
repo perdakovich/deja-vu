@@ -41,6 +41,12 @@
     includeSpawned: false,
     view: 'episodes',
     graphDays: 90,
+    graphZoom: 'l1',
+    graphFocusLane: '',
+    graphFocusHarness: '',
+    graphFocusId: '',
+    graphHideGlue: false,
+    graphSelectedNodeId: '',
     noteState: 'all',
     topicKind: 'all',
     topicSort: 'activity',
@@ -118,6 +124,9 @@
   let activeScrubLine = null;
   let kbLockOriginX = null;
   let kbLockOriginY = null;
+  let graphWheelCooldownUntil = 0;
+  let graphHoverNode = null;
+  let graphHoverLane = '';
 
   /* ── Safe DOM & Validation Primitives (Zero HTML Sinks) ── */
 
@@ -1853,11 +1862,44 @@
     return Boolean(h && h !== 'antigravity');
   }
 
+  function canForkSessionAtTurn(item) {
+    if (!item || !item.id || item.is_note) return false;
+    if (item.can_transmute === false) return false;
+    if (item.can_transmute === true) return true;
+    if (item.shared_from) return false;
+    return Boolean(item.harness || item.id);
+  }
+
   function basketKey(item) {
     if (!item || !item.id) return '';
     const h = String(item.harness || '').trim();
     const id = String(item.id || '').trim();
-    return h ? `${h}:${id}` : id;
+    const base = h ? `${h}:${id}` : id;
+    const atTurn = Number(item.at_turn || 0);
+    return atTurn > 0 ? `${base}@T${atTurn}` : base;
+  }
+
+  function isNodePinnedInBasket(harness, id, atTurn) {
+    const exact = basketKey({ harness, id, at_turn: atTurn });
+    if (exact && state.pinnedBasket.has(exact)) return true;
+    if (!atTurn) {
+      const prefix = `${harness ? `${harness}:` : ''}${id}@T`;
+      for (const k of state.pinnedBasket.keys()) {
+        if (k.startsWith(prefix)) return true;
+      }
+    }
+    return false;
+  }
+
+  function syncGraphNodePinStates() {
+    const svg = document.getElementById('swimlane-svg');
+    if (!svg) return;
+    svg.querySelectorAll('[data-pin-id]').forEach((node) => {
+      const h = node.getAttribute('data-pin-harness') || '';
+      const id = node.getAttribute('data-pin-id') || '';
+      const atTurn = Number(node.getAttribute('data-pin-turn') || 0);
+      node.classList.toggle('is-pinned-node', isNodePinnedInBasket(h, id, atTurn));
+    });
   }
 
   function syncEpisodeRowPinStates() {
@@ -1879,29 +1921,58 @@
     const bar = document.getElementById('basket-bar');
     const summaryEl = document.getElementById('basket-summary');
     const pointBtn = document.getElementById('basket-point-btn');
-    if (!bar) return;
+    const basketSynthBtn = document.getElementById('basket-synth-btn');
+    const graphBar = document.getElementById('graph-synth-bar');
+    const graphSummaryEl = document.getElementById('graph-synth-summary');
+    const graphSynthBtn = document.getElementById('graph-synth-btn');
 
     const count = state.pinnedBasket.size;
     if (count <= 0) {
-      bar.hidden = true;
+      if (bar) bar.hidden = true;
       if (summaryEl) summaryEl.textContent = '';
+      if (graphBar) graphBar.hidden = true;
+      if (graphSummaryEl) graphSummaryEl.textContent = '';
       return;
     }
 
-    bar.hidden = false;
     const entries = Array.from(state.pinnedBasket.values());
     const previewNames = entries
       .slice(0, 3)
-      .map((it) => it.short_id || String(it.id || '').slice(0, 8))
-      .join(', ');
-    if (summaryEl) {
-      summaryEl.textContent = `${fmtNum(count)} pinned${previewNames ? ` · ${previewNames}${count > 3 ? '…' : ''}` : ''}`;
-      summaryEl.title = entries.map((it) => `[${it.harness || 'agent'}] ${it.title || it.id}`).join('\n');
+      .map((it) => {
+        const base = it.short_id || String(it.id || '').slice(0, 8);
+        return it.at_turn > 0 && !String(base).includes('@T') ? `${base}@T${it.at_turn}` : base;
+      })
+      .join(' + ');
+    const summaryText = `${fmtNum(count)} pinned${previewNames ? ` · ${previewNames}${count > 3 ? '…' : ''}` : ''}`;
+    const fullTitle = entries
+      .map((it) => `[${it.harness || 'agent'}] ${it.title || it.id}${it.at_turn > 0 ? ` @T${it.at_turn}` : ''}`)
+      .join('\n');
+    const synthLabel = count >= 2 ? `Synthesize ${fmtNum(count)} -> agy ↗` : 'Fork -> agy ↗';
+
+    if (bar) {
+      bar.hidden = false;
+      if (summaryEl) {
+        summaryEl.textContent = summaryText;
+        summaryEl.title = fullTitle;
+      }
+      if (pointBtn && !pointBtn.dataset.state) {
+        delete pointBtn.dataset.origLabel;
+        delete pointBtn.dataset.pendingCopy;
+        pointBtn.textContent = `Point ${fmtNum(count)}`;
+      }
+      if (basketSynthBtn && !basketSynthBtn.dataset.state) {
+        basketSynthBtn.textContent = synthLabel;
+      }
     }
-    if (pointBtn && !pointBtn.dataset.state) {
-      delete pointBtn.dataset.origLabel;
-      delete pointBtn.dataset.pendingCopy;
-      pointBtn.textContent = `Point ${fmtNum(count)}`;
+    if (graphBar) {
+      graphBar.hidden = false;
+      if (graphSummaryEl) {
+        graphSummaryEl.textContent = summaryText;
+        graphSummaryEl.title = fullTitle;
+      }
+      if (graphSynthBtn && !graphSynthBtn.dataset.state) {
+        graphSynthBtn.textContent = synthLabel;
+      }
     }
   }
 
@@ -1911,11 +1982,13 @@
     if (state.pinnedBasket.has(key)) {
       state.pinnedBasket.delete(key);
     } else {
+      const atTurn = Number(item.at_turn || 0);
       state.pinnedBasket.set(key, {
         harness: String(item.harness || ''),
         id: String(item.id || ''),
         short_id: String(item.short_id || ''),
         title: String(item.title || item.short_id || item.id || ''),
+        at_turn: atTurn > 0 ? atTurn : 0,
       });
     }
     const pointBtn = document.getElementById('basket-point-btn');
@@ -1925,6 +1998,7 @@
       delete pointBtn.dataset.pendingCopy;
     }
     syncEpisodeRowPinStates();
+    syncGraphNodePinStates();
     renderBasketBar();
   }
 
@@ -1932,6 +2006,7 @@
     if (!state.pinnedBasket.size) return;
     state.pinnedBasket.clear();
     syncEpisodeRowPinStates();
+    syncGraphNodePinStates();
     renderBasketBar();
   }
 
@@ -1988,10 +2063,16 @@
 
   function triggerPointBasket(btn) {
     if (!state.pinnedBasket.size) return Promise.resolve(false);
-    const items = Array.from(state.pinnedBasket.values()).map((it) => ({
-      harness: String(it.harness || ''),
-      id: String(it.id || ''),
-    }));
+    const seen = new Set();
+    const items = [];
+    for (const it of state.pinnedBasket.values()) {
+      const h = String(it.harness || '');
+      const id = String(it.id || '');
+      const k = `${h}:${id}`;
+      if (!id || seen.has(k)) continue;
+      seen.add(k);
+      items.push({ harness: h, id });
+    }
     const n = items.length;
     return copyWithAsyncLoader(
       () => requestOpenBucketPointer({ items, target: 'bucket' }),
@@ -2053,12 +2134,89 @@
     }
   }
 
-  async function triggerOpenSession(item, target, btn) {
+  async function triggerSynthesizeBasket(btn) {
+    if (!state.pinnedBasket.size) return;
+    const items = Array.from(state.pinnedBasket.values()).map((it) => {
+      const entry = {
+        harness: String(it.harness || ''),
+        id: String(it.id || ''),
+      };
+      if (Number(it.at_turn) > 0) {
+        entry.at_turn = Number(it.at_turn);
+      }
+      return entry;
+    });
+    const lockKey = `synth:${items.map((x) => `${x.harness}:${x.id}:${x.at_turn || 0}`).join(',')}`;
+    if (inFlightOpenKeys.has(lockKey)) return;
+    inFlightOpenKeys.add(lockKey);
+
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.dataset.state = 'busy';
+    }
+    try {
+      const res = await fetch('/api/open', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Deja-Action': 'open',
+        },
+        body: JSON.stringify({ target: 'transmute', items }),
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch (_e) {
+        payload = null;
+      }
+      if (!res.ok) {
+        const errMsg = (payload && payload.error) || `HTTP ${res.status}`;
+        if (btn) {
+          btn.dataset.state = 'error';
+          setTimeout(() => {
+            if (btn.dataset.state === 'error') delete btn.dataset.state;
+          }, 2000);
+        }
+        showStatus(`Synthesize failed: ${errMsg}`, 'error');
+        return;
+      }
+      if (btn) {
+        btn.dataset.state = 'opened';
+        setTimeout(() => {
+          if (btn.dataset.state === 'opened') delete btn.dataset.state;
+        }, 1800);
+      }
+      const label = (payload && payload.label) || `synthesized ${fmtNum(items.length)} in agy`;
+      showStatus(label, 'ok');
+    } catch (err) {
+      const errMsg = (err && err.message) || 'network error';
+      if (btn) {
+        btn.dataset.state = 'error';
+        setTimeout(() => {
+          if (btn.dataset.state === 'error') delete btn.dataset.state;
+        }, 2000);
+      }
+      showStatus(`Synthesize failed: ${errMsg}`, 'error');
+    } finally {
+      inFlightOpenKeys.delete(lockKey);
+      if (btn) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        if (btn.dataset.state === 'busy') delete btn.dataset.state;
+      }
+    }
+  }
+
+  async function triggerOpenSession(item, target, btn, extraOpts) {
     if (!item || !item.id) return;
+    const opts = extraOpts || {};
     const resolvedTarget = target || 'auto';
     const harness = String(item.harness || '');
     const id = String(item.id || '');
-    const lockKey = `${harness}:${id}:${resolvedTarget}`;
+    const atTurn = Number(opts.atTurn || item.at_turn || 0);
+    const lockKey = `${harness}:${id}:${resolvedTarget}:${atTurn}`;
     if (inFlightOpenKeys.has(lockKey)) return;
     inFlightOpenKeys.add(lockKey);
 
@@ -2073,6 +2231,11 @@
       btn.dataset.state = 'busy';
     }
 
+    const reqBody = { harness, id, target: resolvedTarget };
+    if (atTurn > 0 && resolvedTarget === 'transmute') {
+      reqBody.at_turn = atTurn;
+    }
+
     try {
       const res = await fetch('/api/open', {
         method: 'POST',
@@ -2081,7 +2244,7 @@
           Accept: 'application/json',
           'X-Deja-Action': 'open',
         },
-        body: JSON.stringify({ harness, id, target: resolvedTarget }),
+        body: JSON.stringify(reqBody),
       });
 
       let payload = null;
@@ -2182,6 +2345,7 @@
   const VALID_TOPIC_KINDS = new Set(['all', 'emergent', 'drifted', 'curated']);
   const VALID_TOPIC_SORTS = new Set(['activity', 'count', 'drift']);
   const VALID_GRAPH_DAYS = new Set([14, 30, 90, 180]);
+  const VALID_GRAPH_ZOOMS = new Set(['l0', 'l1', 'l2']);
   const VALID_NOTE_STATES = new Set(['all', 'accepted', 'superseded', 'stale', 'rejected']);
 
   function saveCurrentHistoryViewState() {
@@ -2210,6 +2374,10 @@
     const topicKind = ov.topicKind !== undefined ? ov.topicKind : state.topicKind;
     const topicSort = ov.topicSort !== undefined ? ov.topicSort : state.topicSort;
     const graphDays = ov.graphDays !== undefined ? ov.graphDays : state.graphDays;
+    const graphZoom = ov.graphZoom !== undefined ? ov.graphZoom : state.graphZoom;
+    const graphFocusLane = ov.graphFocusLane !== undefined ? ov.graphFocusLane : state.graphFocusLane;
+    const graphFocusHarness = ov.graphFocusHarness !== undefined ? ov.graphFocusHarness : state.graphFocusHarness;
+    const graphFocusId = ov.graphFocusId !== undefined ? ov.graphFocusId : state.graphFocusId;
     const noteState = ov.noteState !== undefined ? ov.noteState : state.noteState;
     const s = ov.s !== undefined ? ov.s : currentSessionParam();
 
@@ -2223,6 +2391,11 @@
       if (topicSort && topicSort !== 'activity') params.set('ts', topicSort);
     } else if (view === 'graph') {
       if (graphDays && Number(graphDays) !== 90) params.set('days', String(graphDays));
+      if (graphZoom && graphZoom !== 'l1') params.set('gz', graphZoom);
+      if (graphFocusLane) params.set('glane', graphFocusLane);
+      if (graphZoom === 'l2' && graphFocusId) {
+        params.set('gf', graphFocusHarness ? `${graphFocusHarness}:${graphFocusId}` : graphFocusId);
+      }
     } else if (view === 'notes') {
       if (noteState && noteState !== 'all') params.set('nstate', noteState);
     }
@@ -2260,10 +2433,30 @@
     const topicSort = VALID_TOPIC_SORTS.has(rawTS) ? rawTS : 'activity';
     const rawDays = Number(params.get('days') || 90);
     const graphDays = VALID_GRAPH_DAYS.has(rawDays) ? rawDays : 90;
+    const rawGZ = (params.get('gz') || params.get('zoom') || 'l1').toLowerCase();
+    const graphZoom = VALID_GRAPH_ZOOMS.has(rawGZ) ? rawGZ : 'l1';
+    const graphFocusLane = params.get('glane') || '';
+    const gfParsed = parseSessionParam(params.get('gf') || '');
+    const graphFocusHarness = gfParsed ? gfParsed.harness : '';
+    const graphFocusId = gfParsed ? gfParsed.id : '';
     const rawNS = (params.get('nstate') || 'all').toLowerCase();
     const noteState = VALID_NOTE_STATES.has(rawNS) ? rawNS : 'all';
     const sParam = params.get('s') || '';
-    return { q, sort, includeSpawned, view, topicKind, topicSort, graphDays, noteState, sParam };
+    return {
+      q,
+      sort,
+      includeSpawned,
+      view,
+      topicKind,
+      topicSort,
+      graphDays,
+      graphZoom,
+      graphFocusLane,
+      graphFocusHarness,
+      graphFocusId,
+      noteState,
+      sParam,
+    };
   }
 
   function hydrateFromURL() {
@@ -2275,6 +2468,10 @@
     state.topicKind = parsed.topicKind;
     state.topicSort = parsed.topicSort;
     state.graphDays = parsed.graphDays;
+    state.graphZoom = parsed.graphZoom;
+    state.graphFocusLane = parsed.graphFocusLane;
+    state.graphFocusHarness = parsed.graphFocusHarness;
+    state.graphFocusId = parsed.graphFocusId;
     state.noteState = parsed.noteState;
 
     const input = document.getElementById('search-input');
@@ -2416,6 +2613,24 @@
     document.querySelectorAll('[data-days]').forEach((btn) => {
       btn.classList.toggle('is-active', Number(btn.dataset.days) === state.graphDays);
     });
+    const daysGroup = document.getElementById('graph-days-group');
+    if (daysGroup) {
+      daysGroup.hidden = state.graphZoom === 'l2';
+    }
+    const l2Target = resolveGraphL2Target();
+    document.querySelectorAll('[data-graph-zoom]').forEach((btn) => {
+      const z = btn.dataset.graphZoom;
+      btn.classList.toggle('is-active', z === state.graphZoom);
+      if (z === 'l2') {
+        btn.disabled = !l2Target && state.graphZoom !== 'l2';
+      }
+    });
+    const glueBtn = document.getElementById('graph-toggle-glue');
+    if (glueBtn) {
+      glueBtn.hidden = state.graphZoom !== 'l1';
+      glueBtn.classList.toggle('is-active', !state.graphHideGlue);
+      glueBtn.setAttribute('aria-pressed', !state.graphHideGlue ? 'true' : 'false');
+    }
     document.querySelectorAll('[data-note-state]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.noteState === state.noteState);
     });
@@ -4036,6 +4251,14 @@
     return anyIdx !== -1 ? anyIdx : 0;
   }
 
+  function resolveSpineTurnSeq(sess, spineTurn) {
+    const k = Number(spineTurn || 0);
+    if (!sess || !Number.isFinite(k) || k <= 0) return null;
+    const spine = projectClientSpine(sess);
+    const hit = spine.find((t) => Number(t.turn) === k);
+    return hit && hit.userSeq !== undefined ? Number(hit.userSeq) : null;
+  }
+
   async function openSessionReader(harness, id, targetTurnIndex, opts) {
     if (!id) return;
     const options = opts || {};
@@ -4054,7 +4277,11 @@
         state.reader.lens = 'turns';
         syncReaderLensTabs();
       }
-      if (targetTurnIndex === undefined || targetTurnIndex === null) {
+      let effTarget = targetTurnIndex;
+      if ((effTarget === undefined || effTarget === null) && Number(options.spineTurn) > 0) {
+        effTarget = resolveSpineTurnSeq(state.reader.session, options.spineTurn);
+      }
+      if (effTarget === undefined || effTarget === null) {
         if (state.reader.hitList.length > 0) {
           state.reader.matchCursor = 0;
           syncReaderFoldControls();
@@ -4066,9 +4293,9 @@
         }
         return;
       }
-      const resolvedTurn = state.reader.turnAliasMap.has(Number(targetTurnIndex))
-        ? state.reader.turnAliasMap.get(Number(targetTurnIndex))
-        : Number(targetTurnIndex);
+      const resolvedTurn = state.reader.turnAliasMap.has(Number(effTarget))
+        ? state.reader.turnAliasMap.get(Number(effTarget))
+        : Number(effTarget);
       if (document.getElementById(`reader-turn-${resolvedTurn}`) || workGroupControllers.has(resolvedTurn)) {
         const forceFold = options.forceExpandTurn !== null && options.forceExpandTurn !== undefined;
         if (forceFold) {
@@ -4183,6 +4410,9 @@
       state.reader.matchedTurns = computeActiveReaderMatches();
 
       let jumpTurn = targetTurnIndex;
+      if ((jumpTurn === undefined || jumpTurn === null) && Number(options.spineTurn) > 0) {
+        jumpTurn = resolveSpineTurnSeq(sess, options.spineTurn);
+      }
       if (jumpTurn !== undefined && jumpTurn !== null && turnAliasMap.has(Number(jumpTurn))) {
         jumpTurn = turnAliasMap.get(Number(jumpTurn));
       }
@@ -4644,7 +4874,7 @@
     return { label, scent, matchCount };
   }
 
-  function buildTurnItemNode(msg, sess, jumpTurnIndex, hitSink) {
+  function buildTurnItemNode(msg, sess, jumpTurnIndex, hitSink, spineTurnNum) {
     const tIdx = Number(msg.turn_index ?? 0);
     const role = String(msg.role || 'assistant').toLowerCase();
     const isUser = role === 'user';
@@ -4936,12 +5166,32 @@
       'Copy'
     );
 
+    const spineTurn = Number(spineTurnNum || 0);
+    const turnForkBtn =
+      spineTurn > 0 && canForkSessionAtTurn(sess)
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'turn-fork-btn',
+              title: `Fork in agy from Turn ${spineTurn}`,
+              'aria-label': `Fork from turn T${spineTurn}`,
+              onClick: (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                triggerOpenSession(sess, 'transmute', ev.currentTarget, { atTurn: spineTurn });
+              },
+            },
+            `agy @T${spineTurn} ↗`
+          )
+        : null;
+
     articleNode = el(
       'article',
       {
         className: itemClasses,
         id: `reader-turn-${tIdx}`,
-        dataset: { turnIndex: tIdx },
+        dataset: { turnIndex: tIdx, ...(spineTurn > 0 ? { spineTurn } : {}) },
       },
       el(
         'div',
@@ -4950,11 +5200,12 @@
           'div',
           { className: 'ep-head-left' },
           el('span', { className: 'turn-role-badge' }, roleLabel(role, sess.harness)),
-          el('span', { className: 'ep-turns-quiet' }, `#${tIdx}`)
+          el('span', { className: 'ep-turns-quiet' }, spineTurn > 0 ? `T${spineTurn} · #${tIdx}` : `#${tIdx}`)
         ),
         el(
           'div',
           { className: 'turn-head-right' },
+          turnForkBtn,
           turnCopyBtn,
           msg.time ? el('time', { className: 'turn-time', title: msg.time }, fmtTime(msg.time)) : null
         )
@@ -6182,6 +6433,7 @@
     }
 
     renderReaderLineage(sess);
+    updateControlStates();
 
     if (!turnsBox) return;
     clear(turnsBox);
@@ -6200,13 +6452,23 @@
       return;
     }
 
+    const spineTurnBySeq = new Map();
+    for (const st of projectClientSpine(sess)) {
+      const rawSeq = Number(st.userSeq);
+      const mapped = state.reader.turnAliasMap.has(rawSeq) ? state.reader.turnAliasMap.get(rawSeq) : rawSeq;
+      if (!spineTurnBySeq.has(mapped)) {
+        spineTurnBySeq.set(mapped, Number(st.turn));
+      }
+    }
+
     const rawHits = [];
     const frag = document.createDocumentFragment();
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
       if (!state.reader.foldWork || !isFoldableTurnMsg(msg)) {
-        frag.appendChild(buildTurnItemNode(msg, sess, jumpTurnIndex, rawHits));
+        const mSeq = Number(msg.turn_index ?? 0);
+        frag.appendChild(buildTurnItemNode(msg, sess, jumpTurnIndex, rawHits, spineTurnBySeq.get(mSeq) || 0));
         i++;
         continue;
       }
@@ -6781,23 +7043,168 @@
     });
   }
 
-  /* ── Tufte / Marey High-Precision Non-Overlapping Swimlane SVG (/api/graph) ── */
+  /* ── 3-Level Semantic Zoom Conversational DAG (/api/graph: L0 -> L1 -> L2) ── */
+
+  function resolveGraphL2Target() {
+    if (state.graphFocusId) {
+      return {
+        harness: state.graphFocusHarness || '',
+        id: state.graphFocusId,
+        lane: state.graphFocusLane || '',
+      };
+    }
+    if (state.reader.open && state.reader.id) {
+      return {
+        harness: state.reader.harness || '',
+        id: state.reader.id,
+        lane: state.graphFocusLane || '',
+      };
+    }
+    if (state.graphSelectedNodeId && state.graphData && Array.isArray(state.graphData.nodes)) {
+      const found = state.graphData.nodes.find((n) => n && n.id === state.graphSelectedNodeId);
+      if (found && !String(found.id).startsWith('cluster:')) {
+        return { harness: found.harness || '', id: found.id, lane: found.lane || '' };
+      }
+    }
+    return null;
+  }
+
+  function setGraphZoom(nextZoom, rawOpts) {
+    const opts = rawOpts || {};
+    const norm = VALID_GRAPH_ZOOMS.has(String(nextZoom || '').toLowerCase())
+      ? String(nextZoom).toLowerCase()
+      : 'l1';
+
+    if (norm === 'l2') {
+      const target =
+        opts.focusId
+          ? {
+              harness: opts.focusHarness || '',
+              id: opts.focusId,
+              lane: opts.focusLane !== undefined ? opts.focusLane : state.graphFocusLane,
+            }
+          : resolveGraphL2Target();
+      if (!target || !target.id) {
+        showStatus('Select a session first to inspect turns', '');
+        return false;
+      }
+      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      state.graphZoom = 'l2';
+      state.graphFocusHarness = target.harness || '';
+      state.graphFocusId = target.id;
+      if (target.lane !== undefined) state.graphFocusLane = target.lane || '';
+    } else if (norm === 'l1') {
+      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      state.graphZoom = 'l1';
+      if (opts.focusLane !== undefined) {
+        state.graphFocusLane = opts.focusLane || '';
+      }
+    } else {
+      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      state.graphZoom = 'l0';
+      state.graphFocusLane = '';
+    }
+
+    updateControlStates();
+    if (opts.pushHistory !== false) {
+      syncURL(true);
+    }
+    loadGraph();
+    return true;
+  }
+
+  function zoomOutGraph(pushHistory) {
+    if (state.graphZoom === 'l2') {
+      return setGraphZoom('l1', { focusLane: state.graphFocusLane, pushHistory });
+    }
+    if (state.graphZoom === 'l1' && state.graphFocusLane) {
+      return setGraphZoom('l1', { focusLane: '', pushHistory });
+    }
+    if (state.graphZoom === 'l1') {
+      return setGraphZoom('l0', { focusLane: '', pushHistory });
+    }
+    return false;
+  }
+
+  function renderGraphBreadcrumbs(data) {
+    const nav = document.getElementById('graph-breadcrumbs');
+    if (!nav) return;
+    clear(nav);
+
+    const crumbs =
+      Array.isArray(data && data.breadcrumbs) && data.breadcrumbs.length
+        ? data.breadcrumbs
+        : state.graphZoom === 'l0'
+        ? [{ zoom: 'l0', label: 'Domains' }]
+        : [
+            { zoom: 'l0', label: 'Domains' },
+            {
+              zoom: 'l1',
+              label: state.graphFocusLane ? cleanLaneTitle(state.graphFocusLane) : 'Episodes',
+              focus_lane: state.graphFocusLane,
+            },
+          ];
+
+    crumbs.forEach((c, idx) => {
+      if (idx > 0) {
+        nav.appendChild(el('span', { className: 'graph-crumb-sep', 'aria-hidden': 'true' }, '/'));
+      }
+      const isLast = idx === crumbs.length - 1;
+      nav.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: isLast ? 'graph-crumb-btn is-current' : 'graph-crumb-btn',
+            disabled: isLast,
+            onClick: () => {
+              if (isLast) return;
+              setGraphZoom(c.zoom || 'l1', {
+                focusLane: c.focus_lane || '',
+                focusHarness: c.focus_harness || '',
+                focusId: c.focus_id || '',
+                pushHistory: true,
+              });
+            },
+          },
+          c.label || c.zoom
+        )
+      );
+    });
+  }
 
   async function loadGraph() {
     if (graphAbort) graphAbort.abort();
     graphAbort = new AbortController();
 
+    const zoom = VALID_GRAPH_ZOOMS.has(state.graphZoom) ? state.graphZoom : 'l1';
     const params = new URLSearchParams({
       q: state.q || '',
       days: String(state.graphDays),
       max_lanes: '12',
       max_nodes: '360',
       include_spawned: state.includeSpawned ? '1' : '0',
+      zoom,
     });
+    if (state.graphFocusLane) {
+      params.set('focus_lane', state.graphFocusLane);
+    }
+    if (zoom === 'l2') {
+      const target = resolveGraphL2Target();
+      if (target && target.id) {
+        params.set('focus_id', target.id);
+        if (target.harness) params.set('focus_harness', target.harness);
+      }
+    }
 
     try {
       const data = await fetchJSON(`/api/graph?${params.toString()}`, graphAbort.signal);
       state.graphData = data;
+      if (data && data.zoom === 'l2' && data.focus_id) {
+        state.graphFocusId = data.focus_id;
+        if (data.focus_harness) state.graphFocusHarness = data.focus_harness;
+      }
+      updateControlStates();
       renderSwimlaneGraph();
     } catch (err) {
       if (err && err.name === 'AbortError') return;
@@ -6819,8 +7226,8 @@
     if (colon > 0) {
       const ns = s.slice(0, colon);
       const val = s.slice(colon + 1);
-      if (ns === 'repo') return val;
-      if (ns === 'topic') return `#${val}`;
+      if (ns === 'repo' || ns === 'domain' || ns === 'board') return val;
+      if (ns === 'topic') return val.startsWith('#') ? val : `#${val}`;
       return val;
     }
     return s;
@@ -6922,6 +7329,633 @@
     });
   }
 
+  function isHardCausalEdge(e) {
+    if (!e) return false;
+    if (e.causal === true) return true;
+    return e.kind === 'lineage' || e.kind === 'foster' || e.kind === 'merge';
+  }
+
+  function edgeCssClass(e) {
+    if (!e) return 'svg-edge-continuation';
+    if (e.kind === 'merge') return 'svg-edge-merge';
+    if (e.kind === 'foster') return 'svg-edge-foster';
+    if (e.kind === 'lineage') return 'svg-edge-lineage';
+    if (e.kind === 'citation' || e.kind === 'cited') return 'svg-edge-citation';
+    if (e.kind === 'glue' || e.kind === 'trail') return 'svg-edge-glue';
+    return 'svg-edge-continuation';
+  }
+
+  function renderMacroL0Graph(svg, data, summaryEl, legendEl, tooltip) {
+    const rawLanes = Array.isArray(data.lanes) ? data.lanes : [];
+    const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+    const edges = Array.isArray(data.edges) ? data.edges : [];
+
+    const nodesByLaneId = new Map();
+    for (const n of nodes) {
+      if (!nodesByLaneId.has(n.lane)) nodesByLaneId.set(n.lane, []);
+      nodesByLaneId.get(n.lane).push(n);
+    }
+    const lanes = rawLanes.filter((l) => nodesByLaneId.has(l.id));
+
+    if (summaryEl) {
+      const totalSessions = lanes.reduce((acc, l) => acc + Number(l.count || 0), 0);
+      summaryEl.textContent = `${fmtNum(lanes.length)} domains · ${fmtNum(totalSessions)} sessions · ${fmtNum(edges.length)} cross-domain bridges`;
+    }
+    syncTopbarStats();
+
+    if (legendEl) {
+      clear(legendEl);
+      legendEl.appendChild(el('span', { className: 'legend-item' }, 'L0 Macro Domains · Click domain or cluster pill to drill into L1 episodes'));
+    }
+
+    if (!lanes.length || !nodes.length) {
+      svg.setAttribute('viewBox', '0 0 800 160');
+      svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+      svg.removeAttribute('height');
+      svg.appendChild(
+        svgEl('text', { x: 400, y: 86, 'text-anchor': 'middle', class: 'svg-axis-label' }, 'nothing in this time window')
+      );
+      return;
+    }
+
+    const stageEl = document.getElementById('graph-stage');
+    const stageW = stageEl && stageEl.clientWidth ? Math.round(stageEl.clientWidth) : 0;
+    const W = stageW >= 460 ? Math.min(1120, stageW) : 1120;
+    const compactGraph = W < 740;
+    const LEFT_PAD = compactGraph ? 184 : 228;
+    const RIGHT_PAD = 36;
+    const TOP_PAD = 32;
+    const BOTTOM_PAD = 22;
+    const plotW = Math.max(220, W - LEFT_PAD - RIGHT_PAD);
+
+    let minMs = parseTimestampMs(data.date_start);
+    let maxMs = parseTimestampMs(data.date_end);
+    for (const n of nodes) {
+      const t = parseTimestampMs(n.updated || n.day);
+      if (!Number.isNaN(t)) {
+        if (Number.isNaN(minMs) || t < minMs) minMs = t;
+        if (Number.isNaN(maxMs) || t > maxMs) maxMs = t;
+      }
+    }
+    if (Number.isNaN(minMs)) minMs = Date.now() - state.graphDays * 86400000;
+    if (Number.isNaN(maxMs) || maxMs <= minMs) maxMs = minMs + 86400000;
+    const spanMs = Math.max(86400000, maxMs - minMs);
+    const includeYear = spanMs > 300 * 86400000;
+    const xForMs = (ms) => LEFT_PAD + 54 + Math.max(0, Math.min(1, (ms - minMs) / spanMs)) * Math.max(120, plotW - 108);
+
+    const coordsById = new Map();
+    const laneLayouts = [];
+    let currentY = TOP_PAD;
+
+    for (const lane of lanes) {
+      const group = (nodesByLaneId.get(lane.id) || []).slice();
+      group.sort((a, b) => parseTimestampMs(a.updated || a.day) - parseTimestampMs(b.updated || b.day));
+      const rowPitch = 24;
+      const rows = Math.max(1, Math.min(3, group.length));
+      const laneH = Math.max(52, rows * rowPitch + 20);
+      const y0 = currentY;
+      const cy = y0 + laneH / 2;
+      currentY += laneH;
+
+      const items = group.map((n, idx) => {
+        const rawMs = parseTimestampMs(n.updated || n.day);
+        const x = xForMs(Number.isNaN(rawMs) ? maxMs : rawMs);
+        const rowOffset = rows === 1 ? 0 : (idx % rows - (rows - 1) / 2) * rowPitch;
+        const y = cy + rowOffset;
+        const cleanCluster = cleanLaneTitle(n.short_id || String(n.id || '').replace(/^cluster:/, ''));
+        const pillText = `${cleanCluster.slice(0, 16)} · ${fmtNum(n.child_count || 1)}`;
+        const pillW = Math.max(76, Math.min(168, pillText.length * 6.8 + 18));
+        const it = { node: n, x, y, pillW, pillH: 20, pillText };
+        coordsById.set(n.id, it);
+        return it;
+      });
+      laneLayouts.push({ lane, y0, cy, laneH, items });
+    }
+
+    const H = currentY + BOTTOM_PAD;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
+    svg.removeAttribute('height');
+
+    const tickCount = compactGraph ? 4 : 6;
+    const axisGroup = svgEl('g');
+    for (let i = 0; i <= tickCount; i++) {
+      const frac = i / tickCount;
+      const x = LEFT_PAD + frac * plotW;
+      const dLabel = fmtCompactDateMs(minMs + frac * spanMs, includeYear);
+      axisGroup.appendChild(svgEl('line', { x1: x.toFixed(1), y1: TOP_PAD, x2: x.toFixed(1), y2: currentY, class: 'svg-grid-line' }));
+      axisGroup.appendChild(
+        svgEl(
+          'text',
+          {
+            x: x.toFixed(1),
+            y: 20,
+            'text-anchor': i === 0 ? 'start' : i === tickCount ? 'end' : 'middle',
+            class: 'svg-axis-label',
+          },
+          dLabel
+        )
+      );
+    }
+    svg.appendChild(axisGroup);
+
+    const sparkX0 = LEFT_PAD - 64;
+    const lanesGroup = svgEl('g');
+    for (const lay of laneLayouts) {
+      const { lane, y0, cy } = lay;
+      lanesGroup.appendChild(svgEl('line', { x1: 0, y1: y0, x2: W, y2: y0, class: 'svg-lane-rule' }));
+
+      const cleanName = cleanLaneTitle(lane.label || lane.id).slice(0, compactGraph ? 14 : 20);
+      lanesGroup.appendChild(
+        svgEl(
+          'text',
+          {
+            x: 12,
+            y: cy - 2,
+            class: 'svg-lane-label',
+            onMouseenter: () => {
+              graphHoverLane = lane.id;
+            },
+            onClick: () => setGraphZoom('l1', { focusLane: lane.id, pushHistory: true }),
+          },
+          cleanName
+        )
+      );
+
+      const metaBits = [
+        `${fmtNum(lane.count)} ep`,
+        lane.fork_count ? `${fmtNum(lane.fork_count)}f` : '',
+        lane.merge_count ? `${fmtNum(lane.merge_count)}m` : '',
+      ].filter(Boolean);
+      lanesGroup.appendChild(svgEl('text', { x: 12, y: cy + 11, class: 'svg-lane-count' }, metaBits.join(' · ')));
+
+      const bins = Array.isArray(lane.bins) && lane.bins.length === 24 ? lane.bins : new Array(24).fill(0);
+      const maxBin = Math.max(1, ...bins);
+      lanesGroup.appendChild(svgEl('line', { x1: sparkX0, y1: (cy + 5.5).toFixed(1), x2: sparkX0 + 48, y2: (cy + 5.5).toFixed(1), class: 'svg-lane-rule' }));
+      for (let b = 0; b < 24; b++) {
+        if (bins[b] <= 0) continue;
+        const barH = Math.max(1, Math.round((bins[b] / maxBin) * 10));
+        lanesGroup.appendChild(
+          svgEl('rect', {
+            x: String(sparkX0 + b * 2),
+            y: (cy + 5 - barH).toFixed(1),
+            width: '1',
+            height: String(barH),
+            class: 'svg-lane-spark',
+          })
+        );
+      }
+    }
+    lanesGroup.appendChild(svgEl('line', { x1: 0, y1: currentY, x2: W, y2: currentY, class: 'svg-lane-rule' }));
+    svg.appendChild(lanesGroup);
+
+    const edgeGroup = svgEl('g');
+    for (const e of edges) {
+      if (state.graphHideGlue && !isHardCausalEdge(e)) continue;
+      const a = coordsById.get(e.from_id);
+      const b = coordsById.get(e.to_id);
+      if (!a || !b) continue;
+      const dx = Math.max(24, Math.abs(b.x - a.x) * 0.42);
+      const c1x = a.x + (b.x >= a.x ? dx : -dx);
+      const c2x = b.x - (b.x >= a.x ? dx : -dx);
+      const dPath = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} C ${c1x.toFixed(1)} ${a.y.toFixed(1)}, ${c2x.toFixed(1)} ${b.y.toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+      const sw = Math.min(2.8, 1.15 + Math.log2(Math.max(1, Number(e.weight || 1)) + 1) * 0.45);
+      edgeGroup.appendChild(
+        svgEl('path', {
+          d: dPath,
+          class: edgeCssClass(e),
+          'stroke-width': sw.toFixed(2),
+        })
+      );
+    }
+    svg.appendChild(edgeGroup);
+
+    const clusterGroup = svgEl('g');
+    for (const lay of laneLayouts) {
+      for (const it of lay.items) {
+        const { node: n, x, y, pillW, pillH, pillText } = it;
+        const targetLane = n.short_id || String(n.id || '').replace(/^cluster:/, '');
+        const hc = harnessColor(n.harness, n.harness_color);
+        const g = svgEl('g', {
+          class: 'svg-cluster-group',
+          'data-cluster-id': n.id,
+          'data-focus-lane': targetLane,
+          tabindex: '0',
+          role: 'button',
+          'aria-label': n.title || pillText,
+          onMouseenter: () => {
+            graphHoverLane = targetLane;
+          },
+          onMouseleave: () => {
+            if (tooltip) tooltip.hidden = true;
+          },
+          onClick: () => setGraphZoom('l1', { focusLane: targetLane, pushHistory: true }),
+          onKeydown: (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              setGraphZoom('l1', { focusLane: targetLane, pushHistory: true });
+            }
+          },
+        });
+        const rx0 = x - pillW / 2;
+        const ry0 = y - pillH / 2;
+        g.appendChild(
+          svgEl('rect', {
+            x: rx0.toFixed(1),
+            y: ry0.toFixed(1),
+            width: pillW.toFixed(1),
+            height: String(pillH),
+            rx: '3',
+            class: 'svg-cluster-rect',
+          })
+        );
+        g.appendChild(
+          svgEl('circle', {
+            cx: (rx0 + 9).toFixed(1),
+            cy: y.toFixed(1),
+            r: '3',
+            hc,
+            class: n.has_edits ? 'svg-node-dot' : 'svg-node-hollow',
+          })
+        );
+        g.appendChild(
+          svgEl(
+            'text',
+            {
+              x: (rx0 + 17).toFixed(1),
+              y: (y + 3.8).toFixed(1),
+              class: 'svg-cluster-label',
+            },
+            pillText
+          )
+        );
+        clusterGroup.appendChild(g);
+      }
+    }
+    svg.appendChild(clusterGroup);
+  }
+
+  function renderSessionTurnL2DAG(svg, data, summaryEl, legendEl) {
+    const turns = Array.isArray(data.turns) ? data.turns : [];
+    const focusId = String(data.focus_id || state.graphFocusId || '');
+    const focusHarness = String(data.focus_harness || state.graphFocusHarness || '');
+    const focusShort = String(data.focus_short_id || focusId.slice(0, 8));
+    const canFork = data.can_transmute !== false;
+
+    if (summaryEl) {
+      const bits = [
+        data.focus_title || focusShort,
+        `${fmtNum(data.total_turns || turns.length)} turns`,
+        data.compaction_count ? `${fmtNum(data.compaction_count)} compactions` : '',
+      ].filter(Boolean);
+      summaryEl.textContent = bits.join(' · ');
+    }
+    syncTopbarStats();
+
+    if (legendEl) {
+      clear(legendEl);
+      legendEl.appendChild(
+        el(
+          'span',
+          { className: 'legend-item' },
+          'L2 Session Turn DAG · Click turn to read · Shift+Click to pin · Click agy @T<k> ↗ to fork from exact turn'
+        )
+      );
+    }
+
+    if (!turns.length) {
+      svg.setAttribute('viewBox', '0 0 800 160');
+      svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+      svg.removeAttribute('height');
+      svg.appendChild(
+        svgEl('text', { x: 400, y: 86, 'text-anchor': 'middle', class: 'svg-axis-label' }, 'session not found or withheld by policy')
+      );
+      return;
+    }
+
+    const stageEl = document.getElementById('graph-stage');
+    const stageW = stageEl && stageEl.clientWidth ? Math.round(stageEl.clientWidth) : 0;
+    const W = stageW >= 520 ? Math.min(1120, stageW) : 960;
+    const hasAnyForks = turns.some((t) => Array.isArray(t.forks) && t.forks.length > 0);
+    const SPINE_X = 20;
+    const CAPSULE_W = hasAnyForks ? Math.max(300, Math.min(540, Math.round(W * 0.54))) : Math.max(340, W - 44);
+    const CAPSULE_H = 34;
+    const ROW_GAP = 10;
+    const FORK_X = SPINE_X + CAPSULE_W + 54;
+    const FORK_W = Math.max(180, W - FORK_X - 18);
+
+    const rowLayouts = [];
+    let currentY = 18;
+    for (const tn of turns) {
+      const forks = Array.isArray(tn.forks) ? tn.forks : [];
+      const rowH = Math.max(CAPSULE_H, forks.length * 28);
+      rowLayouts.push({ tn, forks, y: currentY, cy: currentY + CAPSULE_H / 2, rowH });
+      currentY += rowH + ROW_GAP;
+    }
+
+    const H = currentY + 14;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
+    svg.removeAttribute('height');
+
+    // Continuous vertical spine rail connecting turn capsules
+    if (rowLayouts.length > 1) {
+      const railX = SPINE_X + 24;
+      svg.appendChild(
+        svgEl('line', {
+          x1: String(railX),
+          y1: String(rowLayouts[0].cy),
+          x2: String(railX),
+          y2: String(rowLayouts[rowLayouts.length - 1].cy),
+          class: 'svg-turn-spine-line',
+        })
+      );
+    }
+
+    const branchEdgeGroup = svgEl('g');
+    const capsuleGroup = svgEl('g');
+    const forkChildGroup = svgEl('g');
+
+    for (const row of rowLayouts) {
+      const { tn, forks, y, cy } = row;
+      const isComp = tn.kind === 'compaction';
+      const turnNum = Number(tn.turn || 0);
+      const pinned = !isComp && turnNum > 0 && isNodePinnedInBasket(focusHarness, focusId, turnNum);
+
+      const capClasses = [
+        'svg-turn-capsule',
+        isComp ? 'is-compaction' : '',
+        pinned ? 'is-pinned-node' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const capG = svgEl('g', {
+        class: capClasses,
+        'data-node-id': tn.node_id || '',
+        'data-turn': String(turnNum),
+        'data-pin-harness': focusHarness,
+        'data-pin-id': focusId,
+        'data-pin-turn': String(turnNum),
+        tabindex: '0',
+        role: 'button',
+        'aria-label': isComp ? `Compaction ${tn.node_id}` : `Turn ${turnNum}: ${tn.user_text || ''}`,
+        onClick: (ev) => {
+          if (!isComp && ev.shiftKey && turnNum > 0) {
+            ev.preventDefault();
+            toggleEpisodeBasket({
+              harness: focusHarness,
+              id: focusId,
+              short_id: `${focusShort}@T${turnNum}`,
+              title: tn.user_text || data.focus_title || focusShort,
+              at_turn: turnNum,
+            });
+            return;
+          }
+          openSessionReader(focusHarness, focusId, undefined, {
+            pushHistory: true,
+            spineTurn: isComp ? undefined : turnNum,
+            forceTurnsLens: true,
+          });
+        },
+        onKeydown: (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            openSessionReader(focusHarness, focusId, undefined, {
+              pushHistory: true,
+              spineTurn: isComp ? undefined : turnNum,
+              forceTurnsLens: true,
+            });
+          }
+        },
+      });
+
+      capG.appendChild(
+        svgEl('rect', {
+          x: String(SPINE_X),
+          y: String(y),
+          width: String(CAPSULE_W),
+          height: String(CAPSULE_H),
+          rx: '3',
+          class: 'svg-turn-rect',
+        })
+      );
+
+      const badgeLabel = isComp ? `[${tn.node_id || 'compact'}]` : `T${turnNum}`;
+      capG.appendChild(
+        svgEl(
+          'text',
+          {
+            x: String(SPINE_X + 10),
+            y: (cy + 3.8).toFixed(1),
+            class: 'svg-turn-num',
+          },
+          badgeLabel
+        )
+      );
+
+      const actionBtnW = !isComp && canFork && turnNum > 0 ? 74 : 0;
+      const metaBits = [];
+      if (!isComp) {
+        if (tn.tool_calls > 0) metaBits.push(`${tn.tool_calls}t`);
+        if (tn.has_edits) metaBits.push(`✎${Array.isArray(tn.edited_files) && tn.edited_files.length ? tn.edited_files.length : ''}`);
+      }
+      const metaStr = metaBits.join(' · ');
+      const metaW = (metaStr ? metaStr.length * 6 + 10 : 0) + (tn.had_error ? 16 : 0);
+
+      const textX = SPINE_X + (isComp ? 58 : 44);
+      const availTextPx = Math.max(60, CAPSULE_W - (textX - SPINE_X) - actionBtnW - metaW - 16);
+      const maxChars = Math.max(12, Math.floor(availTextPx / 6.6));
+      const rawPreview = isComp
+        ? tn.summary || 'Compaction checkpoint'
+        : [tn.user_text, tn.assist_text ? `-> ${tn.assist_text}` : ''].filter(Boolean).join(' ');
+      const clippedPreview =
+        rawPreview.length > maxChars ? `${rawPreview.slice(0, Math.max(8, maxChars - 1)).trimEnd()}…` : rawPreview;
+
+      capG.appendChild(
+        svgEl(
+          'text',
+          {
+            x: String(textX),
+            y: (cy + 3.8).toFixed(1),
+            class: 'svg-turn-text',
+          },
+          clippedPreview
+        )
+      );
+
+      let rightCursor = SPINE_X + CAPSULE_W - 8 - actionBtnW;
+      if (tn.had_error) {
+        capG.appendChild(
+          svgEl(
+            'text',
+            {
+              x: String(rightCursor - 6),
+              y: (cy + 3.8).toFixed(1),
+              'text-anchor': 'end',
+              class: 'svg-turn-err',
+            },
+            '!'
+          )
+        );
+        rightCursor -= 14;
+      }
+      if (metaStr) {
+        capG.appendChild(
+          svgEl(
+            'text',
+            {
+              x: String(rightCursor - 4),
+              y: (cy + 3.6).toFixed(1),
+              'text-anchor': 'end',
+              class: 'svg-turn-meta',
+            },
+            metaStr
+          )
+        );
+      }
+
+      if (!isComp && canFork && turnNum > 0) {
+        const btnX = SPINE_X + CAPSULE_W - actionBtnW - 5;
+        const btnY = y + 6;
+        const forkLabel = `agy @T${turnNum} ↗`;
+        const forkBtnG = svgEl(
+          'g',
+          {
+            class: 'svg-turn-fork-btn',
+            tabindex: '0',
+            role: 'button',
+            'aria-label': `Fork in agy from Turn ${turnNum}`,
+            onClick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              triggerOpenSession(
+                { harness: focusHarness, id: focusId, can_transmute: true },
+                'transmute',
+                null,
+                { atTurn: turnNum }
+              );
+            },
+            onKeydown: (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                triggerOpenSession(
+                  { harness: focusHarness, id: focusId, can_transmute: true },
+                  'transmute',
+                  null,
+                  { atTurn: turnNum }
+                );
+              }
+            },
+          },
+          svgEl('rect', {
+            x: String(btnX),
+            y: String(btnY),
+            width: String(actionBtnW - 2),
+            height: '22',
+            rx: '3',
+            class: 'svg-turn-fork-btn-rect',
+          }),
+          svgEl(
+            'text',
+            {
+              x: (btnX + (actionBtnW - 2) / 2).toFixed(1),
+              y: (btnY + 14.5).toFixed(1),
+              'text-anchor': 'middle',
+              class: 'svg-turn-fork-btn-label',
+            },
+            forkLabel
+          )
+        );
+        capG.appendChild(forkBtnG);
+      }
+
+      capsuleGroup.appendChild(capG);
+
+      // Right-branching causal Bezier curves out of exact turn T_k to child subagents & forked sessions
+      forks.forEach((fk, fIdx) => {
+        const fy = y + fIdx * 28 + 12;
+        const x0 = SPINE_X + CAPSULE_W;
+        const c1x = x0 + 24;
+        const c2x = FORK_X - 24;
+        const dPath = `M ${x0} ${cy.toFixed(1)} C ${c1x} ${cy.toFixed(1)}, ${c2x} ${fy.toFixed(1)}, ${FORK_X} ${fy.toFixed(1)}`;
+        branchEdgeGroup.appendChild(
+          svgEl('path', {
+            d: dPath,
+            class: fk.kind === 'merge' ? 'svg-edge-merge' : fk.kind === 'transmute' ? 'svg-edge-foster' : 'svg-edge-lineage',
+          })
+        );
+        branchEdgeGroup.appendChild(
+          svgEl('circle', {
+            cx: String(x0),
+            cy: cy.toFixed(1),
+            r: '2.4',
+            class: 'svg-edge-port',
+          })
+        );
+
+        const fkChars = Math.max(12, Math.floor((FORK_W - 22) / 6.6));
+        const fkText = `[${fk.harness || 'agent'}] ${fk.short_id || String(fk.id || '').slice(0, 8)} · ${fk.title || fk.id}`;
+        const fkClipped = fkText.length > fkChars ? `${fkText.slice(0, fkChars - 1)}…` : fkText;
+        const childG = svgEl(
+          'g',
+          {
+            class: 'svg-turn-fork-child',
+            'data-child-id': fk.id,
+            tabindex: '0',
+            role: 'button',
+            'aria-label': fkText,
+            onClick: () => {
+              openSessionReader(fk.harness || focusHarness, fk.id, undefined, { pushHistory: true });
+            },
+            onDblclick: () => {
+              setGraphZoom('l2', {
+                focusHarness: fk.harness || focusHarness,
+                focusId: fk.id,
+                focusLane: state.graphFocusLane,
+                pushHistory: true,
+              });
+            },
+            onKeydown: (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                setGraphZoom('l2', {
+                  focusHarness: fk.harness || focusHarness,
+                  focusId: fk.id,
+                  focusLane: state.graphFocusLane,
+                  pushHistory: true,
+                });
+              }
+            },
+          },
+          svgEl('rect', {
+            x: String(FORK_X),
+            y: String(fy - 11),
+            width: String(FORK_W),
+            height: '22',
+            rx: '3',
+            class: 'svg-turn-fork-rect',
+          }),
+          svgEl(
+            'text',
+            {
+              x: String(FORK_X + 8),
+              y: (fy + 3.5).toFixed(1),
+              class: 'svg-turn-meta',
+            },
+            fkClipped
+          )
+        );
+        forkChildGroup.appendChild(childG);
+      });
+    }
+
+    svg.appendChild(branchEdgeGroup);
+    svg.appendChild(capsuleGroup);
+    svg.appendChild(forkChildGroup);
+  }
+
   function renderSwimlaneGraph() {
     const svg = document.getElementById('swimlane-svg');
     const summaryEl = document.getElementById('graph-summary');
@@ -6930,12 +7964,27 @@
     if (!svg) return;
     clear(svg);
     delete svg.dataset.hoverChain;
+    graphHoverNode = null;
     if (tooltip) tooltip.hidden = true;
 
     const data = state.graphData || {};
+    const activeZoom = String(data.zoom || state.graphZoom || 'l1').toLowerCase();
+    renderGraphBreadcrumbs(data);
+    renderBasketBar();
+
+    if (activeZoom === 'l0') {
+      renderMacroL0Graph(svg, data, summaryEl, legendEl, tooltip);
+      return;
+    }
+    if (activeZoom === 'l2') {
+      renderSessionTurnL2DAG(svg, data, summaryEl, legendEl);
+      return;
+    }
+
     const rawLanes = Array.isArray(data.lanes) ? data.lanes : [];
     const nodes = Array.isArray(data.nodes) ? data.nodes : [];
-    const edges = Array.isArray(data.edges) ? data.edges : [];
+    const allEdges = Array.isArray(data.edges) ? data.edges : [];
+    const edges = state.graphHideGlue ? allEdges.filter((e) => isHardCausalEdge(e)) : allEdges;
 
     // Filter out any empty lanes as defense-in-depth
     const nodesByLaneId = new Map();
@@ -6946,7 +7995,12 @@
     const lanes = rawLanes.filter((l) => nodesByLaneId.has(l.id));
 
     if (summaryEl) {
-      summaryEl.textContent = `${fmtNum(lanes.length)} lanes · ${fmtNum(nodes.length)} sessions · ${fmtNum(edges.length)} lineage arcs`;
+      const causalCount = allEdges.filter((e) => isHardCausalEdge(e)).length;
+      const softCount = allEdges.length - causalCount;
+      const arcLabel = state.graphHideGlue
+        ? `${fmtNum(causalCount)} causal arcs (${fmtNum(softCount)} glue hidden)`
+        : `${fmtNum(edges.length)} arcs`;
+      summaryEl.textContent = `${fmtNum(lanes.length)} lanes · ${fmtNum(nodes.length)} sessions · ${arcLabel}`;
     }
     syncTopbarStats();
 
@@ -6965,15 +8019,14 @@
       }
       legendEl.appendChild(el('span', { className: 'legend-item' }, el('i', { className: 'legend-dot' }), 'edits'));
       legendEl.appendChild(el('span', { className: 'legend-item' }, el('i', { className: 'legend-hollow' }), 'chat/read'));
-      legendEl.appendChild(el('span', { className: 'legend-item' }, '◌ subagents'));
-      const hasCiteOrGlue = edges.some(
-        (e) => e && (e.kind === 'citation' || e.kind === 'cited' || e.kind === 'glue' || e.kind === 'trail')
-      );
+      legendEl.appendChild(el('span', { className: 'legend-item' }, '◆ merge · ◌ subagents'));
       legendEl.appendChild(
         el(
           'span',
           { className: 'legend-item' },
-          hasCiteOrGlue ? '— lineage · -- continuation · ·· citation/glue' : '— lineage · -- continuation'
+          state.graphHideGlue
+            ? '— causal lineage/fork/merge · dbl-click -> L2 turns · shift+click -> synthesize'
+            : '— causal · -- continuation · ·· citation/glue · dbl-click -> L2 turns'
         )
       );
     }
@@ -7014,7 +8067,14 @@
 
     const xForMs = (ms) => LEFT_PAD + Math.max(0, Math.min(1, (ms - minMs) / spanMs)) * plotW;
 
-    // Compute exact-X node items, adaptive lane heights (38 / 56 / 68px), and tangent beehive packing
+    const causalNodeIds = new Set();
+    for (const e of allEdges) {
+      if (isHardCausalEdge(e)) {
+        causalNodeIds.add(e.from_id);
+        causalNodeIds.add(e.to_id);
+      }
+    }
+
     const laneLayouts = [];
     const coordsById = new Map();
     const positionedNodes = [];
@@ -7022,6 +8082,12 @@
 
     for (const lane of lanes) {
       const rawGroup = nodesByLaneId.get(lane.id) || [];
+      let maxSubtrack = 0;
+      for (const n of rawGroup) {
+        const st = Number(n.subtrack || 0);
+        if (st > maxSubtrack) maxSubtrack = st;
+      }
+
       const items = rawGroup.map((n) => {
         const rawMs = parseTimestampMs(n.updated || n.day);
         const x = xForMs(Number.isNaN(rawMs) ? maxMs : rawMs);
@@ -7033,7 +8099,18 @@
 
       items.sort((a, b) => (a.x !== b.x ? a.x - b.x : (b.node.weight || 0) - (a.node.weight || 0)));
 
-      const laneH = packLaneBeehive(items, 54);
+      let laneH = packLaneBeehive(items, 54);
+      if (maxSubtrack > 0) {
+        const trackPitch = 11;
+        const neededH = Math.max(laneH, (maxSubtrack + 1) * trackPitch + 26);
+        laneH = Math.min(132, neededH);
+        for (const it of items) {
+          if (causalNodeIds.has(it.node.id) || Number(it.node.subtrack || 0) > 0) {
+            const st = Math.min(4, Math.max(0, Number(it.node.subtrack || 0)));
+            it.dy = (st - maxSubtrack / 2) * trackPitch;
+          }
+        }
+      }
 
       const y0 = currentY;
       const cy = y0 + laneH / 2;
@@ -7053,7 +8130,6 @@
     svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
     svg.removeAttribute('height');
 
-    // Chronological X-axis ticks (compact dates, single --bg ground, zero zebra rects)
     const tickCount = compactGraph ? 4 : 6;
     const axisGroup = svgEl('g');
     for (let i = 0; i <= tickCount; i++) {
@@ -7076,7 +8152,6 @@
     }
     svg.appendChild(axisGroup);
 
-    // Hairline lanes + left labels + 48x12px 24-bin lane spark-histograms
     const sparkX0 = LEFT_PAD - 64;
     const maxLabelChars = compactGraph ? 14 : 20;
     const lanesGroup = svgEl('g');
@@ -7092,12 +8167,23 @@
             x: 12,
             y: cy - 2,
             class: 'svg-lane-label',
-            onClick: () => {
+            onMouseenter: () => {
+              graphHoverLane = lane.id;
+            },
+            onClick: (ev) => {
               const laneStr = String(lane.id || '');
-              const colon = laneStr.indexOf(':');
-              if (colon > 0 && laneStr.slice(colon + 1) !== 'unscoped') {
-                setActiveView('episodes', true);
-                applyQueryChange(toggleFacetToken(state.q, laneStr.slice(0, colon), laneStr.slice(colon + 1), false), true);
+              if (ev.altKey) {
+                const colon = laneStr.indexOf(':');
+                if (colon > 0 && laneStr.slice(colon + 1) !== 'unscoped') {
+                  setActiveView('episodes', true);
+                  applyQueryChange(toggleFacetToken(state.q, laneStr.slice(0, colon), laneStr.slice(colon + 1), false), true);
+                  return;
+                }
+              }
+              if (state.graphFocusLane === laneStr) {
+                setGraphZoom('l1', { focusLane: '', pushHistory: true });
+              } else {
+                setGraphZoom('l1', { focusLane: laneStr, pushHistory: true });
               }
             },
           },
@@ -7115,7 +8201,6 @@
         )
       );
 
-      // 48x12px inline lane spark-histogram (24 bins @ 2px pitch)
       let bins = Array.isArray(lane.bins) && lane.bins.length === 24 ? lane.bins : null;
       if (!bins) {
         bins = new Array(24).fill(0);
@@ -7143,7 +8228,6 @@
     lanesGroup.appendChild(svgEl('line', { x1: 0, y1: currentY, x2: W, y2: currentY, class: 'svg-lane-rule' }));
     svg.appendChild(lanesGroup);
 
-    // Directed lineage & continuation curves + full ancestor/descendant BFS adjacency
     const parentsOf = new Map();
     const childrenOf = new Map();
     const edgeGroup = svgEl('g');
@@ -7160,29 +8244,31 @@
       parentsOf.get(e.to_id).push(e.from_id);
 
       let dPath;
-      if (Math.abs(a.y - b.y) < 8) {
+      if (Math.abs(a.y - b.y) < 5) {
         const midX = (a.x + b.x) / 2;
         const arcLift = Math.min(16, Math.max(8, Math.abs(b.x - a.x) * 0.14));
         dPath = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${midX.toFixed(1)} ${(a.y - arcLift).toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
       } else {
-        const dx = Math.max(20, Math.abs(b.x - a.x) * 0.42);
+        const dx = Math.max(18, Math.abs(b.x - a.x) * 0.42);
         const c1x = a.x + (b.x >= a.x ? dx : -dx);
         const c2x = b.x - (b.x >= a.x ? dx : -dx);
         dPath = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} C ${c1x.toFixed(1)} ${a.y.toFixed(1)}, ${c2x.toFixed(1)} ${b.y.toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
       }
-      const edgeClass =
-        e.kind === 'lineage'
-          ? 'svg-edge-lineage'
-          : e.kind === 'citation' || e.kind === 'cited'
-          ? 'svg-edge-citation'
-          : e.kind === 'glue' || e.kind === 'trail'
-          ? 'svg-edge-glue'
-          : 'svg-edge-continuation';
       const pathNode = svgEl('path', {
         d: dPath,
-        class: edgeClass,
+        class: edgeCssClass(e),
       });
       edgeGroup.appendChild(pathNode);
+      if (Number(e.from_turn || 0) > 0 && isHardCausalEdge(e)) {
+        edgeGroup.appendChild(
+          svgEl('circle', {
+            cx: a.x.toFixed(1),
+            cy: a.y.toFixed(1),
+            r: '2',
+            class: 'svg-edge-port',
+          })
+        );
+      }
       edgeRecords.push({ from: e.from_id, to: e.to_id, el: pathNode });
     }
     svg.appendChild(edgeGroup);
@@ -7239,15 +8325,19 @@
       }
     };
 
-    // High-precision episode glyphs
     const nodeGroup = svgEl('g');
     const activeOpenId = state.reader.open ? state.reader.id : '';
 
     for (const item of positionedNodes) {
       const { node: n, x, y, r } = item;
       const hc = harnessColor(n.harness, n.harness_color);
+      const isMergeNode = n.transmute_op === 'merge' || Number(n.parent_count || 0) > 1;
+      const isFosterNode = !isMergeNode && (n.transmute_op === 'fork' || n.transmute_op === 'handoff');
+      const isPinned = isNodePinnedInBasket(n.harness, n.id, 0);
 
       const showTip = (clientX, clientY) => {
+        graphHoverNode = n;
+        graphHoverLane = n.lane || '';
         illuminateChain(n.id);
         if (!tooltip) return;
         clear(tooltip);
@@ -7259,11 +8349,15 @@
           fmtTime(n.updated || n.day || ''),
           n.touched_count ? `${fmtNum(n.touched_count)} files` : '',
           n.child_count ? `${fmtNum(n.child_count)} subagents` : '',
+          n.rev_count ? `+${fmtNum(n.rev_count)} rev` : '',
+          isMergeNode ? `merge (${fmtNum(n.parent_count || 2)} parents)` : isFosterNode ? n.transmute_op : '',
         ].filter(Boolean);
         if (statsBits.length) {
           tooltip.appendChild(el('div', { className: 'tt-meta' }, statsBits.join(' · ')));
         }
-        tooltip.appendChild(el('div', { className: 'tt-hint' }, 'Click to read · Alt+Click to filter lane'));
+        tooltip.appendChild(
+          el('div', { className: 'tt-hint' }, 'Click read · Dbl-click L2 turns · Shift+Click synthesize · Alt+Click filter')
+        );
         tooltip.hidden = false;
 
         const vw = window.innerWidth;
@@ -7275,13 +8369,25 @@
       };
 
       const hideTip = () => {
+        if (graphHoverNode && graphHoverNode.id === n.id) graphHoverNode = null;
         clearChainIllumination();
         if (tooltip) tooltip.hidden = true;
       };
 
+      const nodeClasses = [
+        'svg-node-group',
+        activeOpenId && activeOpenId === n.id ? 'is-selected-node' : '',
+        isPinned ? 'is-pinned-node' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
       const g = svgEl('g', {
-        class: activeOpenId && activeOpenId === n.id ? 'svg-node-group is-selected-node' : 'svg-node-group',
+        class: nodeClasses,
         'data-node-id': n.id,
+        'data-pin-harness': n.harness || '',
+        'data-pin-id': n.id,
+        'data-pin-turn': '0',
         tabindex: '0',
         role: 'button',
         'aria-label': `${n.harness || 'session'} ${n.title || n.short_id || n.id}`,
@@ -7289,11 +8395,23 @@
         onMousemove: (ev) => showTip(ev.clientX, ev.clientY),
         onMouseleave: hideTip,
         onFocus: () => {
+          state.graphSelectedNodeId = n.id;
+          updateControlStates();
           const rect = g.getBoundingClientRect();
           showTip(rect.right, rect.top);
         },
         onBlur: hideTip,
         onClick: (ev) => {
+          if (ev.shiftKey) {
+            ev.preventDefault();
+            toggleEpisodeBasket({
+              harness: n.harness || '',
+              id: n.id,
+              short_id: n.short_id || String(n.id || '').slice(0, 8),
+              title: n.title || n.id,
+            });
+            return;
+          }
           if (ev.altKey && n.lane) {
             const laneStr = String(n.lane);
             const colon = laneStr.indexOf(':');
@@ -7303,28 +8421,66 @@
               return;
             }
           }
+          state.graphSelectedNodeId = n.id;
+          state.graphFocusHarness = n.harness || '';
+          state.graphFocusId = n.id;
+          updateControlStates();
           openSessionReader(n.harness, n.id, undefined, { pushHistory: true });
         },
+        onDblclick: (ev) => {
+          ev.preventDefault();
+          setGraphZoom('l2', {
+            focusHarness: n.harness || '',
+            focusId: n.id,
+            focusLane: n.lane || state.graphFocusLane,
+            pushHistory: true,
+          });
+        },
         onKeydown: (ev) => {
-          if (ev.key === 'Enter' || ev.key === ' ') {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            if (state.reader.open && state.reader.id === n.id) {
+              setGraphZoom('l2', {
+                focusHarness: n.harness || '',
+                focusId: n.id,
+                focusLane: n.lane || state.graphFocusLane,
+                pushHistory: true,
+              });
+            } else {
+              state.graphSelectedNodeId = n.id;
+              openSessionReader(n.harness, n.id, undefined, { pushHistory: true });
+            }
+          } else if (ev.key === ' ') {
             ev.preventDefault();
             openSessionReader(n.harness, n.id, undefined, { pushHistory: true });
           }
         },
       });
 
+      if (isPinned) {
+        g.appendChild(svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: (r + 3.4).toFixed(1), class: 'svg-node-pin-ring' }));
+      }
       if (n.child_count > 0) {
         g.appendChild(svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: (r + 2.2).toFixed(1), class: 'svg-node-halo' }));
+      } else if (isFosterNode) {
+        g.appendChild(svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: (r + 2.0).toFixed(1), class: 'svg-node-foster-ring' }));
       }
-      g.appendChild(
-        svgEl('circle', {
-          cx: x.toFixed(1),
-          cy: y.toFixed(1),
-          r: r.toFixed(1),
-          hc,
-          class: n.has_edits ? 'svg-node-dot' : 'svg-node-hollow',
-        })
-      );
+
+      if (isMergeNode) {
+        const d = r + 1.6;
+        const pts = `${x.toFixed(1)},${(y - d).toFixed(1)} ${(x + d).toFixed(1)},${y.toFixed(1)} ${x.toFixed(1)},${(y + d).toFixed(1)} ${(x - d).toFixed(1)},${y.toFixed(1)}`;
+        g.appendChild(svgEl('polygon', { points: pts, hc, class: 'svg-node-merge' }));
+      } else {
+        g.appendChild(
+          svgEl('circle', {
+            cx: x.toFixed(1),
+            cy: y.toFixed(1),
+            r: r.toFixed(1),
+            hc,
+            class: n.has_edits ? 'svg-node-dot' : 'svg-node-hollow',
+          })
+        );
+      }
       nodeElById.set(n.id, g);
       nodeGroup.appendChild(g);
     }
@@ -7692,6 +8848,10 @@
     const prevTK = state.topicKind;
     const prevTS = state.topicSort;
     const prevDays = state.graphDays;
+    const prevGZ = state.graphZoom;
+    const prevGLane = state.graphFocusLane;
+    const prevGH = state.graphFocusHarness;
+    const prevGId = state.graphFocusId;
     const prevNS = state.noteState;
     const prevS = currentSessionParam();
 
@@ -7701,6 +8861,11 @@
     const viewChanged = parsed.view !== prevView;
     const topicsFilterChanged = parsed.topicKind !== prevTK || parsed.topicSort !== prevTS;
     const graphDaysChanged = parsed.graphDays !== prevDays;
+    const graphNavChanged =
+      parsed.graphZoom !== prevGZ ||
+      parsed.graphFocusLane !== prevGLane ||
+      parsed.graphFocusHarness !== prevGH ||
+      parsed.graphFocusId !== prevGId;
     const noteStateChanged = parsed.noteState !== prevNS;
     const sessionChanged = parsed.sParam !== prevS;
 
@@ -7714,7 +8879,7 @@
     }
 
     // 0ms instant Back/Forward when only the open session reader changed
-    if (!searchChanged && !viewChanged && !topicsFilterChanged && !graphDaysChanged && !noteStateChanged) {
+    if (!searchChanged && !viewChanged && !topicsFilterChanged && !graphDaysChanged && !graphNavChanged && !noteStateChanged) {
       if (state.view === 'episodes' && !state.reader.open) {
         if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
           selectEpisode(histState.selectedIndex, false);
@@ -7728,7 +8893,25 @@
 
     if (searchChanged || !state.episodes.length) {
       runSearch(true).then(() => {
-        if (state.view === 'episodes') {
+        if (state.view === 'graph') {
+        if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown' || ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
+          const svg = document.getElementById('swimlane-svg');
+          const items = svg ? svg.querySelectorAll('.svg-node-group, .svg-cluster-group, .svg-turn-capsule') : [];
+          if (items.length > 0) {
+            ev.preventDefault();
+            engageKeyboardNav();
+            const forward = ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown';
+            const curIdx = items.indexOf ? items.indexOf(document.activeElement) : Array.from(items).indexOf(document.activeElement);
+            const nextIdx = curIdx < 0 ? 0 : Math.max(0, Math.min(items.length - 1, curIdx + (forward ? 1 : -1)));
+            if (items[nextIdx] && typeof items[nextIdx].focus === 'function') {
+              items[nextIdx].focus();
+            }
+          }
+          return;
+        }
+      }
+
+      if (state.view === 'episodes') {
           if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
             selectEpisode(histState.selectedIndex, false);
           }
@@ -7749,7 +8932,7 @@
     if (state.view === 'topics') {
       loadTopics({ restoreState: histState });
     }
-    if (state.view === 'graph' && (viewChanged || searchChanged || graphDaysChanged || !state.graphData)) {
+    if (state.view === 'graph' && (viewChanged || searchChanged || graphDaysChanged || graphNavChanged || !state.graphData)) {
       loadGraph();
     }
     if (state.view === 'notes') {
@@ -7899,6 +9082,55 @@
       });
     });
 
+    document.querySelectorAll('[data-graph-zoom]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const z = btn.dataset.graphZoom || 'l1';
+        if (state.graphZoom === z) return;
+        setGraphZoom(z, { pushHistory: true });
+      });
+    });
+
+    const graphToggleGlueBtn = document.getElementById('graph-toggle-glue');
+    if (graphToggleGlueBtn) {
+      graphToggleGlueBtn.addEventListener('click', () => {
+        state.graphHideGlue = !state.graphHideGlue;
+        updateControlStates();
+        renderSwimlaneGraph();
+      });
+    }
+
+    const swimlaneSvg = document.getElementById('swimlane-svg');
+    if (swimlaneSvg) {
+      swimlaneSvg.addEventListener(
+        'wheel',
+        (ev) => {
+          if (!ev.ctrlKey) return;
+          ev.preventDefault();
+          const nowMs = Date.now();
+          if (nowMs < graphWheelCooldownUntil) return;
+          graphWheelCooldownUntil = nowMs + 160;
+          if (ev.deltaY < 0) {
+            if (state.graphZoom === 'l0') {
+              setGraphZoom('l1', { focusLane: graphHoverLane || '', pushHistory: true });
+            } else if (state.graphZoom === 'l1') {
+              const target = graphHoverNode || resolveGraphL2Target();
+              if (target && target.id) {
+                setGraphZoom('l2', {
+                  focusHarness: target.harness || '',
+                  focusId: target.id,
+                  focusLane: target.lane || state.graphFocusLane,
+                  pushHistory: true,
+                });
+              }
+            }
+          } else if (ev.deltaY > 0) {
+            zoomOutGraph(true);
+          }
+        },
+        { passive: false }
+      );
+    }
+
     document.querySelectorAll('[data-note-state]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextNS = btn.dataset.noteState || 'all';
@@ -7930,13 +9162,17 @@
     const foldBtn = document.getElementById('reader-fold-work');
     const openBtn = document.getElementById('reader-open-btn');
     const transmuteBtn = document.getElementById('reader-transmute-btn');
+    const readerZoomL2Btn = document.getElementById('reader-zoom-l2-btn');
     const pointBtn = document.getElementById('reader-point-btn');
     const openStatusSlot = document.getElementById('reader-open-status');
     const webBtn = document.getElementById('reader-web-link');
     const copyResumeBtn = document.getElementById('reader-copy-resume');
     const copyIdBtn = document.getElementById('reader-copy-id');
+    const basketSynthBtn = document.getElementById('basket-synth-btn');
     const basketPointBtn = document.getElementById('basket-point-btn');
     const basketClearBtn = document.getElementById('basket-clear-btn');
+    const graphSynthBtn = document.getElementById('graph-synth-btn');
+    const graphSynthClearBtn = document.getElementById('graph-synth-clear');
 
     if (closeBtn) closeBtn.addEventListener('click', () => closeSessionReader({ pushHistory: true }));
     if (prevBtn) prevBtn.addEventListener('click', () => stepReaderMatch(-1));
@@ -7952,6 +9188,20 @@
       transmuteBtn.addEventListener('click', () => {
         const s = state.reader.session;
         if (s && canTransmuteSession(s)) triggerOpenSession(s, 'transmute', transmuteBtn);
+      });
+    }
+    if (readerZoomL2Btn) {
+      readerZoomL2Btn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (!s || !s.id) return;
+        if (state.view !== 'graph') {
+          state.view = 'graph';
+        }
+        setGraphZoom('l2', {
+          focusHarness: s.harness || '',
+          focusId: s.id,
+          pushHistory: true,
+        });
       });
     }
     if (pointBtn) {
@@ -7977,11 +9227,20 @@
     document.querySelectorAll('#reader-lens-bar .lens-tab').forEach((tab) => {
       tab.addEventListener('click', () => setReaderLens(tab.dataset.lens || 'turns'));
     });
+    if (basketSynthBtn) {
+      basketSynthBtn.addEventListener('click', () => triggerSynthesizeBasket(basketSynthBtn));
+    }
     if (basketPointBtn) {
       basketPointBtn.addEventListener('click', () => triggerPointBasket(basketPointBtn));
     }
     if (basketClearBtn) {
       basketClearBtn.addEventListener('click', clearEpisodeBasket);
+    }
+    if (graphSynthBtn) {
+      graphSynthBtn.addEventListener('click', () => triggerSynthesizeBasket(graphSynthBtn));
+    }
+    if (graphSynthClearBtn) {
+      graphSynthClearBtn.addEventListener('click', clearEpisodeBasket);
     }
     if (webBtn) {
       webBtn.addEventListener('click', () => {
@@ -8063,8 +9322,41 @@
           syncShellLayout();
         } else if (state.reader.open) {
           closeSessionReader({ pushHistory: true });
+        } else if (state.view === 'graph') {
+          if (zoomOutGraph(true)) ev.preventDefault();
         }
         return;
+      }
+
+      if (state.view === 'graph') {
+        if (ev.key === '1') {
+          ev.preventDefault();
+          setGraphZoom('l0', { pushHistory: true });
+          return;
+        }
+        if (ev.key === '2') {
+          ev.preventDefault();
+          setGraphZoom('l1', { focusLane: state.graphFocusLane, pushHistory: true });
+          return;
+        }
+        if (ev.key === '3') {
+          ev.preventDefault();
+          setGraphZoom('l2', { pushHistory: true });
+          return;
+        }
+        if (ev.key === 'g' || ev.code === 'KeyG') {
+          ev.preventDefault();
+          state.graphHideGlue = !state.graphHideGlue;
+          updateControlStates();
+          renderSwimlaneGraph();
+          return;
+        }
+        if (ev.key === '-' || ev.key === 'Backspace') {
+          if (zoomOutGraph(true)) {
+            ev.preventDefault();
+            return;
+          }
+        }
       }
 
       if (ev.key === '1') {
@@ -8129,6 +9421,8 @@
         let epTarget = null;
         if (state.reader.open && state.reader.session) {
           epTarget = state.reader.session;
+        } else if (state.view === 'graph' && graphHoverNode) {
+          epTarget = graphHoverNode;
         } else if (state.view === 'episodes') {
           if (state.selectedIndex < 0 && state.episodes.length > 0) {
             const firstIdx = window.scrollY > 80 ? firstVisibleRowIndex('.ep-row') : 0;
@@ -8138,7 +9432,7 @@
             epTarget = state.episodes[state.selectedIndex];
           }
         }
-        if (epTarget && canPointSession(epTarget)) {
+        if (epTarget && (canPointSession(epTarget) || state.view === 'graph')) {
           ev.preventDefault();
           toggleEpisodeBasket(epTarget);
         }
@@ -8197,6 +9491,24 @@
           navigateToTopic(topicsList[state.selectedTopicIndex]);
         }
         return;
+      }
+
+      if (state.view === 'graph') {
+        if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown' || ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
+          const svg = document.getElementById('swimlane-svg');
+          const items = svg ? svg.querySelectorAll('.svg-node-group, .svg-cluster-group, .svg-turn-capsule') : [];
+          if (items.length > 0) {
+            ev.preventDefault();
+            engageKeyboardNav();
+            const forward = ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown';
+            const curIdx = items.indexOf ? items.indexOf(document.activeElement) : Array.from(items).indexOf(document.activeElement);
+            const nextIdx = curIdx < 0 ? 0 : Math.max(0, Math.min(items.length - 1, curIdx + (forward ? 1 : -1)));
+            if (items[nextIdx] && typeof items[nextIdx].focus === 'function') {
+              items[nextIdx].focus();
+            }
+          }
+          return;
+        }
       }
 
       if (state.view === 'episodes') {
