@@ -127,9 +127,10 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		AtTurn:       p.atTurn,
 		Goal:         p.goal,
 		MergeSources: mergeSources,
+		Fresh:        p.fresh,
 	}
-	useDesktopLauncher := p.herdr || p.launcher == "herdr" || p.launcher == "terminal"
-	if p.spineFile || p.doExec || useDesktopLauncher {
+	useDesktopLauncher := p.doExec && (p.herdr || p.launcher == "herdr" || p.launcher == "terminal")
+	if p.spineFile || p.doExec {
 		spinePath, serr := serve.WriteTransmuteSpineFile(s, opts)
 		if serr != nil {
 			if p.spineFile {

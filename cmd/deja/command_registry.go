@@ -536,6 +536,13 @@ var commandSpecs = []CommandSpec{
 			{Name: "--project", TakesValue: true},
 			{Name: "--harness", TakesValue: true},
 			{Name: "--exec"},
+			{Name: "--at-turn", TakesValue: true},
+			{Name: "--merge", TakesValue: true},
+			{Name: "--goal", TakesValue: true},
+			{Name: "--spine-file"},
+			{Name: "--herdr"},
+			{Name: "--launcher", TakesValue: true},
+			{Name: "--fresh"},
 		},
 	},
 	{

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -164,9 +165,6 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 				return handoverArgs{}, fmt.Errorf("%s: --herdr conflicts with --launcher terminal", cmdName)
 			}
 			out.launcher = mode
-			if mode == "herdr" {
-				out.doExec = true
-			}
 			i++
 		case isTransmute && args[i] == "--fresh":
 			out.fresh = true
@@ -242,6 +240,19 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 	return out, nil
 }
 
+func isHandoverPathIgnored(pol policy.Policy, rawPath, project string, dirCache map[string]string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	cleanP := ""
+	resolvedP := ""
+	if trimmed != "" {
+		cleanP = filepath.Clean(trimmed)
+		if rp, err := filepath.EvalSymlinks(cleanP); err == nil {
+			resolvedP = rp
+		}
+	}
+	return pol.IgnoredCached(cleanP, resolvedP, project, dirCache)
+}
+
 func resolveHandoverSession(dir string, p handoverArgs, cmdName, verb string) (model.Session, error) {
 	s, err := handoffSourceFilteredForCmd(dir, p.prefix, p.project, p.harness, cmdName)
 	if err != nil {
@@ -250,6 +261,17 @@ func resolveHandoverSession(dir string, p handoverArgs, cmdName, verb string) (m
 	denyRef := p.prefix
 	if denyRef == "" {
 		denyRef = p.rawSelector
+	}
+	if denyRef == "" {
+		denyRef = digest.Short(s.ID)
+	}
+	if sources.HarnessExcluded(s.Harness) {
+		return model.Session{}, fmt.Errorf("no session matches %q", denyRef)
+	}
+	pol := policy.Load()
+	if isHandoverPathIgnored(pol, s.Path, s.Project, nil) {
+		fmt.Fprint(os.Stderr, policyHiddenNote(policy.ActivationSearch, 1))
+		return model.Session{}, fmt.Errorf("no session matches %q", denyRef)
 	}
 	if err := denyPolicyHidden(denyRef, s, os.Stderr); err != nil {
 		return model.Session{}, err
@@ -437,6 +459,7 @@ func handoffSourceFilteredForCmd(dir, prefix, project, harness, cmdName string) 
 		return model.Session{}, err
 	}
 	pol := policy.Load()
+	dirCache := make(map[string]string, 8)
 	hidden := map[string]bool{}
 	var hiddenNewest time.Time
 	var eligible []index.SessionMeta
@@ -444,7 +467,7 @@ func handoffSourceFilteredForCmd(dir, prefix, project, harness, cmdName string) 
 		if !isHandoverMeta(m) {
 			continue
 		}
-		if sources.HarnessExcluded(m.Harness) || pol.Ignored(m.Path, m.Project) {
+		if sources.HarnessExcluded(m.Harness) || isHandoverPathIgnored(pol, m.Path, m.Project, dirCache) {
 			continue
 		}
 		if !explicitProject && m.IsImported() {
@@ -569,9 +592,14 @@ func handoffSourceForCmd(dir, prefix, cmdName string) (model.Session, error) {
 		// A note from `deja remember` or `promote` is filed under the project
 		// too, and is newer than the work it records: picked here, it was
 		// handed off as the session, with the note as its objective.
+		pol := policy.Load()
+		dirCache := make(map[string]string, 8)
 		var own []model.Session
 		for _, s := range ss {
 			if !isHandoverSession(s) {
+				continue
+			}
+			if sources.HarnessExcluded(s.Harness) || isHandoverPathIgnored(pol, s.Path, s.Project, dirCache) {
 				continue
 			}
 			if index.ProjectInScopeStrict(s.Project, name) {

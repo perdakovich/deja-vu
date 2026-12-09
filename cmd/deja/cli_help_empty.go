@@ -186,15 +186,7 @@ func flagShaped(a string) bool {
 // flagsOfOtherCommands names the command each flag belongs to, for the tokens
 // that are real deja flags somewhere but not here. Only exact matches: a query
 // may legitimately start with a dash, and `--` still ends option parsing.
-var flagsOfOtherCommands = func() map[string]string {
-	m := buildFlagsOfOtherCommands()
-	for _, f := range transmuteFlags {
-		if m[f] == "" {
-			m[f] = "transmute"
-		}
-	}
-	return m
-}()
+var flagsOfOtherCommands = buildFlagsOfOtherCommands()
 
 // searchFlags is every flag the bare search form accepts, for the typo check.
 // The flags each converted command takes, in the order its own parser lists

@@ -381,8 +381,26 @@ func TestTransmuteV2CLISliceMergeSpineFileAndHerdrLauncher(t *testing.T) {
 		t.Fatalf("unexpected --herdr LaunchSpec: %+v", hSpec)
 	}
 
-	// 4. --launcher terminal --exec routes through desktop launcher with Launcher="terminal".
+	// 4. --launcher terminal without --exec prints inline seed without launching or writing a spine file;
+	//    --launcher terminal --exec routes through desktop launcher with Launcher="terminal".
 	fakeLauncher.specs = nil
+	noExecSpineDir := filepath.Join(tmp, "no-exec-spines")
+	t.Setenv("DEJA_TRANSMUTE_DIR", noExecSpineDir)
+	printedTerm, err := captureRun(t, "transmute", "v2branchA", "--launcher", "terminal")
+	if err != nil {
+		t.Fatalf("transmute --launcher terminal (without --exec) failed: %v", err)
+	}
+	if len(fakeLauncher.specs) != 0 {
+		t.Fatalf("--launcher terminal without --exec unexpectedly launched: %+v", fakeLauncher.specs)
+	}
+	if _, statErr := os.Stat(noExecSpineDir); statErr == nil {
+		t.Errorf("--launcher terminal without --exec or --spine-file unexpectedly wrote spine dir %s", noExecSpineDir)
+	}
+	if !strings.Contains(printedTerm, "80ms poll up to 3.5s.") {
+		t.Errorf("--launcher terminal without --exec missing inline seed text:\n%s", printedTerm)
+	}
+	t.Setenv("DEJA_TRANSMUTE_DIR", spineDir)
+
 	if _, err := captureRun(t, "transmute", "v2branchA", "--launcher", "terminal", "--exec"); err != nil {
 		t.Fatalf("transmute --launcher terminal --exec failed: %v", err)
 	}
@@ -390,13 +408,61 @@ func TestTransmuteV2CLISliceMergeSpineFileAndHerdrLauncher(t *testing.T) {
 		t.Fatalf("unexpected --launcher terminal spec: %+v", fakeLauncher.specs)
 	}
 
-	// 5. Excluded project on --merge target must be refused cleanly.
+	// 4b. commandSpecs["transmute"] registry parity with transmuteFlags.
+	trSpec, ok := commandSpecFor("transmute")
+	if !ok || !slices.Equal(trSpec.FlagNames(), transmuteFlags) {
+		t.Fatalf("commandSpecFor(\"transmute\").FlagNames() = %v, want %v", trSpec.FlagNames(), transmuteFlags)
+	}
+
+	// 5. Excluded project, excluded harness, & symlinked policy-ignored path on primary or --merge target must be refused cleanly.
 	t.Setenv("DEJA_EXCLUDE_PROJECTS", "secret-v2")
 	var exBuf bytes.Buffer
 	if rerr := runTransmute(dir, []string{"v2branchA", "--merge", "v2secret"}, &exBuf); rerr == nil || !strings.Contains(rerr.Error(), "exclude") {
 		t.Errorf("expected exclude error on --merge v2secret, got %v", rerr)
 	}
 	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "claude")
+	var exHBuf bytes.Buffer
+	if rerr := runTransmute(dir, []string{"v2branchA"}, &exHBuf); rerr == nil || !strings.Contains(rerr.Error(), "no session matches") {
+		t.Errorf("expected no session matches when harness excluded, got %v", rerr)
+	}
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
+
+	realVaultDir := filepath.Join(tmp, "real-vault", "chat")
+	if err := os.MkdirAll(realVaultDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(filepath.Join(realVaultDir, "v2symlinksec.jsonl"),
+		`{"type":"user","sessionId":"v2symlinksec","cwd":"`+projDir+`","timestamp":"`+now.Format(time.RFC3339)+`","message":{"role":"user","content":"SYMLINK_VAULT_SECRET_TEXT"}}`,
+	)
+	aliasClaudeProj := filepath.Join(claudeRoot, "-work-public-alias")
+	if err := os.Symlink(realVaultDir, aliasClaudeProj); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	symPolPath := filepath.Join(tmp, "sym-policy.json")
+	if err := os.WriteFile(symPolPath, []byte(`{"ignore":["**/real-vault/**"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", symPolPath)
+
+	for _, symArgs := range [][]string{
+		{"v2symlinksec"},
+		{"v2branchA", "--merge", "v2symlinksec"},
+	} {
+		var symBuf bytes.Buffer
+		rerr := runTransmute(dir, symArgs, &symBuf)
+		if rerr == nil || !strings.Contains(rerr.Error(), "no session matches") {
+			t.Errorf("runTransmute(%v) on symlink-ignored session = %v, want no session matches", symArgs, rerr)
+		}
+		if strings.Contains(symBuf.String(), "SYMLINK_VAULT_SECRET_TEXT") {
+			t.Errorf("runTransmute(%v) leaked symlink-ignored secret:\n%s", symArgs, symBuf.String())
+		}
+	}
+	t.Setenv("DEJA_POLICY_FILE", "")
 
 	// 6. Flag refusals & `deja handoff` isolation (handoff must still reject transmute-only flags).
 	for _, badArgs := range [][]string{
