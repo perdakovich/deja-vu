@@ -21,7 +21,7 @@ var accessExemptCommands = map[string]bool{
 	"install": true, "uninstall": true,
 	"init": true, "lock": true, "unlock": true,
 	"doctor": true, "sources": true, "rules": true,
-	"remember": true, "log": true, "mcp": true,
+	"remember": true, "log": true, "mcp": true, "daemon": true,
 }
 
 func activeClientForPolicy() string {

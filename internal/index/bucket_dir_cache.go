@@ -94,8 +94,7 @@ func dropBucketDirs(dir string) {
 	}
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
-	snap.byPath = nil
-	snap.catalogOK, snap.catalogIdx, snap.catalogSig = false, nil, ""
+	snap.clearHeavyDerived()
 	snap.cooccurStat, snap.cooccurMap = nil, nil
 	snap.epoch = snapshots.nextEpochLocked()
 	snapshots.touchLocked(norm)

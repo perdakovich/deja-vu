@@ -20,6 +20,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/serve"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 const daemonActivityReloadDebounce = 250 * time.Millisecond
@@ -252,10 +253,17 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		return err
 	}
 
+	if dir == "" {
+		dir = index.DefaultDir()
+	}
+
 	serveToken := strings.TrimSpace(os.Getenv(envServeToken))
 	mcpToken := strings.TrimSpace(os.Getenv("DEJA_MCP_TOKEN"))
 	if opts.addr != "" {
 		if err := validateServeBind(opts.addr, serveToken); err != nil {
+			return err
+		}
+		if err := enforceClientPolicy(dir, "cli", cliClientName(), "read", ""); err != nil {
 			return err
 		}
 	}
@@ -314,15 +322,18 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		})
 	}
 
-	if dir == "" {
-		dir = index.DefaultDir()
-	}
 	if !opts.readOnly {
 		_ = refreshWiringAfterUpgrade()
-		if err := index.EnsureForSearch(dir, query.Options{All: true}, false, os.Stderr); err != nil {
-			if !staleUnwritableIndex(dir, err) {
-				return ensureError(dir, err)
+		if _, vErr := vault.CheckUnlocked(dir); vErr == nil {
+			if _, ovErr := index.OverviewServable(dir); ovErr != nil {
+				if err := index.EnsureForSearch(dir, query.Options{All: true}, false, os.Stderr); err != nil {
+					if !staleUnwritableIndex(dir, err) {
+						return ensureError(dir, err)
+					}
+				}
 			}
+		} else if !errors.Is(vErr, vault.ErrLocked) && !errors.Is(vErr, vault.ErrKeyUnavailable) {
+			return vErr
 		}
 	}
 
@@ -330,14 +341,15 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	var sessions int
 	if serveLn != nil {
 		eng, err = serve.NewEngine(serve.Config{
-			IndexDir:     dir,
-			TopicsDir:    resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
-			FacetsConfig: resolveFacetsConfig(),
-			ReadOnly:     opts.readOnly,
-			Token:        serveToken,
-			Resume:       serveResumeResolver,
-			Open:         serveOpenResolver,
-			Launcher:     serveLauncher,
+			IndexDir:        dir,
+			TopicsDir:       resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
+			FacetsConfig:    resolveFacetsConfig(),
+			ReadOnly:        opts.readOnly,
+			AllowBootLocked: true,
+			Token:           serveToken,
+			Resume:          serveResumeResolver,
+			Open:            serveOpenResolver,
+			Launcher:        serveLauncher,
 		})
 		if err != nil {
 			return err
@@ -412,6 +424,9 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	}
 	if onReady != nil {
 		onReady(bound)
+	}
+	if bound.ServeURL != "" && !opts.noOpen && stdout == os.Stdout && serveInteractive() {
+		serveBrowserOpener(bound.ServeURL)
 	}
 
 	childStop := make(chan struct{})

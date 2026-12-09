@@ -15,6 +15,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/serve"
+	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
 func startTestUnifiedDaemon(t *testing.T, dir string, args []string) (daemonBoundAddrs, *bytes.Buffer, func()) {
@@ -457,5 +458,97 @@ func TestDaemonPartialBindRollbackAndUnixCLIAutoDiscovery(t *testing.T) {
 		if handledMismatch || mismatchErr != nil {
 			t.Fatalf("expected mismatched sandboxDir over UDS to return handled=false, got handled=%v err=%v", handledMismatch, mismatchErr)
 		}
+	}
+}
+
+func TestDaemonRequireClientsPolicyAndLockedVaultBoot(t *testing.T) {
+	dir, repoDir := seedDaemonFixture(t)
+	t.Chdir(repoDir)
+
+	if shouldWarnConfig("daemon") {
+		t.Fatal("shouldWarnConfig(\"daemon\") = true, want false")
+	}
+	if !accessExemptCommands["daemon"] {
+		t.Fatal("expected daemon in accessExemptCommands so --addr off boots without cli enrollment")
+	}
+
+	// 1. Under require_clients: true with "cli" unenrolled, :8071 must be refused
+	// while `--addr off` MCP-only daemon boots cleanly and enforces MCP client tokens.
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	policyJSON := `{
+		"require_clients": true,
+		"clients": {"agent-alpha": {"read": true, "write": false}},
+		"client_tokens": {"agent-alpha": "` + sha256HexToken("tok-alpha-t25") + `"}
+	}`
+	if err := os.WriteFile(policyPath, []byte(policyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", policyPath)
+
+	stopNow := make(chan struct{})
+	close(stopNow)
+	if err := daemonUntil(dir, []string{"--addr", "127.0.0.1:0", "--http", "off", "--unix-socket", "off", "--read-only"}, nil, stopNow, nil); err == nil {
+		t.Fatal("expected :8071 daemon startup to be denied when require_clients=true and cli is unenrolled")
+	}
+
+	boundMCPOnly, _, stopMCPOnly := startTestUnifiedDaemon(t, dir, []string{"--addr", "off", "--http", "127.0.0.1:0", "--unix-socket", "off", "--read-only"})
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	mcpURL := "http://" + boundMCPOnly.MCPHTTPAddr + "/mcp"
+
+	authReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpURL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deja","arguments":{"mode":"recall","q":"veloxdialer"}}}`))
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("X-Deja-Client", "agent-alpha")
+	authReq.Header.Set("X-Deja-Client-Token", "tok-alpha-t25")
+	authResp, err := httpClient.Do(authReq)
+	if err != nil {
+		t.Fatalf("enrolled MCP call: %v", err)
+	}
+	var authBuf bytes.Buffer
+	_, _ = authBuf.ReadFrom(authResp.Body)
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || !strings.Contains(authBuf.String(), "daemon-sess-") {
+		t.Fatalf("enrolled MCP call failed: status=%d body=%s", authResp.StatusCode, authBuf.String())
+	}
+	stopMCPOnly()
+
+	// 2. Remove restrictive policy, initialize & lock an encrypted vault, and verify
+	// `deja daemon` boots cleanly while locked (423 on :8071) and hydrates on unlock.
+	t.Setenv("DEJA_POLICY_FILE", "")
+	vaultPhrase := "daemon-boot-locked-val"
+	if _, err := vault.Init(dir, vaultPhrase, 30*time.Minute); err != nil {
+		t.Fatalf("vault.Init: %v", err)
+	}
+	if err := vault.Lock(dir, vaultPhrase); err != nil {
+		t.Fatalf("vault.Lock: %v", err)
+	}
+	vault.ClearCache()
+	t.Setenv(vault.EnvVaultPassphrase, "")
+	t.Cleanup(vault.ClearCache)
+
+	boundLocked, _, stopLocked := startTestUnifiedDaemon(t, dir, []string{
+		"--addr", "127.0.0.1:0",
+		"--http", "127.0.0.1:0",
+		"--unix-socket", "off",
+		"--read-only",
+		"--no-open",
+	})
+	defer stopLocked()
+
+	code, _, _ := doServeTestReq(t, httpClient, http.MethodGet, boundLocked.ServeURL+"/api/meta", nil, "")
+	if code != http.StatusLocked {
+		t.Fatalf("GET /api/meta while locked = %d, want 423 Locked", code)
+	}
+
+	if err := vault.Unlock(dir, vaultPhrase); err != nil {
+		t.Fatalf("vault.Unlock: %v", err)
+	}
+	t.Setenv(vault.EnvVaultPassphrase, vaultPhrase)
+	code, _, body := doServeTestReq(t, httpClient, http.MethodGet, boundLocked.ServeURL+"/api/meta", nil, "")
+	if code != http.StatusOK || !strings.Contains(string(body), `"total_sessions":2`) {
+		t.Fatalf("GET /api/meta after vault.Unlock: code=%d body=%s", code, string(body))
 	}
 }

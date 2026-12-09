@@ -234,6 +234,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}
 	snap, err := e.loadSnapshotWithPrev(nil)
 	if err != nil {
+		if cfg.AllowBootLocked && (errors.Is(err, vault.ErrLocked) || errors.Is(err, vault.ErrKeyUnavailable)) {
+			empty := emptyLockedCatalogSnapshot()
+			e.snap = empty
+			e.snapPtr.Store(empty)
+			return e, nil
+		}
 		return nil, err
 	}
 	e.snap = snap
@@ -417,6 +423,14 @@ func (e *Engine) ReloadIfStale() error {
 	prev := e.snapPtr.Load()
 	if prev == nil {
 		prev = e.snap
+	}
+	if (cur != nil && prev != cur) || (next.vec != nil && next.vec.isClosed()) {
+		e.mu.Unlock()
+		e.reloadMu.Unlock()
+		if next.vec != nil && (cur == nil || next.vec != cur.vec) {
+			_ = next.vec.retire()
+		}
+		return e.ReloadIfStale()
 	}
 	policyChanged := prev == nil || prev.policyStamp != next.policyStamp
 	indexChanged := prev == nil || prev.stamp != next.stamp

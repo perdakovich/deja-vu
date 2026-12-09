@@ -111,15 +111,16 @@ type OpenResolver func(harness, id, path string) OpenInfo
 
 // Config configures a serve Engine.
 type Config struct {
-	IndexDir     string           // defaults to index.DefaultDir()
-	TopicsDir    string           // optional directory of Markdown 5C topic cards
-	FacetsConfig string           // optional JSON file with aliases/implies rules
-	ReadOnly     bool             // never rebuild or mutate the on-disk index
-	Token        string           // optional DEJA_SERVE_TOKEN for non-loopback bind
-	Resume       ResumeResolver   // optional; falls back to DefaultResumeResolver
-	Open         OpenResolver     // optional; falls back to DefaultOpenResolver
-	Launcher     Launcher         // optional; defaults to NewDesktopLauncher()
-	Now          func() time.Time // optional clock for deterministic tests
+	IndexDir        string           // defaults to index.DefaultDir()
+	TopicsDir       string           // optional directory of Markdown 5C topic cards
+	FacetsConfig    string           // optional JSON file with aliases/implies rules
+	ReadOnly        bool             // never rebuild or mutate the on-disk index
+	AllowBootLocked bool             // start with purged 423 snapshot if vault is locked at boot
+	Token           string           // optional DEJA_SERVE_TOKEN for non-loopback bind
+	Resume          ResumeResolver   // optional; falls back to DefaultResumeResolver
+	Open            OpenResolver     // optional; falls back to DefaultOpenResolver
+	Launcher        Launcher         // optional; defaults to NewDesktopLauncher()
+	Now             func() time.Time // optional clock for deterministic tests
 }
 
 // SearchRequest holds parameters for Engine.Search.

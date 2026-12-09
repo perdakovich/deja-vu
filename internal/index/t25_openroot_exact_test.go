@@ -147,6 +147,22 @@ func TestSnapshotDerivedBucketCapAndIdleEviction(t *testing.T) {
 		t.Fatalf("cachedBucketDirs len = %d, want <= %d", got, maxCachedBucketDirs)
 	}
 
+	// Verify dropBucketDirs clears byPathOrder alongside byPath so subsequent
+	// insertions are not prematurely evicted by stale FIFO entries.
+	dropBucketDirs(dir)
+	snapshots.mu.Lock()
+	epochAfterDrop := snapshots.getOrCreateLocked(normSnapshotDir(dir)).epoch
+	snapshots.mu.Unlock()
+	pA := filepath.Join(dir, "buckets", "b020.bin")
+	pB := filepath.Join(dir, "buckets", "b021.bin")
+	if !storeBucketDirAtEpoch(dir, epochAfterDrop, pA, &cachedBucketDir{}) ||
+		!storeBucketDirAtEpoch(dir, epochAfterDrop, pB, &cachedBucketDir{}) {
+		t.Fatal("storeBucketDirAtEpoch after dropBucketDirs failed")
+	}
+	if got := len(cachedBucketDirs(dir)); got != 2 {
+		t.Fatalf("cachedBucketDirs len after dropBucketDirs + 2 inserts = %d, want 2", got)
+	}
+
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		snapshots.mu.Lock()
