@@ -2,33 +2,71 @@ package serve
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/vshulcz/deja-vu/internal/harnesscolor"
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/inspect"
+	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
-	defaultGraphDays  = 90
-	maxGraphDays      = 3650
-	defaultGraphLanes = 10
-	maxGraphLanes     = 30
-	defaultGraphNodes = 360
-	maxGraphNodes     = 800
-	graphLaneBinCount = 24
-	unscopedLaneID    = "repo:unscoped"
+	defaultGraphDays     = 90
+	maxGraphDays         = 3650
+	defaultGraphLanes    = 10
+	defaultMacroL0Lanes  = 12
+	maxGraphLanes        = 30
+	defaultGraphNodes    = 360
+	maxGraphNodes        = 800
+	graphLaneBinCount    = 24
+	unscopedLaneID       = "repo:unscoped"
+	maxL2TurnNodes       = 180
+	maxL2WireStringBytes = 18 * 1024
+	maxSubtrackCount     = 5
 )
 
-// Graph builds chronological swimlane lanes (strictly repo:/topic: with zero
-// empty ghost lanes and 24-bin activity spark-histograms), weighted episode
-// nodes, and lineage/continuation edges for GET /api/graph.
+func normalizeGraphZoom(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "l0", "0", "domains", "macro":
+		return "l0"
+	case "l2", "2", "turns", "micro":
+		return "l2"
+	default:
+		return "l1"
+	}
+}
+
+func canTransmuteGraphEntry(ent *catalogEntry) bool {
+	return ent != nil && !ent.meta.IsImported() && !ent.isNote
+}
+
+// Graph builds semantic-zoom conversational DAG projections for GET /api/graph:
+//   - L0 ("l0"): macro 5C boards/domains, 24-bin histograms, cluster pills, and weighted cross-domain bridges
+//   - L1 (""|"l1"): causal episode swimlane DAG with 1-turn edit-fork collapse and Sublime-Merge subtracks
+//   - L2 ("l2"): micro session turn & compaction DAG with exact turn-anchored fork/subagent branches
 func (e *Engine) Graph(req GraphRequest) GraphResponse {
 	snap := e.snapshot()
 	now := e.now()
+	zoom := normalizeGraphZoom(req.Zoom)
+	pol := policy.Load()
+	searchGate := newLivePolicyGate(pol, policy.ActivationSearch)
+
+	if zoom == "l2" {
+		inspectGate := newLivePolicyGate(pol, policy.ActivationInspect)
+		return e.buildSessionTurnDAG(snap, req, searchGate, inspectGate)
+	}
 
 	days := clampGraphParam(req.Days, defaultGraphDays, maxGraphDays)
-	maxLanes := clampGraphParam(req.MaxLanes, defaultGraphLanes, maxGraphLanes)
+	defLanes := defaultGraphLanes
+	if zoom == "l0" {
+		defLanes = defaultMacroL0Lanes
+	}
+	maxLanes := clampGraphParam(req.MaxLanes, defLanes, maxGraphLanes)
 	maxNodes := clampGraphParam(req.MaxNodes, defaultGraphNodes, maxGraphNodes)
 
 	cutoff := now.AddDate(0, 0, -days)
@@ -37,6 +75,7 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 		cutoff = pq.SinceTime
 	}
 	includeSpawned := req.IncludeSpawned || hasExplicitSpawnedFacet(pq.ActiveFacets)
+	focusLane := strings.TrimSpace(req.FocusLane)
 
 	var textHits map[string]bool
 	if pq.FreeText != "" {
@@ -47,11 +86,15 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 		}
 	}
 
-	// Filter catalog episodes into per-lane candidate lists.
-	candidates := make([]*catalogEntry, 0, len(snap.entries))
-	laneCandidates := make(map[string][]*catalogEntry)
+	gs := e.getGlueSnapshot(snap)
+
+	// Filter catalog episodes through live search policy gate, recency, query, and optional FocusLane.
+	rawCandidates := make([]*catalogEntry, 0, len(snap.entries))
 	entryLane := make(map[string]string, len(snap.entries))
 	for _, ent := range snap.entries {
+		if ent == nil || searchGate.blocked(ent) {
+			continue
+		}
 		if !includeSpawned && ent.isSpawned {
 			continue
 		}
@@ -70,13 +113,372 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 			}
 		}
 		laneID := laneIDForEntry(ent, snap)
+		if focusLane != "" && zoom == "l1" && !entryMatchesFocusLane(ent, laneID, focusLane, snap) {
+			continue
+		}
 		entryLane[ent.key] = laneID
-		laneCandidates[laneID] = append(laneCandidates[laneID], ent)
-		candidates = append(candidates, ent)
+		rawCandidates = append(rawCandidates, ent)
 	}
 
-	// Unify duplicate "topic:<slug>" swimlanes into "repo:<slug>" whenever both
-	// exist so identical projects (e.g. apinet, phasma) never split across lanes.
+	if zoom == "l0" {
+		return e.buildMacroTopicGraph(snap, gs, rawCandidates, entryLane, cutoff, now, maxLanes, maxNodes, searchGate)
+	}
+
+	// Collapse 1-turn prompt-edit abort revisions sharing Opening & Harness into surviving sibling's RevCount.
+	candidates, revCountByKey := e.collapsePromptEditRevisions(snap, gs, rawCandidates, includeSpawned || pq.FreeText != "", searchGate)
+
+	laneCandidates := make(map[string][]*catalogEntry)
+	for _, ent := range candidates {
+		laneID := entryLane[ent.key]
+		laneCandidates[laneID] = append(laneCandidates[laneID], ent)
+	}
+
+	// Unify duplicate "topic:<slug>" swimlanes into "repo:<slug>" whenever both exist.
+	unifyTopicAndRepoLanes(laneCandidates, entryLane)
+
+	laneIDs := rankGraphLaneIDs(laneCandidates, maxLanes)
+	allowedLanes := make(map[string]bool, len(laneIDs))
+	for _, id := range laneIDs {
+		allowedLanes[id] = true
+	}
+
+	inLanes := make([]*catalogEntry, 0, len(candidates))
+	for _, ent := range candidates {
+		if allowedLanes[entryLane[ent.key]] {
+			inLanes = append(inLanes, ent)
+		}
+	}
+	if len(inLanes) > maxNodes {
+		inLanes = selectGraphNodes(inLanes, laneIDs, entryLane, maxNodes)
+	}
+
+	sortEntriesChronological(inLanes)
+
+	spanStart, spanEnd := cutoff, now
+	if len(inLanes) > 0 {
+		if !inLanes[0].meta.Updated.IsZero() {
+			spanStart = inLanes[0].meta.Updated
+		}
+		if last := inLanes[len(inLanes)-1].meta.Updated; !last.IsZero() {
+			spanEnd = last
+		}
+	}
+
+	nodes := make([]GraphNode, 0, len(inLanes))
+	nodeByKey := make(map[string]*catalogEntry, len(inLanes))
+	nodeIDByKey := make(map[string]string, len(inLanes))
+	nodeIdxByID := make(map[string]int, len(inLanes))
+	plottedInLane := make(map[string]int, len(laneIDs))
+	for _, ent := range inLanes {
+		lane := entryLane[ent.key]
+		id := safeSessionID(ent.meta.ID)
+		nodeByKey[ent.key] = ent
+		nodeIDByKey[ent.key] = id
+		plottedInLane[lane]++
+
+		transOp, parentCnt := allowedCausalProvenance(ent, snap, gs, searchGate)
+		childCnt := countAllowedEntries(ent.childEntries, searchGate)
+		turnCnt := e.cachedTurnCount(snap, ent)
+
+		nodeIdxByID[id] = len(nodes)
+		nodes = append(nodes, GraphNode{
+			ID:           id,
+			ShortID:      ent.shortID,
+			Harness:      ent.meta.Harness,
+			HarnessColor: ent.harnessColor,
+			Lane:         lane,
+			Title:        ent.title,
+			Updated:      formatRFC3339(ent.meta.Updated),
+			Day:          formatDay(ent.meta.Updated),
+			Weight:       episodeWeight(ent),
+			ChildCount:   childCnt,
+			TouchedCount: len(ent.touchedSafe),
+			HasEdits:     ent.facetSet["kind:edits"],
+			TurnCount:    turnCnt,
+			TransmuteOp:  transOp,
+			ParentCount:  parentCnt,
+			RevCount:     revCountByKey[ent.key],
+			CanTransmute: canTransmuteGraphEntry(ent),
+		})
+	}
+
+	edges := buildGraphEdgesWithGlueAndGate(inLanes, entryLane, nodeByKey, nodeIDByKey, snap, gs, searchGate)
+
+	// Reconcile ParentCount & Subtrack after shared-Opening prefix_fork edges are emitted.
+	causalParentsOf := make(map[string]map[string]bool)
+	laneForkCount := make(map[string]int, len(laneIDs))
+	laneMergeNodes := make(map[string]map[string]bool, len(laneIDs))
+	for _, ed := range edges {
+		if !ed.Causal {
+			continue
+		}
+		if causalParentsOf[ed.ToID] == nil {
+			causalParentsOf[ed.ToID] = make(map[string]bool, 2)
+		}
+		causalParentsOf[ed.ToID][ed.FromID] = true
+		if dstIdx, ok := nodeIdxByID[ed.ToID]; ok {
+			dstLane := nodes[dstIdx].Lane
+			if ed.Kind == "merge" {
+				if laneMergeNodes[dstLane] == nil {
+					laneMergeNodes[dstLane] = make(map[string]bool)
+				}
+				laneMergeNodes[dstLane][ed.ToID] = true
+			} else {
+				laneForkCount[dstLane]++
+			}
+		}
+	}
+	for id, pset := range causalParentsOf {
+		if idx, ok := nodeIdxByID[id]; ok && len(pset) > nodes[idx].ParentCount {
+			nodes[idx].ParentCount = len(pset)
+		}
+	}
+	for i := range nodes {
+		if nodes[i].TransmuteOp == "merge" {
+			if laneMergeNodes[nodes[i].Lane] == nil {
+				laneMergeNodes[nodes[i].Lane] = make(map[string]bool)
+			}
+			laneMergeNodes[nodes[i].Lane][nodes[i].ID] = true
+		}
+	}
+
+	assignLaneSubtracks(nodes, edges)
+
+	lanes := make([]GraphLane, 0, len(laneIDs))
+	for _, id := range laneIDs {
+		if plottedInLane[id] == 0 {
+			continue
+		}
+		topicSlug := topicSlugForLane(id, snap)
+		var domain, board string
+		if pt := curatedTopicForLaneOrEntry(id, nil, snap); pt != nil {
+			domain = pt.domain
+			board = pt.board
+			if topicSlug == "" {
+				topicSlug = pt.slug
+			}
+		}
+		allInLane := laneCandidates[id]
+		lanes = append(lanes, GraphLane{
+			ID:         id,
+			Label:      id,
+			Count:      len(allInLane),
+			TopicSlug:  topicSlug,
+			Domain:     domain,
+			Board:      board,
+			ForkCount:  laneForkCount[id],
+			MergeCount: len(laneMergeNodes[id]),
+			Bins:       computeLaneBins(allInLane, spanStart, spanEnd),
+		})
+	}
+
+	breadcrumbs := []GraphBreadcrumb{
+		{Zoom: "l0", Label: "Domains"},
+		{Zoom: "l1", Label: "Episodes"},
+	}
+	if focusLane != "" {
+		breadcrumbs[1] = GraphBreadcrumb{
+			Zoom:      "l1",
+			Label:     cleanFocusLaneLabel(focusLane),
+			FocusLane: focusLane,
+		}
+	}
+
+	return GraphResponse{
+		Zoom:        "l1",
+		FocusLane:   focusLane,
+		Breadcrumbs: breadcrumbs,
+		DateStart:   formatDay(spanStart),
+		DateEnd:     formatDay(spanEnd),
+		Lanes:       lanes,
+		Nodes:       nodes,
+		Edges:       edges,
+	}
+}
+
+func countAllowedEntries(entries []*catalogEntry, gate *livePolicyGate) int {
+	n := 0
+	for _, ent := range entries {
+		if ent != nil && !gate.blocked(ent) {
+			n++
+		}
+	}
+	return n
+}
+
+func allowedCausalProvenance(ent *catalogEntry, snap *catalogSnapshot, gs *glueSnapshot, gate *livePolicyGate) (op string, parentCount int) {
+	if ent == nil {
+		return "", 0
+	}
+	parents := make(map[string]bool, 2)
+	if ent.parentKey != "" && ent.parentKey != ent.key && snap != nil {
+		if p := snap.byKey[ent.parentKey]; p != nil && !gate.blocked(p) {
+			parents[p.key] = true
+		}
+	}
+	var allowedTransmute []causalTransmuteEdge
+	if gs != nil {
+		for _, ce := range gs.transmuteIn[ent.key] {
+			if ce.from != nil && ce.from.key != ent.key && !gate.blocked(ce.from) {
+				parents[ce.from.key] = true
+				allowedTransmute = append(allowedTransmute, ce)
+			}
+		}
+	}
+	if len(allowedTransmute) > 1 {
+		op = "merge"
+	} else if len(allowedTransmute) == 1 {
+		single := allowedTransmute[0]
+		if single.op == "merge" {
+			// A second merge parent was policy-withheld or pruned -> never leak merge existence!
+			if single.fromTurn > 0 {
+				op = "fork"
+			} else {
+				op = "handoff"
+			}
+		} else {
+			op = single.op
+		}
+	}
+	return op, len(parents)
+}
+
+func (e *Engine) cachedTurnCount(snap *catalogSnapshot, ent *catalogEntry) int {
+	if e == nil || snap == nil || ent == nil {
+		return 0
+	}
+	sessKey := snap.stamp + "|" + ent.key
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.snippetCache {
+		if strings.HasPrefix(e.snippetCache[i].key, sessKey+"|") && e.snippetCache[i].val.totalTurns > 0 {
+			return e.snippetCache[i].val.totalTurns
+		}
+	}
+	for i := range e.sessionCache {
+		if e.sessionCache[i].key == sessKey && e.sessionCache[i].ok {
+			cnt := 0
+			for _, m := range e.sessionCache[i].session.Messages {
+				if m.Role == model.RoleUser {
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				return cnt
+			}
+		}
+	}
+	return 0
+}
+
+func (e *Engine) collapsePromptEditRevisions(
+	snap *catalogSnapshot,
+	gs *glueSnapshot,
+	raw []*catalogEntry,
+	disableCollapse bool,
+	gate *livePolicyGate,
+) ([]*catalogEntry, map[string]int) {
+	revCount := make(map[string]int)
+	if disableCollapse || len(raw) < 2 {
+		return raw, revCount
+	}
+
+	hasChild := make(map[string]bool)
+	for _, ent := range raw {
+		if ent.parentKey != "" {
+			hasChild[ent.parentKey] = true
+		}
+		if countAllowedEntries(ent.childEntries, gate) > 0 {
+			hasChild[ent.key] = true
+		}
+		if gs != nil {
+			for _, fc := range gs.forkChildren[ent.key] {
+				if fc != nil && !gate.blocked(fc) {
+					hasChild[ent.key] = true
+					break
+				}
+			}
+			for _, ce := range gs.transmuteOut[ent.key] {
+				if ce.to != nil && !gate.blocked(ce.to) {
+					hasChild[ent.key] = true
+					break
+				}
+			}
+		}
+	}
+
+	type openKey struct {
+		harness string
+		opening uint64
+	}
+	groups := make(map[openKey][]*catalogEntry)
+	for _, ent := range raw {
+		if ent.meta.Opening != 0 {
+			k := openKey{harness: ent.meta.Harness, opening: ent.meta.Opening}
+			groups[k] = append(groups[k], ent)
+		}
+	}
+	if len(groups) == 0 {
+		return raw, revCount
+	}
+
+	collapsed := make(map[string]bool)
+	for _, grp := range groups {
+		if len(grp) < 2 {
+			continue
+		}
+		sortEntriesChronological(grp)
+		for i := 0; i < len(grp)-1; i++ {
+			prev := grp[i]
+			next := grp[i+1]
+			if hasChild[prev.key] {
+				continue
+			}
+			if e.isPromptEditRevision(snap, prev, next) {
+				collapsed[prev.key] = true
+				revCount[next.key] += 1 + revCount[prev.key]
+			}
+		}
+	}
+	if len(collapsed) == 0 {
+		return raw, revCount
+	}
+	kept := make([]*catalogEntry, 0, len(raw)-len(collapsed))
+	for _, ent := range raw {
+		if !collapsed[ent.key] {
+			kept = append(kept, ent)
+		}
+	}
+	return kept, revCount
+}
+
+func (e *Engine) isPromptEditRevision(snap *catalogSnapshot, prev, next *catalogEntry) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	if next.meta.Words > 0 && prev.meta.Words > next.meta.Words {
+		return false
+	}
+	if prev.meta.Words > 0 && prev.meta.Words < 120 &&
+		!prev.meta.Updated.IsZero() && !next.meta.Updated.IsZero() {
+		if gap := next.meta.Updated.Sub(prev.meta.Updated); gap >= 0 && gap <= 15*time.Minute {
+			return true
+		}
+	}
+	if !prev.facetSet["kind:edits"] && !prev.meta.RanCommand && prev.meta.Counted > 0 && prev.meta.Counted <= 2 {
+		return true
+	}
+	if e != nil && snap != nil && prev.meta.Path != "" && (prev.meta.Counted <= 6 || prev.meta.Words < 400) {
+		if full, ok, err := e.loadSessionCached(snap.stamp, prev.meta.Harness, prev.meta.ID, prev.meta.Path); err == nil && ok {
+			if sp := inspect.BuildSpine(full); sp != nil && len(sp.Turns) <= 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func unifyTopicAndRepoLanes(laneCandidates map[string][]*catalogEntry, entryLane map[string]string) {
 	for id, ents := range laneCandidates {
 		slug, ok := strings.CutPrefix(id, "topic:")
 		if !ok || slug == "" {
@@ -91,11 +493,14 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 			delete(laneCandidates, id)
 		}
 	}
+}
 
-	// Rank top lanes by activity count; keep repo:unscoped strictly last.
+func rankGraphLaneIDs(laneCandidates map[string][]*catalogEntry, maxLanes int) []string {
 	laneIDs := make([]string, 0, len(laneCandidates))
-	for id := range laneCandidates {
-		laneIDs = append(laneIDs, id)
+	for id, ents := range laneCandidates {
+		if len(ents) > 0 {
+			laneIDs = append(laneIDs, id)
+		}
 	}
 	slices.SortFunc(laneIDs, func(a, b string) int {
 		if (a == unscopedLaneID) != (b == unscopedLaneID) {
@@ -112,97 +517,1036 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 	if len(laneIDs) > maxLanes {
 		laneIDs = laneIDs[:maxLanes]
 	}
+	return laneIDs
+}
 
-	allowedLanes := make(map[string]bool, len(laneIDs))
-	for _, id := range laneIDs {
-		allowedLanes[id] = true
-	}
-
-	// Keep candidates in top lanes; if truncating to maxNodes, guarantee each
-	// chosen lane keeps its top episode before filling remaining slots by weight
-	// + recency, and drop any lane that ends up with zero plotted nodes.
-	inLanes := make([]*catalogEntry, 0, len(candidates))
-	for _, ent := range candidates {
-		if allowedLanes[entryLane[ent.key]] {
-			inLanes = append(inLanes, ent)
-		}
-	}
-	if len(inLanes) > maxNodes {
-		inLanes = selectGraphNodes(inLanes, laneIDs, entryLane, maxNodes)
-	}
-
-	// Sort selected nodes chronologically oldest-first for clean left-to-right SVG layout.
-	slices.SortFunc(inLanes, func(a, b *catalogEntry) int {
+func sortEntriesChronological(entries []*catalogEntry) {
+	slices.SortFunc(entries, func(a, b *catalogEntry) int {
 		if !a.meta.Updated.Equal(b.meta.Updated) {
 			if a.meta.Updated.Before(b.meta.Updated) {
 				return -1
 			}
 			return 1
 		}
+		if !a.meta.Started.Equal(b.meta.Started) {
+			if a.meta.Started.Before(b.meta.Started) {
+				return -1
+			}
+			return 1
+		}
 		return strings.Compare(a.key, b.key)
 	})
+}
+
+func curatedTopicForLaneOrEntry(laneID string, ent *catalogEntry, snap *catalogSnapshot) *parsedTopic {
+	if snap == nil || len(snap.topics) == 0 {
+		return nil
+	}
+	if repo, ok := strings.CutPrefix(laneID, "repo:"); ok && repo != "" && repo != "unscoped" {
+		if t := snap.findTopicByToken(repo); t != nil {
+			return t
+		}
+		for i := range snap.topics {
+			if slices.Contains(snap.topics[i].c4Repos, repo) {
+				return &snap.topics[i]
+			}
+		}
+	}
+	if slug, ok := strings.CutPrefix(laneID, "topic:"); ok && slug != "" {
+		for i := range snap.topics {
+			if snap.topics[i].slug == slug {
+				return &snap.topics[i]
+			}
+		}
+		if t := snap.findTopicByToken(slug); t != nil {
+			return t
+		}
+	}
+	if ent != nil {
+		for i := range snap.topics {
+			if entryMatchesTopic(ent, snap.topics[i]) {
+				return &snap.topics[i]
+			}
+		}
+	}
+	return nil
+}
+
+func macroDomainLaneForEntry(ent *catalogEntry, baseLane string, snap *catalogSnapshot) (macroID, label, board, domain, topicSlug string) {
+	if pt := curatedTopicForLaneOrEntry(baseLane, ent, snap); pt != nil {
+		topicSlug = pt.slug
+		domain = pt.domain
+		board = pt.board
+		if pt.board != "" {
+			return "domain:" + pt.board, pt.board, board, domain, topicSlug
+		}
+		if pt.domain != "" {
+			domSlug := cleanSlug(pt.domain)
+			if domSlug == "" {
+				domSlug = pt.slug
+			}
+			return "domain:" + domSlug, pt.domain, board, domain, topicSlug
+		}
+		return "topic:" + pt.slug, "#" + pt.slug, board, domain, topicSlug
+	}
+	return baseLane, baseLane, "", "", topicSlugForLane(baseLane, snap)
+}
+
+func cleanFocusLaneLabel(focusLane string) string {
+	s := strings.TrimSpace(focusLane)
+	if ns, val, ok := strings.Cut(s, ":"); ok && ns != "" && val != "" {
+		switch ns {
+		case "domain", "board":
+			return val
+		case "topic":
+			if strings.HasPrefix(val, "#") {
+				return val
+			}
+			return "#" + val
+		case "repo":
+			return val
+		}
+	}
+	return s
+}
+
+func entryMatchesFocusLane(ent *catalogEntry, baseLane, focusLane string, snap *catalogSnapshot) bool {
+	fl := strings.TrimSpace(focusLane)
+	if fl == "" {
+		return true
+	}
+	fl = strings.TrimPrefix(fl, "cluster:")
+	if strings.EqualFold(baseLane, fl) {
+		return true
+	}
+	macroID, _, board, domain, topicSlug := macroDomainLaneForEntry(ent, baseLane, snap)
+	if strings.EqualFold(macroID, fl) {
+		return true
+	}
+	ns, val, hasColon := strings.Cut(fl, ":")
+	if !hasColon {
+		return strings.EqualFold(ent.primaryRepo, fl) || strings.EqualFold(topicSlug, fl)
+	}
+	switch strings.ToLower(ns) {
+	case "repo":
+		return strings.EqualFold(baseLane, "repo:"+val) || ent.facetSet["repo:"+strings.ToLower(val)] || strings.EqualFold(baseLane, "topic:"+val)
+	case "topic":
+		cleanVal := strings.TrimPrefix(strings.ToLower(val), "#")
+		return strings.EqualFold(topicSlug, cleanVal) || strings.EqualFold(baseLane, "topic:"+cleanVal) || ent.facetSet["topic:"+cleanVal] || strings.EqualFold(baseLane, "repo:"+cleanVal)
+	case "domain", "board":
+		if strings.HasPrefix(val, "#") {
+			return strings.EqualFold(board, val)
+		}
+		return strings.EqualFold(cleanSlug(domain), cleanSlug(val)) || strings.EqualFold(strings.TrimPrefix(board, "#"), val) || strings.EqualFold(topicSlug, val)
+	default:
+		return false
+	}
+}
+
+func (e *Engine) buildMacroTopicGraph(
+	snap *catalogSnapshot,
+	gs *glueSnapshot,
+	candidates []*catalogEntry,
+	entryLane map[string]string,
+	cutoff, now time.Time,
+	maxLanes, maxNodes int,
+	gate *livePolicyGate,
+) GraphResponse {
+	// Unify repo/topic base lanes first so sub-clusters never split a repo in two.
+	baseGroups := make(map[string][]*catalogEntry)
+	for _, ent := range candidates {
+		l := entryLane[ent.key]
+		baseGroups[l] = append(baseGroups[l], ent)
+	}
+	unifyTopicAndRepoLanes(baseGroups, entryLane)
+
+	type macroMeta struct {
+		label     string
+		board     string
+		domain    string
+		topicSlug string
+	}
+	macroCandidates := make(map[string][]*catalogEntry)
+	macroInfo := make(map[string]macroMeta)
+	entryMacro := make(map[string]string, len(candidates))
+
+	for _, ent := range candidates {
+		base := entryLane[ent.key]
+		mID, lbl, board, dom, tSlug := macroDomainLaneForEntry(ent, base, snap)
+		entryMacro[ent.key] = mID
+		macroCandidates[mID] = append(macroCandidates[mID], ent)
+		if _, exists := macroInfo[mID]; !exists {
+			macroInfo[mID] = macroMeta{label: lbl, board: board, domain: dom, topicSlug: tSlug}
+		}
+	}
+
+	macroIDs := rankGraphLaneIDs(macroCandidates, maxLanes)
+	allowedMacro := make(map[string]bool, len(macroIDs))
+	for _, id := range macroIDs {
+		allowedMacro[id] = true
+	}
+
+	kept := make([]*catalogEntry, 0, len(candidates))
+	for _, ent := range candidates {
+		if allowedMacro[entryMacro[ent.key]] {
+			kept = append(kept, ent)
+		}
+	}
+	sortEntriesChronological(kept)
 
 	spanStart, spanEnd := cutoff, now
-	if len(inLanes) > 0 {
-		if !inLanes[0].meta.Updated.IsZero() {
-			spanStart = inLanes[0].meta.Updated
+	if len(kept) > 0 {
+		if !kept[0].meta.Updated.IsZero() {
+			spanStart = kept[0].meta.Updated
 		}
-		if last := inLanes[len(inLanes)-1].meta.Updated; !last.IsZero() {
+		if last := kept[len(kept)-1].meta.Updated; !last.IsZero() {
 			spanEnd = last
 		}
 	}
 
-	// Build nodes and count plotted nodes per lane so zero empty ghost lanes ship.
-	nodes := make([]GraphNode, 0, len(inLanes))
-	nodeByKey := make(map[string]*catalogEntry, len(inLanes))
-	nodeIDByKey := make(map[string]string, len(inLanes))
-	plottedInLane := make(map[string]int, len(laneIDs))
-	for _, ent := range inLanes {
-		lane := entryLane[ent.key]
-		id := safeSessionID(ent.meta.ID)
-		nodeByKey[ent.key] = ent
-		nodeIDByKey[ent.key] = id
-		plottedInLane[lane]++
-		nodes = append(nodes, GraphNode{
-			ID:           id,
-			ShortID:      ent.shortID,
-			Harness:      ent.meta.Harness,
-			HarnessColor: ent.harnessColor,
-			Lane:         lane,
-			Title:        ent.title,
-			Updated:      formatRFC3339(ent.meta.Updated),
-			Day:          formatDay(ent.meta.Updated),
-			Weight:       episodeWeight(ent),
-			ChildCount:   len(ent.childEntries),
-			TouchedCount: len(ent.touchedSafe),
-			HasEdits:     ent.facetSet["kind:edits"],
-		})
+	// Build sub-clusters per (macroLane, baseLane) so each repo/topic inside a domain/board
+	// renders as a clickable constellation pill drilling directly into L1.
+	type clusterBucket struct {
+		id       string
+		macroID  string
+		baseLane string
+		entries  []*catalogEntry
+	}
+	var clusters []*clusterBucket
+	clusterByKey := make(map[string]*clusterBucket)
+	entryClusterID := make(map[string]string, len(kept))
+
+	for _, ent := range kept {
+		mID := entryMacro[ent.key]
+		bLane := entryLane[ent.key]
+		ck := mID + "\x00" + bLane
+		cb := clusterByKey[ck]
+		if cb == nil {
+			cid := "cluster:" + bLane
+			if bLane == unscopedLaneID {
+				cid = "cluster:" + mID
+			}
+			// Ensure unique cluster ID if two macro lanes ever reference same fallback.
+			for _, existing := range clusters {
+				if existing.id == cid {
+					cid = "cluster:" + mID + "/" + bLane
+					break
+				}
+			}
+			cb = &clusterBucket{
+				id:       cid,
+				macroID:  mID,
+				baseLane: bLane,
+			}
+			clusterByKey[ck] = cb
+			clusters = append(clusters, cb)
+		}
+		cb.entries = append(cb.entries, ent)
+		entryClusterID[ent.key] = cb.id
 	}
 
-	lanes := make([]GraphLane, 0, len(laneIDs))
-	for _, id := range laneIDs {
-		if plottedInLane[id] == 0 {
+	if len(clusters) > maxNodes {
+		slices.SortFunc(clusters, func(a, b *clusterBucket) int {
+			return cmp.Compare(len(b.entries), len(a.entries))
+		})
+		clusters = clusters[:maxNodes]
+	}
+
+	activeClusterID := make(map[string]bool, len(clusters))
+	nodes := make([]GraphNode, 0, len(clusters))
+	plottedInMacro := make(map[string]int, len(macroIDs))
+	macroForks := make(map[string]int, len(macroIDs))
+	macroMerges := make(map[string]int, len(macroIDs))
+
+	for _, cb := range clusters {
+		if len(cb.entries) == 0 {
 			continue
 		}
-		topicSlug := topicSlugForLane(id, snap)
-		allInLane := laneCandidates[id]
-		lanes = append(lanes, GraphLane{
-			ID:        id,
-			Label:     id,
-			Count:     len(allInLane),
-			TopicSlug: topicSlug,
-			Bins:      computeLaneBins(allInLane, spanStart, spanEnd),
+		activeClusterID[cb.id] = true
+		plottedInMacro[cb.macroID]++
+
+		latest := cb.entries[len(cb.entries)-1].meta.Updated
+		harnessCounts := make(map[string]int, 4)
+		topHarness := cb.entries[len(cb.entries)-1].meta.Harness
+		topHarnessColor := cb.entries[len(cb.entries)-1].harnessColor
+		touchedSet := make(map[string]bool, 16)
+		hasEdits := false
+		weightSum := 0
+		forkCnt := 0
+		mergeCnt := 0
+
+		for _, ent := range cb.entries {
+			harnessCounts[ent.meta.Harness]++
+			if harnessCounts[ent.meta.Harness] > harnessCounts[topHarness] {
+				topHarness = ent.meta.Harness
+				topHarnessColor = ent.harnessColor
+			}
+			for _, tf := range ent.touchedSafe {
+				touchedSet[tf] = true
+			}
+			if ent.facetSet["kind:edits"] {
+				hasEdits = true
+			}
+			weightSum += episodeWeight(ent)
+			op, pCnt := allowedCausalProvenance(ent, snap, gs, gate)
+			if op == "merge" || pCnt > 1 {
+				mergeCnt++
+			} else if op == "fork" || op == "handoff" || pCnt == 1 {
+				forkCnt++
+			}
+		}
+		macroForks[cb.macroID] += forkCnt
+		macroMerges[cb.macroID] += mergeCnt
+
+		cleanName := cleanFocusLaneLabel(cb.baseLane)
+		weight := min(100, max(4, len(cb.entries)*8+weightSum/max(1, len(cb.entries))/2))
+		nodes = append(nodes, GraphNode{
+			ID:           cb.id,
+			ShortID:      cb.baseLane,
+			Harness:      topHarness,
+			HarnessColor: topHarnessColor,
+			Lane:         cb.macroID,
+			Title:        fmt.Sprintf("%s · %d sessions", cleanName, len(cb.entries)),
+			Updated:      formatRFC3339(latest),
+			Day:          formatDay(latest),
+			Weight:       weight,
+			ChildCount:   len(cb.entries),
+			TouchedCount: len(touchedSet),
+			HasEdits:     hasEdits,
+			ParentCount:  forkCnt + mergeCnt,
 		})
 	}
 
-	gs := e.getGlueSnapshot(snap)
-	edges := buildGraphEdgesWithGlue(inLanes, entryLane, nodeByKey, nodeIDByKey, snap, gs)
+	// Aggregate episode-level edges across distinct clusters into weighted domain bridges.
+	epNodeByKey := make(map[string]*catalogEntry, len(kept))
+	epIDByKey := make(map[string]string, len(kept))
+	keyByEpID := make(map[string]string, len(kept))
+	for _, ent := range kept {
+		if activeClusterID[entryClusterID[ent.key]] {
+			id := safeSessionID(ent.meta.ID)
+			epNodeByKey[ent.key] = ent
+			epIDByKey[ent.key] = id
+			keyByEpID[id] = ent.key
+		}
+	}
+	rawEdges := buildGraphEdgesWithGlueAndGate(kept, entryLane, epNodeByKey, epIDByKey, snap, gs, gate)
+
+	type bridgeAgg struct {
+		fromID string
+		toID   string
+		kind   string
+		causal bool
+		weight int
+	}
+	edgePriority := func(kind string) int {
+		switch kind {
+		case "merge":
+			return 6
+		case "foster":
+			return 5
+		case "lineage":
+			return 4
+		case "citation":
+			return 3
+		case "glue":
+			return 2
+		default:
+			return 1
+		}
+	}
+	bridges := make(map[string]*bridgeAgg)
+	var bridgeOrder []string
+	for _, ed := range rawEdges {
+		cFrom := entryClusterID[keyByEpID[ed.FromID]]
+		cTo := entryClusterID[keyByEpID[ed.ToID]]
+		if cFrom == "" || cTo == "" || cFrom == cTo {
+			continue
+		}
+		bk := cFrom + "\x00" + cTo
+		agg := bridges[bk]
+		if agg == nil {
+			agg = &bridgeAgg{fromID: cFrom, toID: cTo, kind: ed.Kind, causal: ed.Causal}
+			bridges[bk] = agg
+			bridgeOrder = append(bridgeOrder, bk)
+		}
+		agg.weight++
+		if ed.Causal {
+			agg.causal = true
+		}
+		if edgePriority(ed.Kind) > edgePriority(agg.kind) {
+			agg.kind = ed.Kind
+		}
+	}
+
+	edges := make([]GraphEdge, 0, len(bridgeOrder))
+	for _, bk := range bridgeOrder {
+		agg := bridges[bk]
+		edges = append(edges, GraphEdge{
+			FromID: agg.fromID,
+			ToID:   agg.toID,
+			Kind:   agg.kind,
+			Causal: agg.causal,
+			Weight: agg.weight,
+		})
+	}
+
+	lanes := make([]GraphLane, 0, len(macroIDs))
+	for _, mID := range macroIDs {
+		if plottedInMacro[mID] == 0 {
+			continue
+		}
+		info := macroInfo[mID]
+		ents := macroCandidates[mID]
+		lanes = append(lanes, GraphLane{
+			ID:         mID,
+			Label:      info.label,
+			Count:      len(ents),
+			TopicSlug:  info.topicSlug,
+			Domain:     info.domain,
+			Board:      info.board,
+			ForkCount:  macroForks[mID],
+			MergeCount: macroMerges[mID],
+			Bins:       computeLaneBins(ents, spanStart, spanEnd),
+		})
+	}
+
 	return GraphResponse{
-		DateStart: formatDay(spanStart),
-		DateEnd:   formatDay(spanEnd),
-		Lanes:     lanes,
-		Nodes:     nodes,
-		Edges:     edges,
+		Zoom:        "l0",
+		Breadcrumbs: []GraphBreadcrumb{{Zoom: "l0", Label: "Domains"}},
+		DateStart:   formatDay(spanStart),
+		DateEnd:     formatDay(spanEnd),
+		Lanes:       lanes,
+		Nodes:       nodes,
+		Edges:       edges,
+	}
+}
+
+func (e *Engine) buildSessionTurnDAG(
+	snap *catalogSnapshot,
+	req GraphRequest,
+	searchGate, inspectGate *livePolicyGate,
+) GraphResponse {
+	empty := GraphResponse{
+		Zoom:  "l2",
+		Lanes: []GraphLane{},
+		Nodes: []GraphNode{},
+		Edges: []GraphEdge{},
+	}
+	focusID := strings.TrimSpace(req.FocusID)
+	if focusID == "" || snap == nil {
+		return empty
+	}
+	gs := e.getGlueSnapshot(snap)
+	ent, hasTarget := resolveInspectTarget(snap, gs, focusID, req.FocusHarness, focusID)
+	if !hasTarget || ent == nil || searchGate.blocked(ent) || inspectGate.blocked(ent) {
+		return empty
+	}
+
+	var rawMsgs []model.Message
+	if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
+		rawMsgs = full.Messages
+	}
+
+	redactedMsgs := make([]model.Message, len(rawMsgs))
+	for i, m := range rawMsgs {
+		if m.Role == model.RoleWrote {
+			redactedMsgs[i] = model.Message{Time: m.Time}
+			continue
+		}
+		redactedMsgs[i] = model.Message{
+			Role: m.Role,
+			Text: safeText(m.Text),
+			Time: m.Time,
+		}
+	}
+
+	safeID := safeSessionID(ent.meta.ID)
+	sanitized := model.Session{
+		ID:       safeID,
+		Harness:  ent.meta.Harness,
+		Project:  ent.projectSafe,
+		Title:    ent.title,
+		Started:  ent.meta.Started,
+		Updated:  ent.meta.Updated,
+		Messages: redactedMsgs,
+	}
+
+	spine := inspect.BuildSpine(sanitized)
+	state := inspect.BuildState(sanitized)
+	var spineTurns []inspect.SpineTurn
+	if spine != nil {
+		spineTurns = spine.Turns
+	}
+	var compactions []inspect.CompactionEntry
+	if state != nil {
+		compactions = state.Compactions
+	}
+
+	totalTurns := len(spineTurns)
+	compactionCount := len(compactions)
+
+	// Map policy-allowed fork/transmute/subagent children to exact 1-based spine turn T_k.
+	forksByTurn := make(map[int][]GraphTurnChild)
+	seenForkChild := make(map[string]bool)
+	attachFork := func(turnNum int, ch *catalogEntry, kind string) {
+		if ch == nil || ch.key == ent.key || seenForkChild[ch.key] || searchGate.blocked(ch) {
+			return
+		}
+		seenForkChild[ch.key] = true
+		if turnNum < 1 {
+			turnNum = max(1, totalTurns)
+		} else if totalTurns > 0 && turnNum > totalTurns {
+			turnNum = totalTurns
+		}
+		forksByTurn[turnNum] = append(forksByTurn[turnNum], GraphTurnChild{
+			ID:      safeSessionID(ch.meta.ID),
+			ShortID: ch.shortID,
+			Harness: ch.meta.Harness,
+			Title:   ch.title,
+			Kind:    kind,
+		})
+	}
+
+	matchTurnForChild := func(ch *catalogEntry) int {
+		if totalTurns == 0 {
+			return 1
+		}
+		// 1. Exact ID / shortID mention inside turn message span (e.g. invoke_subagent result).
+		for idx, st := range spineTurns {
+			endSeq := len(redactedMsgs)
+			if idx+1 < len(spineTurns) {
+				endSeq = spineTurns[idx+1].UserSeq
+			}
+			for seq := max(0, st.UserSeq); seq < min(endSeq, len(redactedMsgs)); seq++ {
+				txt := redactedMsgs[seq].Text
+				if txt == "" {
+					continue
+				}
+				if (len(ch.meta.ID) >= 6 && strings.Contains(txt, ch.meta.ID)) ||
+					(len(ch.shortID) >= 6 && strings.Contains(txt, ch.shortID)) {
+					return st.Turn
+				}
+			}
+		}
+		// 2. Timestamp window [turnStart_k, nextTurnStart).
+		chTime := ch.meta.Started
+		if chTime.IsZero() {
+			chTime = ch.meta.Updated
+		}
+		if !chTime.IsZero() {
+			bestTurn := 0
+			for _, st := range spineTurns {
+				if st.Time != nil && !st.Time.IsZero() && !st.Time.After(chTime) {
+					bestTurn = st.Turn
+				}
+			}
+			if bestTurn > 0 {
+				return bestTurn
+			}
+		}
+		return totalTurns
+	}
+
+	if gs != nil {
+		for _, ce := range gs.transmuteOut[ent.key] {
+			if ce.to == nil || searchGate.blocked(ce.to) {
+				continue
+			}
+			turnAnchor := ce.fromTurn
+			if turnAnchor <= 0 {
+				turnAnchor = matchTurnForChild(ce.to)
+			}
+			kind := "transmute"
+			dstOp, dstParents := allowedCausalProvenance(ce.to, snap, gs, searchGate)
+			if dstOp == "merge" && dstParents > 1 {
+				kind = "merge"
+			} else if ce.op == "fork" && ce.to.meta.Harness == ent.meta.Harness {
+				kind = "fork"
+			}
+			attachFork(turnAnchor, ce.to, kind)
+		}
+		for _, fc := range gs.forkChildren[ent.key] {
+			attachFork(matchTurnForChild(fc), fc, "fork")
+		}
+	}
+	for _, ch := range ent.childEntries {
+		kind := "subagent"
+		if !ch.isSpawned {
+			kind = "fork"
+		}
+		attachFork(matchTurnForChild(ch), ch, kind)
+	}
+
+	items := make([]rawL2SeqItem, 0, totalTurns+compactionCount)
+	for i, c := range compactions {
+		items = append(items, rawL2SeqItem{
+			seq: c.Seq,
+			node: GraphTurnNode{
+				Turn:    0,
+				NodeID:  fmt.Sprintf("c:%d", i+1),
+				Kind:    "compaction",
+				Time:    formatRFC3339(c.Time),
+				Summary: clipCleanGraphPreview(c.SummaryText, 220),
+			},
+		})
+	}
+	for idx, st := range spineTurns {
+		endSeq := len(rawMsgs)
+		if idx+1 < len(spineTurns) {
+			endSeq = spineTurns[idx+1].UserSeq
+		}
+		hasEdits, hadError, editedFiles := summarizeTurnSpanEffects(rawMsgs, redactedMsgs, max(0, st.UserSeq), min(endSeq, len(rawMsgs)))
+		if totalTurns == 1 && !hasEdits && ent.facetSet["kind:edits"] {
+			hasEdits = true
+			for _, tf := range ent.touchedSafe {
+				if len(editedFiles) < 4 {
+					editedFiles = append(editedFiles, tf)
+				}
+			}
+		}
+		var ts string
+		if st.Time != nil && !st.Time.IsZero() {
+			ts = formatRFC3339(*st.Time)
+		}
+		items = append(items, rawL2SeqItem{
+			seq: st.UserSeq,
+			node: GraphTurnNode{
+				Turn:        st.Turn,
+				NodeID:      fmt.Sprintf("t:%d", st.Turn),
+				Kind:        "turn",
+				Time:        ts,
+				UserText:    clipCleanGraphPreview(st.UserPrompt, 180),
+				AssistText:  clipCleanGraphPreview(st.AssistantAnswer, 220),
+				ToolCalls:   st.ToolCallCount,
+				HasEdits:    hasEdits,
+				HadError:    hadError,
+				EditedFiles: editedFiles,
+				Forks:       forksByTurn[st.Turn],
+			},
+		})
+	}
+
+	// If session had zero parsed turns/compactions but had attached forks, emit synthetic T1 anchor.
+	if len(items) == 0 && len(forksByTurn[1]) > 0 {
+		items = append(items, rawL2SeqItem{
+			seq: 0,
+			node: GraphTurnNode{
+				Turn:     1,
+				NodeID:   "t:1",
+				Kind:     "turn",
+				Time:     formatRFC3339(ent.meta.Updated),
+				UserText: clipCleanGraphPreview(ent.title, 180),
+				Forks:    forksByTurn[1],
+			},
+		})
+		totalTurns = 1
+	}
+
+	slices.SortStableFunc(items, func(a, b rawL2SeqItem) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+
+	turns := boundL2TurnNodes(items)
+
+	laneID := strings.TrimSpace(req.FocusLane)
+	if laneID == "" {
+		laneID = laneIDForEntry(ent, snap)
+	}
+	canTransmute := canTransmuteGraphEntry(ent)
+
+	nodes := make([]GraphNode, 0, len(turns)+len(seenForkChild))
+	edges := make([]GraphEdge, 0, len(turns)+len(seenForkChild))
+	prevNodeID := ""
+	for _, tn := range turns {
+		title := tn.UserText
+		if tn.Kind == "compaction" {
+			title = tn.Summary
+		} else if title == "" {
+			title = tn.AssistText
+		}
+		nodes = append(nodes, GraphNode{
+			ID:           tn.NodeID,
+			ShortID:      tn.NodeID,
+			Harness:      ent.meta.Harness,
+			HarnessColor: ent.harnessColor,
+			Lane:         laneID,
+			Title:        clipRunes(title, 48),
+			Updated:      tn.Time,
+			Weight:       max(1, tn.ToolCalls*4+10),
+			ChildCount:   len(tn.Forks),
+			TouchedCount: len(tn.EditedFiles),
+			HasEdits:     tn.HasEdits,
+			CanTransmute: canTransmute && tn.Kind == "turn",
+			Subtrack:     0,
+		})
+		if prevNodeID != "" {
+			edges = append(edges, GraphEdge{
+				FromID: prevNodeID,
+				ToID:   tn.NodeID,
+				Kind:   "lineage",
+				Causal: true,
+				Op:     tn.Kind,
+			})
+		}
+		prevNodeID = tn.NodeID
+
+		for _, fk := range tn.Forks {
+			fkNodeID := "fork:" + fk.ID
+			nodes = append(nodes, GraphNode{
+				ID:           fkNodeID,
+				ShortID:      fk.ShortID,
+				Harness:      fk.Harness,
+				HarnessColor: harnesscolor.Hex(fk.Harness),
+				Lane:         laneID,
+				Title:        fk.Title,
+				Updated:      tn.Time,
+				Weight:       18,
+				Subtrack:     1,
+			})
+			edgeKind := "lineage"
+			switch fk.Kind {
+			case "transmute":
+				edgeKind = "foster"
+			case "merge":
+				edgeKind = "merge"
+			}
+			edges = append(edges, GraphEdge{
+				FromID:   tn.NodeID,
+				ToID:     fkNodeID,
+				Kind:     edgeKind,
+				FromTurn: tn.Turn,
+				Causal:   true,
+				Op:       fk.Kind,
+			})
+		}
+	}
+
+	lanes := []GraphLane{}
+	if len(turns) > 0 {
+		lanes = append(lanes, GraphLane{
+			ID:        laneID,
+			Label:     ent.title,
+			Count:     totalTurns,
+			TopicSlug: topicSlugForLane(laneID, snap),
+			ForkCount: len(seenForkChild),
+			Bins:      make([]int, graphLaneBinCount),
+		})
+	}
+
+	startDay := formatDay(ent.meta.Started)
+	endDay := formatDay(ent.meta.Updated)
+	if startDay == "" {
+		startDay = endDay
+	}
+
+	return GraphResponse{
+		Zoom:         "l2",
+		FocusLane:    laneID,
+		FocusHarness: ent.meta.Harness,
+		FocusID:      safeID,
+		FocusShortID: ent.shortID,
+		FocusTitle:   ent.title,
+		FocusProject: ent.projectSafe,
+		CanTransmute: canTransmute,
+		Breadcrumbs: []GraphBreadcrumb{
+			{Zoom: "l0", Label: "Domains"},
+			{Zoom: "l1", Label: cleanFocusLaneLabel(laneID), FocusLane: laneID},
+			{Zoom: "l2", Label: ent.shortID, FocusLane: laneID, FocusHarness: ent.meta.Harness, FocusID: safeID},
+		},
+		DateStart:       startDay,
+		DateEnd:         endDay,
+		Lanes:           lanes,
+		Nodes:           nodes,
+		Edges:           edges,
+		Turns:           turns,
+		TotalTurns:      totalTurns,
+		CompactionCount: compactionCount,
+	}
+}
+
+func clipCleanGraphPreview(raw string, maxRunes int) string {
+	clean := safeLine(stripQuotedSessionBlocks(stripRecallBlocks(raw)))
+	return clipRunes(strings.TrimSpace(clean), maxRunes)
+}
+
+func summarizeTurnSpanEffects(rawMsgs, redactedMsgs []model.Message, startSeq, endSeq int) (hasEdits, hadError bool, editedFiles []string) {
+	seenFile := make(map[string]bool, 4)
+	addFile := func(token string) {
+		if len(editedFiles) >= 4 {
+			return
+		}
+		sp := safePath(strings.Trim(token, "`\"',;:()[]"))
+		if sp == "" || (!strings.ContainsRune(sp, '.') && !strings.ContainsRune(sp, '/')) {
+			return
+		}
+		if !seenFile[sp] {
+			seenFile[sp] = true
+			editedFiles = append(editedFiles, sp)
+		}
+	}
+	for seq := startSeq; seq < endSeq; seq++ {
+		rm := rawMsgs[seq]
+		switch rm.Role {
+		case sources.RoleEdit, sources.RoleWrote:
+			hasEdits = true
+			for line := range strings.SplitSeq(rm.Text, "\n") {
+				if fields := strings.Fields(line); len(fields) > 0 {
+					addFile(fields[0])
+				}
+			}
+		case sources.RoleFiles:
+			if hasEdits && len(editedFiles) < 4 {
+				for line := range strings.SplitSeq(rm.Text, "\n") {
+					for tok := range strings.FieldsSeq(line) {
+						addFile(tok)
+					}
+				}
+			}
+		case sources.RoleToolOutput, model.RoleTool:
+			txt := redactedMsgs[seq].Text
+			for line := range strings.SplitSeq(txt, "\n") {
+				tr := strings.TrimSpace(line)
+				if tr == "" {
+					continue
+				}
+				if _, ok := index.FrictionLine(tr); ok || isTurnToolErrorLine(tr) {
+					hadError = true
+					break
+				}
+			}
+		}
+	}
+	return hasEdits, hadError, editedFiles
+}
+
+func isTurnToolErrorLine(line string) bool {
+	low := strings.ToLower(line)
+	return strings.HasPrefix(low, "fail:") ||
+		strings.HasPrefix(low, "error:") ||
+		strings.HasPrefix(low, "fatal:") ||
+		strings.HasPrefix(low, "panic:") ||
+		strings.Contains(low, "panic: runtime error") ||
+		strings.HasPrefix(low, "exit status ")
+}
+
+type rawL2SeqItem struct {
+	seq  int
+	node GraphTurnNode
+}
+
+func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	var selected []GraphTurnNode
+	if n <= maxL2TurnNodes {
+		selected = make([]GraphTurnNode, n)
+		for i := range items {
+			selected[i] = items[i].node
+		}
+	} else {
+		keep := make([]bool, n)
+		kept := 0
+		mark := func(i int) {
+			if i >= 0 && i < n && !keep[i] && kept < maxL2TurnNodes {
+				keep[i] = true
+				kept++
+			}
+		}
+		// Priority 1: compaction milestones and turns with branching forks.
+		for i := range items {
+			if items[i].node.Kind == "compaction" || len(items[i].node.Forks) > 0 {
+				mark(i)
+			}
+		}
+		// Priority 2: opening 16 landmarks and trailing 64 live turns.
+		for i := 0; i < min(16, n); i++ {
+			mark(i)
+		}
+		for i := max(0, n-64); i < n; i++ {
+			mark(i)
+		}
+		// Priority 3: turns with edits or errors, newest-first.
+		for i := n - 1; i >= 0 && kept < maxL2TurnNodes; i-- {
+			if items[i].node.HasEdits || items[i].node.HadError {
+				mark(i)
+			}
+		}
+		// Fill remaining slots from newest turns.
+		for i := n - 1; i >= 0 && kept < maxL2TurnNodes; i-- {
+			mark(i)
+		}
+		selected = make([]GraphTurnNode, 0, kept)
+		for i := range items {
+			if keep[i] {
+				selected = append(selected, items[i].node)
+			}
+		}
+	}
+
+	// Enforce strict < 24 KiB text budget across single-line previews so total L2 JSON stays < 120 KiB.
+	ptrs := make([]*string, 0, len(selected)*3)
+	totalBytes := 0
+	for i := range selected {
+		for _, p := range []*string{&selected[i].UserText, &selected[i].AssistText, &selected[i].Summary} {
+			if len(*p) > 0 {
+				ptrs = append(ptrs, p)
+				totalBytes += len(*p)
+			}
+		}
+	}
+	if totalBytes > maxL2WireStringBytes && len(ptrs) > 0 {
+		perFieldMax := max(24, maxL2WireStringBytes/len(ptrs))
+		for _, p := range ptrs {
+			if len(*p) > perFieldMax {
+				*p = clipRunes(*p, perFieldMax)
+			}
+		}
+	}
+	return selected
+}
+
+func assignLaneSubtracks(nodes []GraphNode, edges []GraphEdge) {
+	if len(nodes) == 0 {
+		return
+	}
+	laneNodeIndices := make(map[string][]int)
+	nodeLane := make(map[string]string, len(nodes))
+	for i := range nodes {
+		laneNodeIndices[nodes[i].Lane] = append(laneNodeIndices[nodes[i].Lane], i)
+		nodeLane[nodes[i].ID] = nodes[i].Lane
+	}
+
+	hasAnyCausal := make(map[string]bool)
+	sameLaneChildren := make(map[string][]string)
+	sameLaneParents := make(map[string][]string)
+	for _, ed := range edges {
+		if !ed.Causal {
+			continue
+		}
+		hasAnyCausal[ed.FromID] = true
+		hasAnyCausal[ed.ToID] = true
+		if nodeLane[ed.FromID] != "" && nodeLane[ed.FromID] == nodeLane[ed.ToID] {
+			if !slices.Contains(sameLaneChildren[ed.FromID], ed.ToID) {
+				sameLaneChildren[ed.FromID] = append(sameLaneChildren[ed.FromID], ed.ToID)
+			}
+			if !slices.Contains(sameLaneParents[ed.ToID], ed.FromID) {
+				sameLaneParents[ed.ToID] = append(sameLaneParents[ed.ToID], ed.FromID)
+			}
+		}
+	}
+
+	for _, indices := range laneNodeIndices {
+		posInLane := make(map[string]int, len(indices))
+		for localPos, globalIdx := range indices {
+			posInLane[nodes[globalIdx].ID] = localPos
+		}
+
+		reservedUntil := [maxSubtrackCount]int{-1, -1, -1, -1, -1}
+		assignedTrack := make(map[string]int, len(indices))
+		hasAssigned := make(map[string]bool, len(indices))
+
+		for localPos, globalIdx := range indices {
+			nid := nodes[globalIdx].ID
+			for s := 0; s < maxSubtrackCount; s++ {
+				if reservedUntil[s] < localPos {
+					reservedUntil[s] = -1
+				}
+			}
+			if !hasAnyCausal[nid] {
+				nodes[globalIdx].Subtrack = 0
+				continue
+			}
+
+			var earlierParents []string
+			for _, pid := range sameLaneParents[nid] {
+				if pPos, ok := posInLane[pid]; ok && pPos < localPos {
+					earlierParents = append(earlierParents, pid)
+				}
+			}
+
+			myTrack := 0
+			if len(earlierParents) >= 2 {
+				// Merge node collapses onto lowest incoming parent track and releases higher tracks.
+				minTrack := maxSubtrackCount - 1
+				for _, pid := range earlierParents {
+					pTrack := nodes[indices[posInLane[pid]]].Subtrack
+					if pTrack < minTrack {
+						minTrack = pTrack
+					}
+				}
+				myTrack = minTrack
+				for _, pid := range earlierParents {
+					pTrack := nodes[indices[posInLane[pid]]].Subtrack
+					if pTrack > myTrack && reservedUntil[pTrack] <= localPos {
+						reservedUntil[pTrack] = -1
+					}
+				}
+			} else if hasAssigned[nid] {
+				myTrack = assignedTrack[nid]
+			} else {
+				picked := -1
+				for s := 0; s < maxSubtrackCount; s++ {
+					if reservedUntil[s] < localPos {
+						picked = s
+						break
+					}
+				}
+				if picked < 0 {
+					picked = localPos % maxSubtrackCount
+				}
+				myTrack = picked
+			}
+
+			nodes[globalIdx].Subtrack = myTrack
+			if reservedUntil[myTrack] <= localPos {
+				reservedUntil[myTrack] = -1
+			}
+
+			var laterChildren []string
+			for _, cid := range sameLaneChildren[nid] {
+				if cPos, ok := posInLane[cid]; ok && cPos > localPos {
+					laterChildren = append(laterChildren, cid)
+				}
+			}
+			slices.SortFunc(laterChildren, func(a, b string) int {
+				return cmp.Compare(posInLane[a], posInLane[b])
+			})
+
+			for childOrd, cid := range laterChildren {
+				cPos := posInLane[cid]
+				if childOrd == 0 {
+					if !hasAssigned[cid] || myTrack < assignedTrack[cid] {
+						assignedTrack[cid] = myTrack
+						hasAssigned[cid] = true
+					}
+					if cPos > reservedUntil[myTrack] {
+						reservedUntil[myTrack] = cPos
+					}
+					continue
+				}
+				// Secondary fork takes lowest free subtrack s' != myTrack.
+				secTrack := -1
+				for s := 0; s < maxSubtrackCount; s++ {
+					if s != myTrack && reservedUntil[s] <= localPos {
+						secTrack = s
+						break
+					}
+				}
+				if secTrack < 0 {
+					secTrack = (myTrack + childOrd) % maxSubtrackCount
+				}
+				if !hasAssigned[cid] {
+					assignedTrack[cid] = secTrack
+					hasAssigned[cid] = true
+				}
+				t := assignedTrack[cid]
+				if cPos > reservedUntil[t] {
+					reservedUntil[t] = cPos
+				}
+			}
+		}
 	}
 }
 
@@ -231,7 +1575,6 @@ func selectGraphNodes(inLanes []*catalogEntry, laneIDs []string, entryLane map[s
 	})
 	picked := make([]*catalogEntry, 0, maxNodes)
 	pickedKey := make(map[string]bool, maxNodes)
-	// Seed one highest-signal node per chosen lane when budget permits.
 	laneSeeded := make(map[string]bool, len(laneIDs))
 	for _, ent := range inLanes {
 		if len(picked) >= maxNodes {
@@ -304,6 +1647,11 @@ func topicSlugForLane(laneID string, snap *catalogSnapshot) string {
 		if t := snap.findTopicByToken(repo); t != nil {
 			return t.slug
 		}
+		for i := range snap.topics {
+			if slices.Contains(snap.topics[i].c4Repos, repo) {
+				return snap.topics[i].slug
+			}
+		}
 		return ""
 	}
 	if slug, ok := strings.CutPrefix(laneID, "topic:"); ok {
@@ -344,13 +1692,31 @@ func episodeWeight(ent *catalogEntry) int {
 }
 
 func buildGraphEdges(ordered []*catalogEntry, entryLane map[string]string, nodeByKey map[string]*catalogEntry, nodeIDByKey map[string]string) []GraphEdge {
-	return buildGraphEdgesWithGlue(ordered, entryLane, nodeByKey, nodeIDByKey, nil, nil)
+	return buildGraphEdgesWithGlueAndGate(ordered, entryLane, nodeByKey, nodeIDByKey, nil, nil, nil)
 }
 
 func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]string, nodeByKey map[string]*catalogEntry, nodeIDByKey map[string]string, snap *catalogSnapshot, gs *glueSnapshot) []GraphEdge {
+	return buildGraphEdgesWithGlueAndGate(ordered, entryLane, nodeByKey, nodeIDByKey, snap, gs, nil)
+}
+
+func buildGraphEdgesWithGlueAndGate(
+	ordered []*catalogEntry,
+	entryLane map[string]string,
+	nodeByKey map[string]*catalogEntry,
+	nodeIDByKey map[string]string,
+	snap *catalogSnapshot,
+	gs *glueSnapshot,
+	gate *livePolicyGate,
+) []GraphEdge {
 	edges := make([]GraphEdge, 0, len(ordered))
 	seen := make(map[string]bool)
 	seenUndirectedPair := make(map[string]bool)
+	isBlocked := func(ent *catalogEntry) bool {
+		if ent == nil {
+			return true
+		}
+		return gate != nil && gate.blocked(ent)
+	}
 	markPair := func(a, b string) {
 		if a > b {
 			a, b = b, a
@@ -363,49 +1729,132 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 		}
 		return seenUndirectedPair[a+"\x00"+b]
 	}
-	addEdge := func(fromID, toID, kind string) {
-		if fromID == "" || toID == "" || fromID == toID {
+	addStructuredEdge := func(ed GraphEdge) {
+		if ed.FromID == "" || ed.ToID == "" || ed.FromID == ed.ToID {
 			return
 		}
-		k := fromID + "\x00" + toID + "\x00" + kind
+		k := fmt.Sprintf("%s\x00%s\x00%s\x00%d", ed.FromID, ed.ToID, ed.Kind, ed.FromTurn)
 		if !seen[k] {
 			seen[k] = true
-			markPair(fromID, toID)
-			edges = append(edges, GraphEdge{FromID: fromID, ToID: toID, Kind: kind})
+			markPair(ed.FromID, ed.ToID)
+			edges = append(edges, ed)
 		}
 	}
 
-	// 1. Explicit lineage (parent -> child / fork) and shared Opening fingerprint.
+	// 1a. Explicit [deja-transmute] causal foster & multi-parent merge edges (never drop 2nd merge parent!).
+	if gs != nil {
+		for _, ent := range ordered {
+			if isBlocked(ent) {
+				continue
+			}
+			inEdges := gs.transmuteIn[ent.key]
+			if len(inEdges) == 0 {
+				continue
+			}
+			allowedIn := make([]causalTransmuteEdge, 0, len(inEdges))
+			for _, ce := range inEdges {
+				if ce.from != nil && !isBlocked(ce.from) {
+					allowedIn = append(allowedIn, ce)
+				}
+			}
+			if len(allowedIn) == 0 {
+				continue
+			}
+			isMerge := len(allowedIn) > 1
+			for _, ce := range allowedIn {
+				if _, ok := nodeByKey[ce.from.key]; !ok {
+					continue
+				}
+				kind := "foster"
+				op := ce.op
+				if isMerge {
+					kind = "merge"
+					op = "merge"
+				} else if op == "merge" {
+					if ce.fromTurn > 0 {
+						op = "fork"
+					} else {
+						op = "handoff"
+					}
+				}
+				addStructuredEdge(GraphEdge{
+					FromID:   nodeIDByKey[ce.from.key],
+					ToID:     nodeIDByKey[ent.key],
+					Kind:     kind,
+					FromTurn: ce.fromTurn,
+					Causal:   true,
+					Op:       op,
+				})
+			}
+		}
+	}
+
+	// 1b. Explicit lineage (parent -> child / fork) and shared Opening prefix-fork reconstruction.
 	byOpening := make(map[uint64]*catalogEntry)
 	for _, ent := range ordered {
+		if isBlocked(ent) {
+			continue
+		}
 		if ent.parentKey != "" {
-			if _, ok := nodeByKey[ent.parentKey]; ok {
-				addEdge(nodeIDByKey[ent.parentKey], nodeIDByKey[ent.key], "lineage")
+			if pEnt, ok := nodeByKey[ent.parentKey]; ok && !isBlocked(pEnt) {
+				fromID, toID := nodeIDByKey[ent.parentKey], nodeIDByKey[ent.key]
+				if !hasPair(fromID, toID) {
+					op := "fork"
+					if ent.isSpawned || strings.EqualFold(ent.meta.Kind, "subagent") {
+						op = "subagent"
+					}
+					addStructuredEdge(GraphEdge{
+						FromID: fromID,
+						ToID:   toID,
+						Kind:   "lineage",
+						Causal: true,
+						Op:     op,
+					})
+				}
 			}
 		}
 		if ent.meta.Opening != 0 {
-			if prev, ok := byOpening[ent.meta.Opening]; ok && prev.meta.Harness == ent.meta.Harness {
-				addEdge(nodeIDByKey[prev.key], nodeIDByKey[ent.key], "lineage")
+			if prev, ok := byOpening[ent.meta.Opening]; ok && prev.meta.Harness == ent.meta.Harness && !isBlocked(prev) {
+				fromID, toID := nodeIDByKey[prev.key], nodeIDByKey[ent.key]
+				if !hasPair(fromID, toID) {
+					addStructuredEdge(GraphEdge{
+						FromID:   fromID,
+						ToID:     toID,
+						Kind:     "lineage",
+						FromTurn: 1,
+						Causal:   true,
+						Op:       "prefix_fork",
+					})
+				}
 			}
 			byOpening[ent.meta.Opening] = ent
 		}
 	}
 
-	// 2. Explicit cross-session citations (cited origin -> citing session).
+	// 2. Explicit cross-session citations (soft associative; skip if causal edge already connects pair).
 	if gs != nil {
 		for _, ent := range ordered {
+			if isBlocked(ent) {
+				continue
+			}
 			for _, dst := range gs.cites[ent.key] {
-				if _, ok := nodeByKey[dst.key]; ok {
-					addEdge(nodeIDByKey[dst.key], nodeIDByKey[ent.key], "citation")
+				if pDst, ok := nodeByKey[dst.key]; ok && !isBlocked(pDst) {
+					fromID, toID := nodeIDByKey[dst.key], nodeIDByKey[ent.key]
+					if !hasPair(fromID, toID) {
+						addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "citation", Causal: false})
+					}
 				}
 			}
 		}
 	}
 
-	// 3. Same-lane file-overlap continuations within 7 days.
+	// 3. Same-lane file-overlap continuations within 7 days (soft associative).
 	const continuationWindow = 7 * 24 * time.Hour
 	byLane := make(map[string][]*catalogEntry)
 	for _, ent := range ordered {
+		if isBlocked(ent) {
+			continue
+		}
 		lane := entryLane[ent.key]
 		prevs := byLane[lane]
 		if len(ent.touchedLow) > 0 {
@@ -415,7 +1864,10 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 					break
 				}
 				if shareTouchedFile(prev.touchedLow, ent.touchedLow) {
-					addEdge(nodeIDByKey[prev.key], nodeIDByKey[ent.key], "continuation")
+					fromID, toID := nodeIDByKey[prev.key], nodeIDByKey[ent.key]
+					if !hasPair(fromID, toID) {
+						addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "continuation", Causal: false})
+					}
 					break
 				}
 			}
@@ -431,6 +1883,9 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 			if glueAdded >= maxGlueGraphEdges {
 				break
 			}
+			if isBlocked(cp.from) || isBlocked(cp.to) {
+				continue
+			}
 			if _, okA := nodeByKey[cp.from.key]; !okA {
 				continue
 			}
@@ -439,7 +1894,7 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 			}
 			fromID, toID := nodeIDByKey[cp.from.key], nodeIDByKey[cp.to.key]
 			if !hasPair(fromID, toID) {
-				addEdge(fromID, toID, "glue")
+				addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "glue", Causal: false})
 				glueAdded++
 			}
 		}
@@ -449,7 +1904,13 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 			if glueAdded >= maxGlueGraphEdges {
 				break
 			}
+			if isBlocked(ent) {
+				continue
+			}
 			for _, twin := range sharedTwinsForEntry(snap, ent) {
+				if isBlocked(twin) {
+					continue
+				}
 				if _, ok := nodeByKey[twin.key]; !ok {
 					continue
 				}
@@ -459,7 +1920,7 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 				}
 				fromID, toID := nodeIDByKey[from.key], nodeIDByKey[to.key]
 				if !hasPair(fromID, toID) {
-					addEdge(fromID, toID, "glue")
+					addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "glue", Causal: false})
 					glueAdded++
 				}
 			}
@@ -470,16 +1931,19 @@ func buildGraphEdgesWithGlue(ordered []*catalogEntry, entryLane map[string]strin
 			if glueAdded >= maxGlueGraphEdges {
 				break
 			}
+			if isBlocked(ent) {
+				continue
+			}
 			for _, rawP := range ent.meta.Touched {
 				fk := canonicalGlueFileKey(rawP)
 				if fk == "" || len(snap.byFileLow[fk]) > 6 {
 					continue
 				}
-				if prev := lastByRareFile[fk]; prev != nil && entryLane[prev.key] != entryLane[ent.key] {
+				if prev := lastByRareFile[fk]; prev != nil && !isBlocked(prev) && entryLane[prev.key] != entryLane[ent.key] {
 					if ent.meta.Updated.IsZero() || prev.meta.Updated.IsZero() || ent.meta.Updated.Sub(prev.meta.Updated) <= crossLaneWindow {
 						fromID, toID := nodeIDByKey[prev.key], nodeIDByKey[ent.key]
 						if !hasPair(fromID, toID) {
-							addEdge(fromID, toID, "glue")
+							addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "glue", Causal: false})
 							glueAdded++
 						}
 					}

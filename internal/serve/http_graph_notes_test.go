@@ -236,8 +236,32 @@ func TestGraphNotesAndHTTPHandlerSecurity(t *testing.T) {
 	if err := json.Unmarshal(body, &gResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(gResp.Nodes) < 2 {
-		t.Fatalf("/api/graph nodes=%d", len(gResp.Nodes))
+	if len(gResp.Nodes) < 2 || gResp.Zoom != "l1" {
+		t.Fatalf("/api/graph nodes=%d zoom=%q", len(gResp.Nodes), gResp.Zoom)
+	}
+
+	resp, body = doReq(http.MethodGet, ts.URL+"/api/graph?zoom=l0&days=30", "", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/graph?zoom=l0 status=%d", resp.StatusCode)
+	}
+	var gL0 GraphResponse
+	if err := json.Unmarshal(body, &gL0); err != nil {
+		t.Fatal(err)
+	}
+	if gL0.Zoom != "l0" || len(gL0.Lanes) == 0 {
+		t.Fatalf("/api/graph?zoom=l0 resp=%#v", gL0)
+	}
+
+	resp, body = doReq(http.MethodGet, ts.URL+"/api/graph?zoom=l2&focus_harness=claude&focus_id=g1&focus_lane=repo:apinet", "", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/graph?zoom=l2 status=%d", resp.StatusCode)
+	}
+	var gL2 GraphResponse
+	if err := json.Unmarshal(body, &gL2); err != nil {
+		t.Fatal(err)
+	}
+	if gL2.Zoom != "l2" || gL2.FocusID != "g1" || len(gL2.Turns) == 0 {
+		t.Fatalf("/api/graph?zoom=l2 resp=%#v", gL2)
 	}
 
 	resp, body = doReq(http.MethodGet, ts.URL+"/api/notes", "", "", "")

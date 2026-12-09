@@ -72,19 +72,41 @@ type coOpenPair struct {
 	weight float32
 }
 
+type causalTransmuteEdge struct {
+	from     *catalogEntry
+	to       *catalogEntry
+	fromTurn int
+	op       string // "handoff" | "fork" | "merge"
+}
+
+type rawTransmuteSource struct {
+	ref      rawCitationRef
+	fromTurn int
+}
+
+type rawTransmuteSpec struct {
+	op      string
+	sources []rawTransmuteSource
+}
+
 type glueSnapshot struct {
-	snap         *catalogSnapshot
-	usageStamp   string
-	stamp        string
-	rawWornByID  map[string]int
-	rawCoOpen    []usage.CoOpenEdge
-	byShortID    map[string][]*catalogEntry
-	wornByID     map[string]int
-	cites        map[string][]*catalogEntry
-	citedBy      map[string][]*catalogEntry
-	forkChildren map[string][]*catalogEntry
-	coOpenByKey  map[string][]coOpenPeer
-	coOpenPairs  []coOpenPair
+	snap           *catalogSnapshot
+	usageStamp     string
+	stamp          string
+	rawWornByID    map[string]int
+	rawCoOpen      []usage.CoOpenEdge
+	byShortID      map[string][]*catalogEntry
+	wornByID       map[string]int
+	cites          map[string][]*catalogEntry
+	citedBy        map[string][]*catalogEntry
+	forkChildren   map[string][]*catalogEntry
+	coOpenByKey    map[string][]coOpenPeer
+	coOpenPairs    []coOpenPair
+	transmuteEdges []causalTransmuteEdge
+	transmuteIn    map[string][]causalTransmuteEdge
+	transmuteOut   map[string][]causalTransmuteEdge
+	transmuteOp    map[string]string
+	parentCount    map[string]int
 }
 
 func canonicalGlueFileKey(raw string) string {
@@ -170,6 +192,189 @@ func stripRecallBlocks(s string) string {
 		return s
 	}
 	return recallBlockRE.ReplaceAllString(s, " ")
+}
+
+func stripQuotedSessionBlocks(s string) string {
+	if s == "" || indexFoldASCII(s, "begin quoted session", 0) < 0 {
+		return s
+	}
+	const openNeedle = "--- begin quoted session"
+	const closeNeedle = "--- end quoted session"
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for cursor < len(s) {
+		openIdx := indexFoldASCII(s, openNeedle, cursor)
+		if openIdx < 0 {
+			b.WriteString(s[cursor:])
+			break
+		}
+		b.WriteString(s[cursor:openIdx])
+		b.WriteByte('\n')
+		searchFrom := openIdx + len(openNeedle)
+		closeIdx := indexFoldASCII(s, closeNeedle, searchFrom)
+		if closeIdx < 0 {
+			// Unclosed quoted transcript block extends to end of message.
+			break
+		}
+		afterClose := closeIdx + len(closeNeedle)
+		if nl := strings.IndexByte(s[afterClose:], '\n'); nl >= 0 {
+			cursor = afterClose + nl + 1
+		} else {
+			break
+		}
+	}
+	return b.String()
+}
+
+func normalizeTransmuteOp(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "handoff":
+		return "handoff"
+	case "fork":
+		return "fork"
+	case "merge", "synthesize":
+		return "merge"
+	default:
+		return ""
+	}
+}
+
+func parseTransmuteSourceToken(raw string) (rawTransmuteSource, bool) {
+	tok := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)`\"']"))
+	if tok == "" || strings.ContainsAny(tok, "<>{}[]\"'`") {
+		return rawTransmuteSource{}, false
+	}
+	fromTurn := 0
+	if atIdx := strings.LastIndexByte(tok, '@'); atIdx > 0 {
+		turnPart := strings.TrimSpace(tok[atIdx+1:])
+		turnPart = strings.TrimPrefix(strings.TrimPrefix(turnPart, "T"), "t")
+		if n, err := strconv.Atoi(turnPart); err == nil && n >= 0 {
+			fromTurn = n
+			tok = strings.TrimSpace(tok[:atIdx])
+		} else {
+			return rawTransmuteSource{}, false
+		}
+	} else if hashIdx := strings.LastIndexByte(tok, '#'); hashIdx > 0 {
+		frag := strings.ToLower(strings.TrimSpace(tok[hashIdx+1:]))
+		frag = strings.TrimPrefix(frag, "turn=")
+		frag = strings.TrimPrefix(frag, "t")
+		if n, err := strconv.Atoi(frag); err == nil && n >= 0 {
+			fromTurn = n
+			tok = strings.TrimSpace(tok[:hashIdx])
+		} else {
+			return rawTransmuteSource{}, false
+		}
+	}
+	harnessHint := ""
+	id := tok
+	if lhs, rhs, hasColon := strings.Cut(tok, ":"); hasColon {
+		if lhs == "" || rhs == "" {
+			return rawTransmuteSource{}, false
+		}
+		harnessHint = strings.ToLower(strings.TrimSpace(lhs))
+		id = strings.TrimSpace(rhs)
+	}
+	if len(id) < 2 || strings.HasPrefix(id, "-") || nonIDKeywords[strings.ToLower(id)] {
+		return rawTransmuteSource{}, false
+	}
+	return rawTransmuteSource{
+		ref:      rawCitationRef{harnessHint: harnessHint, id: id},
+		fromTurn: fromTurn,
+	}, true
+}
+
+func extractTransmuteSpecsFromText(raw string) []rawTransmuteSpec {
+	if raw == "" || indexFoldASCII(raw, "deja-transmute", 0) < 0 {
+		return nil
+	}
+	s := stripQuotedSessionBlocks(stripRecallBlocks(raw))
+	if s == "" || indexFoldASCII(s, "deja-transmute", 0) < 0 {
+		return nil
+	}
+	const prefix = "[deja-transmute:"
+	var specs []rawTransmuteSpec
+	cursor := 0
+	for cursor < len(s) {
+		idx := indexFoldASCII(s, prefix, cursor)
+		if idx < 0 {
+			break
+		}
+		cursor = idx + len(prefix)
+		if idx > 0 {
+			prev := s[idx-1]
+			if prev == '`' || prev == '"' || prev == '\'' {
+				continue
+			}
+		}
+		relEnd := strings.IndexByte(s[cursor:], ']')
+		if relEnd < 0 || relEnd > 512 {
+			continue
+		}
+		body := s[cursor : cursor+relEnd]
+		cursor += relEnd + 1
+		if strings.ContainsRune(body, '\n') || strings.ContainsAny(body, "<>") {
+			continue
+		}
+		body = strings.TrimSpace(body)
+		if body == "" {
+			continue
+		}
+		var op string
+		var rawSrcTokens []string
+		for _, field := range strings.Fields(body) {
+			lowField := strings.ToLower(field)
+			if lowField == "v1" || lowField == "v2" {
+				continue
+			}
+			if k, v, hasEq := strings.Cut(field, "="); hasEq && k != "" && !strings.ContainsAny(k, ":#@/") {
+				switch strings.ToLower(k) {
+				case "op":
+					if parsedOp := normalizeTransmuteOp(v); parsedOp != "" {
+						op = parsedOp
+					}
+				case "src", "from", "source":
+					for part := range strings.SplitSeq(v, ",") {
+						if p := strings.TrimSpace(part); p != "" {
+							rawSrcTokens = append(rawSrcTokens, p)
+						}
+					}
+				}
+				continue
+			}
+			for part := range strings.SplitSeq(field, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					rawSrcTokens = append(rawSrcTokens, p)
+				}
+			}
+		}
+		if len(rawSrcTokens) == 0 {
+			continue
+		}
+		sources := make([]rawTransmuteSource, 0, len(rawSrcTokens))
+		for _, st := range rawSrcTokens {
+			if parsed, ok := parseTransmuteSourceToken(st); ok {
+				sources = append(sources, parsed)
+			}
+		}
+		if len(sources) == 0 {
+			continue
+		}
+		if len(sources) > 1 {
+			op = "merge"
+		} else if op == "" {
+			if sources[0].fromTurn > 0 {
+				op = "fork"
+			} else {
+				op = "handoff"
+			}
+		}
+		specs = append(specs, rawTransmuteSpec{
+			op:      op,
+			sources: sources,
+		})
+	}
+	return specs
 }
 
 func extractCitationRefsFromText(raw string) []rawCitationRef {
@@ -363,6 +568,10 @@ func buildGlueSnapshotWithUsage(
 		citedBy:      make(map[string][]*catalogEntry),
 		forkChildren: make(map[string][]*catalogEntry),
 		coOpenByKey:  make(map[string][]coOpenPeer),
+		transmuteIn:  make(map[string][]causalTransmuteEdge),
+		transmuteOut: make(map[string][]causalTransmuteEdge),
+		transmuteOp:  make(map[string]string),
+		parentCount:  make(map[string]int),
 	}
 	for _, ent := range snap.entries {
 		if ent.shortID != "" {
@@ -427,6 +636,146 @@ func buildGlueSnapshotWithUsage(
 					addCiteEdge(ent, dst)
 				}
 			}
+		}
+	}
+
+	// Extract structured [deja-transmute: ...] causal edges from early prompt turns.
+	checkedTransmute := make(map[string]bool)
+	seenTransmutePair := make(map[string]bool)
+	recordTransmuteSpecs := func(dst *catalogEntry, specs []rawTransmuteSpec) {
+		if dst == nil || len(specs) == 0 {
+			return
+		}
+		var addedForDst []causalTransmuteEdge
+		chosenOp := ""
+		for _, spec := range specs {
+			type resolvedSrc struct {
+				ent      *catalogEntry
+				fromTurn int
+			}
+			resolved := make([]resolvedSrc, 0, len(spec.sources))
+			seenInSpec := make(map[string]bool, len(spec.sources))
+			for _, src := range spec.sources {
+				srcEnt := resolveCitationTarget(snap, gs.byShortID, src.ref)
+				if srcEnt == nil || srcEnt.key == dst.key || seenInSpec[srcEnt.key] {
+					continue
+				}
+				seenInSpec[srcEnt.key] = true
+				resolved = append(resolved, resolvedSrc{ent: srcEnt, fromTurn: src.fromTurn})
+			}
+			if len(resolved) == 0 {
+				continue
+			}
+			effOp := spec.op
+			if len(resolved) > 1 {
+				effOp = "merge"
+			} else if effOp == "" {
+				if resolved[0].fromTurn > 0 {
+					effOp = "fork"
+				} else {
+					effOp = "handoff"
+				}
+			}
+			if chosenOp == "" || effOp == "merge" {
+				chosenOp = effOp
+			}
+			for _, r := range resolved {
+				pk := r.ent.key + "\x00" + dst.key
+				if seenTransmutePair[pk] {
+					continue
+				}
+				seenTransmutePair[pk] = true
+				ce := causalTransmuteEdge{
+					from:     r.ent,
+					to:       dst,
+					fromTurn: r.fromTurn,
+					op:       effOp,
+				}
+				addedForDst = append(addedForDst, ce)
+			}
+		}
+		if len(addedForDst) == 0 {
+			return
+		}
+		if len(addedForDst) > 1 {
+			chosenOp = "merge"
+			for i := range addedForDst {
+				addedForDst[i].op = "merge"
+			}
+		}
+		for _, ce := range addedForDst {
+			gs.transmuteEdges = append(gs.transmuteEdges, ce)
+			gs.transmuteIn[dst.key] = append(gs.transmuteIn[dst.key], ce)
+			gs.transmuteOut[ce.from.key] = append(gs.transmuteOut[ce.from.key], ce)
+		}
+		gs.transmuteOp[dst.key] = chosenOp
+	}
+
+	if strings.TrimSpace(indexDir) != "" {
+		hits, err := index.SearchDetailed(indexDir, query.Options{
+			Query:      `"deja-transmute"`,
+			Window:     0,
+			Activation: policy.ActivationSearch,
+		})
+		if err == nil {
+			for _, hs := range hits.Sessions {
+				dst := snap.byKey[hs.Key()]
+				if dst == nil {
+					continue
+				}
+				checkedTransmute[dst.key] = true
+				msgs := hs.Messages
+				if full, ok, findErr := index.FindByIdentity(indexDir, dst.meta.Harness, dst.meta.ID); findErr == nil && ok && len(full.Messages) > 0 {
+					msgs = full.Messages
+				}
+				var specs []rawTransmuteSpec
+				promptsSeen := 0
+				for _, m := range msgs {
+					if m.Role != model.RoleUser && m.Role != "developer" {
+						continue
+					}
+					promptsSeen++
+					if s := extractTransmuteSpecsFromText(m.Text); len(s) > 0 {
+						specs = append(specs, s...)
+					}
+					if promptsSeen >= 2 {
+						break
+					}
+				}
+				recordTransmuteSpecs(dst, specs)
+			}
+		}
+	}
+
+	// Fast 0-I/O metadata pass for synthetic tests or entries whose title carries [deja-transmute:].
+	for _, ent := range snap.entries {
+		if checkedTransmute[ent.key] {
+			continue
+		}
+		var specs []rawTransmuteSpec
+		for _, field := range []string{ent.rawTitle, ent.meta.Title, ent.meta.LifecycleNote} {
+			if s := extractTransmuteSpecsFromText(field); len(s) > 0 {
+				specs = append(specs, s...)
+			}
+		}
+		recordTransmuteSpecs(ent, specs)
+	}
+
+	// Populate per-target causal parentCount combining explicit Parent + transmute sources.
+	for _, ent := range snap.entries {
+		parents := make(map[string]bool, 2)
+		if ent.parentKey != "" && ent.parentKey != ent.key {
+			if p := snap.byKey[ent.parentKey]; p != nil {
+				parents[p.key] = true
+			}
+		}
+		for _, ce := range gs.transmuteIn[ent.key] {
+			if ce.from != nil && ce.from.key != ent.key {
+				parents[ce.from.key] = true
+			}
+		}
+		if len(parents) > 0 {
+			gs.parentCount[ent.key] = len(parents)
 		}
 	}
 
@@ -743,6 +1092,12 @@ func episodeGlueSummary(snap *catalogSnapshot, gs *glueSnapshot, ent *catalogEnt
 	for _, fc := range gs.forkChildren[ent.key] {
 		addPeer(fc)
 	}
+	for _, ce := range gs.transmuteIn[ent.key] {
+		addPeer(ce.from)
+	}
+	for _, ce := range gs.transmuteOut[ent.key] {
+		addPeer(ce.to)
+	}
 	if ent.meta.Opening != 0 {
 		for _, op := range snap.byOpening[ent.meta.Opening] {
 			addPeer(op)
@@ -985,6 +1340,30 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 		if !seenPeer[fc.key] && !gate.blocked(fc) && len(related) < 24 {
 			seenPeer[fc.key] = true
 			related = append(related, makeRelatedEpisode(fc, "fork", "branched into", "", now))
+		}
+	}
+	for _, ce := range gs.transmuteIn[ent.key] {
+		if ce.from != nil && !seenPeer[ce.from.key] && !gate.blocked(ce.from) && len(related) < 24 {
+			seenPeer[ce.from.key] = true
+			reason := "transmuted from"
+			if ce.fromTurn > 0 {
+				reason = fmt.Sprintf("forked from @T%d", ce.fromTurn)
+			} else if ce.op == "merge" {
+				reason = "synthesized from"
+			}
+			related = append(related, makeRelatedEpisode(ce.from, "fork", reason, "", now))
+		}
+	}
+	for _, ce := range gs.transmuteOut[ent.key] {
+		if ce.to != nil && !seenPeer[ce.to.key] && !gate.blocked(ce.to) && len(related) < 24 {
+			seenPeer[ce.to.key] = true
+			reason := "transmuted into"
+			if ce.fromTurn > 0 {
+				reason = fmt.Sprintf("forked at @T%d", ce.fromTurn)
+			} else if ce.op == "merge" {
+				reason = "synthesized into"
+			}
+			related = append(related, makeRelatedEpisode(ce.to, "fork", reason, "", now))
 		}
 	}
 	if ent.meta.Opening != 0 {
