@@ -167,8 +167,12 @@ func resolveWikiTopicCard(root, topicsDir, rel string) (string, string) {
 		return "", ""
 	}
 	subPrefix := segs[0] + "/" + segs[1]
-	if ext := filepath.Ext(segs[1]); ext != "" && segs[0] != "bridges" && segs[0] != "bin" {
-		subPrefix = segs[0]
+	switch segs[0] {
+	case "bridges", "bin", "systemd", "scripts", "tests", "docs":
+	default:
+		if filepath.Ext(segs[1]) != "" {
+			subPrefix = segs[0]
+		}
 	}
 	if subPrefix == "src" || subPrefix == "pkg" || subPrefix == "internal" || subPrefix == "cmd" {
 		return "", ""
@@ -192,7 +196,7 @@ func resolveWikiTopicCard(root, topicsDir, rel string) (string, string) {
 		if err != nil || raw == "" {
 			continue
 		}
-		score := scoreTopicC4Match(raw, rootSlash, subPrefix)
+		score := scoreTopicC4Match(raw, rootSlash, subPrefix, rel)
 		if score > bestScore {
 			bestScore = score
 			bestName = name
@@ -271,10 +275,22 @@ func expandWikiTilde(line, homeSlash string) string {
 	return b.String()
 }
 
-func scoreTopicC4Match(markdown, rootSlash, subPrefix string) int {
+func scoreTopicC4Match(markdown, rootSlash, subPrefix, rel string) int {
 	inC4 := false
 	best := 0
-	absNeedle := rootSlash + "/" + subPrefix
+	matchNeedle := func(norm, trim, needle, rootBase string) bool {
+		if needle == "" {
+			return false
+		}
+		if rootSlash != "" && containsBoundedSubpath(norm, rootSlash+"/"+needle) {
+			return true
+		}
+		if rootBase != "" && strings.Contains(trim, "~/") &&
+			(containsBoundedSubpath(trim, "~/Projects/"+rootBase+"/"+needle) || containsBoundedSubpath(trim, "~/"+rootBase+"/"+needle)) {
+			return true
+		}
+		return !strings.Contains(norm, "file:///") && containsBoundedSubpath(norm, needle)
+	}
 	rootBase := ""
 	if rootSlash != "" {
 		rootBase = filepath.Base(filepath.FromSlash(rootSlash))
@@ -297,16 +313,13 @@ func scoreTopicC4Match(markdown, rootSlash, subPrefix string) int {
 			continue
 		}
 		norm := expandWikiTilde(trim, homeSlash)
-		matched := false
-		if rootSlash != "" && containsBoundedSubpath(norm, absNeedle) {
-			matched = true
-		} else if rootBase != "" && strings.Contains(trim, "~/") &&
-			(containsBoundedSubpath(trim, "~/Projects/"+rootBase+"/"+subPrefix) || containsBoundedSubpath(trim, "~/"+rootBase+"/"+subPrefix)) {
-			matched = true
-		} else if !strings.Contains(norm, "file:///") && containsBoundedSubpath(norm, subPrefix) {
-			matched = true
+		if rel != "" && rel != subPrefix && matchNeedle(norm, trim, rel, rootBase) {
+			if best < 3 {
+				best = 3
+			}
+			continue
 		}
-		if !matched {
+		if !matchNeedle(norm, trim, subPrefix, rootBase) {
 			continue
 		}
 		low := strings.ToLower(trim)
