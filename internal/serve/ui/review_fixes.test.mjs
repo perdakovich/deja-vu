@@ -1006,8 +1006,15 @@ test('T23: 3-Level Semantic Zoom (L0->L1->L2), glue toggle, scoped Ctrl+wheel, t
   assert.equal(openBodies[0].items[0].id, 'trunkA');
   assert.equal(openBodies[0].items[1].id, 'forkB');
 
-  // 3. Switch to L0 via key '1' (while on graph view) -> renders macro clusters; clicking cluster drills into L1 with focus_lane!
+  // 3. Global '1' key preserves view-switching monotony (switches to Sessions); '3' returns to Timeline; '[' zooms out to L0!
   h.doc.dispatchEvent({ type: 'keydown', key: '1', code: 'Digit1' });
+  await h.flush();
+  assert.equal(h.byId.get('view-graph').hidden, true);
+  h.doc.dispatchEvent({ type: 'keydown', key: '3', code: 'Digit3' });
+  await h.flush();
+  assert.equal(h.byId.get('view-graph').hidden, false);
+
+  h.doc.dispatchEvent({ type: 'keydown', key: '[', code: 'BracketLeft' });
   await h.flush();
   assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l0'));
   const l0Cluster = svg.querySelector('.svg-cluster-group');
@@ -1099,10 +1106,249 @@ test('T23: 3-Level Semantic Zoom (L0->L1->L2), glue toggle, scoped Ctrl+wheel, t
   // 7. From Sessions tab Reader, clicking "Turns ↘" (#reader-zoom-l2-btn) switches to Timeline L2!
   h.byId.get('tab-btn-episodes').click();
   await h.flush();
+  h.win.scrollY = 480;
   h.byId.get('episodes-stream').children[0].click();
   await h.flush();
   h.byId.get('reader-zoom-l2-btn').click();
   await h.flush();
   assert.equal(h.byId.get('view-graph').hidden, false);
+  assert.equal(h.win.scrollY, 0);
   assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l2'));
+});
+
+test('T23 Fix Round 1: omitempty can_transmute, popstate safety, focus reset, agy @T<k>, L2 x-pin, single-item fresh fork, and help keys', async () => {
+  assert.ok(!INDEX_HTML.includes('—'), 'index.html must contain zero em-dashes');
+  assert.ok(INDEX_HTML.includes('<kbd>[</kbd>') && INDEX_HTML.includes('<kbd>]</kbd>'), 'help dialog must document [ and ] zoom keys');
+
+  const graphRequests = [];
+  const openBodies = [];
+
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/meta')) {
+      return { ok: true, status: 200, json: async () => ({ total_episodes: 3, harnesses: 2, has_source_file_field: true }) };
+    }
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total_episodes: 3,
+          terms: [],
+          facets: {},
+          episodes: [
+            { id: 'trunkA', short_id: 'trunkA', harness: 'claude', title: 'Trunk A', turn_count: 2, can_transmute: true, has_source_file: true },
+            { id: 'agyLocal', short_id: 'agyLocal', harness: 'antigravity', title: 'Local AGY', turn_count: 2, can_transmute: false, has_source_file: true },
+            { id: 'impDeny', short_id: 'impDeny', harness: 'claude', title: 'Imported Session', turn_count: 2, shared_from: 'peer', has_source_file: false },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/graph')) {
+      graphRequests.push(url);
+      const u = new URL('http://127.0.0.1:8071' + url);
+      const zoom = u.searchParams.get('zoom') || 'l1';
+      const focusId = u.searchParams.get('focus_id') || 'trunkA';
+
+      if (zoom === 'l2') {
+        if (focusId === 'impDeny') {
+          // Simulates Go omitempty when CanTransmute == false (field omitted -> undefined in JS)!
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              zoom: 'l2',
+              focus_lane: 'repo:deja-vu',
+              focus_harness: 'claude',
+              focus_id: 'impDeny',
+              focus_short_id: 'impDeny',
+              focus_title: 'Imported Session',
+              total_turns: 1,
+              breadcrumbs: [{ zoom: 'l0', label: 'Domains' }, { zoom: 'l1', label: 'deja-vu' }, { zoom: 'l2', label: 'impDeny' }],
+              lanes: [{ id: 'repo:deja-vu', label: 'Imported Session', count: 1, bins: new Array(24).fill(0) }],
+              turns: [{ turn: 1, node_id: 't:1', kind: 'turn', user_text: 'Imported prompt', assist_text: 'Imported reply' }],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zoom: 'l2',
+            focus_lane: 'repo:deja-vu',
+            focus_harness: focusId === 'agyLocal' ? 'antigravity' : 'claude',
+            focus_id: focusId,
+            focus_short_id: focusId,
+            focus_title: focusId,
+            can_transmute: true,
+            total_turns: 2,
+            breadcrumbs: [{ zoom: 'l0', label: 'Domains' }, { zoom: 'l1', label: 'deja-vu' }, { zoom: 'l2', label: focusId }],
+            lanes: [{ id: 'repo:deja-vu', label: focusId, count: 2, bins: new Array(24).fill(0) }],
+            turns: [
+              { turn: 1, node_id: 't:1', kind: 'turn', user_text: 'First prompt', assist_text: 'First answer' },
+              { turn: 2, node_id: 't:2', kind: 'turn', user_text: 'Second prompt', assist_text: 'Second answer' },
+            ],
+          }),
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          zoom: 'l1',
+          date_start: '2026-12-08',
+          date_end: '2026-12-09',
+          lanes: [{ id: 'repo:deja-vu', label: 'repo:deja-vu', count: 3, bins: new Array(24).fill(1) }],
+          nodes: [
+            { id: 'trunkA', short_id: 'trunkA', harness: 'claude', lane: 'repo:deja-vu', title: 'Trunk A', updated: '2026-12-09T08:00:00Z', weight: 50, can_transmute: true },
+            { id: 'agyLocal', short_id: 'agyLocal', harness: 'antigravity', lane: 'repo:deja-vu', title: 'Local AGY', updated: '2026-12-09T09:00:00Z', weight: 50, can_transmute: true },
+            // can_transmute omitted (omitempty false) on imported/note node:
+            { id: 'impDeny', short_id: 'impDeny', harness: 'claude', lane: 'repo:deja-vu', title: 'Imported Session', updated: '2026-12-09T10:00:00Z', weight: 30 },
+          ],
+          edges: [],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      const u = new URL('http://127.0.0.1:8071' + url);
+      const id = u.searchParams.get('id') || 'trunkA';
+      if (id === 'agyLocal') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'agyLocal',
+            short_id: 'agyLocal',
+            harness: 'antigravity',
+            project: '/home/dev/Projects/deja-vu',
+            title: 'Local AGY',
+            can_transmute: false,
+            is_note: false,
+            messages: [
+              { turn_index: 0, role: 'user', text: 'Local agy turn 1', is_work: false, is_match: false, highlights: [] },
+              { turn_index: 1, role: 'assistant', text: 'Reply 1', is_work: false, is_match: false, highlights: [] },
+            ],
+          }),
+        };
+      }
+      if (id === 'impDeny') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'impDeny',
+            short_id: 'impDeny',
+            harness: 'antigravity',
+            project: 'imported:peer/repo',
+            shared_from: 'peer',
+            title: 'Imported AGY',
+            can_transmute: false,
+            is_note: false,
+            messages: [
+              { turn_index: 0, role: 'user', text: 'Imported turn 1', is_work: false, is_match: false, highlights: [] },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'trunkA',
+          short_id: 'trunkA',
+          harness: 'claude',
+          title: 'Trunk A',
+          can_transmute: true,
+          messages: [
+            { turn_index: 0, role: 'user', text: 'Turn 1', is_work: false, is_match: false, highlights: [] },
+            { turn_index: 1, role: 'assistant', text: 'Ans 1', is_work: false, is_match: false, highlights: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, action: 'transmuted', label: 'forked in agy' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  }, { initialURL: '/?view=graph' });
+
+  await h.flush();
+  const svg = h.byId.get('swimlane-svg');
+
+  // Finding #4 (L1 & L2): node with omitted can_transmute (undefined) rejects Shift+Click & x pinning, and L2 renders 0 fork buttons!
+  const l1Nodes = svg.querySelectorAll('.svg-node-group');
+  assert.equal(l1Nodes.length, 3);
+  const impNode = l1Nodes[2];
+  impNode.click({ shiftKey: true });
+  impNode.dispatchEvent({ type: 'mouseenter', clientX: 50, clientY: 50 });
+  h.doc.dispatchEvent({ type: 'keydown', key: 'x', code: 'KeyX' });
+  await h.flush();
+  assert.equal(h.byId.get('graph-synth-bar').hidden, true);
+
+  impNode.dispatchEvent({ type: 'dblclick' });
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('focus_id=impDeny'));
+  assert.equal(svg.querySelectorAll('.svg-turn-fork-btn').length, 0);
+  const impCapsules = svg.querySelectorAll('.svg-turn-capsule');
+  assert.equal(impCapsules.length, 1);
+  impCapsules[0].click({ shiftKey: true });
+  impCapsules[0].focus();
+  h.doc.dispatchEvent({ type: 'keydown', key: 'x', code: 'KeyX' });
+  await h.flush();
+  assert.equal(h.byId.get('graph-synth-bar').hidden, true);
+
+  // Finding #8b: Imported antigravity session in Reader renders 0 .turn-fork-btn, whereas local antigravity session renders .turn-fork-btn!
+  impCapsules[0].click();
+  await h.flush();
+  assert.equal(h.byId.get('reader-turns').querySelectorAll('.turn-fork-btn').length, 0);
+
+  // Finding #8a: Zoom out L2 -> L1 via '[' clears stale graphFocusId; clicking local antigravity session at L1 opens Reader, and ']' drills into agyLocal (NOT impDeny)!
+  h.byId.get('reader-close').click();
+  await h.flush();
+  h.doc.dispatchEvent({ type: 'keydown', key: '[', code: 'BracketLeft' });
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l1'));
+
+  const refreshedL1Nodes = svg.querySelectorAll('.svg-node-group');
+  refreshedL1Nodes[1].click(); // open agyLocal in Reader at L1
+  await h.flush();
+  assert.equal(h.byId.get('reader-transmute-btn').hidden, true); // whole-session agy->agy hidden
+  assert.equal(h.byId.get('reader-turns').querySelectorAll('.turn-fork-btn').length, 1); // @T1 fork button shown!
+
+  // Pressing ']' at L1 drills into agyLocal (the active Reader session), NOT stale impDeny!
+  h.doc.dispatchEvent({ type: 'keydown', key: ']', code: 'BracketRight' });
+  await h.flush();
+  assert.ok(graphRequests[graphRequests.length - 1].includes('zoom=l2'));
+  assert.ok(graphRequests[graphRequests.length - 1].includes('focus_id=agyLocal'));
+
+  // Finding #8c: With Reader open on agyLocal AND view === 'graph' at L2, focusing/hovering Turn 2 capsule and pressing 'x' pins agyLocal@T2 (at_turn: 2), NOT whole reader session!
+  const agyCapsules = svg.querySelectorAll('.svg-turn-capsule');
+  assert.equal(agyCapsules.length, 2);
+  agyCapsules[1].focus();
+  agyCapsules[1].dispatchEvent({ type: 'mouseenter' });
+  h.doc.dispatchEvent({ type: 'keydown', key: 'x', code: 'KeyX' });
+  await h.flush();
+  assert.equal(h.byId.get('graph-synth-bar').hidden, false);
+  assert.ok(h.byId.get('graph-synth-summary').textContent.includes('@T2'));
+
+  // Finding #8d: 1-item whole-session Fork -> agy ↗ passes fresh: true so 1-item antigravity fork succeeds without HTTP 422!
+  h.byId.get('graph-synth-clear').click();
+  h.byId.get('reader-close').click();
+  h.doc.dispatchEvent({ type: 'keydown', key: '[', code: 'BracketLeft' });
+  await h.flush();
+  const l1Again = svg.querySelectorAll('.svg-node-group');
+  l1Again[1].click({ shiftKey: true }); // pin 1 whole-session agyLocal (no at_turn)
+  await h.flush();
+  h.byId.get('graph-synth-btn').click();
+  await h.flush();
+  assert.equal(openBodies.length, 1);
+  assert.equal(openBodies[0].fresh, true);
+  assert.deepEqual(openBodies[0].items, [{ harness: 'antigravity', id: 'agyLocal' }]);
+
+  // Finding #5: popstate when state.view === 'graph' and search query changed must NOT throw TypeError on ev.key!
+  h.win.location.search = '?view=graph&q=subtracks';
+  h.win.dispatchPopState(null);
+  await h.flush();
+  await h.flush();
 });

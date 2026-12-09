@@ -2,6 +2,7 @@ package serve
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
@@ -25,8 +27,11 @@ const (
 	maxGraphNodes        = 800
 	graphLaneBinCount    = 24
 	unscopedLaneID       = "repo:unscoped"
+	maxL2TotalGraphNodes = 250
 	maxL2TurnNodes       = 180
-	maxL2WireStringBytes = 18 * 1024
+	maxL2ForkNodes       = 64
+	maxL2WireStringBytes = 16 * 1024
+	maxL2JSONWireBytes   = 118 * 1024
 	maxSubtrackCount     = 5
 )
 
@@ -798,11 +803,15 @@ func (e *Engine) buildMacroTopicGraph(
 		macroForks[cb.macroID] += forkCnt
 		macroMerges[cb.macroID] += mergeCnt
 
-		cleanName := cleanFocusLaneLabel(cb.baseLane)
+		drillTarget := cb.baseLane
+		if cb.baseLane == unscopedLaneID && cb.macroID != unscopedLaneID {
+			drillTarget = cb.macroID
+		}
+		cleanName := cleanFocusLaneLabel(drillTarget)
 		weight := min(100, max(4, len(cb.entries)*8+weightSum/max(1, len(cb.entries))/2))
 		nodes = append(nodes, GraphNode{
 			ID:           cb.id,
-			ShortID:      cb.baseLane,
+			ShortID:      drillTarget,
 			Harness:      topHarness,
 			HarnessColor: topHarnessColor,
 			Lane:         cb.macroID,
@@ -942,6 +951,10 @@ func (e *Engine) buildSessionTurnDAG(
 		return empty
 	}
 
+	isL2Blocked := func(cand *catalogEntry) bool {
+		return cand == nil || searchGate.blocked(cand) || inspectGate.blocked(cand)
+	}
+
 	var rawMsgs []model.Message
 	if full, ok, err := e.loadSessionCached(snap.stamp, ent.meta.Harness, ent.meta.ID, ent.meta.Path); err == nil && ok {
 		rawMsgs = full.Messages
@@ -955,17 +968,25 @@ func (e *Engine) buildSessionTurnDAG(
 		}
 		redactedMsgs[i] = model.Message{
 			Role: m.Role,
-			Text: safeText(m.Text),
+			Text: sanitizeL2MessageText(m.Text),
 			Time: m.Time,
 		}
 	}
 
 	safeID := safeSessionID(ent.meta.ID)
+	focusTitle := sanitizeL2Title(ent.rawTitle)
+	if focusTitle == "" {
+		focusTitle = sanitizeL2Title(ent.title)
+	}
+	if focusTitle == "" {
+		focusTitle = ent.shortID
+	}
+
 	sanitized := model.Session{
 		ID:       safeID,
 		Harness:  ent.meta.Harness,
 		Project:  ent.projectSafe,
-		Title:    ent.title,
+		Title:    focusTitle,
 		Started:  ent.meta.Started,
 		Updated:  ent.meta.Updated,
 		Messages: redactedMsgs,
@@ -985,11 +1006,11 @@ func (e *Engine) buildSessionTurnDAG(
 	totalTurns := len(spineTurns)
 	compactionCount := len(compactions)
 
-	// Map policy-allowed fork/transmute/subagent children to exact 1-based spine turn T_k.
+	// Map policy-allowed fork/transmute/subagent children (allowed by BOTH search and inspect) to exact 1-based spine turn T_k.
 	forksByTurn := make(map[int][]GraphTurnChild)
 	seenForkChild := make(map[string]bool)
 	attachFork := func(turnNum int, ch *catalogEntry, kind string) {
-		if ch == nil || ch.key == ent.key || seenForkChild[ch.key] || searchGate.blocked(ch) {
+		if ch == nil || ch.key == ent.key || seenForkChild[ch.key] || isL2Blocked(ch) {
 			return
 		}
 		seenForkChild[ch.key] = true
@@ -998,11 +1019,15 @@ func (e *Engine) buildSessionTurnDAG(
 		} else if totalTurns > 0 && turnNum > totalTurns {
 			turnNum = totalTurns
 		}
+		childTitle := sanitizeL2Title(ch.rawTitle)
+		if childTitle == "" {
+			childTitle = sanitizeL2Title(ch.title)
+		}
 		forksByTurn[turnNum] = append(forksByTurn[turnNum], GraphTurnChild{
 			ID:      safeSessionID(ch.meta.ID),
 			ShortID: ch.shortID,
 			Harness: ch.meta.Harness,
-			Title:   ch.title,
+			Title:   clipUTF8GraphPreview(childTitle, 110),
 			Kind:    kind,
 		})
 	}
@@ -1049,7 +1074,7 @@ func (e *Engine) buildSessionTurnDAG(
 
 	if gs != nil {
 		for _, ce := range gs.transmuteOut[ent.key] {
-			if ce.to == nil || searchGate.blocked(ce.to) {
+			if isL2Blocked(ce.to) {
 				continue
 			}
 			turnAnchor := ce.fromTurn
@@ -1057,8 +1082,13 @@ func (e *Engine) buildSessionTurnDAG(
 				turnAnchor = matchTurnForChild(ce.to)
 			}
 			kind := "transmute"
-			dstOp, dstParents := allowedCausalProvenance(ce.to, snap, gs, searchGate)
-			if dstOp == "merge" && dstParents > 1 {
+			allowedCoParents := 0
+			for _, inEdge := range gs.transmuteIn[ce.to.key] {
+				if !isL2Blocked(inEdge.from) {
+					allowedCoParents++
+				}
+			}
+			if allowedCoParents > 1 {
 				kind = "merge"
 			} else if ce.op == "fork" && ce.to.meta.Harness == ent.meta.Harness {
 				kind = "fork"
@@ -1076,6 +1106,9 @@ func (e *Engine) buildSessionTurnDAG(
 		}
 		attachFork(matchTurnForChild(ch), ch, kind)
 	}
+
+	pol := searchGate.pol
+	dirCache := searchGate.realDirCache
 
 	items := make([]rawL2SeqItem, 0, totalTurns+compactionCount)
 	for i, c := range compactions {
@@ -1095,12 +1128,15 @@ func (e *Engine) buildSessionTurnDAG(
 		if idx+1 < len(spineTurns) {
 			endSeq = spineTurns[idx+1].UserSeq
 		}
-		hasEdits, hadError, editedFiles := summarizeTurnSpanEffects(rawMsgs, redactedMsgs, max(0, st.UserSeq), min(endSeq, len(rawMsgs)))
+		hasEdits, hadError, editedFiles := summarizeTurnSpanEffects(ent, pol, dirCache, rawMsgs, redactedMsgs, max(0, st.UserSeq), min(endSeq, len(rawMsgs)))
 		if totalTurns == 1 && !hasEdits && ent.facetSet["kind:edits"] {
-			hasEdits = true
 			for _, tf := range ent.touchedSafe {
-				if len(editedFiles) < 4 {
-					editedFiles = append(editedFiles, tf)
+				if len(editedFiles) >= 4 {
+					break
+				}
+				if !pol.IgnoredCached(tf, "", ent.meta.Project, dirCache) {
+					editedFiles = append(editedFiles, clipUTF8GraphPreview(tf, 96))
+					hasEdits = true
 				}
 			}
 		}
@@ -1135,7 +1171,7 @@ func (e *Engine) buildSessionTurnDAG(
 				NodeID:   "t:1",
 				Kind:     "turn",
 				Time:     formatRFC3339(ent.meta.Updated),
-				UserText: clipCleanGraphPreview(ent.title, 180),
+				UserText: clipCleanGraphPreview(focusTitle, 180),
 				Forks:    forksByTurn[1],
 			},
 		})
@@ -1154,81 +1190,16 @@ func (e *Engine) buildSessionTurnDAG(
 	}
 	canTransmute := canTransmuteGraphEntry(ent)
 
-	nodes := make([]GraphNode, 0, len(turns)+len(seenForkChild))
-	edges := make([]GraphEdge, 0, len(turns)+len(seenForkChild))
-	prevNodeID := ""
-	for _, tn := range turns {
-		title := tn.UserText
-		if tn.Kind == "compaction" {
-			title = tn.Summary
-		} else if title == "" {
-			title = tn.AssistText
-		}
-		nodes = append(nodes, GraphNode{
-			ID:           tn.NodeID,
-			ShortID:      tn.NodeID,
-			Harness:      ent.meta.Harness,
-			HarnessColor: ent.harnessColor,
-			Lane:         laneID,
-			Title:        clipRunes(title, 48),
-			Updated:      tn.Time,
-			Weight:       max(1, tn.ToolCalls*4+10),
-			ChildCount:   len(tn.Forks),
-			TouchedCount: len(tn.EditedFiles),
-			HasEdits:     tn.HasEdits,
-			CanTransmute: canTransmute && tn.Kind == "turn",
-			Subtrack:     0,
-		})
-		if prevNodeID != "" {
-			edges = append(edges, GraphEdge{
-				FromID: prevNodeID,
-				ToID:   tn.NodeID,
-				Kind:   "lineage",
-				Causal: true,
-				Op:     tn.Kind,
-			})
-		}
-		prevNodeID = tn.NodeID
-
-		for _, fk := range tn.Forks {
-			fkNodeID := "fork:" + fk.ID
-			nodes = append(nodes, GraphNode{
-				ID:           fkNodeID,
-				ShortID:      fk.ShortID,
-				Harness:      fk.Harness,
-				HarnessColor: harnesscolor.Hex(fk.Harness),
-				Lane:         laneID,
-				Title:        fk.Title,
-				Updated:      tn.Time,
-				Weight:       18,
-				Subtrack:     1,
-			})
-			edgeKind := "lineage"
-			switch fk.Kind {
-			case "transmute":
-				edgeKind = "foster"
-			case "merge":
-				edgeKind = "merge"
-			}
-			edges = append(edges, GraphEdge{
-				FromID:   tn.NodeID,
-				ToID:     fkNodeID,
-				Kind:     edgeKind,
-				FromTurn: tn.Turn,
-				Causal:   true,
-				Op:       fk.Kind,
-			})
-		}
-	}
+	nodes, edges, emittedForkCount := buildL2MirrorDAG(ent, laneID, canTransmute, turns)
 
 	lanes := []GraphLane{}
 	if len(turns) > 0 {
 		lanes = append(lanes, GraphLane{
 			ID:        laneID,
-			Label:     ent.title,
+			Label:     focusTitle,
 			Count:     totalTurns,
 			TopicSlug: topicSlugForLane(laneID, snap),
-			ForkCount: len(seenForkChild),
+			ForkCount: emittedForkCount,
 			Bins:      make([]int, graphLaneBinCount),
 		})
 	}
@@ -1239,13 +1210,13 @@ func (e *Engine) buildSessionTurnDAG(
 		startDay = endDay
 	}
 
-	return GraphResponse{
+	resp := GraphResponse{
 		Zoom:         "l2",
 		FocusLane:    laneID,
 		FocusHarness: ent.meta.Harness,
 		FocusID:      safeID,
 		FocusShortID: ent.shortID,
-		FocusTitle:   ent.title,
+		FocusTitle:   focusTitle,
 		FocusProject: ent.projectSafe,
 		CanTransmute: canTransmute,
 		Breadcrumbs: []GraphBreadcrumb{
@@ -1262,37 +1233,93 @@ func (e *Engine) buildSessionTurnDAG(
 		TotalTurns:      totalTurns,
 		CompactionCount: compactionCount,
 	}
+	enforceL2JSONWireCap(&resp, ent, laneID, canTransmute)
+	return resp
 }
 
-func clipCleanGraphPreview(raw string, maxRunes int) string {
-	clean := safeLine(stripQuotedSessionBlocks(stripRecallBlocks(raw)))
-	return clipRunes(strings.TrimSpace(clean), maxRunes)
+func sanitizeL2MessageText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := stripInvisibleRedactRunes(raw)
+	s = stripRecallBlocks(s)
+	s = stripQuotedSessionBlocks(s)
+	s = inspect.StripThinkingNoise(s)
+	if s == "" {
+		return ""
+	}
+	return search.SafeText(redactMask(s))
 }
 
-func summarizeTurnSpanEffects(rawMsgs, redactedMsgs []model.Message, startSeq, endSeq int) (hasEdits, hadError bool, editedFiles []string) {
+func sanitizeL2Title(raw string) string {
+	s := sanitizeL2MessageText(raw)
+	if s == "" {
+		return ""
+	}
+	return clipUTF8GraphPreview(search.SafeLine(s), 160)
+}
+
+func clipUTF8GraphPreview(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const ell = "…"
+	if maxBytes <= len(ell) {
+		return clipUTF8Prefix(s, maxBytes)
+	}
+	prefix := strings.TrimSpace(clipUTF8Prefix(s, maxBytes-len(ell)))
+	if prefix == "" {
+		return clipUTF8Prefix(s, maxBytes)
+	}
+	return prefix + ell
+}
+
+func clipCleanGraphPreview(raw string, maxBytes int) string {
+	s := sanitizeL2MessageText(raw)
+	if s == "" {
+		return ""
+	}
+	return clipUTF8GraphPreview(search.SafeLine(s), maxBytes)
+}
+
+func summarizeTurnSpanEffects(
+	ent *catalogEntry,
+	pol policy.Policy,
+	dirCache map[string]string,
+	rawMsgs, redactedMsgs []model.Message,
+	startSeq, endSeq int,
+) (hasEdits, hadError bool, editedFiles []string) {
 	seenFile := make(map[string]bool, 4)
-	addFile := func(token string) {
-		if len(editedFiles) >= 4 {
-			return
+	proj := ""
+	if ent != nil {
+		proj = ent.meta.Project
+	}
+	addFile := func(token string) bool {
+		rawClean := strings.Trim(strings.TrimSpace(token), "`\"',;:()[]")
+		if rawClean == "" || pol.IgnoredCached(rawClean, "", proj, dirCache) {
+			return false
 		}
-		sp := safePath(strings.Trim(token, "`\"',;:()[]"))
+		sp := safePath(rawClean)
 		if sp == "" || (!strings.ContainsRune(sp, '.') && !strings.ContainsRune(sp, '/')) {
-			return
+			return false
 		}
-		if !seenFile[sp] {
+		if pol.IgnoredCached(sp, "", proj, dirCache) {
+			return false
+		}
+		if len(editedFiles) < 4 && !seenFile[sp] {
 			seenFile[sp] = true
-			editedFiles = append(editedFiles, sp)
+			editedFiles = append(editedFiles, clipUTF8GraphPreview(sp, 96))
 		}
+		return true
 	}
 	for seq := startSeq; seq < endSeq; seq++ {
 		rm := rawMsgs[seq]
 		switch rm.Role {
 		case sources.RoleEdit, sources.RoleWrote:
-			hasEdits = true
-			for line := range strings.SplitSeq(rm.Text, "\n") {
-				if fields := strings.Fields(line); len(fields) > 0 {
-					addFile(fields[0])
-				}
+			firstLine, _, _ := strings.Cut(rm.Text, "\n")
+			if addFile(firstLine) {
+				hasEdits = true
 			}
 		case sources.RoleFiles:
 			if hasEdits && len(editedFiles) < 4 {
@@ -1334,13 +1361,171 @@ type rawL2SeqItem struct {
 	node GraphTurnNode
 }
 
+func buildL2MirrorDAG(ent *catalogEntry, laneID string, canTransmute bool, turns []GraphTurnNode) ([]GraphNode, []GraphEdge, int) {
+	forkCnt := 0
+	for i := range turns {
+		forkCnt += len(turns[i].Forks)
+	}
+	nodes := make([]GraphNode, 0, len(turns)+forkCnt)
+	edges := make([]GraphEdge, 0, len(turns)+forkCnt)
+	prevNodeID := ""
+	for _, tn := range turns {
+		title := tn.UserText
+		if tn.Kind == "compaction" {
+			title = tn.Summary
+		} else if title == "" {
+			title = tn.AssistText
+		}
+		nodes = append(nodes, GraphNode{
+			ID:           tn.NodeID,
+			ShortID:      tn.NodeID,
+			Harness:      ent.meta.Harness,
+			HarnessColor: ent.harnessColor,
+			Lane:         laneID,
+			Title:        clipUTF8GraphPreview(title, 64),
+			Updated:      tn.Time,
+			Weight:       max(1, tn.ToolCalls*4+10),
+			ChildCount:   len(tn.Forks),
+			TouchedCount: len(tn.EditedFiles),
+			HasEdits:     tn.HasEdits,
+			CanTransmute: canTransmute && tn.Kind == "turn",
+			Subtrack:     0,
+		})
+		if prevNodeID != "" {
+			edges = append(edges, GraphEdge{
+				FromID: prevNodeID,
+				ToID:   tn.NodeID,
+				Kind:   "lineage",
+				Causal: true,
+				Op:     tn.Kind,
+			})
+		}
+		prevNodeID = tn.NodeID
+
+		for _, fk := range tn.Forks {
+			fkNodeID := "fork:" + fk.ID
+			nodes = append(nodes, GraphNode{
+				ID:           fkNodeID,
+				ShortID:      fk.ShortID,
+				Harness:      fk.Harness,
+				HarnessColor: harnesscolor.Hex(fk.Harness),
+				Lane:         laneID,
+				Title:        clipUTF8GraphPreview(fk.Title, 80),
+				Updated:      tn.Time,
+				Weight:       18,
+				Subtrack:     1,
+			})
+			edgeKind := "lineage"
+			switch fk.Kind {
+			case "transmute":
+				edgeKind = "foster"
+			case "merge":
+				edgeKind = "merge"
+			}
+			edges = append(edges, GraphEdge{
+				FromID:   tn.NodeID,
+				ToID:     fkNodeID,
+				Kind:     edgeKind,
+				FromTurn: tn.Turn,
+				Causal:   true,
+				Op:       fk.Kind,
+			})
+		}
+	}
+	return nodes, edges, forkCnt
+}
+
+func enforceL2JSONWireCap(resp *GraphResponse, ent *catalogEntry, laneID string, canTransmute bool) {
+	if resp == nil {
+		return
+	}
+	for pass := 0; pass < 4; pass++ {
+		b, err := json.Marshal(resp)
+		if err == nil && len(b) <= maxL2JSONWireBytes {
+			return
+		}
+		// Progressively tighten UTF-8 byte caps on previews, filenames, and fork titles,
+		// and drop excess middle turns if structural JSON keys alone approach the ceiling.
+		strCap := max(16, 48>>(pass))
+		for i := range resp.Turns {
+			resp.Turns[i].UserText = clipUTF8GraphPreview(resp.Turns[i].UserText, strCap)
+			resp.Turns[i].AssistText = clipUTF8GraphPreview(resp.Turns[i].AssistText, strCap)
+			resp.Turns[i].Summary = clipUTF8GraphPreview(resp.Turns[i].Summary, strCap)
+			if len(resp.Turns[i].EditedFiles) > 2 {
+				resp.Turns[i].EditedFiles = resp.Turns[i].EditedFiles[:2]
+			}
+			for j := range resp.Turns[i].EditedFiles {
+				resp.Turns[i].EditedFiles[j] = clipUTF8GraphPreview(resp.Turns[i].EditedFiles[j], max(24, strCap))
+			}
+			for j := range resp.Turns[i].Forks {
+				resp.Turns[i].Forks[j].Title = clipUTF8GraphPreview(resp.Turns[i].Forks[j].Title, max(20, strCap))
+			}
+		}
+		if pass >= 1 && len(resp.Turns) > 90 {
+			head := slices.Clone(resp.Turns[:20])
+			tail := resp.Turns[len(resp.Turns)-70:]
+			resp.Turns = append(head, tail...)
+		}
+		var forkCnt int
+		resp.Nodes, resp.Edges, forkCnt = buildL2MirrorDAG(ent, laneID, canTransmute, resp.Turns)
+		if len(resp.Lanes) > 0 {
+			resp.Lanes[0].Count = len(resp.Turns)
+			resp.Lanes[0].ForkCount = forkCnt
+		}
+	}
+}
+
 func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
 	n := len(items)
 	if n == 0 {
 		return nil
 	}
+	// First bound total fork child nodes across all candidate items to maxL2ForkNodes,
+	// prioritizing causal transmute/merge/fork branches before subagents so len(turns)+forks <= 250.
+	totalForks := 0
+	for i := range items {
+		if len(items[i].node.Forks) > 8 {
+			slices.SortStableFunc(items[i].node.Forks, func(a, b GraphTurnChild) int {
+				pa := 0
+				if a.Kind == "subagent" {
+					pa = 1
+				}
+				pb := 0
+				if b.Kind == "subagent" {
+					pb = 1
+				}
+				return cmp.Compare(pa, pb)
+			})
+			items[i].node.Forks = slices.Clone(items[i].node.Forks[:8])
+		}
+		totalForks += len(items[i].node.Forks)
+	}
+	if totalForks > maxL2ForkNodes {
+		budget := maxL2ForkNodes
+		// Keep newest/transmute forks within budget.
+		for i := len(items) - 1; i >= 0; i-- {
+			fk := items[i].node.Forks
+			if len(fk) == 0 {
+				continue
+			}
+			if budget <= 0 {
+				items[i].node.Forks = nil
+				continue
+			}
+			if len(fk) > budget {
+				items[i].node.Forks = slices.Clone(fk[:budget])
+				budget = 0
+			} else {
+				budget -= len(fk)
+			}
+		}
+		totalForks = maxL2ForkNodes - max(0, budget)
+	}
+
+	turnLimit := min(maxL2TurnNodes, max(1, maxL2TotalGraphNodes-totalForks))
+
 	var selected []GraphTurnNode
-	if n <= maxL2TurnNodes {
+	if n <= turnLimit {
 		selected = make([]GraphTurnNode, n)
 		for i := range items {
 			selected[i] = items[i].node
@@ -1349,7 +1534,7 @@ func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
 		keep := make([]bool, n)
 		kept := 0
 		mark := func(i int) {
-			if i >= 0 && i < n && !keep[i] && kept < maxL2TurnNodes {
+			if i >= 0 && i < n && !keep[i] && kept < turnLimit {
 				keep[i] = true
 				kept++
 			}
@@ -1368,13 +1553,13 @@ func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
 			mark(i)
 		}
 		// Priority 3: turns with edits or errors, newest-first.
-		for i := n - 1; i >= 0 && kept < maxL2TurnNodes; i-- {
+		for i := n - 1; i >= 0 && kept < turnLimit; i-- {
 			if items[i].node.HasEdits || items[i].node.HadError {
 				mark(i)
 			}
 		}
 		// Fill remaining slots from newest turns.
-		for i := n - 1; i >= 0 && kept < maxL2TurnNodes; i-- {
+		for i := n - 1; i >= 0 && kept < turnLimit; i-- {
 			mark(i)
 		}
 		selected = make([]GraphTurnNode, 0, kept)
@@ -1385,7 +1570,7 @@ func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
 		}
 	}
 
-	// Enforce strict < 24 KiB text budget across single-line previews so total L2 JSON stays < 120 KiB.
+	// Enforce strict UTF-8 byte budget across single-line previews so total L2 JSON stays < 120 KiB.
 	ptrs := make([]*string, 0, len(selected)*3)
 	totalBytes := 0
 	for i := range selected {
@@ -1397,10 +1582,10 @@ func boundL2TurnNodes(items []rawL2SeqItem) []GraphTurnNode {
 		}
 	}
 	if totalBytes > maxL2WireStringBytes && len(ptrs) > 0 {
-		perFieldMax := max(24, maxL2WireStringBytes/len(ptrs))
+		perFieldMaxBytes := max(24, maxL2WireStringBytes/len(ptrs))
 		for _, p := range ptrs {
-			if len(*p) > perFieldMax {
-				*p = clipRunes(*p, perFieldMax)
+			if len(*p) > perFieldMaxBytes {
+				*p = clipUTF8GraphPreview(*p, perFieldMaxBytes)
 			}
 		}
 	}

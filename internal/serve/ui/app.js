@@ -1864,9 +1864,22 @@
 
   function canForkSessionAtTurn(item) {
     if (!item || !item.id || item.is_note) return false;
-    if (item.can_transmute === false) return false;
+    const lifecycle = String(item.lifecycle || '').toLowerCase();
+    const sourceKind = String(item.source_kind || '').toLowerCase();
+    const proj = String(item.project || '').toLowerCase();
+    if (
+      lifecycle !== '' ||
+      sourceKind === 'imported' ||
+      item.is_imported === true ||
+      Boolean(item.shared_from) ||
+      proj.startsWith('imported:') ||
+      String(item.id || '').startsWith('imported-')
+    ) {
+      return false;
+    }
     if (item.can_transmute === true) return true;
-    if (item.shared_from) return false;
+    if (String(item.harness || '').toLowerCase() === 'antigravity') return true;
+    if (item.can_transmute === false) return false;
     return Boolean(item.harness || item.id);
   }
 
@@ -2155,6 +2168,11 @@
       btn.setAttribute('aria-busy', 'true');
       btn.dataset.state = 'busy';
     }
+    const reqBody = { target: 'transmute', items };
+    if (items.length === 1 && !items[0].at_turn) {
+      reqBody.fresh = true;
+    }
+
     try {
       const res = await fetch('/api/open', {
         method: 'POST',
@@ -2163,7 +2181,7 @@
           Accept: 'application/json',
           'X-Deja-Action': 'open',
         },
-        body: JSON.stringify({ target: 'transmute', items }),
+        body: JSON.stringify(reqBody),
       });
       let payload = null;
       try {
@@ -7046,7 +7064,7 @@
   /* ── 3-Level Semantic Zoom Conversational DAG (/api/graph: L0 -> L1 -> L2) ── */
 
   function resolveGraphL2Target() {
-    if (state.graphFocusId) {
+    if (state.graphZoom === 'l2' && state.graphFocusId) {
       return {
         harness: state.graphFocusHarness || '',
         id: state.graphFocusId,
@@ -7065,6 +7083,13 @@
       if (found && !String(found.id).startsWith('cluster:')) {
         return { harness: found.harness || '', id: found.id, lane: found.lane || '' };
       }
+    }
+    if (state.graphFocusId) {
+      return {
+        harness: state.graphFocusHarness || '',
+        id: state.graphFocusId,
+        lane: state.graphFocusLane || '',
+      };
     }
     return null;
   }
@@ -7088,21 +7113,25 @@
         showStatus('Select a session first to inspect turns', '');
         return false;
       }
-      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      if (opts.pushHistory !== false && !opts.skipSaveHistory) saveCurrentHistoryViewState();
       state.graphZoom = 'l2';
       state.graphFocusHarness = target.harness || '';
       state.graphFocusId = target.id;
       if (target.lane !== undefined) state.graphFocusLane = target.lane || '';
     } else if (norm === 'l1') {
-      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      if (opts.pushHistory !== false && !opts.skipSaveHistory) saveCurrentHistoryViewState();
       state.graphZoom = 'l1';
+      state.graphFocusId = '';
+      state.graphFocusHarness = '';
       if (opts.focusLane !== undefined) {
         state.graphFocusLane = opts.focusLane || '';
       }
     } else {
-      if (opts.pushHistory !== false) saveCurrentHistoryViewState();
+      if (opts.pushHistory !== false && !opts.skipSaveHistory) saveCurrentHistoryViewState();
       state.graphZoom = 'l0';
       state.graphFocusLane = '';
+      state.graphFocusId = '';
+      state.graphFocusHarness = '';
     }
 
     updateControlStates();
@@ -7111,6 +7140,24 @@
     }
     loadGraph();
     return true;
+  }
+
+  function zoomInGraph(pushHistory) {
+    if (state.graphZoom === 'l0') {
+      return setGraphZoom('l1', { focusLane: graphHoverLane || '', pushHistory });
+    }
+    if (state.graphZoom === 'l1') {
+      const target = graphHoverNode || resolveGraphL2Target();
+      if (target && target.id && !String(target.id).startsWith('cluster:')) {
+        return setGraphZoom('l2', {
+          focusHarness: target.harness || '',
+          focusId: target.id,
+          focusLane: target.lane || state.graphFocusLane,
+          pushHistory,
+        });
+      }
+    }
+    return false;
   }
 
   function zoomOutGraph(pushHistory) {
@@ -7600,7 +7647,7 @@
     const focusId = String(data.focus_id || state.graphFocusId || '');
     const focusHarness = String(data.focus_harness || state.graphFocusHarness || '');
     const focusShort = String(data.focus_short_id || focusId.slice(0, 8));
-    const canFork = data.can_transmute !== false;
+    const canFork = Boolean(data.can_transmute);
 
     if (summaryEl) {
       const bits = [
@@ -7690,6 +7737,18 @@
         .filter(Boolean)
         .join(' ');
 
+      const turnPinTarget =
+        !isComp && turnNum > 0
+          ? {
+              harness: focusHarness,
+              id: focusId,
+              short_id: `${focusShort}@T${turnNum}`,
+              title: tn.user_text || data.focus_title || focusShort,
+              at_turn: turnNum,
+              can_transmute: canFork,
+            }
+          : null;
+
       const capG = svgEl('g', {
         class: capClasses,
         'data-node-id': tn.node_id || '',
@@ -7697,19 +7756,30 @@
         'data-pin-harness': focusHarness,
         'data-pin-id': focusId,
         'data-pin-turn': String(turnNum),
+        'data-can-transmute': !isComp && canFork && turnNum > 0 ? '1' : '0',
+        'data-short-id': !isComp && turnNum > 0 ? `${focusShort}@T${turnNum}` : focusShort,
+        'data-pin-title': tn.user_text || data.focus_title || focusShort,
         tabindex: '0',
         role: 'button',
         'aria-label': isComp ? `Compaction ${tn.node_id}` : `Turn ${turnNum}: ${tn.user_text || ''}`,
+        onMouseenter: () => {
+          if (turnPinTarget) graphHoverNode = turnPinTarget;
+        },
+        onMouseleave: () => {
+          if (turnPinTarget && graphHoverNode === turnPinTarget) graphHoverNode = null;
+        },
+        onFocus: () => {
+          if (turnPinTarget) graphHoverNode = turnPinTarget;
+        },
+        onBlur: () => {
+          if (turnPinTarget && graphHoverNode === turnPinTarget) graphHoverNode = null;
+        },
         onClick: (ev) => {
           if (!isComp && ev.shiftKey && turnNum > 0) {
             ev.preventDefault();
-            toggleEpisodeBasket({
-              harness: focusHarness,
-              id: focusId,
-              short_id: `${focusShort}@T${turnNum}`,
-              title: tn.user_text || data.focus_title || focusShort,
-              at_turn: turnNum,
-            });
+            if (canFork && turnPinTarget) {
+              toggleEpisodeBasket(turnPinTarget);
+            }
             return;
           }
           openSessionReader(focusHarness, focusId, undefined, {
@@ -8388,6 +8458,9 @@
         'data-pin-harness': n.harness || '',
         'data-pin-id': n.id,
         'data-pin-turn': '0',
+        'data-can-transmute': n.can_transmute ? '1' : '0',
+        'data-short-id': n.short_id || String(n.id || '').slice(0, 8),
+        'data-pin-title': n.title || n.id || '',
         tabindex: '0',
         role: 'button',
         'aria-label': `${n.harness || 'session'} ${n.title || n.short_id || n.id}`,
@@ -8404,12 +8477,14 @@
         onClick: (ev) => {
           if (ev.shiftKey) {
             ev.preventDefault();
-            toggleEpisodeBasket({
-              harness: n.harness || '',
-              id: n.id,
-              short_id: n.short_id || String(n.id || '').slice(0, 8),
-              title: n.title || n.id,
-            });
+            if (n.can_transmute) {
+              toggleEpisodeBasket({
+                harness: n.harness || '',
+                id: n.id,
+                short_id: n.short_id || String(n.id || '').slice(0, 8),
+                title: n.title || n.id,
+              });
+            }
             return;
           }
           if (ev.altKey && n.lane) {
@@ -8422,8 +8497,6 @@
             }
           }
           state.graphSelectedNodeId = n.id;
-          state.graphFocusHarness = n.harness || '';
-          state.graphFocusId = n.id;
           updateControlStates();
           openSessionReader(n.harness, n.id, undefined, { pushHistory: true });
         },
@@ -8893,25 +8966,7 @@
 
     if (searchChanged || !state.episodes.length) {
       runSearch(true).then(() => {
-        if (state.view === 'graph') {
-        if (ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown' || ev.key === 'k' || ev.code === 'KeyK' || ev.key === 'ArrowUp') {
-          const svg = document.getElementById('swimlane-svg');
-          const items = svg ? svg.querySelectorAll('.svg-node-group, .svg-cluster-group, .svg-turn-capsule') : [];
-          if (items.length > 0) {
-            ev.preventDefault();
-            engageKeyboardNav();
-            const forward = ev.key === 'j' || ev.code === 'KeyJ' || ev.key === 'ArrowDown';
-            const curIdx = items.indexOf ? items.indexOf(document.activeElement) : Array.from(items).indexOf(document.activeElement);
-            const nextIdx = curIdx < 0 ? 0 : Math.max(0, Math.min(items.length - 1, curIdx + (forward ? 1 : -1)));
-            if (items[nextIdx] && typeof items[nextIdx].focus === 'function') {
-              items[nextIdx].focus();
-            }
-          }
-          return;
-        }
-      }
-
-      if (state.view === 'episodes') {
+        if (state.view === 'episodes') {
           if (typeof histState.selectedIndex === 'number' && histState.selectedIndex >= 0) {
             selectEpisode(histState.selectedIndex, false);
           }
@@ -9110,19 +9165,7 @@
           if (nowMs < graphWheelCooldownUntil) return;
           graphWheelCooldownUntil = nowMs + 160;
           if (ev.deltaY < 0) {
-            if (state.graphZoom === 'l0') {
-              setGraphZoom('l1', { focusLane: graphHoverLane || '', pushHistory: true });
-            } else if (state.graphZoom === 'l1') {
-              const target = graphHoverNode || resolveGraphL2Target();
-              if (target && target.id) {
-                setGraphZoom('l2', {
-                  focusHarness: target.harness || '',
-                  focusId: target.id,
-                  focusLane: target.lane || state.graphFocusLane,
-                  pushHistory: true,
-                });
-              }
-            }
+            zoomInGraph(true);
           } else if (ev.deltaY > 0) {
             zoomOutGraph(true);
           }
@@ -9194,14 +9237,20 @@
       readerZoomL2Btn.addEventListener('click', () => {
         const s = state.reader.session;
         if (!s || !s.id) return;
-        if (state.view !== 'graph') {
+        const switchedView = state.view !== 'graph';
+        if (switchedView) {
+          saveCurrentHistoryViewState();
           state.view = 'graph';
         }
         setGraphZoom('l2', {
           focusHarness: s.harness || '',
           focusId: s.id,
           pushHistory: true,
+          skipSaveHistory: switchedView,
         });
+        if (switchedView) {
+          window.scrollTo({ top: 0, behavior: 'instant' });
+        }
       });
     }
     if (pointBtn) {
@@ -9329,21 +9378,6 @@
       }
 
       if (state.view === 'graph') {
-        if (ev.key === '1') {
-          ev.preventDefault();
-          setGraphZoom('l0', { pushHistory: true });
-          return;
-        }
-        if (ev.key === '2') {
-          ev.preventDefault();
-          setGraphZoom('l1', { focusLane: state.graphFocusLane, pushHistory: true });
-          return;
-        }
-        if (ev.key === '3') {
-          ev.preventDefault();
-          setGraphZoom('l2', { pushHistory: true });
-          return;
-        }
         if (ev.key === 'g' || ev.code === 'KeyG') {
           ev.preventDefault();
           state.graphHideGlue = !state.graphHideGlue;
@@ -9351,8 +9385,14 @@
           renderSwimlaneGraph();
           return;
         }
-        if (ev.key === '-' || ev.key === 'Backspace') {
+        if (ev.key === '[' || ev.key === '-' || ev.key === 'Backspace') {
           if (zoomOutGraph(true)) {
+            ev.preventDefault();
+            return;
+          }
+        }
+        if (ev.key === ']' || ev.key === '=' || ev.key === '+') {
+          if (zoomInGraph(true)) {
             ev.preventDefault();
             return;
           }
@@ -9418,11 +9458,42 @@
       }
 
       if ((ev.key === 'x' || ev.code === 'KeyX') && !ev.shiftKey) {
+        if (state.view === 'graph') {
+          if (graphHoverNode && graphHoverNode.id) {
+            if (Boolean(graphHoverNode.can_transmute)) {
+              ev.preventDefault();
+              toggleEpisodeBasket({
+                harness: graphHoverNode.harness || '',
+                id: graphHoverNode.id,
+                short_id: graphHoverNode.short_id || String(graphHoverNode.id || '').slice(0, 8),
+                title: graphHoverNode.title || graphHoverNode.id,
+                at_turn: Number(graphHoverNode.at_turn || 0),
+              });
+            }
+            return;
+          }
+          const act = document.activeElement;
+          if (act && typeof act.getAttribute === 'function') {
+            const pinId = act.getAttribute('data-pin-id');
+            if (pinId) {
+              const isComp = act.classList && act.classList.contains('is-compaction');
+              if (!isComp && act.getAttribute('data-can-transmute') === '1') {
+                ev.preventDefault();
+                toggleEpisodeBasket({
+                  harness: act.getAttribute('data-pin-harness') || '',
+                  id: pinId,
+                  short_id: act.getAttribute('data-short-id') || pinId.slice(0, 8),
+                  title: act.getAttribute('data-pin-title') || pinId,
+                  at_turn: Number(act.getAttribute('data-pin-turn') || 0),
+                });
+              }
+              return;
+            }
+          }
+        }
         let epTarget = null;
         if (state.reader.open && state.reader.session) {
           epTarget = state.reader.session;
-        } else if (state.view === 'graph' && graphHoverNode) {
-          epTarget = graphHoverNode;
         } else if (state.view === 'episodes') {
           if (state.selectedIndex < 0 && state.episodes.length > 0) {
             const firstIdx = window.scrollY > 80 ? firstVisibleRowIndex('.ep-row') : 0;
@@ -9432,7 +9503,12 @@
             epTarget = state.episodes[state.selectedIndex];
           }
         }
-        if (epTarget && (canPointSession(epTarget) || state.view === 'graph')) {
+        const allowPin =
+          epTarget &&
+          (state.view === 'graph'
+            ? canTransmuteSession(epTarget) || canForkSessionAtTurn(epTarget)
+            : canPointSession(epTarget));
+        if (allowPin) {
           ev.preventDefault();
           toggleEpisodeBasket(epTarget);
         }

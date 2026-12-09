@@ -191,7 +191,52 @@ func stripRecallBlocks(s string) string {
 	if indexFoldASCII(s, "deja-recall", 0) < 0 {
 		return s
 	}
-	return recallBlockRE.ReplaceAllString(s, " ")
+	return recallBlockRE.ReplaceAllString(s, "\n")
+}
+
+func stripMarkdownCodeFences(s string) string {
+	if s == "" || (!strings.Contains(s, "```") && !strings.Contains(s, "~~~")) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for rawLine := range strings.SplitSeq(s, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if !inFence {
+			if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+				ch := trimmed[0]
+				run := 0
+				for run < len(trimmed) && trimmed[run] == ch {
+					run++
+				}
+				if run >= 3 {
+					inFence = true
+					fenceChar = ch
+					fenceLen = run
+					b.WriteByte('\n')
+					continue
+				}
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
+		if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+			run := 0
+			for run < len(trimmed) && trimmed[run] == fenceChar {
+				run++
+			}
+			if run >= fenceLen && strings.TrimSpace(trimmed[run:]) == "" {
+				inFence = false
+			}
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func stripQuotedSessionBlocks(s string) string {
@@ -288,32 +333,24 @@ func extractTransmuteSpecsFromText(raw string) []rawTransmuteSpec {
 	if raw == "" || indexFoldASCII(raw, "deja-transmute", 0) < 0 {
 		return nil
 	}
-	s := stripQuotedSessionBlocks(stripRecallBlocks(raw))
+	s := stripMarkdownCodeFences(stripQuotedSessionBlocks(stripRecallBlocks(raw)))
 	if s == "" || indexFoldASCII(s, "deja-transmute", 0) < 0 {
 		return nil
 	}
 	const prefix = "[deja-transmute:"
 	var specs []rawTransmuteSpec
-	cursor := 0
-	for cursor < len(s) {
-		idx := indexFoldASCII(s, prefix, cursor)
-		if idx < 0 {
-			break
+	for rawLine := range strings.SplitSeq(s, "\n") {
+		trimmed := strings.TrimLeft(strings.TrimSuffix(rawLine, "\r"), " \t")
+		if len(trimmed) <= len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			continue
 		}
-		cursor = idx + len(prefix)
-		if idx > 0 {
-			prev := s[idx-1]
-			if prev == '`' || prev == '"' || prev == '\'' {
-				continue
-			}
-		}
-		relEnd := strings.IndexByte(s[cursor:], ']')
+		afterPrefix := trimmed[len(prefix):]
+		relEnd := strings.IndexByte(afterPrefix, ']')
 		if relEnd < 0 || relEnd > 512 {
 			continue
 		}
-		body := s[cursor : cursor+relEnd]
-		cursor += relEnd + 1
-		if strings.ContainsRune(body, '\n') || strings.ContainsAny(body, "<>") {
+		body := afterPrefix[:relEnd]
+		if strings.ContainsAny(body, "<>") {
 			continue
 		}
 		body = strings.TrimSpace(body)
@@ -712,10 +749,12 @@ func buildGlueSnapshotWithUsage(
 	}
 
 	if strings.TrimSpace(indexDir) != "" {
+		promptRoles := map[string]bool{model.RoleUser: true, "developer": true}
 		hits, err := index.SearchDetailed(indexDir, query.Options{
 			Query:      `"deja-transmute"`,
+			Role:       "dialogue",
 			Window:     0,
-			Activation: policy.ActivationSearch,
+			Activation: "",
 		})
 		if err == nil {
 			for _, hs := range hits.Sessions {
@@ -725,7 +764,7 @@ func buildGlueSnapshotWithUsage(
 				}
 				checkedTransmute[dst.key] = true
 				msgs := hs.Messages
-				if full, ok, findErr := index.FindByIdentity(indexDir, dst.meta.Harness, dst.meta.ID); findErr == nil && ok && len(full.Messages) > 0 {
+				if full, ok, findErr := index.FindByIdentityInRoles(indexDir, dst.meta.Harness, dst.meta.ID, promptRoles); findErr == nil && ok && len(full.Messages) > 0 {
 					msgs = full.Messages
 				}
 				var specs []rawTransmuteSpec
@@ -1068,12 +1107,16 @@ func episodeGlueSummary(snap *catalogSnapshot, gs *glueSnapshot, ent *catalogEnt
 	if snap == nil || gs == nil || ent == nil {
 		return 0, 0, 0
 	}
-	citedByCount = len(gs.citedBy[ent.key])
+	gate := newSearchLivePolicyGate()
+	if gate.blocked(ent) {
+		return 0, 0, 0
+	}
+	citedByCount = countAllowedPeers(gs.citedBy[ent.key], ent.key, gate)
 	reusedCount = max(gs.wornCount(ent), citedByCount)
 
 	peers := make(map[string]bool, 8)
 	addPeer := func(p *catalogEntry) {
-		if p != nil && p.key != ent.key && !p.isSpawned {
+		if p != nil && p.key != ent.key && !p.isSpawned && !gate.blocked(p) {
 			peers[p.key] = true
 		}
 	}
@@ -1107,6 +1150,9 @@ func episodeGlueSummary(snap *catalogSnapshot, gs *glueSnapshot, ent *catalogEnt
 		addPeer(tw)
 	}
 	for _, rawP := range ent.meta.Touched {
+		if gate != nil && gate.pol.IgnoredCached(rawP, "", ent.meta.Project, gate.realDirCache) {
+			continue
+		}
 		fk := canonicalGlueFileKey(rawP)
 		if fk == "" {
 			continue
@@ -1397,6 +1443,9 @@ func (e *Engine) buildSessionGlue(snap *catalogSnapshot, gs *glueSnapshot, ent *
 	}
 	fileCandsByKey := make(map[string]*fileCand)
 	for _, rawP := range ent.meta.Touched {
+		if gate != nil && gate.pol.IgnoredCached(rawP, "", ent.meta.Project, gate.realDirCache) {
+			continue
+		}
 		fk := canonicalGlueFileKey(rawP)
 		if fk == "" {
 			continue
