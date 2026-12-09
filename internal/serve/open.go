@@ -1022,7 +1022,28 @@ func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResp
 			}
 		}
 		return l.launchTerminal(spec)
-	case "transmute", "bucket-lf":
+	case "transmute":
+		launcherMode := strings.ToLower(strings.TrimSpace(spec.Launcher))
+		if launcherMode != "terminal" && spec.AgentKind != "" && l.herdrSocket != nil {
+			if sock := l.herdrSocket(); sock != "" {
+				resp, err := l.spawnViaHerdr(ctx, sock, spec)
+				if err == nil {
+					return resp, nil
+				}
+				if launcherMode == "herdr" {
+					return OpenResponse{}, err
+				}
+			} else if launcherMode == "herdr" {
+				return OpenResponse{}, errors.New("herdr socket unavailable")
+			}
+		} else if launcherMode == "herdr" {
+			if spec.AgentKind == "" {
+				return OpenResponse{}, errors.New("herdr agent.start does not support requested target")
+			}
+			return OpenResponse{}, errors.New("herdr socket unavailable")
+		}
+		return l.launchTerminal(spec)
+	case "bucket-lf":
 		return l.launchTerminal(spec)
 	case "browser", "agy-web":
 		return l.launchBrowser(ctx, spec)
@@ -1110,6 +1131,7 @@ func (l *DesktopLauncher) launchTerminal(spec LaunchSpec) (OpenResponse, error) 
 		Harness:     spec.Harness,
 		ID:          spec.ID,
 		ShortID:     spec.ShortID,
+		SpinePath:   spec.SpinePath,
 		PointerPath: spec.PointerPath,
 		URI:         spec.URI,
 	}, nil
@@ -1513,6 +1535,7 @@ type herdrAgentEntry struct {
 	PaneID       string `json:"pane_id"`
 	TabID        string `json:"tab_id"`
 	WorkspaceID  string `json:"workspace_id"`
+	CWD          string `json:"cwd"`
 	AgentSession struct {
 		Agent string `json:"agent"`
 		Kind  string `json:"kind"`
@@ -1526,7 +1549,66 @@ type herdrRPCEnvelope struct {
 	Result struct {
 		OK     *bool             `json:"ok"`
 		Agents []herdrAgentEntry `json:"agents"`
+		PaneID string            `json:"pane_id"`
+		TabID  string            `json:"tab_id"`
+		Tab    struct {
+			TabID       string `json:"tab_id"`
+			WorkspaceID string `json:"workspace_id"`
+		} `json:"tab"`
+		RootPane struct {
+			PaneID string `json:"pane_id"`
+		} `json:"root_pane"`
 	} `json:"result"`
+}
+
+type herdrRPCError struct {
+	Method  string
+	Code    string
+	Message string
+}
+
+func (e *herdrRPCError) Error() string {
+	switch {
+	case e.Code != "" && e.Message != "":
+		return fmt.Sprintf("herdr rpc %s error (%s): %s", e.Method, e.Code, e.Message)
+	case e.Code != "":
+		return fmt.Sprintf("herdr rpc %s error (%s)", e.Method, e.Code)
+	case e.Message != "":
+		return fmt.Sprintf("herdr rpc %s error: %s", e.Method, e.Message)
+	default:
+		return fmt.Sprintf("herdr rpc %s error", e.Method)
+	}
+}
+
+func parseHerdrRPCError(method string, raw json.RawMessage) error {
+	var obj struct {
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		codeStr := ""
+		switch v := obj.Code.(type) {
+		case string:
+			codeStr = strings.TrimSpace(v)
+		case float64:
+			codeStr = strconv.Itoa(int(v))
+		}
+		return &herdrRPCError{
+			Method:  method,
+			Code:    codeStr,
+			Message: strings.TrimSpace(obj.Message),
+		}
+	}
+	var msg string
+	if err := json.Unmarshal(raw, &msg); err == nil && strings.TrimSpace(msg) != "" {
+		return &herdrRPCError{Method: method, Message: strings.TrimSpace(msg)}
+	}
+	return &herdrRPCError{Method: method}
+}
+
+func isHerdrErrorCode(err error, code string) bool {
+	var herr *herdrRPCError
+	return errors.As(err, &herr) && strings.EqualFold(herr.Code, code)
 }
 
 func herdrAgentMatchesHarness(herdrAgent, dejaHarness string) bool {
@@ -1577,14 +1659,21 @@ func matchHerdrAgentPane(agents []herdrAgentEntry, spec LaunchSpec) (herdrAgentE
 }
 
 func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) (herdrRPCEnvelope, error) {
+	return herdrRPCCallTimeout(ctx, sockPath, id, method, params, herdrIOTimeout)
+}
+
+func herdrRPCCallTimeout(ctx context.Context, sockPath, id, method string, params any, ioTimeout time.Duration) (herdrRPCEnvelope, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return herdrRPCEnvelope{}, err
 	}
+	if ioTimeout <= 0 {
+		ioTimeout = herdrIOTimeout
+	}
 	var d net.Dialer
-	d.Timeout = herdrDialTimeout
+	d.Timeout = max(herdrDialTimeout, min(ioTimeout, time.Second))
 	conn, err := d.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return herdrRPCEnvelope{}, err
@@ -1593,7 +1682,7 @@ func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) 
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 
-	deadline := time.Now().Add(herdrIOTimeout)
+	deadline := time.Now().Add(ioTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(deadline) {
 		deadline = ctxDL
 	}
@@ -1627,9 +1716,180 @@ func herdrRPCCall(ctx context.Context, sockPath, id, method string, params any) 
 		return herdrRPCEnvelope{}, fmt.Errorf("herdr rpc %s id mismatch: got %q, want %q", method, env.ID, id)
 	}
 	if len(env.Error) > 0 && string(env.Error) != "null" {
-		return herdrRPCEnvelope{}, fmt.Errorf("herdr rpc %s error", method)
+		return herdrRPCEnvelope{}, parseHerdrRPCError(method, env.Error)
 	}
 	return env, nil
+}
+
+func (l *DesktopLauncher) spawnViaHerdr(ctx context.Context, sockPath string, spec LaunchSpec) (OpenResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	home := strings.TrimSpace(l.homeDir())
+	launchDir := resolveLaunchDir(spec.WorkDir, home)
+	wsID := l.resolveHerdrWorkspaceAffinity(ctx, sockPath, spec.WorkDir)
+
+	tabParams := map[string]any{
+		"focus": true,
+	}
+	if launchDir != "" {
+		tabParams["cwd"] = launchDir
+	}
+	if wsID != "" {
+		tabParams["workspace_id"] = wsID
+	}
+	// herdr-fork C3 #2: deliberately omit "label" so tab naming stays dynamic.
+	tabEnv, err := herdrRPCCallTimeout(ctx, sockPath, "deja-tm-tab", "tab.create", tabParams, 3*time.Second)
+	if err != nil {
+		return OpenResponse{}, err
+	}
+	tabID := strings.TrimSpace(tabEnv.Result.Tab.TabID)
+	if tabID == "" {
+		tabID = strings.TrimSpace(tabEnv.Result.TabID)
+	}
+	if gotWS := strings.TrimSpace(tabEnv.Result.Tab.WorkspaceID); gotWS != "" {
+		wsID = gotWS
+	}
+	paneID := strings.TrimSpace(tabEnv.Result.RootPane.PaneID)
+	if paneID == "" {
+		paneID = strings.TrimSpace(tabEnv.Result.PaneID)
+	}
+	if paneID == "" {
+		if tabID != "" {
+			_, _ = herdrRPCCallTimeout(context.Background(), sockPath, "deja-tm-close", "tab.close", map[string]any{"tab_id": tabID}, time.Second)
+		}
+		return OpenResponse{}, errors.New("herdr tab.create returned empty pane_id")
+	}
+
+	tempName := buildHerdrTempAgentName(spec.ShortID, spec.ID)
+	startParams := map[string]any{
+		"name":       tempName,
+		"kind":       spec.AgentKind,
+		"pane_id":    paneID,
+		"args":       spec.AgentArgs,
+		"timeout_ms": 15000,
+	}
+	retryDeadline := time.Now().Add(3500 * time.Millisecond)
+	var startErr error
+	for {
+		_, startErr = herdrRPCCallTimeout(ctx, sockPath, "deja-tm-start", "agent.start", startParams, 10*time.Second)
+		if startErr == nil {
+			break
+		}
+		if !isHerdrErrorCode(startErr, "agent_pane_busy") || !time.Now().Before(retryDeadline) {
+			break
+		}
+		timer := time.NewTimer(80 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			startErr = ctx.Err()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if startErr != nil {
+		// herdr-fork C3 #1: close the newly created tab so no blank orphan shell tab remains.
+		if tabID != "" {
+			_, _ = herdrRPCCallTimeout(context.Background(), sockPath, "deja-tm-close", "tab.close", map[string]any{"tab_id": tabID}, time.Second)
+		}
+		return OpenResponse{}, startErr
+	}
+
+	// herdr-fork C3 #2: clear transient agent launch handle so herdr-pulse owns dynamic naming.
+	for attempt := range 3 {
+		_, renErr := herdrRPCCallTimeout(ctx, sockPath, "deja-tm-rename", "agent.rename", map[string]any{
+			"target": paneID,
+			"name":   nil,
+		}, 500*time.Millisecond)
+		if renErr == nil || !isHerdrErrorCode(renErr, "agent_launch_pending") {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+
+	return OpenResponse{
+		OK:          true,
+		Action:      "transmuted",
+		Target:      "herdr",
+		Label:       "continued in Herdr (" + spec.AgentKind + ")",
+		Harness:     spec.Harness,
+		ID:          spec.ID,
+		ShortID:     spec.ShortID,
+		PaneID:      paneID,
+		TabID:       tabID,
+		WorkspaceID: wsID,
+		SpinePath:   spec.SpinePath,
+		PointerPath: spec.PointerPath,
+		URI:         spec.URI,
+		WebURL:      spec.WebURL,
+		Count:       spec.Count,
+	}, nil
+}
+
+func (l *DesktopLauncher) resolveHerdrWorkspaceAffinity(ctx context.Context, sockPath, workDir string) string {
+	cleanWork := ""
+	if workDir != "" && filepath.IsAbs(workDir) {
+		if fi, err := os.Stat(workDir); err == nil && fi.IsDir() {
+			cleanWork = filepath.Clean(workDir)
+		}
+	}
+	if cleanWork != "" {
+		if listEnv, err := herdrRPCCallTimeout(ctx, sockPath, "deja-tm-list", "agent.list", map[string]any{}, 300*time.Millisecond); err == nil {
+			nestedWS := ""
+			prefix := cleanWork + string(filepath.Separator)
+			for _, a := range listEnv.Result.Agents {
+				ws := strings.TrimSpace(a.WorkspaceID)
+				rawCWD := strings.TrimSpace(a.CWD)
+				if ws == "" || rawCWD == "" || !safeContainerPattern.MatchString(strings.ReplaceAll(ws, ":", "_")) {
+					continue
+				}
+				cleanAgentCWD := filepath.Clean(rawCWD)
+				if cleanAgentCWD == cleanWork {
+					return ws
+				}
+				if nestedWS == "" && strings.HasPrefix(cleanAgentCWD, prefix) {
+					nestedWS = ws
+				}
+			}
+			if nestedWS != "" {
+				return nestedWS
+			}
+		}
+	}
+	if l.environ != nil {
+		if envWS := strings.TrimSpace(envValue(l.environ(), "HERDR_WORKSPACE_ID")); envWS != "" && safeContainerPattern.MatchString(strings.ReplaceAll(envWS, ":", "_")) {
+			return envWS
+		}
+	}
+	return ""
+}
+
+func buildHerdrTempAgentName(shortID, fullID string) string {
+	raw := strings.TrimSpace(shortID)
+	if raw == "" {
+		raw = strings.TrimSpace(fullID)
+	}
+	var b strings.Builder
+	b.WriteString("tm-")
+	for _, r := range strings.ToLower(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		}
+		if b.Len() >= 20 {
+			break
+		}
+	}
+	res := strings.TrimRight(b.String(), "-_")
+	if len(res) <= 3 {
+		return "tm-deja"
+	}
+	return res
 }
 
 func (l *DesktopLauncher) focusViaHerdr(ctx context.Context, sockPath string, spec LaunchSpec) (OpenResponse, bool) {

@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -999,5 +1000,314 @@ INSERT INTO entities (domain, entity_id, site_meta_json, created_at_ms, updated_
 	t.Setenv("DEJA_GORGE_STATE_DB", filepath.Join(home, "missing-state.sqlite"))
 	if got := lookupGorgeContainer("", "legacy@gmail.com"); got != "firefox-container-4" {
 		t.Fatalf("fallback to legacy JSON when state.sqlite absent = %q, want firefox-container-4", got)
+	}
+}
+
+func TestDesktopLauncherSpawnViaHerdrUDSProtocolAndFallbacks(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "deja-h-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		entries, _ := os.ReadDir(sockDir)
+		for _, e := range entries {
+			_ = os.Remove(filepath.Join(sockDir, e.Name()))
+		}
+		_ = os.Remove(sockDir)
+	})
+	sockPath := filepath.Join(sockDir, "herdr.sock")
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	home := t.TempDir()
+	workDir := filepath.Join(home, "Projects", "deja-vu")
+	subWorkDir := filepath.Join(workDir, "internal", "serve")
+	if err := os.MkdirAll(subWorkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	type rpcLog struct {
+		Method string
+		Params map[string]any
+	}
+	var (
+		mu             sync.Mutex
+		calls          []rpcLog
+		busyLeft       int
+		startFail      bool
+		renamePending  int
+		agentListItems []map[string]any
+	)
+
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, rerr := bufio.NewReader(c).ReadBytes('\n')
+				if rerr != nil {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+
+				mu.Lock()
+				calls = append(calls, rpcLog{Method: req.Method, Params: req.Params})
+				var resp map[string]any
+				switch req.Method {
+				case "agent.list":
+					resp = map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"agents": agentListItems},
+					}
+				case "tab.create":
+					ws, _ := req.Params["workspace_id"].(string)
+					if ws == "" {
+						ws = "w-inbox"
+					}
+					resp = map[string]any{
+						"id": req.ID,
+						"result": map[string]any{
+							"tab":       map[string]any{"tab_id": "tab-42", "workspace_id": ws},
+							"root_pane": map[string]any{"pane_id": ws + ":p9"},
+						},
+					}
+				case "agent.start":
+					switch {
+					case busyLeft > 0:
+						busyLeft--
+						resp = map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": "agent_pane_busy", "message": "shell initializing"},
+						}
+					case startFail:
+						resp = map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": "agent_spawn_failed", "message": "binary failed"},
+						}
+					default:
+						resp = map[string]any{
+							"id":     req.ID,
+							"result": map[string]any{"ok": true},
+						}
+					}
+				case "agent.rename":
+					if renamePending > 0 {
+						renamePending--
+						resp = map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": "agent_launch_pending", "message": "pending"},
+						}
+					} else {
+						resp = map[string]any{
+							"id":     req.ID,
+							"result": map[string]any{"ok": true},
+						}
+					}
+				case "tab.close":
+					resp = map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"ok": true},
+					}
+				default:
+					resp = map[string]any{
+						"id":    req.ID,
+						"error": map[string]any{"code": "method_not_found", "message": req.Method},
+					}
+				}
+				mu.Unlock()
+
+				b, _ := json.Marshal(resp)
+				_, _ = c.Write(append(b, '\n'))
+			}(conn)
+		}
+	}()
+
+	var stSpawns int
+	envVars := []string{"HOME=" + home, "PATH=/usr/bin"}
+	launcher := &DesktopLauncher{
+		lookPath: func(bin string, _ []string) (string, error) { return "/usr/bin/" + bin, nil },
+		startCmd: func(_ *exec.Cmd) (int, error) {
+			stSpawns++
+			return 5555, nil
+		},
+		environ:     func() []string { return envVars },
+		homeDir:     func() string { return home },
+		herdrSocket: func() string { return sockPath },
+		goos:        "linux",
+	}
+
+	baseSpec := LaunchSpec{
+		Harness:   "gemini-web",
+		ID:        "c004c51d4d39d62b",
+		ShortID:   "c004c51d",
+		Target:    "transmute",
+		Launcher:  "auto",
+		WorkDir:   workDir,
+		Argv:      []string{"agy", "-i", "seed-text"},
+		AgentKind: "agy",
+		AgentArgs: []string{"-i", "seed-text"},
+		Title:     "deja: gemini-web c004c51d -> agy",
+		SpinePath: "/tmp/spine.md",
+	}
+
+	// 1. Happy path: CWD workspace affinity + tab.create WITHOUT label + agent_pane_busy retry + agent.rename(nil).
+	mu.Lock()
+	calls = nil
+	busyLeft = 2
+	renamePending = 1
+	startFail = false
+	agentListItems = []map[string]any{
+		{"agent": "agy", "pane_id": "w5:p1", "workspace_id": "w5", "cwd": subWorkDir},
+	}
+	mu.Unlock()
+
+	resp, err := launcher.Launch(t.Context(), baseSpec)
+	if err != nil {
+		t.Fatalf("spawnViaHerdr happy path failed: %v", err)
+	}
+	if stSpawns != 0 {
+		t.Fatalf("expected 0 st spawns when Herdr UDS succeeds, got %d", stSpawns)
+	}
+	if !resp.OK || resp.Action != "transmuted" || resp.Target != "herdr" || resp.PaneID != "w5:p9" || resp.TabID != "tab-42" || resp.WorkspaceID != "w5" || resp.SpinePath != "/tmp/spine.md" {
+		t.Fatalf("unexpected Herdr OpenResponse: %+v", resp)
+	}
+
+	mu.Lock()
+	gotCalls := slices.Clone(calls)
+	mu.Unlock()
+
+	var sawTabCreate, sawAgentStart, sawAgentRename bool
+	startAttempts := 0
+	for _, c := range gotCalls {
+		switch c.Method {
+		case "tab.create":
+			sawTabCreate = true
+			if _, hasLabel := c.Params["label"]; hasLabel {
+				t.Errorf("herdr-fork C3 #2 violation: tab.create must NOT set label, got %+v", c.Params)
+			}
+			if c.Params["cwd"] != workDir || c.Params["workspace_id"] != "w5" || c.Params["focus"] != true {
+				t.Errorf("unexpected tab.create params: %+v", c.Params)
+			}
+		case "agent.start":
+			sawAgentStart = true
+			startAttempts++
+			if c.Params["kind"] != "agy" || c.Params["pane_id"] != "w5:p9" {
+				t.Errorf("unexpected agent.start params: %+v", c.Params)
+			}
+			name, _ := c.Params["name"].(string)
+			if !strings.HasPrefix(name, "tm-") {
+				t.Errorf("agent.start transient name = %q, want tm-* prefix", name)
+			}
+		case "agent.rename":
+			sawAgentRename = true
+			if c.Params["target"] != "w5:p9" {
+				t.Errorf("agent.rename target = %v, want w5:p9", c.Params["target"])
+			}
+			if val, exists := c.Params["name"]; !exists || val != nil {
+				t.Errorf("herdr-fork C3 #2 violation: agent.rename must pass name:nil, got exists=%v val=%v", exists, val)
+			}
+		}
+	}
+	if !sawTabCreate || !sawAgentStart || !sawAgentRename || startAttempts != 3 {
+		t.Fatalf("expected tab.create + 3 agent.start attempts + agent.rename, got calls=%+v", gotCalls)
+	}
+
+	// 2. HERDR_WORKSPACE_ID env fallback when no CWD match exists.
+	mu.Lock()
+	calls = nil
+	busyLeft = 0
+	renamePending = 0
+	agentListItems = nil
+	mu.Unlock()
+	envVars = []string{"HOME=" + home, "PATH=/usr/bin", "HERDR_WORKSPACE_ID=w-from-env"}
+	respEnv, err := launcher.Launch(t.Context(), baseSpec)
+	if err != nil || respEnv.WorkspaceID != "w-from-env" || respEnv.PaneID != "w-from-env:p9" {
+		t.Fatalf("HERDR_WORKSPACE_ID fallback resp=%+v err=%v", respEnv, err)
+	}
+
+	// 3. Orphan tab cleanup (tab.close) when agent.start fails:
+	//    - Launcher: "auto" closes tab-42 AND falls back to st!
+	//    - Launcher: "herdr" closes tab-42 AND returns error without spawning st!
+	mu.Lock()
+	calls = nil
+	startFail = true
+	mu.Unlock()
+
+	autoFallbackResp, err := launcher.Launch(t.Context(), baseSpec)
+	if err != nil || stSpawns != 1 || autoFallbackResp.Target != "transmute" {
+		t.Fatalf("auto fallback on agent.start failure: stSpawns=%d resp=%+v err=%v", stSpawns, autoFallbackResp, err)
+	}
+	mu.Lock()
+	closedAuto := false
+	for _, c := range calls {
+		if c.Method == "tab.close" && c.Params["tab_id"] == "tab-42" {
+			closedAuto = true
+		}
+	}
+	calls = nil
+	mu.Unlock()
+	if !closedAuto {
+		t.Fatal("herdr-fork C3 #1 violation: orphan tab was NOT closed via tab.close after agent.start failure (auto)")
+	}
+
+	explicitHerdrSpec := baseSpec
+	explicitHerdrSpec.Launcher = "herdr"
+	if _, err := launcher.Launch(t.Context(), explicitHerdrSpec); err == nil {
+		t.Fatal("explicit Launcher=herdr succeeded despite agent.start failure, want error")
+	}
+	if stSpawns != 1 {
+		t.Fatalf("explicit Launcher=herdr spawned st on failure (stSpawns=%d, want 1)", stSpawns)
+	}
+	mu.Lock()
+	closedExplicit := false
+	for _, c := range calls {
+		if c.Method == "tab.close" && c.Params["tab_id"] == "tab-42" {
+			closedExplicit = true
+		}
+	}
+	calls = nil
+	startFail = false
+	mu.Unlock()
+	if !closedExplicit {
+		t.Fatal("herdr-fork C3 #1 violation: orphan tab was NOT closed via tab.close after agent.start failure (herdr)")
+	}
+
+	// 4. Launcher: "terminal" bypasses Herdr UDS completely and spawns st directly.
+	termSpec := baseSpec
+	termSpec.Launcher = "terminal"
+	termResp, err := launcher.Launch(t.Context(), termSpec)
+	if err != nil || stSpawns != 2 || termResp.Target != "transmute" {
+		t.Fatalf("Launcher=terminal expected st spawn: stSpawns=%d resp=%+v err=%v", stSpawns, termResp, err)
+	}
+	mu.Lock()
+	if len(calls) != 0 {
+		t.Errorf("Launcher=terminal unexpectedly contacted Herdr UDS: %+v", calls)
+	}
+	mu.Unlock()
+
+	// 5. Explicit Launcher: "herdr" when socket unavailable or target unsupported returns error without st spawn.
+	noKindSpec := explicitHerdrSpec
+	noKindSpec.AgentKind = ""
+	if _, err := launcher.Launch(t.Context(), noKindSpec); err == nil || stSpawns != 2 {
+		t.Fatalf("Launcher=herdr with empty AgentKind = %v (stSpawns=%d), want error and no st spawn", err, stSpawns)
+	}
+	launcher.herdrSocket = func() string { return "" }
+	if _, err := launcher.Launch(t.Context(), explicitHerdrSpec); err == nil || stSpawns != 2 {
+		t.Fatalf("Launcher=herdr without socket = %v (stSpawns=%d), want error and no st spawn", err, stSpawns)
 	}
 }
