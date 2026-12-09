@@ -835,6 +835,7 @@ func buildGlueSnapshotWithUsage(
 				Role:       model.RoleUser,
 				Window:     0,
 				Activation: "",
+				ExactOnly:  true,
 			})
 			if err == nil {
 				unseenByKey := make(map[string]*catalogEntry, len(unseen))

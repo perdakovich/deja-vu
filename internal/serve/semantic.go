@@ -643,7 +643,7 @@ func openSidecarHandle(dir string) *sidecarHandle {
 		if !ok {
 			return nil
 		}
-		mm, err := embed.OpenMmap(dir)
+		mm, err := embed.OpenMmapCached(dir)
 		if err != nil {
 			return nil
 		}
@@ -1615,7 +1615,7 @@ func loadDJV2SessionMeanVectors(dir string, wantedKeys map[string]bool) map[stri
 	magic := [4]byte(hdr[:4])
 	if magic == djv3FileMagic {
 		cleanup()
-		mm, err := embed.OpenMmap(dir)
+		mm, err := embed.OpenMmapCached(dir)
 		if err != nil {
 			return nil
 		}

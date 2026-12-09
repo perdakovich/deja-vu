@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/harnesscolor"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -26,11 +27,11 @@ import (
 )
 
 const (
-	searchCacheCap        = 64
-	sessionCacheCap       = 64
-	snippetCacheCap       = 1024
+	searchCacheCap        = 16
+	sessionCacheCap       = 32
+	snippetCacheCap       = 512
 	maxCachedSessionBytes = 2 << 20  // 2 MiB max single cached transcript
-	maxSessionCacheBytes  = 48 << 20 // 48 MiB total sessionCache cap
+	maxSessionCacheBytes  = 16 << 20 // 16 MiB total sessionCache cap
 )
 
 type catalogEntry struct {
@@ -204,7 +205,9 @@ func (e *Engine) Close() error {
 	if httpClient != nil {
 		httpClient.CloseIdleConnections()
 	}
-	return prevVec.retire()
+	retErr := prevVec.retire()
+	embed.EvictMmapCache(e.cfg.IndexDir)
+	return retErr
 }
 
 // NewEngine loads the warm session catalog from cfg.IndexDir without mutating
@@ -290,6 +293,7 @@ func (e *Engine) purgeForVaultLock() {
 	if prevVec != nil {
 		_ = prevVec.retire()
 	}
+	embed.EvictMmapCache(e.cfg.IndexDir)
 }
 
 // ReloadIfStale checks the index manifest, topics directory, policy file, and
@@ -749,7 +753,11 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	} else {
 		vecStamp = curVecStamp
 	}
+	freshVec := vec != nil && (prev == nil || prev.vec != vec)
 	autoTopics := buildAutoTopicsWithSidecar(entries, topics, rules, e.now(), true, vecDir, vec)
+	if freshVec && vec.mmap != nil {
+		vec.mmap.AdviseCold()
+	}
 
 	var noteSigB strings.Builder
 	for _, ent := range entries {
