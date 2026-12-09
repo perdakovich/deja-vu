@@ -55,6 +55,8 @@ type catalogEntry struct {
 	touchedSafe    []string
 	touchedLow     []string
 	touchedBaseLow []string
+	glueFiles      []string
+	glueFilesReady bool
 	cmdsLow        []string
 	titleLow       string
 	rawTitleLow    string
@@ -697,12 +699,19 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 			collapsedCount++
 		} else {
 			visibleCount++
-			seenFile := make(map[string]bool, len(effectiveMeta.Touched))
-			for _, rawP := range effectiveMeta.Touched {
-				fk := canonicalGlueFileKey(rawP)
+			seenFile := make(map[string]bool, len(ent.glueFiles)+4)
+			for _, fk := range ent.glueFiles {
 				if fk != "" && !seenFile[fk] {
 					seenFile[fk] = true
 					byFileLow[fk] = append(byFileLow[fk], ent)
+				}
+			}
+			for _, child := range ent.childEntries {
+				for _, fk := range child.glueFiles {
+					if fk != "" && !seenFile[fk] {
+						seenFile[fk] = true
+						byFileLow[fk] = append(byFileLow[fk], ent)
+					}
 				}
 			}
 		}
@@ -821,6 +830,8 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 	touchedSafe := make([]string, 0, len(meta.Touched))
 	touchedLow := make([]string, 0, len(meta.Touched))
 	touchedBaseLow := make([]string, 0, len(meta.Touched))
+	var glueFiles []string
+	var seenGlue map[string]bool
 	for _, p := range meta.Touched {
 		sp := safePath(p)
 		if sp == "" {
@@ -833,6 +844,16 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 			touchedBaseLow = append(touchedBaseLow, low[idx+1:])
 		} else {
 			touchedBaseLow = append(touchedBaseLow, low)
+		}
+		if fk := canonicalGlueFileKeyFromSafeLow(low); fk != "" {
+			if seenGlue == nil {
+				seenGlue = make(map[string]bool, len(meta.Touched))
+				glueFiles = make([]string, 0, len(meta.Touched))
+			}
+			if !seenGlue[fk] {
+				seenGlue[fk] = true
+				glueFiles = append(glueFiles, fk)
+			}
 		}
 	}
 	title, rawTitle := synthesizeTitle(meta, cmds)
@@ -870,6 +891,8 @@ func buildCatalogEntry(meta index.SessionMeta, fact index.SessionFact) *catalogE
 		touchedSafe:    touchedSafe,
 		touchedLow:     touchedLow,
 		touchedBaseLow: touchedBaseLow,
+		glueFiles:      glueFiles,
+		glueFilesReady: true,
 		cmdsLow:        cmdsLow,
 		titleLow:       strings.ToLower(title),
 		rawTitleLow:    strings.ToLower(rawTitle),

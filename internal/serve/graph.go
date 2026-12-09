@@ -94,11 +94,11 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 
 	gs := e.getGlueSnapshot(snap)
 
-	// Filter catalog episodes through live search policy gate, recency, query, and optional FocusLane.
+	// Filter catalog episodes through cheap in-memory predicates before live policy syscalls.
 	rawCandidates := make([]*catalogEntry, 0, len(snap.entries))
 	entryLane := make(map[string]string, len(snap.entries))
 	for _, ent := range snap.entries {
-		if ent == nil || searchGate.blocked(ent) {
+		if ent == nil {
 			continue
 		}
 		if !includeSpawned && ent.isSpawned {
@@ -117,6 +117,9 @@ func (e *Engine) Graph(req GraphRequest) GraphResponse {
 			if sc, _ := scoreEntry(ent, nil, pq, now); sc <= 0 {
 				continue
 			}
+		}
+		if searchGate.blocked(ent) {
+			continue
 		}
 		laneID := laneIDForEntry(ent, snap)
 		if focusLane != "" && zoom == "l1" && !entryMatchesFocusLane(ent, laneID, focusLane, snap) {
@@ -2067,13 +2070,14 @@ func buildGraphEdgesWithGlueAndGate(
 		}
 		lane := entryLane[ent.key]
 		prevs := byLane[lane]
-		if len(ent.touchedLow) > 0 {
+		entGlue := entryGlueFiles(ent)
+		if len(entGlue) > 0 {
 			for _, prev := range slices.Backward(prevs) {
 				if !ent.meta.Updated.IsZero() && !prev.meta.Updated.IsZero() &&
 					ent.meta.Updated.Sub(prev.meta.Updated) > continuationWindow {
 					break
 				}
-				if shareTouchedFile(prev.touchedLow, ent.touchedLow) {
+				if shareCanonicalGlueFiles(entryGlueFiles(prev), entGlue) {
 					fromID, toID := nodeIDByKey[prev.key], nodeIDByKey[ent.key]
 					if !hasPair(fromID, toID) {
 						addStructuredEdge(GraphEdge{FromID: fromID, ToID: toID, Kind: "continuation", Causal: false})
@@ -2144,8 +2148,7 @@ func buildGraphEdgesWithGlueAndGate(
 			if isBlocked(ent) {
 				continue
 			}
-			for _, rawP := range ent.meta.Touched {
-				fk := canonicalGlueFileKey(rawP)
+			for _, fk := range entryGlueFiles(ent) {
 				if fk == "" || len(snap.byFileLow[fk]) > 6 {
 					continue
 				}
@@ -2164,6 +2167,60 @@ func buildGraphEdgesWithGlueAndGate(
 	}
 
 	return edges
+}
+
+func entryGlueFiles(ent *catalogEntry) []string {
+	if ent == nil {
+		return nil
+	}
+	if ent.glueFilesReady {
+		return ent.glueFiles
+	}
+	src := ent.touchedLow
+	if len(src) == 0 {
+		src = ent.meta.Touched
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(src))
+	seen := make(map[string]bool, len(src))
+	for _, rawP := range src {
+		if fk := canonicalGlueFileKey(rawP); fk != "" && !seen[fk] {
+			seen[fk] = true
+			out = append(out, fk)
+		}
+	}
+	return out
+}
+
+func shareCanonicalGlueFiles(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if len(a)*len(b) <= 24 {
+		for _, ka := range a {
+			for _, kb := range b {
+				if ka == kb {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	set := make(map[string]bool, len(a))
+	for _, k := range a {
+		set[k] = true
+	}
+	for _, k := range b {
+		if set[k] {
+			return true
+		}
+	}
+	return false
 }
 
 func shareTouchedFile(a, b []string) bool {

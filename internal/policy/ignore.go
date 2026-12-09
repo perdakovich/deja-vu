@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -132,21 +133,51 @@ func resolveSymlinkPathCached(p string, dirCache map[string]string) string {
 	}
 	dir := filepath.Dir(p)
 	base := filepath.Base(p)
-	realDir, ok := dirCache[dir]
-	if !ok {
-		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
-			realDir = rd
-		} else {
-			realDir = dir
-		}
-		dirCache[dir] = realDir
-	}
+	realDir := resolveDirCached(dir, dirCache)
 	cand := filepath.Join(realDir, base)
 	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
 			return rp
 		}
 	}
+	return cand
+}
+
+func resolveDirCached(dir string, dirCache map[string]string) string {
+	if dir == "" {
+		return ""
+	}
+	if realDir, ok := dirCache[dir]; ok {
+		return realDir
+	}
+	if runtime.GOOS == "windows" || !filepath.IsAbs(dir) {
+		realDir := dir
+		if rd, err := filepath.EvalSymlinks(dir); err == nil && rd != "" {
+			realDir = rd
+		}
+		dirCache[dir] = realDir
+		return realDir
+	}
+	clean := filepath.Clean(dir)
+	if realDir, ok := dirCache[clean]; ok {
+		dirCache[dir] = realDir
+		return realDir
+	}
+	parent := filepath.Dir(clean)
+	if clean == "." || clean == "/" || parent == clean {
+		dirCache[clean] = clean
+		dirCache[dir] = clean
+		return clean
+	}
+	realParent := resolveDirCached(parent, dirCache)
+	cand := filepath.Join(realParent, filepath.Base(clean))
+	if fi, err := os.Lstat(cand); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if rp, err := filepath.EvalSymlinks(cand); err == nil && rp != "" {
+			cand = rp
+		}
+	}
+	dirCache[clean] = cand
+	dirCache[dir] = cand
 	return cand
 }
 

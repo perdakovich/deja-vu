@@ -90,23 +90,24 @@ type rawTransmuteSpec struct {
 }
 
 type glueSnapshot struct {
-	snap           *catalogSnapshot
-	usageStamp     string
-	stamp          string
-	rawWornByID    map[string]int
-	rawCoOpen      []usage.CoOpenEdge
-	byShortID      map[string][]*catalogEntry
-	wornByID       map[string]int
-	cites          map[string][]*catalogEntry
-	citedBy        map[string][]*catalogEntry
-	forkChildren   map[string][]*catalogEntry
-	coOpenByKey    map[string][]coOpenPeer
-	coOpenPairs    []coOpenPair
-	transmuteEdges []causalTransmuteEdge
-	transmuteIn    map[string][]causalTransmuteEdge
-	transmuteOut   map[string][]causalTransmuteEdge
-	transmuteOp    map[string]string
-	parentCount    map[string]int
+	snap              *catalogSnapshot
+	usageStamp        string
+	stamp             string
+	rawWornByID       map[string]int
+	rawCoOpen         []usage.CoOpenEdge
+	rawTransmuteByVer map[string][]rawTransmuteSpec
+	byShortID         map[string][]*catalogEntry
+	wornByID          map[string]int
+	cites             map[string][]*catalogEntry
+	citedBy           map[string][]*catalogEntry
+	forkChildren      map[string][]*catalogEntry
+	coOpenByKey       map[string][]coOpenPeer
+	coOpenPairs       []coOpenPair
+	transmuteEdges    []causalTransmuteEdge
+	transmuteIn       map[string][]causalTransmuteEdge
+	transmuteOut      map[string][]causalTransmuteEdge
+	transmuteOp       map[string]string
+	parentCount       map[string]int
 }
 
 func canonicalGlueFileKey(raw string) string {
@@ -114,7 +115,13 @@ func canonicalGlueFileKey(raw string) string {
 	if sp == "" {
 		return ""
 	}
-	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(sp), `\`, "/"))
+	return canonicalGlueFileKeyFromSafeLow(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(sp), `\`, "/")))
+}
+
+func canonicalGlueFileKeyFromSafeLow(norm string) string {
+	if norm == "" {
+		return ""
+	}
 	norm = path.Clean(norm)
 	norm = strings.TrimPrefix(norm, "/")
 	for strings.HasPrefix(norm, "../") {
@@ -542,6 +549,7 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 
 	var prevWorn map[string]int
 	var prevCoOpen []usage.CoOpenEdge
+	var prevTransmute map[string][]rawTransmuteSpec
 	hasPrevUsage := false
 
 	e.glueMu.Lock()
@@ -551,6 +559,7 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 			e.glueMu.Unlock()
 			return gs
 		}
+		prevTransmute = e.glueState.rawTransmuteByVer
 		if e.glueState.usageStamp == uStamp && uStamp != "" {
 			prevWorn = e.glueState.rawWornByID
 			prevCoOpen = e.glueState.rawCoOpen
@@ -559,7 +568,7 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 	}
 	e.glueMu.Unlock()
 
-	built := buildGlueSnapshotWithUsage(snap, e.cfg.IndexDir, uStamp, prevWorn, prevCoOpen, hasPrevUsage, e.now())
+	built := buildGlueSnapshotWithUsage(snap, e.cfg.IndexDir, uStamp, prevWorn, prevCoOpen, hasPrevUsage, prevTransmute, e.now())
 	built.stamp = wantStamp
 
 	e.glueMu.Lock()
@@ -585,7 +594,14 @@ func (e *Engine) getGlueSnapshot(snap *catalogSnapshot) *glueSnapshot {
 }
 
 func buildGlueSnapshot(snap *catalogSnapshot, indexDir string, now time.Time) *glueSnapshot {
-	return buildGlueSnapshotWithUsage(snap, indexDir, usageFileStamp(indexDir), nil, nil, false, now)
+	return buildGlueSnapshotWithUsage(snap, indexDir, usageFileStamp(indexDir), nil, nil, false, nil, now)
+}
+
+func transmuteVerKey(ent *catalogEntry) string {
+	if ent == nil {
+		return ""
+	}
+	return entryVersionKey(ent) + "\x00" + ent.rawTitle + "\x00" + ent.meta.Title + "\x00" + ent.meta.LifecycleNote
 }
 
 func buildGlueSnapshotWithUsage(
@@ -594,6 +610,7 @@ func buildGlueSnapshotWithUsage(
 	cachedWorn map[string]int,
 	cachedCoOpen []usage.CoOpenEdge,
 	hasCachedUsage bool,
+	prevTransmute map[string][]rawTransmuteSpec,
 	now time.Time,
 ) *glueSnapshot {
 	gs := &glueSnapshot{
@@ -752,40 +769,104 @@ func buildGlueSnapshotWithUsage(
 		gs.transmuteOp[dst.key] = chosenOp
 	}
 
-	if strings.TrimSpace(indexDir) != "" {
+	extractPromptSpecs := func(msgs []model.Message) []rawTransmuteSpec {
+		var specs []rawTransmuteSpec
+		promptsSeen := 0
+		for _, m := range msgs {
+			if m.Role != model.RoleUser && m.Role != "developer" {
+				continue
+			}
+			promptsSeen++
+			if s := extractTransmuteSpecsFromText(m.Text); len(s) > 0 {
+				specs = append(specs, s...)
+			}
+			if promptsSeen >= 2 {
+				break
+			}
+		}
+		return specs
+	}
+	extractTitleSpecs := func(ent *catalogEntry) []rawTransmuteSpec {
+		var specs []rawTransmuteSpec
+		for _, field := range []string{ent.rawTitle, ent.meta.Title, ent.meta.LifecycleNote} {
+			if s := extractTransmuteSpecsFromText(field); len(s) > 0 {
+				specs = append(specs, s...)
+			}
+		}
+		return specs
+	}
+
+	nextTransmute := make(map[string][]rawTransmuteSpec, len(snap.entries))
+	unseen := make([]*catalogEntry, 0, len(snap.entries))
+	for _, ent := range snap.entries {
+		vk := transmuteVerKey(ent)
+		if prevTransmute != nil {
+			if specs, ok := prevTransmute[vk]; ok {
+				nextTransmute[vk] = specs
+				checkedTransmute[ent.key] = true
+				recordTransmuteSpecs(ent, specs)
+				continue
+			}
+		}
+		unseen = append(unseen, ent)
+	}
+
+	if strings.TrimSpace(indexDir) != "" && len(unseen) > 0 {
 		promptRoles := map[string]bool{model.RoleUser: true, "developer": true}
-		hits, err := index.SearchDetailed(indexDir, query.Options{
-			Query:      `"deja-transmute"`,
-			Role:       model.RoleUser,
-			Window:     0,
-			Activation: "",
-		})
-		if err == nil {
-			for _, hs := range hits.Sessions {
-				dst := snap.byKey[hs.Key()]
-				if dst == nil {
-					continue
+		if prevTransmute != nil && len(unseen) <= 32 {
+			for _, dst := range unseen {
+				var specs []rawTransmuteSpec
+				full, ok, findErr := index.FindByIdentityInRoles(indexDir, dst.meta.Harness, dst.meta.ID, promptRoles)
+				if findErr == nil && ok && len(full.Messages) > 0 {
+					specs = extractPromptSpecs(full.Messages)
+				}
+				if len(specs) == 0 {
+					specs = extractTitleSpecs(dst)
 				}
 				checkedTransmute[dst.key] = true
-				msgs := hs.Messages
-				if full, ok, findErr := index.FindByIdentityInRoles(indexDir, dst.meta.Harness, dst.meta.ID, promptRoles); findErr == nil && ok && len(full.Messages) > 0 {
-					msgs = full.Messages
-				}
-				var specs []rawTransmuteSpec
-				promptsSeen := 0
-				for _, m := range msgs {
-					if m.Role != model.RoleUser && m.Role != "developer" {
-						continue
-					}
-					promptsSeen++
-					if s := extractTransmuteSpecsFromText(m.Text); len(s) > 0 {
-						specs = append(specs, s...)
-					}
-					if promptsSeen >= 2 {
-						break
-					}
+				if findErr == nil {
+					nextTransmute[transmuteVerKey(dst)] = specs
 				}
 				recordTransmuteSpecs(dst, specs)
+			}
+		} else {
+			hits, err := index.SearchDetailed(indexDir, query.Options{
+				Query:      `"deja-transmute"`,
+				Role:       model.RoleUser,
+				Window:     0,
+				Activation: "",
+			})
+			if err == nil {
+				unseenByKey := make(map[string]*catalogEntry, len(unseen))
+				for _, u := range unseen {
+					unseenByKey[u.key] = u
+				}
+				for _, hs := range hits.Sessions {
+					dst := unseenByKey[hs.Key()]
+					if dst == nil {
+						continue
+					}
+					checkedTransmute[dst.key] = true
+					msgs := hs.Messages
+					if full, ok, findErr := index.FindByIdentityInRoles(indexDir, dst.meta.Harness, dst.meta.ID, promptRoles); findErr == nil && ok && len(full.Messages) > 0 {
+						msgs = full.Messages
+					}
+					specs := extractPromptSpecs(msgs)
+					if len(specs) == 0 {
+						specs = extractTitleSpecs(dst)
+					}
+					nextTransmute[transmuteVerKey(dst)] = specs
+					recordTransmuteSpecs(dst, specs)
+				}
+				for _, u := range unseen {
+					if checkedTransmute[u.key] {
+						continue
+					}
+					specs := extractTitleSpecs(u)
+					checkedTransmute[u.key] = true
+					nextTransmute[transmuteVerKey(u)] = specs
+					recordTransmuteSpecs(u, specs)
+				}
 			}
 		}
 	}
@@ -795,13 +876,11 @@ func buildGlueSnapshotWithUsage(
 		if checkedTransmute[ent.key] {
 			continue
 		}
-		var specs []rawTransmuteSpec
-		for _, field := range []string{ent.rawTitle, ent.meta.Title, ent.meta.LifecycleNote} {
-			if s := extractTransmuteSpecsFromText(field); len(s) > 0 {
-				specs = append(specs, s...)
-			}
-		}
+		specs := extractTitleSpecs(ent)
 		recordTransmuteSpecs(ent, specs)
+	}
+	if strings.TrimSpace(indexDir) != "" && len(nextTransmute) > 0 {
+		gs.rawTransmuteByVer = nextTransmute
 	}
 
 	// Populate per-target causal parentCount combining explicit Parent + transmute sources.

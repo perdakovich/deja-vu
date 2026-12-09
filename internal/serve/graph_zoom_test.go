@@ -1196,4 +1196,28 @@ func TestTransmuteV2ProducerToSemanticZoomGraphConsumerRoundTrip(t *testing.T) {
 		}
 		seenNodeIDs[n.ID] = true
 	}
+
+	// 8. Incremental ReloadIfStale on warm eng must pick up newly added transmute edges via rawTransmuteByVer cache.
+	if err := eng.ReloadIfStale(); err != nil {
+		t.Fatalf("eng.ReloadIfStale: %v", err)
+	}
+	l1Reloaded := eng.Graph(GraphRequest{Zoom: "l1", MaxNodes: 200})
+	reloadUUIDSeen := 0
+	reloadSameT1, reloadSameT2 := false, false
+	for _, e := range l1Reloaded.Edges {
+		if e.FromID == "srcA1111" && e.ToID == "sameSessMerge" && e.Kind == "merge" && e.Causal {
+			if e.FromTurn == 1 {
+				reloadSameT1 = true
+			}
+			if e.FromTurn == 2 {
+				reloadSameT2 = true
+			}
+		}
+		if e.ToID == "merge12UUID" && e.Kind == "merge" && e.Causal && e.FromTurn == 1 {
+			reloadUUIDSeen++
+		}
+	}
+	if !reloadSameT1 || !reloadSameT2 || reloadUUIDSeen != 12 {
+		t.Fatalf("incremental reload missed causal transmute edges (T1=%v T2=%v uuid=%d/12)", reloadSameT1, reloadSameT2, reloadUUIDSeen)
+	}
 }
