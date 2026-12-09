@@ -471,6 +471,49 @@ func renderVerbatimContextWindowFor(dir string, s model.Session, offset, limit i
 	return body.String()
 }
 
+// renderRawContextTurns emits unclipped, headerless scrubbed turn text for
+// shell piping (`deja ctx <id> --offset N --raw`). Unlike
+// renderVerbatimContextWindowFor it imposes no 8 KB budget and prints no
+// session/turn headers or footers; out-of-range offsets and zero filter
+// matches return an error so pipes never receive diagnostic prose on stdout.
+func renderRawContextTurns(s model.Session, offset, limit int, filter string) (string, error) {
+	total := len(s.Messages)
+	if total == 0 {
+		return "", fmt.Errorf("session %s has no recorded turns", search.SafeLine(s.ID))
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return "", fmt.Errorf("turn offset %d is past end of session %s (%d turns total; valid offsets 0-%d)",
+			offset, search.SafeLine(s.ID), total, total-1)
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	if limit > verbatimContextMaxLimit {
+		limit = verbatimContextMaxLimit
+	}
+	var parts []string
+	for idx := offset; idx < total; idx++ {
+		m := s.Messages[idx]
+		if !matchContextTurnFilter(m, filter) {
+			continue
+		}
+		parts = append(parts, strings.TrimRight(m.Text, "\n"))
+		if len(parts) >= limit {
+			break
+		}
+	}
+	if len(parts) == 0 {
+		if f := strings.TrimSpace(filter); f != "" {
+			return "", fmt.Errorf("no turns matched filter %q from offset %d (%d turns total)", search.SafeLine(f), offset, total)
+		}
+		return "", fmt.Errorf("no turns from offset %d (%d turns total)", offset, total)
+	}
+	return strings.Join(parts, "\n\n") + "\n", nil
+}
+
 func formatVerbatimTurnHeader(idx int, m model.Message) string {
 	role := m.Role
 	if role == "" {

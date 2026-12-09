@@ -271,7 +271,7 @@ func parseShow(args []string) (showOptions, error) {
 	return o, nil
 }
 
-var ctxFlags = []string{"--offset", "--limit", "--filter"}
+var ctxFlags = []string{"--offset", "--limit", "--filter", "--raw"}
 
 type ctxOptions struct {
 	query     string
@@ -280,6 +280,7 @@ type ctxOptions struct {
 	limit     int
 	hasLimit  bool
 	filter    string
+	raw       bool
 }
 
 func parseCtxArgs(rest []string) (ctxOptions, error) {
@@ -321,6 +322,8 @@ func parseCtxArgs(rest []string) (ctxOptions, error) {
 			}
 			i++
 			o.filter = args[i]
+		case "--raw":
+			o.raw = true
 		default:
 			if strings.HasPrefix(a, "--") {
 				return o, fmt.Errorf("%w; a question that starts with a dash goes after `--`", unknownFlag("ctx", a, ctxFlags))
@@ -337,7 +340,17 @@ func parseCtxArgs(rest []string) (ctxOptions, error) {
 }
 
 func (o ctxOptions) wantsVerbatim() bool {
-	return o.hasOffset || o.hasLimit || strings.TrimSpace(o.filter) != ""
+	return o.hasOffset || o.hasLimit || strings.TrimSpace(o.filter) != "" || o.raw
+}
+
+func (o ctxOptions) rawLimit() int {
+	if o.hasLimit {
+		return o.limit
+	}
+	if o.hasOffset && strings.TrimSpace(o.filter) == "" {
+		return 1
+	}
+	return verbatimContextDefaultLimit
 }
 
 func ctxArgsHaveInspectView(args []string) bool {
@@ -425,6 +438,17 @@ func ctxFromIDPrefixIO(dir, cwd, q string, opts ctxOptions, stdout, stderr io.Wr
 	}
 	if opts.wantsVerbatim() {
 		search.ScrubMessages(&s)
+		if opts.raw {
+			if line := clippedMessageNote(dir, s); line != "" {
+				fmt.Fprintln(stderr, line)
+			}
+			rawOut, rerr := renderRawContextTurns(s, opts.offset, opts.rawLimit(), opts.filter)
+			if rerr != nil {
+				return true, rerr
+			}
+			fmt.Fprint(stdout, rawOut)
+			return true, nil
+		}
 		fmt.Fprint(stdout, renderVerbatimContextWindowFor(dir, s, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch, cliClientName()))
 		return true, nil
 	}
@@ -667,6 +691,17 @@ func runCtxIO(dir, cwd string, rest []string, stdout, stderr io.Writer) error {
 	}
 	if opts.wantsVerbatim() {
 		search.ScrubMessages(&whole)
+		if opts.raw {
+			if line := clippedMessageNote(dir, whole); line != "" {
+				fmt.Fprintln(stderr, line)
+			}
+			rawOut, rerr := renderRawContextTurns(whole, opts.offset, opts.rawLimit(), opts.filter)
+			if rerr != nil {
+				return rerr
+			}
+			fmt.Fprint(stdout, rawOut)
+			return nil
+		}
 		fmt.Fprint(stdout, renderVerbatimContextWindowFor(dir, whole, opts.offset, opts.limit, opts.filter, verbatimContextBudget, policy.ActivationSearch, cliClientName()))
 		return nil
 	}

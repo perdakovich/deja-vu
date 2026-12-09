@@ -439,7 +439,7 @@ _deja_completion() {
             if [[ "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--filter" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--offset --limit --filter" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--offset --limit --filter --raw" -- "$cur") )
             fi
             ;;
         aider|brief|check|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
@@ -725,7 +725,7 @@ _deja() {
       fi
       ;;
     ctx)
-      _arguments '--offset=[start verbatim turn index]:count:' '--limit=[maximum verbatim turns]:count:' '--filter=[role or text filter]:filter:' '*:query:'
+      _arguments '--offset=[start verbatim turn index]:count:' '--limit=[maximum verbatim turns]:count:' '--filter=[role or text filter]:filter:' '--raw[emit headerless unclipped turn text for piping]' '*:query:'
       ;;
     aider|brief|check|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
       ;;
@@ -786,6 +786,7 @@ complete -c deja -n '__fish_seen_subcommand_from blame' -F
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l offset -r
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from ctx' -l filter -r
+complete -c deja -n '__fish_seen_subcommand_from ctx' -l raw
 complete -c deja -n '__fish_seen_subcommand_from orient' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from orient' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from origin review' -l json
@@ -1200,7 +1201,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             'help' { $commands + @('--all') }
             'ctx' {
                 if ($previous -in @('--offset', '--limit', '--filter')) { @() }
-                else { @('--offset', '--limit', '--filter') }
+                else { @('--offset', '--limit', '--filter', '--raw') }
             }
             { $_ -in @('aider', 'brief', 'check', 'embed', 'goose', 'hook-antigravity', 'hook-codewhale', 'hook-embed', 'hook-goose', 'hook-goose-prompt', 'hook-mcp-call', 'hook-plan', 'hook-precompact', 'hook-refresh', 'hook-stop', 'reasonix-ext', 'share', 'sources', 'statusline', 'version', 'warmup', 'warmup-status') } { @() }
             default { if ($previous -eq '--harness') { $harnesses } elseif ($previous -eq '--role') { $roles } elseif ($previous -eq '--sort') { @('relevance', 'date') } elseif ($previous -in @('--project', '--since', '--session', '--limit')) { @() } else { $defaultOptions } }

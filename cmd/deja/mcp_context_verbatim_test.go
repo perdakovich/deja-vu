@@ -228,4 +228,89 @@ func TestVerbatimContextEnforcesClientProjectScope6071(t *testing.T) {
 	if !strings.Contains(alphaOut, "child-al") || strings.Contains(alphaOut, "child-be") {
 		t.Errorf("lineage hint failed #6071 child filtering:\n%s", alphaOut)
 	}
+
+	// CLI --raw on forbidden project MUST also be denied with 0 stdout bytes!
+	var rawDenyOut, rawDenyErr bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"beta-ctx-01", "--offset", "0", "--raw"}, &rawDenyOut, &rawDenyErr); err == nil {
+		t.Fatalf("expected #6071 denial for CLI ctx --raw on forbidden project, got: %s", rawDenyOut.String())
+	}
+	if rawDenyOut.Len() != 0 {
+		t.Fatalf("forbidden --raw wrote bytes to stdout: %q", rawDenyOut.String())
+	}
+}
+
+func TestCtxRawEmitsUnclippedHeaderlessPipeOutput(t *testing.T) {
+	hermeticEnv(t)
+	proj := filepath.Join(os.Getenv("DEJA_CLAUDE_ROOT"), "-work-raw")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var bigReport strings.Builder
+	bigReport.WriteString("# Full Review Report\n\n")
+	for i := range 220 {
+		fmt.Fprintf(&bigReport, "- Item %03d: verbatim line preserved without 8 KB clipping.\n", i)
+	}
+	bigReport.WriteString("END_MARKER_VERBATIM_100PCT")
+	reportText := bigReport.String()
+	if len(reportText) <= verbatimContextBudget {
+		t.Fatalf("test fixture must exceed 8 KB verbatimContextBudget, got %d", len(reportText))
+	}
+	lines := []string{
+		`{"type":"user","sessionId":"raw-pipe-01","cwd":"/work/raw","timestamp":"2026-10-12T10:00:00Z","message":{"role":"user","content":"Generate full deep-dive report"}}`,
+		fmt.Sprintf(`{"type":"assistant","sessionId":"raw-pipe-01","cwd":"/work/raw","timestamp":"2026-10-12T10:01:00Z","message":{"role":"assistant","content":%q}}`, reportText),
+		`{"type":"user","sessionId":"raw-pipe-01","cwd":"/work/raw","timestamp":"2026-10-12T10:02:00Z","message":{"role":"user","content":"secret token ghp_1234567890abcdefghijklmnop1234567890 here"}}`,
+	}
+	writeClaudeFixture(t, filepath.Join(proj, "raw-pipe-01.jsonl"), "raw-pipe-01", lines)
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single turn with --offset 1 --raw (no --limit): defaults to 1 turn, unclipped (>8 KB), zero headers/footers!
+	var out1, err1 bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"raw-pipe-01", "--offset", "1", "--raw"}, &out1, &err1); err != nil {
+		t.Fatalf("ctx --offset 1 --raw failed: %v (stderr=%s)", err, err1.String())
+	}
+	got1 := out1.String()
+	if got1 != reportText+"\n" {
+		t.Fatalf("ctx --raw altered or clipped turn: len(got)=%d want=%d head=%q tail=%q",
+			len(got1), len(reportText)+1, got1[:min(80, len(got1))], got1[max(0, len(got1)-80):])
+	}
+	if strings.Contains(got1, "--- [T1]") || strings.Contains(got1, "# [claude]") || strings.Contains(got1, "trimmed at line boundary") {
+		t.Fatalf("ctx --raw leaked wrapper framing into stdout")
+	}
+
+	// 2. Multi-turn with --offset 0 --limit 2 --raw joins turns with blank line and zero headers.
+	var out2, err2 bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"raw-pipe-01", "--offset", "0", "--limit", "2", "--raw"}, &out2, &err2); err != nil {
+		t.Fatalf("ctx --offset 0 --limit 2 --raw failed: %v", err)
+	}
+	if out2.String() != "Generate full deep-dive report\n\n"+reportText+"\n" {
+		t.Fatalf("unexpected multi-turn --raw output len=%d", out2.Len())
+	}
+
+	// 3. Secrets are STILL redacted in --raw mode.
+	var outSec, errSec bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"raw-pipe-01", "--offset", "2", "--raw"}, &outSec, &errSec); err != nil {
+		t.Fatalf("ctx --offset 2 --raw failed: %v", err)
+	}
+	if strings.Contains(outSec.String(), "ghp_1234567890") {
+		t.Fatalf("ctx --raw leaked unredacted secret: %q", outSec.String())
+	}
+
+	// 4. Out-of-range offset and unmatched filter return errors with 0 stdout bytes (pipe-safe).
+	var outOOB, errOOB bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"raw-pipe-01", "--offset", "99", "--raw"}, &outOOB, &errOOB); err == nil {
+		t.Fatalf("expected error on out-of-range --offset --raw")
+	}
+	if outOOB.Len() != 0 {
+		t.Fatalf("out-of-range --raw wrote to stdout: %q", outOOB.String())
+	}
+	var outNoMatch, errNoMatch bytes.Buffer
+	if err := runCtxIO(dir, "", []string{"raw-pipe-01", "--offset", "0", "--filter", "does-not-exist-xyz", "--raw"}, &outNoMatch, &errNoMatch); err == nil {
+		t.Fatalf("expected error on unmatched --filter --raw")
+	}
+	if outNoMatch.Len() != 0 {
+		t.Fatalf("unmatched --filter --raw wrote to stdout: %q", outNoMatch.String())
+	}
 }
