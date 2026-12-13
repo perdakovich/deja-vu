@@ -653,7 +653,7 @@ func extractSessionFiles(s model.Session, maxItems int, workspace string) []mode
 			seenInMsg := map[string]bool{}
 			for _, rawPath := range paths {
 				norm := normalizeModifiedFilePath(rawPath, workspace)
-				if norm == "" || norm == "." || strings.HasSuffix(norm, "/") || seenInMsg[norm] {
+				if norm == "" || norm == "." || strings.HasSuffix(norm, "/") || throwawayPath(norm) || seenInMsg[norm] {
 					continue
 				}
 				seenInMsg[norm] = true
@@ -763,7 +763,7 @@ func parseReadFilePaths(text string) []string {
 			if strings.ContainsAny(stripDriveLetterPrefix(p), " \t\"'`$(){}[]=;:,*") {
 				continue
 			}
-			if !looksLikeAPath(p) || throwawayPath(p) {
+			if !looksLikeAPath(p) {
 				continue
 			}
 			out = append(out, p)
