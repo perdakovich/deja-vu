@@ -3,6 +3,7 @@ package digest
 import (
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -102,30 +103,45 @@ var (
 	standingSlashCmdRE   = regexp.MustCompile(`(?:^|[\s` + "`" + `(*"«「『（])(\/[a-z][a-z0-9_-]{2,20})\b`)
 	standingBacktickRE   = regexp.MustCompile("`([^`\\n]{2,60})`")
 	standingProvenanceRE = regexp.MustCompile(`\s*\[[A-Za-z0-9_-]+:[^\]]+/[A-Za-z_-]+(?:\s+@[^\]]+)?\]\s*$`)
+
+	// Conditional guard & exact numeric/version/port constraint patterns.
+	standingStrongCondRE        = regexp.MustCompile(`(?i)(?:\b(?:unless|only\s+if)\b|(?:^|[^\p{L}])(?:если\s+только\s+не|только\s+если)(?:$|[^\p{L}]))`)
+	standingSoftCondRE          = regexp.MustCompile(`(?i)(?:\b(?:if|except)\b|(?:^|[^\p{L}])(?:если|кроме)(?:$|[^\p{L}]))`)
+	standingNoIfQueryRE         = regexp.MustCompile(`(?i)\b(?:wonder(?:ed|ing)?|see|check(?:ing)?|ask(?:ing)?|know|unsure|not\s+sure|let\s+me\s+know|curious|tell\s+me)\s+if\b`)
+	standingHardProhibRE        = regexp.MustCompile(`(?i)(?:\b(?:must\s+not|mustn't|never)\b|(?:^|[^\p{L}])(?:никогда|нельзя|ни\s+в\s+коем\s+случае|строго\s+запрещен\p{L}*)(?:$|[^\p{L}]))`)
+	standingDirectiveVerbRE     = regexp.MustCompile(`(?i)(?:\b(?:must|shall|should|never|don't|dont|do\s+not|always|avoid|keep|only|use|require|requires|pin|limit|cap|reject|abort|skip|fallback|fall\s+back|fail|block|deny|allow|bind|listen|return|preserve|enforce|stop|run|set|drop|strip|forward|enable|disable|upgrade|downgrade|retry|wait)\b|(?:^|[^\p{L}])(?:обязательно|должн\p{L}*|нужно|надо|нельзя|никогда|всегда|остав\p{L}*|держи|используй|закрепи|ограничь|слушай|бинди)(?:$|[^\p{L}]))`)
+	standingNumericConstraintRE = regexp.MustCompile(`(?:` +
+		`(?:<=|>=|<|>|==|!=|≤|≥)\s*\d+(?:\.\d+)*|` +
+		`\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b|` +
+		`(?:(?:^|[\s` + "`" + `"'\(\[/=,;])|(?i:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])):(\d{2,5})(?:$|[\s` + "`" + `"'\)\],;./!?])|` +
+		`(?i:\b(?:at\s+(?:most|least)|max(?:imum)?|min(?:imum)?|no\s+more\s+than|below|above|under|over)\s+\d+(?:\.\d+)?)` +
+		`)`)
 )
 
 // ExtractStandingRules returns the user's standing instructions from every
-// user turn of the session, oldest first, merged with the ones the last
-// compaction carried — a transcript read from its tail may no longer reach
-// the turn that stated them.
+// user turn of the session, merged with the ones the last compaction carried —
+// a transcript read from its tail may no longer reach the turn that stated them.
+// When the total exceeds standingRulesMax or standingRulesBytes, conditional
+// guard rules (IF/UNLESS/EXCEPT/MUST NOT/NEVER/ONLY IF) and exact numeric,
+// version, or port constraints are prioritized ahead of generic prose.
 func ExtractStandingRules(s model.Session, prev []model.ContextFact) []model.ContextFact {
 	if (&s).IsSpawned() {
 		return nil
 	}
-	var out []model.ContextFact
+	var candidates []model.ContextFact
 	seen := map[string]bool{}
-	size := 0
-	add := func(f model.ContextFact) {
+	totalBytes := 0
+	collect := func(f model.ContextFact) {
 		key := normalizedContextText(f.Text)
-		if key == "" || seen[key] || len(out) == standingRulesMax || size+len(f.Text) > standingRulesBytes {
+		if key == "" || seen[key] {
 			return
 		}
 		seen[key] = true
-		size += len(f.Text)
-		out = append(out, f)
+		totalBytes += len(f.Text)
+		candidates = append(candidates, f)
 	}
 	for _, f := range prev {
-		add(f)
+		collect(f)
 	}
 	scanned := 0
 	prevAssistant := ""
@@ -147,13 +163,80 @@ func ExtractStandingRules(s model.Session, prev []model.ContextFact) []model.Con
 			continue
 		}
 		for _, text := range turnPairRules(prevAssistant, m.Text) {
-			add(model.ContextFact{Text: text, Provenance: contextRef(s, m)})
+			collect(model.ContextFact{Text: text, Provenance: contextRef(s, m)})
 		}
 		for _, text := range standingLinesWithContext(prevAssistant, m.Text) {
-			add(model.ContextFact{Text: text, Provenance: contextRef(s, m)})
+			collect(model.ContextFact{Text: text, Provenance: contextRef(s, m)})
 		}
 	}
+	if len(candidates) <= standingRulesMax && totalBytes <= standingRulesBytes {
+		return candidates
+	}
+	type scoredRule struct {
+		fact  model.ContextFact
+		score int
+		idx   int
+	}
+	ranked := make([]scoredRule, len(candidates))
+	for i, f := range candidates {
+		ranked[i] = scoredRule{fact: f, score: standingRuleScore(f.Text), idx: i}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+	out := make([]model.ContextFact, 0, standingRulesMax)
+	size := 0
+	for _, r := range ranked {
+		if len(out) == standingRulesMax {
+			break
+		}
+		if size+len(r.fact.Text) > standingRulesBytes {
+			continue
+		}
+		size += len(r.fact.Text)
+		out = append(out, r.fact)
+	}
 	return out
+}
+
+func standingRuleScore(text string) int {
+	folded := cjkfold.String(text)
+	hasCond := standingStrongCondRE.MatchString(folded) ||
+		(standingSoftCondRE.MatchString(folded) && !standingNoIfQueryRE.MatchString(folded))
+	hasProhib := standingHardProhibRE.MatchString(folded)
+	hasNumeric := standingNumericConstraintRE.MatchString(folded)
+	score := 0
+	if hasCond {
+		score += 5
+	}
+	if hasProhib {
+		score += 3
+	}
+	if hasNumeric {
+		score += 4
+	}
+	if (hasCond || hasProhib) && hasNumeric {
+		score += 2
+	}
+	return score
+}
+
+func hasConditionalGuard(folded string) bool {
+	if standingStrongCondRE.MatchString(folded) || standingHardProhibRE.MatchString(folded) {
+		return true
+	}
+	return standingSoftCondRE.MatchString(folded) && !standingNoIfQueryRE.MatchString(folded) &&
+		(standingDirectiveVerbRE.MatchString(folded) || standingNumericConstraintRE.MatchString(folded))
+}
+
+func isConditionalGuardOrNumericRule(folded string) bool {
+	if hasConditionalGuard(folded) {
+		return true
+	}
+	return standingNumericConstraintRE.MatchString(folded) && standingDirectiveVerbRE.MatchString(folded)
 }
 
 // standingLines are the instructions in one user turn.
@@ -255,8 +338,12 @@ func standingSentences(line string) []string {
 		// автоматический на 262к") rather than opening directly with a rule,
 		// split on contrastive conjunctions and keep the constraint clause
 		// together with its trailing rationale ("он итак ...", "потому что ...").
+		// Never split a conditional guard sentence (IF/UNLESS/EXCEPT/ONLY IF)
+		// that already fits verbatim, or the condition would be detached from
+		// the rule it guards.
+		folded := cjkfold.String(s)
 		locs := standingClauseRE.FindAllStringIndex(s, -1)
-		if len(locs) > 0 && (!standingStartRE.MatchString(cjkfold.String(s)) || !fitsStanding(s)) {
+		if len(locs) > 0 && (!standingStartRE.MatchString(folded) || !fitsStanding(s)) && (!hasConditionalGuard(folded) || !fitsStanding(s)) {
 			addedClause := false
 			for _, loc := range locs {
 				clause := strings.TrimSpace(strings.TrimRight(s[loc[1]:], "；;。"))
@@ -293,7 +380,7 @@ func standingRule(sentence string) bool {
 	if standingNotRE.MatchString(folded) || standingSymptomRE.MatchString(folded) {
 		return false
 	}
-	return standingStartRE.MatchString(folded) || standingPredicateRE.MatchString(folded)
+	return standingStartRE.MatchString(folded) || standingPredicateRE.MatchString(folded) || isConditionalGuardOrNumericRule(folded)
 }
 
 func standingLinesWithContext(prevAssistant, text string) []string {
@@ -1082,17 +1169,39 @@ func addRulesSection(b *strings.Builder, omitted *bool, limit int, rules []model
 	if len(rules) == 0 {
 		return
 	}
-	if b.Len()+len("\n"+rulesHeader+"\n") > limit {
+	hdr := "\n" + rulesHeader + "\n"
+	if b.Len()+len(hdr) > limit {
 		*omitted = true
 		return
 	}
-	b.WriteString("\n" + rulesHeader + "\n")
+	total := len(hdr)
 	for _, r := range rules {
+		total += len("- ") + len(r.Text) + 1
+	}
+	ordered := rules
+	if b.Len()+total > limit {
+		ordered = slices.Clone(rules)
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return standingRuleScore(ordered[i].Text) > standingRuleScore(ordered[j].Text)
+		})
+	}
+	lines := make([]string, 0, len(ordered))
+	used := b.Len() + len(hdr)
+	for _, r := range ordered {
 		line := "- " + r.Text + "\n"
-		if b.Len()+len(line) > limit {
+		if used+len(line) > limit {
 			*omitted = true
-			return
+			continue
 		}
+		used += len(line)
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		*omitted = true
+		return
+	}
+	b.WriteString(hdr)
+	for _, line := range lines {
 		b.WriteString(line)
 	}
 }

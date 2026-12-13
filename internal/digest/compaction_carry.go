@@ -2,6 +2,7 @@ package digest
 
 import (
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -84,25 +85,27 @@ const (
 )
 
 var (
-	carryCloseCmdRE  = regexp.MustCompile(`gh\s+(?:pr\s+merge|issue\s+close|pr\s+close)(?:\s|$)`)
-	carryCmdNumRE    = regexp.MustCompile(`(?:^|[\s#"'(])(\d{2,6})(?:$|[\s;"')])`)
-	carryUserNumRE   = regexp.MustCompile(`(?:^|[^\p{N}/.])#?(\d{3,6})(?:$|[^\p{N}/.%])`)
-	carryUserCloseRE = regexp.MustCompile(`(?i)` + carryLB + `(смержил\p{L}*|вмержил\p{L}*|смерджил\p{L}*|влил\p{L}*|закрыл\p{L}*|merged|closed)` + carryRB)
-	carryWaitMeRE    = regexp.MustCompile(`(?i)(мерж|мердж|merge|апрув|approv|добро|отмашк|твоего|твоё|твое|на тебя|за тобой)`)
-	carryCIWaitRE    = regexp.MustCompile(`(?i)(` + carryLB + `(ci|чек\p{L}*|зелён\p{L}*|зелен\p{L}*|сборк\p{L}*|джоб\p{L}*)` + carryRB + `|\b(checks?|build|jobs?)\b)`)
-	carryLinksRE     = regexp.MustCompile(`(?:closes|closed|fixes|fixed|resolves|resolved|закрывает|закрыл\p{L}*|чинит|починил\p{L}*|исправляет|исправил\p{L}*)\s+(?:(?:issue|ишью|задач\p{L}*)\s+)?#(\d{2,6})`)
-	carryLongWordRE  = regexp.MustCompile(`[\p{L}\p{N}_]{6,}`)
-	carrySpaces      = strings.NewReplacer(" ", " ", " ", " ")
+	carryCloseCmdRE       = regexp.MustCompile(`gh\s+(?:pr\s+merge|issue\s+close|pr\s+close)(?:\s|$)`)
+	carryPhorgeCloseCmdRE = regexp.MustCompile(`(?i)(?:phabfive\s+.*(?:--status(?:=|\s+)(?:resolved|closed|wontfix|invalid|duplicate)|(?:^|\s)(?:close|abandon)(?:\s|$))|phorgectl\s+(?:close|resolve|land|abandon)(?:\s|$)|(?:moz-phab|arc)\s+(?:land|abandon|close)(?:\s|$))`)
+	carryCmdNumRE         = regexp.MustCompile(`(?:^|[\s#"'(])(\d{2,6})(?:$|[\s;"')])`)
+	carryUserNumRE        = regexp.MustCompile(`(?:^|[^\p{L}\p{N}/._:])#?(\d{3,6})(?:$|[^\p{L}\p{N}/.%_])`)
+	carryUserCloseRE      = regexp.MustCompile(`(?i)` + carryLB + `(смержил\p{L}*|вмержил\p{L}*|смерджил\p{L}*|влил\p{L}*|закрыл\p{L}*|резолвнул\p{L}*|зарезолвил\p{L}*|merged|closed|resolved|landed|abandoned)` + carryRB)
+	carryWaitMeRE         = regexp.MustCompile(`(?i)(мерж|мердж|merge|апрув|approv|добро|отмашк|твоего|твоё|твое|на тебя|за тобой)`)
+	carryCIWaitRE         = regexp.MustCompile(`(?i)(` + carryLB + `(ci|чек\p{L}*|зелён\p{L}*|зелен\p{L}*|сборк\p{L}*|джоб\p{L}*)` + carryRB + `|\b(checks?|build|jobs?)\b)`)
+	carryLinksRE          = regexp.MustCompile(`(?i)(?:closes|closed|fixes|fixed|resolves|resolved|закрывает|закрыл\p{L}*|чинит|починил\p{L}*|исправляет|исправил\p{L}*)\s+(?:(?:issue|task|ticket|diff|revision|paste|ишью|задач\p{L}*|тикет\p{L}*)\s+)?(?:#(\d{2,6})|([TDP][1-9]\d{0,5}))`)
+	carryLongWordRE       = regexp.MustCompile(`[\p{L}\p{N}_]{6,}`)
+	carryFailSnippetRE    = regexp.MustCompile(`(?i)(?:---\s*fail\b|\bfail:\s|\bpanic:\s|\berror:\s|\bfatal:\s|assertionerror|data race|race detected|deadlock|exit status [1-9]|exited with code [1-9])`)
+	carrySpaces           = strings.NewReplacer(" ", " ", " ", " ")
 )
 
 type carryEvent struct {
-	kind byte // 'u' user, 'a' assistant, 't' command
+	kind byte // 'u' user, 'a' assistant, 't' command, 'e' edit/wrote, 'o' tool-output
 	text string
 }
 
 type carryItem struct {
 	kind string
-	ns   []int
+	ids  []string
 	text string
 	j    int
 	age  int
@@ -132,6 +135,10 @@ func ExtractCarry(messages []model.Message, prev []model.ContextCarry) []model.C
 			kind = 'a'
 		case m.Role == sources.RoleCommand:
 			kind = 't'
+		case m.Role == sources.RoleEdit || m.Role == sources.RoleWrote:
+			kind = 'e'
+		case m.Role == sources.RoleToolOutput:
+			kind = 'o'
 		case m.Role == "user" && !IsAgentArtifact(text):
 			kind = 'u'
 		default:
@@ -145,20 +152,31 @@ func ExtractCarry(messages []model.Message, prev []model.ContextCarry) []model.C
 
 func carryBuild(ev []carryEvent, prev []model.ContextCarry) []model.ContextCarry {
 	lastU := -1
-	closed := map[int][]int{}
-	closedBy := map[int]int{} // issue -> the PR it was opened with
+	closed := map[string][]int{}
+	closedBy := map[string]string{} // issue/task -> the PR/diff it was opened with
+	var rawTexts []string
 	var texts []string
 	var userMerged []int
 	for j, e := range ev {
+		if e.kind == 'e' || e.kind == 'o' {
+			continue
+		}
+		rawTexts = append(rawTexts, e.text)
 		texts = append(texts, strings.ToLower(e.text))
 		if e.kind != 't' {
-			maps.Copy(closedBy, carryIssuePRPairs(carryBNorm(e.text)))
+			maps.Copy(closedBy, carryTrackerPairs(carryBNorm(e.text)))
 		}
 		if e.kind == 't' {
 			for line := range strings.SplitSeq(e.text, "\n") {
 				if carryCloseCmdRE.MatchString(line) { // "for n in 12 34; do gh pr merge $n" too
 					for _, m := range carryCmdNumRE.FindAllStringSubmatch(line, -1) {
-						closed[atoiCarry(m[1])] = append(closed[atoiCarry(m[1])], j)
+						id := "#" + strconv.Itoa(atoiCarry(m[1]))
+						closed[id] = append(closed[id], j)
+					}
+				}
+				if carryPhorgeCloseCmdRE.MatchString(line) {
+					for _, pid := range carryExtractPhorgeIDs(line) {
+						closed[pid] = append(closed[pid], j)
 					}
 				}
 			}
@@ -169,28 +187,33 @@ func carryBuild(ev []carryEvent, prev []model.ContextCarry) []model.ContextCarry
 			if carryUserCloseRE.MatchString(e.text) {
 				ns := carryUserNumRE.FindAllStringSubmatch(e.text, -1)
 				for _, m := range ns {
-					closed[atoiCarry(m[1])] = append(closed[atoiCarry(m[1])], j)
+					id := "#" + strconv.Itoa(atoiCarry(m[1]))
+					closed[id] = append(closed[id], j)
 				}
-				if len(ns) == 0 {
+				pids := carryExtractPhorgeIDs(e.text)
+				for _, pid := range pids {
+					closed[pid] = append(closed[pid], j)
+				}
+				if len(ns) == 0 && len(pids) == 0 {
 					userMerged = append(userMerged, j)
 				}
 			}
 		}
 		for _, s := range carryUnits(e.text, true) { // status tables often sit in code blocks
 			norm := carryBNorm(s)
-			maps.Copy(closedBy, carryIssuePRPairs(norm))
+			maps.Copy(closedBy, carryTrackerPairs(norm))
 			for _, st := range carryBState(norm) {
 				if st.closed {
-					closed[st.n] = append(closed[st.n], j)
+					closed[st.id] = append(closed[st.id], j)
 				}
 			}
 		}
 	}
-	// "Fixes #12" on a line whose PR is closed closes #12 with it.
-	carryCloseLinked(texts, closed)
+	// "Fixes #12" / "Fixes T318" on a line whose PR/diff is closed closes it too.
+	carryCloseLinked(rawTexts, texts, closed)
 	// The pairing a carried line was opened with holds after the compaction too.
 	for _, p := range prev {
-		for issue, pr := range carryIssuePRPairs(carryBNorm(p.Text)) {
+		for issue, pr := range carryTrackerPairs(carryBNorm(p.Text)) {
 			if _, ok := closedBy[issue]; !ok {
 				closedBy[issue] = pr
 			}
@@ -199,43 +222,55 @@ func carryBuild(ev []carryEvent, prev []model.ContextCarry) []model.ContextCarry
 	for issue, pr := range closedBy {
 		closed[issue] = append(closed[issue], closed[pr]...)
 	}
-	closedAfter := func(n, j int) bool {
-		return slices.ContainsFunc(closed[n], func(k int) bool { return k > j })
+	closedAfter := func(id string, j int) bool {
+		return slices.ContainsFunc(closed[id], func(k int) bool { return k > j })
 	}
 	mergedAfter := func(j int) bool {
 		return slices.ContainsFunc(userMerged, func(k int) bool { return k > j })
 	}
 
-	items := carryForward(prev, lastU >= 0, closed, texts, len(userMerged) > 0)
+	items := carryForward(prev, lastU >= 0, closed, rawTexts, texts, len(userMerged) > 0)
 	items = carryFreshItems(ev, items, lastU, closedAfter, mergedAfter)
+	items = append(items, carryStructuralDeadEnds(ev)...)
 	return carryAssemble(items)
 }
 
-// carryCloseLinked closes the issues a line links to when a number on that
-// line is closed.
-func carryCloseLinked(texts []string, closed map[int][]int) {
-	for _, low := range texts {
-		// Matched on the lowered text with a case-sensitive pattern: the
-		// case-folding one was half the extractor's time on 189 real segments.
+// carryCloseLinked closes the issues/tasks a line links to when another tracker
+// ID on that line is closed.
+func carryCloseLinked(rawTexts, lowerTexts []string, closed map[string][]int) {
+	for idx, low := range lowerTexts {
+		// Matched on the lowered text first: the case-folding pattern was half
+		// the extractor's time on 189 real segments.
 		if !carryHasLinkWord(low) {
 			continue
 		}
-		for line := range strings.SplitSeq(low, "\n") {
-			lm := carryLinksRE.FindAllStringSubmatch(line, -1)
-			linked := make([]int, 0, len(lm))
+		for rawLine := range strings.SplitSeq(rawTexts[idx], "\n") {
+			if !carryHasLinkWord(strings.ToLower(rawLine)) {
+				continue
+			}
+			lm := carryLinksRE.FindAllStringSubmatchIndex(rawLine, -1)
+			linked := make([]string, 0, len(lm))
 			for _, m := range lm {
-				linked = append(linked, atoiCarry(m[1]))
+				if m[2] >= 0 && m[3] > m[2] {
+					linked = append(linked, "#"+strconv.Itoa(atoiCarry(rawLine[m[2]:m[3]])))
+				} else if m[4] >= 0 && m[5] > m[4] {
+					cand := rawLine[m[4]:m[5]]
+					// Verify exact case-sensitive valid Phorge monogram at that offset.
+					if isValidPhorgeID(cand) && slices.Contains(carryExtractPhorgeIDs(rawLine), cand) {
+						linked = append(linked, cand)
+					}
+				}
 			}
 			if len(linked) == 0 {
 				continue
 			}
-			for _, m := range carryNumRE.FindAllStringSubmatch(line, -1) {
-				a := atoiCarry(m[1])
-				if slices.Contains(linked, a) || len(closed[a]) == 0 {
+			for _, tm := range carryFindTrackerMatches(rawLine) {
+				if slices.Contains(linked, tm.id) || len(closed[tm.id]) == 0 {
 					continue
 				}
+				maxClosed := slices.Max(closed[tm.id])
 				for _, b := range linked {
-					closed[b] = append(closed[b], slices.Max(closed[a]))
+					closed[b] = append(closed[b], maxClosed)
 				}
 			}
 		}
@@ -243,36 +278,36 @@ func carryCloseLinked(texts []string, closed map[int][]int) {
 }
 
 // carryFreshItems adds what each assistant unit of this segment left open,
-// waiting or to recheck.
-func carryFreshItems(ev []carryEvent, items []carryItem, lastU int, closedAfter func(n, j int) bool, mergedAfter func(j int) bool) []carryItem {
+// waiting, falsified, or to recheck.
+func carryFreshItems(ev []carryEvent, items []carryItem, lastU int, closedAfter func(id string, j int) bool, mergedAfter func(j int) bool) []carryItem {
 	for j, e := range ev {
 		if e.kind != 'a' {
 			continue
 		}
 		for _, s := range carryUnits(e.text, false) {
 			text := ""
-			add := func(kind string, ns []int) {
+			add := func(kind string, ids []string) {
 				if text == "" {
 					text = limitContextText(redactContextText(s), carryTextBytes)
 				}
-				items = append(items, carryItem{kind: kind, ns: ns, text: text, j: j})
+				items = append(items, carryItem{kind: kind, ids: ids, text: text, j: j})
 			}
 			if j > lastU && carryAsk(s) {
 				add(carryAwaiting, nil)
 			}
-			var ns []int
+			var ids []string
 			for _, st := range carryBState(carryBNorm(s)) {
-				if !st.closed && !closedAfter(st.n, j) {
-					ns = append(ns, st.n)
+				if !st.closed && !closedAfter(st.id, j) {
+					ids = append(ids, st.id)
 				}
 			}
-			if len(ns) > 0 && carryWaitMeRE.MatchString(s) && mergedAfter(j) {
-				ns = nil // "PR #420 ждёт твоего мержа", then the user said "merged"
+			if len(ids) > 0 && carryWaitMeRE.MatchString(s) && mergedAfter(j) {
+				ids = nil // "PR #420 ждёт твоего мержа", then the user said "merged"
 			}
-			if len(ns) > 0 {
-				add(carryOpen, ns)
+			if len(ids) > 0 {
+				add(carryOpen, ids)
 			}
-			if carryVerdict(s) {
+			if carryVerdict(s) || IsExplicitDeadEnd(s) {
 				add(carryVerdictK, nil)
 			}
 			if carryDeferred(s) && !carryRecheckResolvedAfter(s, j, ev, closedAfter, mergedAfter) {
@@ -283,12 +318,146 @@ func carryFreshItems(ev []carryEvent, items []carryItem, lastU int, closedAfter 
 	return items
 }
 
-func carryRecheckResolvedAfter(s string, j int, ev []carryEvent, closedAfter func(n, j int) bool, mergedAfter func(j int) bool) bool {
-	if ms := carryNumRE.FindAllStringSubmatch(s, -1); len(ms) > 0 {
+// carryStructuralDeadEnds detects reverted edits and repeated non-trivial
+// command failures in the segment so they carry across compaction newest-first
+// under the verdict slot instead of being lost behind trivial CLI typos.
+func carryStructuralDeadEnds(ev []carryEvent) []carryItem {
+	var out []carryItem
+	editedOrder := make([]string, 0, 8)
+	editedSet := map[string]bool{}
+	type cmdFailTrack struct {
+		count   int
+		lastIdx int
+		cmd     string
+		errLine string
+	}
+	cmdFails := map[string]*cmdFailTrack{}
+	var cmdFailKeys []string
+
+	for j, e := range ev {
+		switch e.kind {
+		case 'e':
+			path, _, _ := strings.Cut(e.text, "\n")
+			path = strings.TrimSpace(path)
+			if path != "" && len(path) <= 200 && !editedSet[path] {
+				editedSet[path] = true
+				editedOrder = append(editedOrder, path)
+			}
+		case 't':
+			if isRev, targets := RevertCommandTargets(e.text); isRev && len(editedOrder) > 0 {
+				matched := matchRevertedEdits(editedOrder, targets)
+				if len(matched) > 0 {
+					cleanCmd := strings.TrimSpace(cmdExitTailRE.ReplaceAllString(strings.TrimSpace(e.text), ""))
+					cleanCmd = strings.TrimPrefix(cleanCmd, "$ ")
+					if len(matched) > 2 {
+						matched = matched[len(matched)-2:]
+					}
+					msg := "Reverted edit to " + strings.Join(matched, ", ") + " via `" + cleanCmd + "`"
+					out = append(out, carryItem{
+						kind: carryVerdictK,
+						text: limitContextText(redactContextText(msg), carryTextBytes),
+						j:    j,
+					})
+					for _, mp := range matched {
+						delete(editedSet, mp)
+					}
+				}
+			}
+			errLine := carryCommandFailureLine(ev, j)
+			if errLine == "" || IsTrivialCLIError(errLine) {
+				continue
+			}
+			key := NormalizeCommandKey(e.text)
+			if key == "" {
+				continue
+			}
+			tr, ok := cmdFails[key]
+			if !ok {
+				tr = &cmdFailTrack{}
+				cmdFails[key] = tr
+				cmdFailKeys = append(cmdFailKeys, key)
+			}
+			tr.count++
+			tr.lastIdx = j
+			tr.cmd = strings.TrimSpace(cmdExitTailRE.ReplaceAllString(strings.TrimSpace(e.text), ""))
+			tr.cmd = strings.TrimPrefix(tr.cmd, "$ ")
+			tr.errLine = errLine
+		}
+	}
+	for _, key := range cmdFailKeys {
+		tr := cmdFails[key]
+		if tr.count < 2 {
+			continue
+		}
+		msg := "Repeated failure (" + strconv.Itoa(tr.count) + "x): " + tr.cmd + " — " + tr.errLine
+		out = append(out, carryItem{
+			kind: carryVerdictK,
+			text: limitContextText(redactContextText(msg), carryTextBytes),
+			j:    tr.lastIdx,
+		})
+	}
+	return out
+}
+
+func matchRevertedEdits(editedOrder, targets []string) []string {
+	if len(targets) == 0 {
+		// Whole-worktree revert (git reset --hard, jj restore, jj undo).
+		return slices.Clone(editedOrder)
+	}
+	var matched []string
+	for _, ed := range editedOrder {
+		edSlash := filepath.ToSlash(ed)
+		edBase := filepath.Base(edSlash)
+		for _, tgt := range targets {
+			tSlash := filepath.ToSlash(strings.TrimPrefix(tgt, "./"))
+			if tSlash == "." || tSlash == edSlash || strings.HasSuffix(edSlash, "/"+tSlash) || filepath.Base(tSlash) == edBase {
+				matched = append(matched, ed)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func carryCommandFailureLine(ev []carryEvent, cmdIdx int) string {
+	cmdFailed := commandOutcome(ev[cmdIdx].text) == "failed"
+	if cmdIdx+1 < len(ev) && ev[cmdIdx+1].kind == 'o' {
+		outText := ev[cmdIdx+1].text
+		if line := firstCarryFailureLine(outText); line != "" {
+			return line
+		}
+		if cmdFailed {
+			for l := range strings.SplitSeq(outText, "\n") {
+				if trimmed := strings.TrimSpace(l); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	if cmdFailed {
+		return strings.TrimSpace(ev[cmdIdx].text)
+	}
+	return ""
+}
+
+func firstCarryFailureLine(text string) string {
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if carryFailSnippetRE.MatchString(trimmed) || IsTrivialCLIError(trimmed) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func carryRecheckResolvedAfter(s string, j int, ev []carryEvent, closedAfter func(id string, j int) bool, mergedAfter func(j int) bool) bool {
+	if ms := carryFindTrackerMatches(s); len(ms) > 0 {
 		allClosed := true
 		for _, m := range ms {
-			n := atoiCarry(m[1])
-			if !closedAfter(n, j) && (!carryWaitMeRE.MatchString(s) || !mergedAfter(j)) {
+			if !closedAfter(m.id, j) && (!carryWaitMeRE.MatchString(s) || !mergedAfter(j)) {
 				allClosed = false
 				break
 			}
@@ -375,7 +544,7 @@ func carryHasLinkWord(low string) bool {
 
 // carryForward keeps what the last compaction listed and this segment did not
 // close. Carried lines sort before every fresh one.
-func carryForward(prev []model.ContextCarry, hasUser bool, closed map[int][]int, texts []string, userMerged bool) []carryItem {
+func carryForward(prev []model.ContextCarry, hasUser bool, closed map[string][]int, rawTexts, texts []string, userMerged bool) []carryItem {
 	items := make([]carryItem, 0, len(prev))
 	for _, p := range prev {
 		it := carryItem{kind: p.Kind, text: p.Text, j: -1, age: p.Age + 1}
@@ -386,15 +555,15 @@ func carryForward(prev []model.ContextCarry, hasUser bool, closed map[int][]int,
 			}
 		case carryOpen:
 			for k := range strings.SplitSeq(p.Key, ",") {
-				if n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(k), "#")); err == nil && len(closed[n]) == 0 {
-					it.ns = append(it.ns, n)
+				if id, ok := parseCarryTrackerKey(k); ok && len(closed[id]) == 0 {
+					it.ids = append(it.ids, id)
 				}
 			}
-			if len(it.ns) == 0 || it.age > carryMaxAge || carryCIWaitRE.MatchString(p.Text) || (userMerged && carryWaitMeRE.MatchString(p.Text)) {
+			if len(it.ids) == 0 || it.age > carryMaxAge || carryCIWaitRE.MatchString(p.Text) || (userMerged && carryWaitMeRE.MatchString(p.Text)) {
 				continue
 			}
 		case carryRecheck:
-			if it.age > carryMaxAge || carryCIWaitRE.MatchString(p.Text) || carryShortDRE.MatchString(carryPlain(p.Text)) || carryMentioned(p.Text, texts) {
+			if it.age > carryMaxAge || carryCIWaitRE.MatchString(p.Text) || carryShortDRE.MatchString(carryPlain(p.Text)) || carryMentioned(p.Text, rawTexts, texts) {
 				continue
 			}
 		case carryVerdictK:
@@ -406,24 +575,37 @@ func carryForward(prev []model.ContextCarry, hasUser bool, closed map[int][]int,
 	return items
 }
 
-// carryMentioned reports a recheck the segment already came back to: its #N
-// appears anywhere, or most of its long words appear in one message.
-func carryMentioned(text string, texts []string) bool {
-	ms := carryNumRE.FindAllStringSubmatch(text, -1)
-	ns := make([]string, 0, len(ms))
+// carryMentioned reports a recheck the segment already came back to: its #N or
+// Phorge monogram appears anywhere, or most of its long words appear in one message.
+func carryMentioned(text string, rawTexts, texts []string) bool {
+	ms := carryFindTrackerMatches(text)
+	var ghNums []string
+	var phIDs []string
 	for _, m := range ms {
-		ns = append(ns, m[1])
+		if strings.HasPrefix(m.id, "#") {
+			ghNums = append(ghNums, strings.TrimPrefix(m.id, "#"))
+		} else {
+			phIDs = append(phIDs, m.id)
+		}
 	}
 	words := map[string]bool{}
 	for _, w := range carryLongWordRE.FindAllString(carryPlain(text), -1) {
 		words[strings.ToLower(w)] = true
 	}
 	need := max(3, len(words)*2/3)
-	for _, t := range texts {
-		if len(ns) > 0 {
-			for _, n := range ns {
+	for i, t := range texts {
+		if len(ghNums) > 0 || len(phIDs) > 0 {
+			for _, n := range ghNums {
 				if strings.Contains(t, "#"+n) || strings.Contains(t, " "+n) {
 					return true
+				}
+			}
+			if len(phIDs) > 0 && i < len(rawTexts) {
+				found := carryExtractPhorgeIDs(rawTexts[i])
+				for _, pid := range phIDs {
+					if slices.Contains(found, pid) {
+						return true
+					}
 				}
 			}
 			continue
@@ -444,13 +626,13 @@ func carryMentioned(text string, texts []string) bool {
 	return false
 }
 
-// carryAssemble keeps the newest line per #N, one line per text, and orders the
-// list awaiting, open, recheck, verdict under the caps.
+// carryAssemble keeps the newest line per tracker ID, one line per text, and
+// orders the list awaiting, open, recheck, verdict under the caps.
 func carryAssemble(items []carryItem) []model.ContextCarry {
-	newestB := map[int]int{}
+	newestB := map[string]int{}
 	for i, it := range items {
-		for _, n := range it.ns {
-			newestB[n] = i
+		for _, id := range it.ids {
+			newestB[id] = i
 		}
 	}
 	keepB := map[int]bool{}
@@ -494,11 +676,7 @@ func carryAssemble(items []carryItem) []model.ContextCarry {
 	for _, it := range order {
 		c := model.ContextCarry{Kind: it.kind, Text: it.text, Age: it.age, Key: normalizedContextText(it.text)}
 		if it.kind == carryOpen {
-			keys := make([]string, len(it.ns))
-			for i, n := range it.ns {
-				keys[i] = "#" + strconv.Itoa(n)
-			}
-			c.Key = strings.Join(keys, ",")
+			c.Key = strings.Join(it.ids, ",")
 		}
 		out = append(out, c)
 	}

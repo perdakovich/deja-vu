@@ -834,62 +834,301 @@ func detectWorkingTreeDrift(pol policy.Policy, dirCache map[string]string, sourc
 	return drifted
 }
 
+type deadEndCandidate struct {
+	tier     int // 3 = structural/explicit dead end (revert, repeated fail, abandoned hypothesis); 2 = substantive err/constraint
+	seq      int // message index within source (higher = newer)
+	srcIdx   int
+	line     string
+	dedupKey string
+}
+
 func extractDeadEndLedger(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxEntries int) []string {
 	if maxEntries <= 0 {
 		maxEntries = 6
 	}
-	seen := map[string]bool{}
-	var entries []string
-	addEntry := func(line string) bool {
-		if line == "" || seen[line] {
-			return false
-		}
-		seen[line] = true
-		entries = append(entries, line)
-		return len(entries) >= maxEntries
-	}
-
-	for _, src := range sources {
+	var candidates []deadEndCandidate
+	for srcIdx, src := range sources {
 		prefix := ""
 		if len(sources) > 1 {
 			prefix = "[" + src.label + "] "
 		}
-		msgs := src.sliced.Messages
-		for i, m := range msgs {
-			if m.Role != model.RoleToolOutput && m.Role != model.RoleTool && m.Role != model.RoleCommand {
-				continue
-			}
-			errLine := findFailureSnippet(m.Text)
-			if errLine == "" {
-				continue
-			}
-			fixLine := findSubsequentFixSnippet(pol, src.sliced.Project, src.workDir, dirCache, msgs, i+1)
-			formatted := fmt.Sprintf("- %s[err -> fix] %s -> %s", prefix, clipRunes(errLine, 110), clipRunes(fixLine, 120))
-			if addEntry(formatted) {
-				return entries
-			}
+		candidates = append(candidates, collectSourceDeadEnds(pol, dirCache, src, srcIdx, prefix)...)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].tier != candidates[j].tier {
+			return candidates[i].tier > candidates[j].tier
 		}
-		for _, m := range msgs {
-			if m.Role != model.RoleUser {
-				continue
-			}
-			u := cleanSingleLine(m.Text)
-			if u == "" || utf8.RuneCountInString(u) > 160 {
-				continue
-			}
-			low := strings.ToLower(u)
-			if strings.HasPrefix(low, "no,") || strings.HasPrefix(low, "no ") ||
-				strings.HasPrefix(low, "don't ") || strings.HasPrefix(low, "do not ") ||
-				strings.HasPrefix(low, "never ") || strings.HasPrefix(low, "stop ") ||
-				strings.Contains(low, "instead of ") {
-				formatted := fmt.Sprintf("- %s[constraint] %s", prefix, u)
-				if addEntry(formatted) {
-					return entries
-				}
-			}
+		if candidates[i].seq != candidates[j].seq {
+			return candidates[i].seq > candidates[j].seq
+		}
+		return candidates[i].srcIdx < candidates[j].srcIdx
+	})
+	seen := map[string]bool{}
+	entries := make([]string, 0, min(maxEntries, len(candidates)))
+	for _, c := range candidates {
+		if c.line == "" || seen[c.dedupKey] {
+			continue
+		}
+		seen[c.dedupKey] = true
+		entries = append(entries, c.line)
+		if len(entries) >= maxEntries {
+			break
 		}
 	}
 	return entries
+}
+
+func collectSourceDeadEnds(pol policy.Policy, dirCache map[string]string, src resolvedTransmuteSource, srcIdx int, prefix string) []deadEndCandidate {
+	msgs := src.sliced.Messages
+	var out []deadEndCandidate
+
+	var editedOrder []string
+	editedSet := map[string]bool{}
+
+	type cmdFailRec struct {
+		count    int
+		lastIdx  int
+		errLine  string
+		fixLine  string
+		cmdLabel string
+	}
+	cmdFails := map[string]*cmdFailRec{}
+	var cmdFailKeys []string
+
+	consumedOutput := map[int]bool{}
+
+	for i, m := range msgs {
+		switch m.Role {
+		case model.RoleEdit, model.RoleWrote:
+			firstLine, _, _ := strings.Cut(m.Text, "\n")
+			safePath, _ := scrubFileRoleTokens(pol, src.sliced.Project, src.workDir, dirCache, firstLine)
+			safePath = cleanSingleLine(safePath)
+			if safePath != "" && !editedSet[safePath] {
+				editedSet[safePath] = true
+				editedOrder = append(editedOrder, safePath)
+			}
+
+		case model.RoleCommand:
+			// 1. Reverted edit detection (Tier 3).
+			if isRev, targets := digest.RevertCommandTargets(m.Text); isRev && len(editedOrder) > 0 {
+				matched := matchTransmuteRevertedEdits(editedOrder, targets)
+				if len(matched) > 0 {
+					if len(matched) > 2 {
+						matched = matched[len(matched)-2:]
+					}
+					safeCmd := scrubCommandRevertTargets(pol, src.sliced.Project, src.workDir, dirCache, m.Text)
+					fixLine := findSubsequentFixSnippet(pol, src.sliced.Project, src.workDir, dirCache, msgs, i+1)
+					detail := strings.Join(matched, ", ")
+					if safeCmd != "" {
+						detail += " (" + clipRunes(safeCmd, 70) + ")"
+					}
+					line := fmt.Sprintf("- %s[reverted] %s -> %s", prefix, clipRunes(detail, 110), clipRunes(fixLine, 120))
+					out = append(out, deadEndCandidate{
+						tier:     3,
+						seq:      i,
+						srcIdx:   srcIdx,
+						line:     line,
+						dedupKey: strings.ToLower(line),
+					})
+					for _, mp := range matched {
+						delete(editedSet, mp)
+					}
+				}
+			}
+
+			// 2. Command + paired output failure detection (collapses repeated failures into Tier 3).
+			errLine := ""
+			failIdx := i
+			if i+1 < len(msgs) && msgs[i+1].Role == model.RoleToolOutput {
+				if outErr := findFailureSnippet(msgs[i+1].Text); outErr != "" {
+					errLine = outErr
+					failIdx = i + 1
+					consumedOutput[i+1] = true
+				}
+			}
+			if errLine == "" {
+				errLine = findFailureSnippet(m.Text)
+			}
+			if errLine == "" || digest.IsTrivialCLIError(errLine) {
+				continue
+			}
+			cmdKey := digest.NormalizeCommandKey(m.Text)
+			fixLine := findSubsequentFixSnippet(pol, src.sliced.Project, src.workDir, dirCache, msgs, failIdx+1)
+			if cmdKey != "" {
+				rec, exists := cmdFails[cmdKey]
+				if !exists {
+					rec = &cmdFailRec{}
+					cmdFails[cmdKey] = rec
+					cmdFailKeys = append(cmdFailKeys, cmdKey)
+				}
+				rec.count++
+				rec.lastIdx = failIdx
+				rec.errLine = errLine
+				rec.fixLine = fixLine
+				rec.cmdLabel = cleanSingleLine(strings.TrimPrefix(strings.TrimSpace(m.Text), "$ "))
+			} else {
+				line := fmt.Sprintf("- %s[err -> fix] %s -> %s", prefix, clipRunes(errLine, 110), clipRunes(fixLine, 120))
+				out = append(out, deadEndCandidate{
+					tier:     2,
+					seq:      failIdx,
+					srcIdx:   srcIdx,
+					line:     line,
+					dedupKey: strings.ToLower(line),
+				})
+			}
+
+		case model.RoleToolOutput, model.RoleTool:
+			if consumedOutput[i] {
+				continue
+			}
+			errLine := findFailureSnippet(m.Text)
+			if errLine == "" || digest.IsTrivialCLIError(errLine) {
+				continue
+			}
+			fixLine := findSubsequentFixSnippet(pol, src.sliced.Project, src.workDir, dirCache, msgs, i+1)
+			line := fmt.Sprintf("- %s[err -> fix] %s -> %s", prefix, clipRunes(errLine, 110), clipRunes(fixLine, 120))
+			out = append(out, deadEndCandidate{
+				tier:     2,
+				seq:      i,
+				srcIdx:   srcIdx,
+				line:     line,
+				dedupKey: strings.ToLower(line),
+			})
+
+		case model.RoleAssistant:
+			for _, sent := range extractDeadEndSentences(m.Text) {
+				if !digest.IsExplicitDeadEnd(sent) {
+					continue
+				}
+				line := fmt.Sprintf("- %s[dead-end] %s", prefix, clipRunes(sent, 180))
+				out = append(out, deadEndCandidate{
+					tier:     3,
+					seq:      i,
+					srcIdx:   srcIdx,
+					line:     line,
+					dedupKey: strings.ToLower(line),
+				})
+			}
+
+		case model.RoleUser:
+			u := cleanSingleLine(m.Text)
+			if u == "" || utf8.RuneCountInString(u) > 180 {
+				continue
+			}
+			if isTransmuteConstraintLine(u) {
+				line := fmt.Sprintf("- %s[constraint] %s", prefix, u)
+				out = append(out, deadEndCandidate{
+					tier:     2,
+					seq:      i,
+					srcIdx:   srcIdx,
+					line:     line,
+					dedupKey: strings.ToLower(line),
+				})
+			}
+		}
+	}
+
+	for _, key := range cmdFailKeys {
+		rec := cmdFails[key]
+		if rec.count >= 2 {
+			detail := rec.errLine
+			if rec.cmdLabel != "" && !strings.Contains(strings.ToLower(detail), strings.ToLower(clipRunes(rec.cmdLabel, 30))) {
+				detail = clipRunes(rec.cmdLabel, 45) + ": " + detail
+			}
+			line := fmt.Sprintf("- %s[repeated x%d] %s -> %s", prefix, rec.count, clipRunes(detail, 110), clipRunes(rec.fixLine, 120))
+			out = append(out, deadEndCandidate{
+				tier:     3,
+				seq:      rec.lastIdx,
+				srcIdx:   srcIdx,
+				line:     line,
+				dedupKey: "cmd:" + key,
+			})
+			continue
+		}
+		line := fmt.Sprintf("- %s[err -> fix] %s -> %s", prefix, clipRunes(rec.errLine, 110), clipRunes(rec.fixLine, 120))
+		out = append(out, deadEndCandidate{
+			tier:     2,
+			seq:      rec.lastIdx,
+			srcIdx:   srcIdx,
+			line:     line,
+			dedupKey: strings.ToLower(line),
+		})
+	}
+	return out
+}
+
+func matchTransmuteRevertedEdits(editedOrder, targets []string) []string {
+	if len(targets) == 0 {
+		return slices.Clone(editedOrder)
+	}
+	var matched []string
+	for _, ed := range editedOrder {
+		edSlash := filepath.ToSlash(ed)
+		edBase := filepath.Base(edSlash)
+		for _, tgt := range targets {
+			tSlash := filepath.ToSlash(strings.TrimPrefix(tgt, "./"))
+			if tSlash == "." || tSlash == edSlash || strings.HasSuffix(edSlash, "/"+tSlash) || filepath.Base(tSlash) == edBase {
+				matched = append(matched, ed)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func scrubCommandRevertTargets(pol policy.Policy, project, workDir string, dirCache map[string]string, rawCmd string) string {
+	cleaned := cleanSingleLine(strings.TrimPrefix(strings.TrimSpace(rawCmd), "$ "))
+	if cleaned == "" {
+		return ""
+	}
+	fields := strings.Fields(cleaned)
+	kept := make([]string, 0, len(fields))
+	for _, tok := range fields {
+		if isTransmuteFilePathBlocked(pol, project, workDir, tok, dirCache) {
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	return strings.Join(kept, " ")
+}
+
+func extractDeadEndSentences(raw string) []string {
+	cleaned := cleanTransmuteText(raw)
+	if cleaned == "" {
+		return nil
+	}
+	var out []string
+	for line := range strings.SplitSeq(cleaned, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimLeft(line, "-*#> \t"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
+			continue
+		}
+		for seg := range strings.SplitSeq(trimmed, ". ") {
+			s := cleanSingleLine(seg)
+			if utf8.RuneCountInString(s) >= 18 && utf8.RuneCountInString(s) <= 260 {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func isTransmuteConstraintLine(u string) bool {
+	low := strings.ToLower(u)
+	if strings.HasSuffix(strings.TrimSpace(low), "?") {
+		return false
+	}
+	return strings.HasPrefix(low, "no,") || strings.HasPrefix(low, "no ") ||
+		strings.HasPrefix(low, "don't ") || strings.HasPrefix(low, "do not ") ||
+		strings.HasPrefix(low, "never ") || strings.HasPrefix(low, "stop ") ||
+		strings.Contains(low, "instead of ") ||
+		strings.Contains(low, "must not ") || strings.Contains(low, " unless ") ||
+		strings.Contains(low, " only if ") || strings.HasPrefix(low, "only if ") ||
+		strings.HasPrefix(low, "нет,") || strings.HasPrefix(low, "никогда ") ||
+		strings.HasPrefix(low, "нельзя ")
 }
 
 func findFailureSnippet(raw string) string {
