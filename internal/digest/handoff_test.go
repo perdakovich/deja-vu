@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // A handoff is meant to carry the problem, what was concluded, and where it
@@ -385,4 +386,452 @@ func TestAHandoffCarriesTheLatestConclusionsNotTheFirst(t *testing.T) {
 	if strings.Contains(out, "Repository freshness") {
 		t.Errorf("a handoff printed a freshness line nothing measured:\n%s", out)
 	}
+}
+
+func TestHandoffOmitsEmptyProjectInHeader(t *testing.T) {
+	at := time.Date(2026, 12, 13, 2, 38, 2, 0, time.UTC)
+	for _, proj := range []string{"", "   \t\n "} {
+		s := model.Session{
+			ID: "web1", Harness: "gemini-web", Project: proj, Updated: at,
+			Messages: []model.Message{
+				{Role: "user", Text: "summarize the consensus protocol"},
+				{Role: "assistant", Text: "Raft elects one leader per term and replicates log entries."},
+			},
+		}
+		got := Handoff(s, 4000)
+		wantPrefix := "You are picking up work handed off from a gemini-web session (2026-12-13T02:38:02Z). "
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Errorf("Project=%q: got header %q, want prefix %q", proj, firstTextLine(got), wantPrefix)
+		}
+		if strings.Contains(got, "project ,") || strings.Contains(got, "(project ") {
+			t.Errorf("Project=%q: empty project leaked into header:\n%s", proj, firstTextLine(got))
+		}
+	}
+
+	named := model.Session{
+		ID: "c1", Harness: "claude", Project: "deja-vu", Updated: at,
+		Messages: []model.Message{
+			{Role: "user", Text: "fix handoff header"},
+			{Role: "assistant", Text: "Fixed the header formatting."},
+		},
+	}
+	gotNamed := Handoff(named, 4000)
+	wantNamed := "You are picking up work handed off from a claude session (project deja-vu, 2026-12-13T02:38:02Z). "
+	if !strings.HasPrefix(gotNamed, wantNamed) {
+		t.Errorf("named project header = %q, want prefix %q", firstTextLine(gotNamed), wantNamed)
+	}
+}
+
+func TestTailSectionReservesFinalAssistantBudget(t *testing.T) {
+	longUser := "Deep Research request: " + strings.Repeat("synthesize distributed consensus failure modes and quorum leases; ", 35)
+	if len(longUser) < 2000 {
+		t.Fatalf("fixture user prompt too short: %d bytes", len(longUser))
+	}
+	blueprint := "# Final Architecture Blueprint\n\n" +
+		"Decision: deploy a single-writer WAL baton with deterministic CRC32 frames.\n\n" +
+		strings.Repeat("Section detail: shard routing table pins lease epochs to monotonic terms. ", 320)
+	if len(blueprint) < 20000 {
+		t.Fatalf("fixture assistant blueprint too short: %d bytes", len(blueprint))
+	}
+
+	s := model.Session{
+		ID: "dr-tail", Harness: "gemini-web",
+		Messages: []model.Message{
+			{Role: "user", Text: longUser},
+			{Role: "assistant", Text: blueprint},
+		},
+	}
+
+	for _, budget := range []int{2000, 1000, 500} {
+		got := tailSection(s, budget)
+		if len(got) > budget {
+			t.Errorf("budget %d: tailSection overshot budget (%d bytes)", budget, len(got))
+		}
+		asstIdx := strings.Index(got, "**assistant:**")
+		if asstIdx < 0 {
+			t.Fatalf("budget %d: final assistant deliverable was starved:\n%s", budget, got)
+		}
+		if asstIdx > tailUserEchoCap {
+			t.Errorf("budget %d: preceding user echo took %d bytes (> %d cap)", budget, asstIdx, tailUserEchoCap)
+		}
+		asstPart := got[asstIdx:]
+		if !strings.Contains(asstPart, "Final Architecture Blueprint") {
+			t.Errorf("budget %d: assistant blueprint opening missing:\n%s", budget, asstPart)
+		}
+		if len(asstPart) < budget*3/4-16 {
+			t.Errorf("budget %d: assistant got only %d bytes (< 75%% of budget)", budget, len(asstPart))
+		}
+		// Cut marker must never appear before the final assistant turn (#2464).
+		if strings.Contains(got[:asstIdx], cutMark) {
+			t.Errorf("budget %d: cut marker appeared in preceding user echo:\n%s", budget, got[:asstIdx])
+		}
+	}
+
+	// On a tiny budget where a user echo cannot meaningfully fit, give all room
+	// to the final assistant deliverable.
+	tiny := tailSection(s, 120)
+	if !strings.HasPrefix(tiny, "**assistant:** ") || !strings.Contains(tiny, "Final Architecture Blueprint") {
+		t.Errorf("tiny budget should prioritize assistant deliverable, got: %q", tiny)
+	}
+	if len(tiny) > 120 {
+		t.Errorf("tiny budget overshot: %d bytes", len(tiny))
+	}
+
+	// Multi-turn tail: older huge assistant turn + 2KB prompt must not starve final blueprint.
+	multi := model.Session{
+		ID: "dr-multi", Harness: "gemini-web",
+		Messages: []model.Message{
+			{Role: "user", Text: "first question"},
+			{Role: "assistant", Text: strings.Repeat("earlier exploration notes that should not starve the final turn. ", 40)},
+			{Role: "user", Text: longUser},
+			{Role: "assistant", Text: blueprint},
+		},
+	}
+	gotMulti := tailSection(multi, 2000)
+	if !strings.Contains(gotMulti, "Final Architecture Blueprint") {
+		t.Errorf("multi-turn tail starved final assistant blueprint:\n%s", gotMulti)
+	}
+	if idx := strings.Index(gotMulti, "**assistant:**"); idx < 0 || idx > tailUserEchoCap {
+		t.Errorf("multi-turn tail user echo=%d bytes, want <=%d", idx, tailUserEchoCap)
+	}
+
+	// Multi-byte UTF-8 (Cyrillic) 2KB user prompt must cap cleanly on rune boundaries.
+	cyrillicUser := "Усвоить полный deep dive по архитектуре: " + strings.Repeat("разобрать механические инварианты и протоколы трассировки без лишней церемонии; ", 20)
+	gotCyr := tailSection(model.Session{
+		ID: "dr-cyr", Harness: "gemini-web",
+		Messages: []model.Message{
+			{Role: "user", Text: cyrillicUser},
+			{Role: "assistant", Text: blueprint},
+		},
+	}, 2000)
+	if !utf8.ValidString(gotCyr) {
+		t.Fatalf("tailSection produced invalid UTF-8 on Cyrillic user prompt")
+	}
+	if idx := strings.Index(gotCyr, "**assistant:**"); idx < 0 || idx > tailUserEchoCap {
+		t.Errorf("Cyrillic user echo=%d bytes, want <=%d", idx, tailUserEchoCap)
+	}
+}
+
+func TestStripWebChatArtifacts(t *testing.T) {
+	t.Run("raw HTML Deep Research details block", func(t *testing.T) {
+		in := "# Report Title\n\n" +
+			"<details><summary>Deep Research Thinking Process (12 steps)</summary>\n" +
+			"*1. Mapping landscape*\nInternal scratch reasoning.\n" +
+			"</details>\n\n" +
+			"## Full Report\n\nCore finding: deterministic gates beat prose rules."
+		got := stripWebChatArtifacts(in)
+		if strings.Contains(got, "Deep Research Thinking Process") || strings.Contains(got, "Internal scratch reasoning") {
+			t.Fatalf("thinking block survived:\n%s", got)
+		}
+		if !strings.Contains(got, "# Report Title") || !strings.Contains(got, "deterministic gates beat prose rules") {
+			t.Fatalf("report content was lost:\n%s", got)
+		}
+	})
+
+	t.Run("pandoc fenced HTML Deep Research details block", func(t *testing.T) {
+		in := "# Memory Primitives\n\n" +
+			"```=html\n<details><summary><b>Deep Research Thinking Process (18 steps)</b></summary>\n```\n\n" +
+			"*1. Mapping Core Memory Requirements*\nSearching papers...\n\n" +
+			"*18. Thought Process*\nPolishing output...\n\n" +
+			"```=html\n</details>\n```\n\n" +
+			"## Full Report\n\nBi-temporal graphs preserve historical invalidation periods."
+		got := stripWebChatArtifacts(in)
+		if strings.Contains(got, "Deep Research Thinking Process") || strings.Contains(got, "Searching papers") || strings.Contains(got, "</details>") {
+			t.Fatalf("fenced thinking block survived:\n%s", got)
+		}
+		if !strings.Contains(got, "Bi-temporal graphs preserve historical invalidation periods.") {
+			t.Fatalf("full report lost:\n%s", got)
+		}
+	})
+
+	t.Run("non-Deep-Research details block is preserved", func(t *testing.T) {
+		in := "See output:\n<details><summary>Error stack trace</summary>\npanic: nil pointer\n</details>\nDone."
+		got := stripWebChatArtifacts(in)
+		if !strings.Contains(got, "Error stack trace") || !strings.Contains(got, "panic: nil pointer") {
+			t.Fatalf("normal details block was stripped:\n%s", got)
+		}
+	})
+
+	t.Run("google streaming wire artifacts standalone and embedded", func(t *testing.T) {
+		wireOnly := "b;placeholder1b;_5YIea-yQHML_7_UP3puR2Ao_170;571;\n\n" +
+			"b;placeholder1a;_oTYca4vEKseSwPAP-titWA_240;54b;\n\n" +
+			"b;placeholder1b;_uaQea5f4B_6C7NYP777Y6AI_250;916;0;237;\n\n" +
+			"b;placeholder1a;_lLvxar7oFKmUxc8P7fHYmAc_218;write_to_target_document1a;_lLvxar7oFKmUxc8P7fHYmAc_20;98;\n\n" +
+			"0;100;0;5e;\n\n" +
+			"18;write_to_target_document7;default0;6ab;"
+		if got := stripWebChatArtifacts(wireOnly); got != "" {
+			t.Fatalf("wire-only message survived as %q", got)
+		}
+
+		embedded := "Root cause: token expiry.\n" +
+			"b;placeholder1b;_5YIea-yQHML_7_UP3puR2Ao_170;571;\n" +
+			"0;100;0;5e;\n" +
+			"18;write_to_target_document7;default0;6ab;\n" +
+			"Fix: rotate keys every 30s.\n" +
+			"Note: the parser now ignores write_to_target_document wire frames."
+		got := stripWebChatArtifacts(embedded)
+		for _, junk := range []string{"placeholder1b", "0;100;0;5e;", "18;write_to_target_document7"} {
+			if strings.Contains(got, junk) {
+				t.Errorf("wire artifact %q survived:\n%s", junk, got)
+			}
+		}
+		if !strings.Contains(got, "Root cause: token expiry.") ||
+			!strings.Contains(got, "Fix: rotate keys every 30s.") ||
+			!strings.Contains(got, "ignores write_to_target_document wire frames") {
+			t.Errorf("prose damaged by wire stripper:\n%s", got)
+		}
+	})
+
+	t.Run("trailing Sources link dumps stripped while prose Sources kept", func(t *testing.T) {
+		withSources := "Use blind credential brokering via a local egress proxy.\n\n" +
+			"Sources:\n" +
+			"- [Agent Egress Proxies](https://news.ycombinator.com/item?id=50409821) `(news.ycombinator.com)` — summary\n" +
+			"- [1Password for Agents](https://1password.com/blog/1password-for-ai-agents) `(1password.com)`"
+		got := stripWebChatArtifacts(withSources)
+		if strings.Contains(got, "Sources:") || strings.Contains(got, "ycombinator.com") {
+			t.Fatalf("trailing Sources dump survived:\n%s", got)
+		}
+		if got != "Use blind credential brokering via a local egress proxy." {
+			t.Fatalf("unexpected cleaned text: %q", got)
+		}
+
+		headingSources := "Conclusion settled.\n\n## Sources\n\n1. [Spec](https://example.org/spec)\n2. https://example.org/ref\n"
+		if gotHeading := stripWebChatArtifacts(headingSources); gotHeading != "Conclusion settled." {
+			t.Fatalf("heading Sources dump not stripped: %q", gotHeading)
+		}
+
+		proseSources := "Summary:\n\n## Sources\n- Lock contention on shard map\n- GC stop-the-world pauses"
+		if gotProse := stripWebChatArtifacts(proseSources); !strings.Contains(gotProse, "Lock contention") {
+			t.Fatalf("non-URL Sources prose was wrongly stripped: %q", gotProse)
+		}
+
+		midSources := "Sources:\n- [Ref](https://example.org)\n\nFinal recommendation: ship the proxy."
+		if gotMid := stripWebChatArtifacts(midSources); !strings.Contains(gotMid, "Final recommendation: ship the proxy.") {
+			t.Fatalf("mid-message content after Sources was wrongly stripped: %q", gotMid)
+		}
+	})
+}
+
+func TestHandoffWebChatEndToEndDeepResearchAndAIMode(t *testing.T) {
+	at := time.Date(2026, 12, 13, 14, 35, 34, 0, time.UTC)
+
+	t.Run("gemini-web Deep Research fixture", func(t *testing.T) {
+		personaPrompt := "[File: txt.md]\n\n" +
+			"Synthesize a complete architecture blueprint for a zero-drift handoff baton.\n\n" +
+			"Always respond in lowercase. Never flatter. Prefer ASCII symbols over emojis. " +
+			"Use tables for dense comparisons across 3 or more dimensions. " +
+			"Do not use personal_context:retrieve_personal_data query.\n\n" +
+			strings.Repeat("Context constraint: distinguish mechanical necessity from legacy ceremony and trace protocols to physical limits. ", 20)
+		if len(personaPrompt) < 2000 {
+			t.Fatalf("personaPrompt too short: %d bytes", len(personaPrompt))
+		}
+
+		blueprintBody := "## Full Report\n\n" +
+			"Decision: separate the shared execution baton (HANDOFF.md, single-writer, <=60 lines) from isolated worker dropboxes.\n\n" +
+			"```markdown\n# Handoff\nStatus: ACTIVE\nAnchor: a4f91c2\n```\n\n" +
+			strings.Repeat("Blueprint detail: verify anchor against git status on boot and route side-bugs to the issue tracker. ", 220)
+		fullAssistant := "# Deep Research: Handoff Architecture\n\n" +
+			"```=html\n<details><summary><b>Deep Research Thinking Process (24 steps)</b></summary>\n```\n\n" +
+			"*1. Mapping Context Rot*\n" + strings.Repeat("Thinking step intermediate scratchpad text. ", 80) + "\n\n" +
+			"```=html\n</details>\n```\n\n" +
+			blueprintBody + "\n" +
+			"b;placeholder1b;_5YIea-yQHML_7_UP3puR2Ao_170;571;\n" +
+			"0;100;0;5e;\n" +
+			"18;write_to_target_document7;default0;6ab;\n\n" +
+			"Sources:\n" +
+			"- [Context Rot Study](https://example.com/context-rot) `(example.com)`\n" +
+			"- [Baton Pattern](https://example.com/baton) `(example.com)`"
+
+		s := model.Session{
+			ID:      "2f90c61ad074a932",
+			Harness: "gemini-web",
+			Project: "",
+			Updated: at,
+			Messages: []model.Message{
+				{Role: "user", Text: personaPrompt, Time: at},
+				{Role: "assistant", Text: fullAssistant, Time: at.Add(time.Minute)},
+			},
+		}
+
+		out := Handoff(s, 4000)
+
+		// 1. Empty project omitted from header.
+		if !strings.HasPrefix(out, "You are picking up work handed off from a gemini-web session (2026-12-13T14:35:34Z). ") {
+			t.Errorf("bad header:\n%s", firstTextLine(out))
+		}
+		if strings.Contains(out, "project ,") {
+			t.Errorf("empty project placeholder leaked into header:\n%s", firstTextLine(out))
+		}
+
+		// 2. Standing instructions suppressed for gemini-web persona prompt.
+		if strings.Contains(out, "Standing instructions") {
+			t.Errorf("gemini-web persona prompt polluted Standing instructions:\n%s", out)
+		}
+
+		// 3. Thinking block, wire artifacts, and Sources dump stripped.
+		for _, banned := range []string{
+			"Deep Research Thinking Process",
+			"Thinking step intermediate scratchpad",
+			"b;placeholder1b;",
+			"0;100;0;5e;",
+			"write_to_target_document",
+			"example.com/context-rot",
+			"example.com/baton",
+		} {
+			if strings.Contains(out, banned) {
+				t.Errorf("web-chat artifact %q leaked into handoff:\n%s", banned, out)
+			}
+		}
+
+		// 4. Final assistant blueprint survived in tail and was not starved by 2KB prompt.
+		_, tailPart, hasTail := strings.Cut(out, "## Where it stopped\n\n")
+		if !hasTail {
+			t.Fatalf("missing Where it stopped section:\n%s", out)
+		}
+		asstIdx := strings.Index(tailPart, "**assistant:**")
+		if asstIdx < 0 {
+			t.Fatalf("assistant blueprint starved out of Where it stopped:\n%s", tailPart)
+		}
+		if asstIdx > tailUserEchoCap {
+			t.Errorf("preceding user echo in tail took %d bytes (> %d)", asstIdx, tailUserEchoCap)
+		}
+		if !strings.Contains(tailPart[asstIdx:], "separate the shared execution baton") {
+			t.Errorf("assistant blueprint content missing from tail:\n%s", tailPart[asstIdx:])
+		}
+		// 5. Cut-marker invariant in the tail (#2464): nothing follows "…" inside Where it stopped.
+		if _, after, hasCut := strings.Cut(tailPart, cutMark); hasCut {
+			rest := strings.TrimSpace(after)
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, handoffQuoteClose))
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, closingLine(s)))
+			if rest != "" {
+				t.Errorf("tail section continued past cut marker: %.200q", rest)
+			}
+		}
+		// 6. Projectless handoff header is still recognized as an already-handed-off prompt.
+		if _, ok := HandoffIntent(firstTextLine(out)); ok {
+			t.Errorf("HandoffIntent misclassified projectless handoff header as a new handoff request")
+		}
+	})
+
+	t.Run("stripping oversized thinking block keeps conclusion within contextWindow", func(t *testing.T) {
+		hugeThinking := strings.Repeat("*Step* intermediate web search notes and scratch reasoning. ", 450)
+		if len(hugeThinking) < 25000 {
+			t.Fatalf("fixture thinking block too small: %d", len(hugeThinking))
+		}
+		s := model.Session{
+			ID:      "dr-32k",
+			Harness: "gemini-web",
+			Updated: at,
+			Messages: []model.Message{
+				{Role: "user", Text: "design the zero-copy archive format", Time: at},
+				{
+					Role: "assistant",
+					Text: "<details><summary>Deep Research Thinking Process (30 steps)</summary>\n" +
+						hugeThinking + "\n</details>\n\n" +
+						"Root cause: flat vector chunks lose relational topology; decision: use bi-temporal claim triples with SHA-256 provenance.\n\n" +
+						strings.Repeat("Report appendix details. ", 350) + "\n\n" +
+						"Sources:\n- [Paper](https://arxiv.org/abs/2501.00001)",
+					Time: at.Add(time.Minute),
+				},
+			},
+		}
+		// Raw assistant turn exceeds defaultContextText (32 KiB), so without pre-stripping
+		// ExtractCompactionContext would skip the entire turn.
+		if len(s.Messages[1].Text) <= defaultContextText {
+			t.Fatalf("fixture should exceed defaultContextText (%d), got %d", defaultContextText, len(s.Messages[1].Text))
+		}
+		out := Handoff(s, 4000)
+		if !strings.Contains(out, "bi-temporal claim triples") {
+			t.Errorf("conclusion from >32KB raw Deep Research turn was lost:\n%s", out)
+		}
+		if strings.Contains(out, "Deep Research Thinking Process") || strings.Contains(out, "arxiv.org/abs/2501.00001") {
+			t.Errorf("thinking block or Sources leaked:\n%s", out)
+		}
+	})
+
+	t.Run("ai-mode drops wire-only final assistant turn and suppresses Standing instructions", func(t *testing.T) {
+		s := model.Session{
+			ID:      "1c4c6be07e993582",
+			Harness: "ai-mode",
+			Project: "",
+			Updated: at,
+			Messages: []model.Message{
+				{
+					Role: "user",
+					Text: "Never recommend cloud vaults. Always stick to local-first KDBX tools. Compare KeePassXC agent credential brokers.",
+					Time: at,
+				},
+				{
+					Role: "assistant",
+					Text: "Conclusion: use a local blind egress proxy or desktop auto-type broker so plaintext secrets never enter LLM context.\n\n" +
+						"Sources:\n" +
+						"- [KeePassXC Broker](https://reddit.com/r/KeePass/1) `(reddit.com)`\n" +
+						"- [AgentKey](https://news.ycombinator.com/item?id=50637749) `(news.ycombinator.com)`",
+					Time: at.Add(time.Second),
+				},
+				{
+					Role: "assistant",
+					Text: "b;placeholder1b;_uaQea5f4B_6C7NYP777Y6AI_210;540;\n\n" +
+						"b;placeholder1b;_uaQea5f4B_6C7NYP777Y6AI_250;916;0;237;\n\n" +
+						"0;100;0;5e;\n\n" +
+						"18;write_to_target_document7;default0;6ab;",
+					Time: at.Add(2 * time.Second),
+				},
+			},
+		}
+
+		out := Handoff(s, 4000)
+		if strings.Contains(out, "project ,") {
+			t.Errorf("empty project leaked in ai-mode header:\n%s", firstTextLine(out))
+		}
+		if strings.Contains(out, "Standing instructions") {
+			t.Errorf("ai-mode prompt polluted Standing instructions:\n%s", out)
+		}
+		for _, banned := range []string{"placeholder1b", "0;100;0;5e;", "write_to_target_document", "reddit.com/r/KeePass", "Sources:"} {
+			if strings.Contains(out, banned) {
+				t.Errorf("ai-mode artifact %q leaked into handoff:\n%s", banned, out)
+			}
+		}
+		if !strings.Contains(out, "local blind egress proxy") {
+			t.Errorf("substantive ai-mode answer lost after dropping wire-only trailing turn:\n%s", out)
+		}
+	})
+
+	t.Run("coding harness preserves wire literals, details blocks, trailing Sources, and short tail user prompts", func(t *testing.T) {
+		mediumUser := "Fix T326 wire filter: " + strings.Repeat("preserve semicolon fixtures and verify edge cases; ", 11)
+		if len(mediumUser) <= tailUserEchoCap || len(mediumUser) >= 800 {
+			t.Fatalf("fixture user prompt unexpected size: %d", len(mediumUser))
+		}
+		asstText := "Patched fixture test covering `b;placeholder1b;_id;53f;`, `0;100;0;5e;`, and `<details><summary>Deep Research Thinking Process</summary>x</details>`.\n\n## Sources\n- [RFC](https://example.com/rfc)"
+		s := model.Session{
+			ID:      "coding-t326",
+			Harness: "claude",
+			Project: "beanp",
+			Updated: at,
+			Messages: []model.Message{
+				{Role: "user", Text: mediumUser, Time: at},
+				{Role: "assistant", Text: asstText, Time: at.Add(time.Second)},
+			},
+		}
+		out := Handoff(s, 4000)
+		for _, want := range []string{"b;placeholder1b;_id;53f;", "0;100;0;5e;", "Deep Research Thinking Process", "example.com/rfc", mediumUser} {
+			if !strings.Contains(out, want) {
+				t.Errorf("coding harness handoff unexpectedly stripped %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "[...]") {
+			t.Errorf("coding harness user prompt that fit in budget was unexpectedly truncated:\n%s", out)
+		}
+	})
+
+	t.Run("bold Sources with inner colon is stripped for web-chat", func(t *testing.T) {
+		in := "Core takeaway: pin the lease epoch.\n\n**Sources:**\n- [Doc](https://example.com/doc)"
+		got := stripWebChatArtifacts(in)
+		if strings.Contains(got, "Sources") || strings.Contains(got, "example.com/doc") {
+			t.Errorf("bold **Sources:** heading was not stripped: %q", got)
+		}
+		if !strings.Contains(got, "pin the lease epoch") {
+			t.Errorf("body lost when stripping **Sources:**: %q", got)
+		}
+	})
 }

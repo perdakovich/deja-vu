@@ -162,14 +162,18 @@ const (
 // Handoff renders a session for another agent to pick up, within budget bytes.
 func Handoff(s model.Session, budget int) string {
 	earlier := compactedHalf(s)
-	whole := s
-	s = cleanSession(s)
+	whole := sanitizeSessionForHandoff(s)
+	s = cleanSession(whole)
 	var b strings.Builder
 	date := "unknown"
 	if !s.Updated.IsZero() {
 		date = s.Updated.Format(time.RFC3339)
 	}
-	fmt.Fprintf(&b, "You are picking up work handed off from a %s session (project %s, %s). ", s.Harness, oneLine(s.Project), date)
+	if proj := oneLine(s.Project); proj != "" {
+		fmt.Fprintf(&b, "You are picking up work handed off from a %s session (project %s, %s). ", s.Harness, proj, date)
+	} else {
+		fmt.Fprintf(&b, "You are picking up work handed off from a %s session (%s). ", s.Harness, date)
+	}
 	b.WriteString("Below is the packaged context: the problem, key conclusions so far, and where it stopped. Continue from there instead of re-deriving what is already done.\n")
 	// The quoted half is marked, and only the quoted half. `deja handoff
 	// --exec` makes this text the next agent's first prompt, and with deja's
@@ -194,6 +198,9 @@ func Handoff(s model.Session, budget int) string {
 	// packet reads backwards from where the session stopped and carries the
 	// first and latest request, standing instructions and the checks that ran.
 	ctx := ExtractCompactionContext(whole, ExtractOptions{})
+	if isWebChatHarness(whole.Harness) {
+		ctx.Rules = nil
+	}
 	if len(ctx.Carry) == 0 {
 		ctx.Carry = ExtractCarry(whole.Messages, nil)
 	}
@@ -373,27 +380,100 @@ func idSelector(s string) string {
 	return ""
 }
 
+const (
+	// tailUserEchoCap bounds a preceding user prompt echo inside "Where it
+	// stopped" when a final assistant deliverable follows it, so a multi-KB
+	// Deep Research prompt never starves the assistant blueprint.
+	tailUserEchoCap = 400
+	// tailUserEchoMin is the smallest capped user echo worth keeping ahead of
+	// the final assistant turn; below this, give the budget to the assistant.
+	tailUserEchoMin = 64
+)
+
+type tailEntry struct {
+	role string
+	text string
+}
+
 // tailSection returns the last few substantive exchanges verbatim so the
-// target agent sees the live state, not just conclusions.
+// target agent sees the live state, not just conclusions. When a final
+// assistant turn is present, its budget is reserved first and preceding user
+// echoes are capped so a long prompt cannot starve the final deliverable.
 func tailSection(s model.Session, budget int) string {
 	if budget <= 0 {
 		return ""
 	}
-	var picked []model.Message
+	var picked []tailEntry
 	for i := len(s.Messages) - 1; i >= 0 && len(picked) < 4; i-- {
 		m := s.Messages[i]
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
-		if noisyMessage(m.Text) || MessageText(m.Text) == "" {
+		if noisyMessage(m.Text) {
 			continue
 		}
-		picked = append(picked, m)
+		text := MessageText(m.Text)
+		if text == "" {
+			continue
+		}
+		picked = append(picked, tailEntry{role: m.Role, text: text})
 	}
-	var b strings.Builder
-	for _, m := range slices.Backward(picked) {
+	if len(picked) == 0 {
+		return ""
+	}
+	slices.Reverse(picked)
 
-		chunk := fmt.Sprintf("**%s:** %s\n\n", m.Role, MessageText(m.Text))
+	lastAsst := -1
+	for i := len(picked) - 1; i >= 0; i-- {
+		if picked[i].role == "assistant" {
+			lastAsst = i
+			break
+		}
+	}
+	if lastAsst < 0 {
+		return renderTailEntries(nil, picked, budget)
+	}
+
+	finalChunk := formatTailChunk(picked[lastAsst])
+	asstReserve := len(finalChunk)
+	if asstReserve > budget {
+		asstReserve = max(budget-tailUserEchoCap, budget*3/4)
+	}
+	prefixBudget := budget - asstReserve
+
+	var prefixChunks []string
+	for i := lastAsst - 1; i >= 0 && prefixBudget > 0; i-- {
+		e := picked[i]
+		chunk := formatTailChunk(e)
+		if e.role == "user" {
+			if len(chunk) > prefixBudget {
+				capBytes := min(tailUserEchoCap, prefixBudget)
+				if capBytes < tailUserEchoMin {
+					break
+				}
+				chunk = capTailUserChunk(e.text, capBytes)
+				if chunk == "" {
+					break
+				}
+			}
+		} else if len(chunk) > prefixBudget {
+			break
+		}
+		prefixChunks = append(prefixChunks, chunk)
+		prefixBudget -= len(chunk)
+	}
+	slices.Reverse(prefixChunks)
+
+	return renderTailEntries(prefixChunks, picked[lastAsst:], budget)
+}
+
+func renderTailEntries(prefixChunks []string, tail []tailEntry, budget int) string {
+	var b strings.Builder
+	for _, chunk := range prefixChunks {
+		b.WriteString(chunk)
+	}
+	for _, e := range tail {
+		chunk := formatTailChunk(e)
 		cut := b.Len()+len(chunk) > budget
 		if cut {
 			chunk = cutMarked(chunk, budget-b.Len())
@@ -405,6 +485,32 @@ func tailSection(s model.Session, budget int) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func formatTailChunk(e tailEntry) string {
+	return "**" + e.role + ":** " + e.text + "\n\n"
+}
+
+func capTailUserChunk(text string, limit int) string {
+	const (
+		prefix = "**user:** "
+		suffix = " [...]\n\n"
+	)
+	avail := limit - len(prefix) - len(suffix)
+	if avail <= 0 {
+		return ""
+	}
+	raw := UTF8SafeCut(text, avail)
+	trimmed := strings.TrimRight(raw, " \t\n")
+	if avail < len(text) && len(trimmed) == len(raw) {
+		if idx := strings.LastIndexAny(trimmed, " \t\n"); idx > 0 && len(trimmed)-idx <= 24 {
+			trimmed = strings.TrimRight(trimmed[:idx], " \t\n.,;:-")
+		}
+	}
+	if trimmed == "" {
+		return ""
+	}
+	return prefix + trimmed + suffix
 }
 
 // Short keeps an id readable in a line without destroying the thing it names.
