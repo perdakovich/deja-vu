@@ -5,6 +5,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,37 +35,251 @@ var waitOutSwapWindow = func() { time.Sleep(swapWindowWait) }
 
 var (
 	openRawIndexFile = openPinnedIndexFile
-	statRawIndexFile = os.Stat
-	readRawIndexDir  = os.ReadDir
+	statRawIndexFile = statPinnedIndexFile
+	readRawIndexDir  = readPinnedIndexDir
 )
 
-// openPinnedIndexFile opens path through an os.OpenRoot dirfd pinned to its
-// owning index directory (confining both <dir>/<file> and <dir>/buckets/<file>
-// against symlink substitution and directory-escape races during swapIndexDir).
-func openPinnedIndexFile(path string) (*os.File, error) {
+type pinnedDirRoot struct {
+	dirFI os.FileInfo
+	root  *os.Root
+	refs  atomic.Int32
+}
+
+func (p *pinnedDirRoot) retain() bool {
+	for {
+		cur := p.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if p.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (p *pinnedDirRoot) release() {
+	if p == nil {
+		return
+	}
+	if p.refs.Add(-1) == 0 && p.root != nil {
+		_ = p.root.Close()
+	}
+}
+
+var (
+	pinnedRootsMu sync.Mutex
+	pinnedRoots   = map[string]*pinnedDirRoot{}
+)
+
+func rotatePinnedDirRoot(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return
+	}
+	pinnedRootsMu.Lock()
+	old := pinnedRoots[norm]
+	delete(pinnedRoots, norm)
+	pinnedRootsMu.Unlock()
+	old.release()
+}
+
+func resetPinnedDirRoots() {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	pinnedRootsMu.Lock()
+	old := make([]*pinnedDirRoot, 0, len(pinnedRoots))
+	for k, p := range pinnedRoots {
+		old = append(old, p)
+		delete(pinnedRoots, k)
+	}
+	pinnedRootsMu.Unlock()
+	for _, p := range old {
+		p.release()
+	}
+}
+
+func acquirePinnedDirRoot(rootDir string, replace *pinnedDirRoot) (*pinnedDirRoot, error) {
+	norm := normSnapshotDir(rootDir)
+	pinnedRootsMu.Lock()
+	cur := pinnedRoots[norm]
+	if cur != nil && cur != replace && cur.retain() {
+		pinnedRootsMu.Unlock()
+		return cur, nil
+	}
+	pinnedRootsMu.Unlock()
+
+	fi, err := os.Stat(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	warmFileIdentity(fi)
+	r, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	fresh := &pinnedDirRoot{dirFI: fi, root: r}
+	fresh.refs.Store(2) // 1 for pinnedRoots[norm] + 1 for caller
+
+	var retired *pinnedDirRoot
+	pinnedRootsMu.Lock()
+	existing := pinnedRoots[norm]
+	if existing != nil && existing != replace && os.SameFile(existing.dirFI, fi) && existing.retain() {
+		pinnedRootsMu.Unlock()
+		_ = r.Close()
+		return existing, nil
+	}
+	retired = existing
+	if len(pinnedRoots) >= maxCachedSnapshots*2 && retired == nil {
+		for k, old := range pinnedRoots {
+			retired = old
+			delete(pinnedRoots, k)
+			break
+		}
+	}
+	pinnedRoots[norm] = fresh
+	pinnedRootsMu.Unlock()
+	retired.release()
+	return fresh, nil
+}
+
+func splitIndexRootRel(path string) (rootDir, rel string, ok bool) {
 	clean := filepath.Clean(path)
 	dir := filepath.Dir(clean)
-	rel := filepath.Base(clean)
-	if rel == "" || rel == "." || rel == ".." {
-		return os.Open(path)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == ".." || dir == clean {
+		return "", "", false
+	}
+	if base == "buckets" {
+		return dir, "buckets", true
 	}
 	if filepath.Base(dir) == "buckets" {
 		parent := filepath.Dir(dir)
 		if parent != "" && parent != dir {
-			dir = parent
-			rel = filepath.Join("buckets", rel)
+			return parent, filepath.Join("buckets", base), true
 		}
 	}
-	root, err := os.OpenRoot(dir)
+	parent := filepath.Dir(dir)
+	if parent != "" && parent != dir && filepath.Base(parent) == "buckets" {
+		grand := filepath.Dir(parent)
+		if grand != "" && grand != parent {
+			return grand, filepath.Join("buckets", filepath.Base(dir), base), true
+		}
+	}
+	return dir, base, true
+}
+
+func withPinnedRoot[T any](rootDir string, fn func(*os.Root) (T, error)) (T, error) {
+	var zero T
+	if runtime.GOOS == "windows" {
+		r, err := os.OpenRoot(rootDir)
+		if err != nil {
+			return zero, err
+		}
+		v, ferr := fn(r)
+		_ = r.Close()
+		return v, ferr
+	}
+	pin, err := acquirePinnedDirRoot(rootDir, nil)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
-	f, openErr := root.Open(rel)
-	_ = root.Close()
-	if openErr != nil {
-		return nil, openErr
+	v, ferr := fn(pin.root)
+	if ferr == nil {
+		pin.release()
+		return v, nil
 	}
-	return f, nil
+	// If the directory inode on disk rotated since pin was opened (for example,
+	// swapIndexDir + clearParked unlinked files inside the retired dir.old),
+	// refresh the pinned dirfd once against the live directory.
+	fi, serr := os.Stat(rootDir)
+	if serr != nil || os.SameFile(fi, pin.dirFI) {
+		pin.release()
+		return zero, ferr
+	}
+	fresh, rerr := acquirePinnedDirRoot(rootDir, pin)
+	pin.release()
+	if rerr != nil {
+		return zero, ferr
+	}
+	defer fresh.release()
+	return fn(fresh.root)
+}
+
+// resolveInRootAbsSymlink maps an absolute symlink whose target stays strictly
+// beneath rootDir back to an in-root relative path so r.Open/r.Stat can follow
+// it while still enforcing os.Root kernel confinement.
+func resolveInRootAbsSymlink(r *os.Root, rootDir, rel string) (string, bool) {
+	target, err := r.Readlink(rel)
+	if err != nil || !filepath.IsAbs(target) {
+		return "", false
+	}
+	inRoot, err := filepath.Rel(filepath.Clean(rootDir), filepath.Clean(target))
+	if err != nil || inRoot == "." || !filepath.IsLocal(inRoot) {
+		return "", false
+	}
+	return inRoot, true
+}
+
+// openPinnedIndexFile opens path through a generation-pinned os.OpenRoot dirfd
+// (confining <dir>/<file> and <dir>/buckets/** against symlink escapes and
+// mid-query directory renames during swapIndexDir).
+func openPinnedIndexFile(path string) (*os.File, error) {
+	rootDir, rel, ok := splitIndexRootRel(path)
+	if !ok {
+		return os.Open(path)
+	}
+	return withPinnedRoot(rootDir, func(r *os.Root) (*os.File, error) {
+		cur := rel
+		for range 4 {
+			f, err := r.Open(cur)
+			if err == nil || errors.Is(err, fs.ErrNotExist) {
+				return f, err
+			}
+			next, resolved := resolveInRootAbsSymlink(r, rootDir, cur)
+			if !resolved {
+				return nil, err
+			}
+			cur = next
+		}
+		return r.Open(cur)
+	})
+}
+
+func statPinnedIndexFile(path string) (os.FileInfo, error) {
+	rootDir, rel, ok := splitIndexRootRel(path)
+	if !ok {
+		return os.Stat(path)
+	}
+	return withPinnedRoot(rootDir, func(r *os.Root) (os.FileInfo, error) {
+		cur := rel
+		for range 4 {
+			fi, err := r.Stat(cur)
+			if err == nil || errors.Is(err, fs.ErrNotExist) {
+				return fi, err
+			}
+			next, resolved := resolveInRootAbsSymlink(r, rootDir, cur)
+			if !resolved {
+				return nil, err
+			}
+			cur = next
+		}
+		return r.Stat(cur)
+	})
+}
+
+func readPinnedIndexDir(path string) ([]os.DirEntry, error) {
+	rootDir, rel, ok := splitIndexRootRel(path)
+	if !ok {
+		return os.ReadDir(path)
+	}
+	slashRel := filepath.ToSlash(rel)
+	return withPinnedRoot(rootDir, func(r *os.Root) ([]os.DirEntry, error) {
+		return fs.ReadDir(r.FS(), slashRel)
+	})
 }
 
 func isSwapTransient(err error) bool {

@@ -264,23 +264,14 @@ func (s *mcpHTTPSessionStore) delete(id string) bool {
 }
 
 func newMCPHTTPHandler(dir string, contextOnly bool, token string) http.Handler {
-	return newMCPHTTPHandlerWithOpts(dir, contextOnly, token, false)
+	return newMCPHTTPHandlerWithHooks(dir, contextOnly, token, false, mcpActivityHooks{})
 }
 
-func newMCPHTTPHandlerWithOpts(dir string, contextOnly bool, token string, unixSocket bool) http.Handler {
-	return newMCPHTTPHandlerWithActivity(dir, contextOnly, token, unixSocket, nil)
-}
-
-func newMCPHTTPHandlerWithActivity(dir string, contextOnly bool, token string, unixSocket bool, onActivity func()) http.Handler {
-	return newMCPHTTPHandlerWithHooks(dir, contextOnly, token, unixSocket, nil, onActivity)
-}
-
-func newMCPHTTPHandlerWithHooks(dir string, contextOnly bool, token string, unixSocket bool, onStart, onActivity func()) http.Handler {
+func newMCPHTTPHandlerWithHooks(dir string, contextOnly bool, token string, unixSocket bool, hooks mcpActivityHooks) http.Handler {
 	store := newMCPHTTPSessionStore()
 	srv := newMCPServer(dir, json.NewEncoder(io.Discard))
 	srv.contextOnly = contextOnly
-	srv.onStart = onStart
-	srv.onDone = onActivity
+	srv.hooks = hooks
 	canonDir := canonicalIndexDir(dir)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,9 +306,7 @@ func newMCPHTTPHandlerWithHooks(dir string, contextOnly bool, token string, unix
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			case http.MethodPost:
 				serveMCPHTTPPost(w, r, srv, store)
-				if onActivity != nil {
-					onActivity()
-				}
+				hooks.notify()
 			default:
 				w.Header().Set("Allow", "POST, DELETE")
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -336,12 +325,8 @@ func newMCPHTTPHandlerWithHooks(dir string, contextOnly bool, token string, unix
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
-			if onStart != nil {
-				onStart()
-			}
-			if onActivity != nil {
-				defer onActivity()
-			}
+			leave := hooks.enter()
+			defer leave()
 			serveDaemonCLIPost(w, r, dir, canonDir, unixSocket)
 		default:
 			http.NotFound(w, r)

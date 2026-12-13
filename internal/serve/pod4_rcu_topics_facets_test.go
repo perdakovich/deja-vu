@@ -258,17 +258,13 @@ func TestPod4AntigravityLineageWorkerCollapseAndGraphLaneUnification(t *testing.
 	eTopicOnly := makeTopicTestEntry("api-topic", "ai-mode", "",
 		"How does apinet gateway route streaming?", "Apinet routing overview", now.AddDate(0, 0, -4),
 		nil, nil, FacetRules{})
-	eTopicOnly.facetSet["topic:apinet"] = true
+	eTopicOnly.facets = append(eTopicOnly.facets, "topic:apinet")
 	eFuture := makeTopicTestEntry("api-future", "claude", "Projects/apinet",
 		"Later apinet change", "Done", now.AddDate(0, 0, -1),
 		[]string{"/home/dev/Projects/apinet/relay.go"}, nil, FacetRules{})
 
 	// Assign facets on coord/art/sw for graph lineage test.
 	coord.facets, coord.primaryRepo = coordFacets, coordRepo
-	coord.facetSet = map[string]bool{}
-	for _, f := range coordFacets {
-		coord.facetSet[f] = true
-	}
 
 	snap := &catalogSnapshot{
 		entries: []*catalogEntry{eFuture, coord, art, sw, eTopicOnly, eRepo},
@@ -403,7 +399,7 @@ func TestPod4WorktreeNormalizationWorkspaceFilterTopicFacetStampAndAsOf(t *testi
 		}
 	}
 
-	// 4. buildAutoTopics stamps "topic:<slug>" into BOTH ent.facetSet AND ent.facets slice!
+	// 4. buildAutoTopics stamps "topic:<slug>" into ent.facets!
 	var entries []*catalogEntry
 	for i := range 4 {
 		entries = append(entries, makeTopicTestEntry(

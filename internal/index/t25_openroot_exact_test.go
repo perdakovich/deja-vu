@@ -4,12 +4,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/query"
 )
+
+func createSymlinkOrNoteWindows(t *testing.T, target, link string) bool {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Logf("symlink privileges unavailable on Windows, skipping symlink assertion: %v", err)
+			return false
+		}
+		t.Fatalf("os.Symlink(%q -> %q): %v", link, target, err)
+	}
+	return true
+}
 
 func TestOpenIndexFileRejectsSymlinkEscapeViaOpenRoot(t *testing.T) {
 	outer := t.TempDir()
@@ -20,7 +33,8 @@ func TestOpenIndexFileRejectsSymlinkEscapeViaOpenRoot(t *testing.T) {
 
 	idxDir := filepath.Join(outer, "index.db")
 	bucketsDir := filepath.Join(idxDir, "buckets")
-	if err := os.MkdirAll(bucketsDir, 0o700); err != nil {
+	subBucketDir := filepath.Join(bucketsDir, "0a")
+	if err := os.MkdirAll(subBucketDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	legitFile := filepath.Join(idxDir, "legit.bin")
@@ -32,25 +46,42 @@ func TestOpenIndexFileRejectsSymlinkEscapeViaOpenRoot(t *testing.T) {
 		t.Fatalf("openIndexFile(legit): %v", err)
 	}
 	_ = f.Close()
+	if _, err := statIndexFile(legitFile); err != nil {
+		t.Fatalf("statIndexFile(legit): %v", err)
+	}
+	if entries, err := readIndexDir(bucketsDir); err != nil || len(entries) != 1 {
+		t.Fatalf("readIndexDir(buckets) = %d entries, err=%v", len(entries), err)
+	}
 
-	// 1. Direct symlink inside indexDir -> outsideFile must be rejected by os.OpenRoot.
+	// 1. Direct symlink inside indexDir -> outsideFile must be rejected by openIndexFile & statIndexFile.
 	symTop := filepath.Join(idxDir, "escaped.bin")
-	if err := os.Symlink(outsideFile, symTop); err != nil {
-		t.Fatalf("os.Symlink top: %v", err)
+	if !createSymlinkOrNoteWindows(t, outsideFile, symTop) {
+		return
 	}
 	if f2, err := openIndexFile(symTop); err == nil {
 		_ = f2.Close()
 		t.Fatalf("openIndexFile(%q) followed symlink outside index root", symTop)
 	}
+	if _, err := statIndexFile(symTop); err == nil {
+		t.Fatalf("statIndexFile(%q) followed symlink outside index root", symTop)
+	}
 
-	// 2. Symlink inside indexDir/buckets -> outsideFile must also be rejected by os.OpenRoot.
+	// 2. Symlinks inside indexDir/buckets and indexDir/buckets/0a -> outsideFile must also be rejected.
 	symBucket := filepath.Join(bucketsDir, "ab.bin")
-	if err := os.Symlink(outsideFile, symBucket); err != nil {
-		t.Fatalf("os.Symlink bucket: %v", err)
+	if !createSymlinkOrNoteWindows(t, outsideFile, symBucket) {
+		return
 	}
 	if f3, err := openIndexFile(symBucket); err == nil {
 		_ = f3.Close()
 		t.Fatalf("openIndexFile(%q) followed bucket symlink outside index root", symBucket)
+	}
+	symSub := filepath.Join(subBucketDir, "cd.bin")
+	if !createSymlinkOrNoteWindows(t, outsideFile, symSub) {
+		return
+	}
+	if f4, err := openIndexFile(symSub); err == nil {
+		_ = f4.Close()
+		t.Fatalf("openIndexFile(%q) followed sub-bucket symlink outside index root", symSub)
 	}
 }
 
@@ -124,11 +155,32 @@ func TestSnapshotDerivedBucketCapAndIdleEviction(t *testing.T) {
 	resetAllSnapshots()
 	t.Cleanup(resetAllSnapshots)
 
-	prevIdle := derivedCacheIdle
-	derivedCacheIdle = 25 * time.Millisecond
-	t.Cleanup(func() { derivedCacheIdle = prevIdle })
-
 	dir := filepath.Join(t.TempDir(), "index.db")
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	writeTestStore(t, dir, model.Session{
+		Harness: "claude",
+		ID:      "s-warm",
+		Project: "proj",
+		Started: now,
+		Updated: now,
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "keep warm manifest across TrimDerivedCaches", Time: now},
+		},
+	})
+
+	sharedA, err := AllMetaShared(dir)
+	if err != nil || len(sharedA) != 1 {
+		t.Fatalf("AllMetaShared initial: len=%d err=%v", len(sharedA), err)
+	}
+	manCached, err := readManifestCached(dir)
+	if err != nil || len(manCached.Sessions) != 1 {
+		t.Fatalf("readManifestCached: len=%d err=%v", len(manCached.Sessions), err)
+	}
+	pub := publishedManifest.Load()
+	if pub == nil || !sameTable(pub.m.Sessions, manCached.Sessions) {
+		t.Fatal("expected publishedManifest and readManifestCached to share identical RCU backing map")
+	}
+
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(normSnapshotDir(dir))
 	epoch := snap.epoch
@@ -163,16 +215,26 @@ func TestSnapshotDerivedBucketCapAndIdleEviction(t *testing.T) {
 		t.Fatalf("cachedBucketDirs len after dropBucketDirs + 2 inserts = %d, want 2", got)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		snapshots.mu.Lock()
-		cur := snapshots.byDir[normSnapshotDir(dir)]
-		cleared := cur != nil && !cur.catalogOK && cur.catalogIdx == nil && len(cur.byPath) == 0
-		snapshots.mu.Unlock()
-		if cleared {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	// TrimDerivedCaches must evict derived catalogIdx/byPath while preserving the
+	// shared RCU manifest warm across idle turns (#5386).
+	if !storeCatalogAtEpoch(dir, epochAfterDrop, "sig-2", newTokenIndex(map[string]bool{"beta": true})) {
+		t.Fatal("storeCatalogAtEpoch after drop failed")
 	}
-	t.Fatal("expected idle derived catalogIdx and byPath to be evicted")
+	TrimDerivedCaches(dir)
+
+	snapshots.mu.Lock()
+	cur := snapshots.byDir[normSnapshotDir(dir)]
+	derivedCleared := cur != nil && !cur.catalogOK && cur.catalogIdx == nil && len(cur.byPath) == 0 && len(cur.byPathOrder) == 0
+	manifestKept := cur != nil && cur.manifestOK && publishedManifest.Load() != nil
+	snapshots.mu.Unlock()
+	if !derivedCleared {
+		t.Fatal("expected TrimDerivedCaches to clear catalogIdx, byPath, and byPathOrder")
+	}
+	if !manifestKept {
+		t.Fatal("expected TrimDerivedCaches to preserve warm RCU manifest (#5386)")
+	}
+	sharedB, err := AllMetaShared(dir)
+	if err != nil || len(sharedB) != 1 || &sharedB[0] != &sharedA[0] {
+		t.Fatal("expected AllMetaShared after TrimDerivedCaches to reuse the same RCU manifest slice")
+	}
 }

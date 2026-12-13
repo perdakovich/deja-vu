@@ -18,10 +18,37 @@ const (
 	maxCachedBucketDirs = 48
 )
 
-var (
-	derivedCacheIdle = 8 * time.Second
-	lastScavengeNs   atomic.Int64
-)
+var lastScavengeNs atomic.Int64
+
+type rcuManifestSnapshot struct {
+	norm     string
+	fi       os.FileInfo
+	sessions os.FileInfo
+	m        Manifest
+	views    *metaViews
+}
+
+var publishedManifest atomic.Pointer[rcuManifestSnapshot]
+
+func publishRCUManifest(norm string, fi, si os.FileInfo, m Manifest, views *metaViews) {
+	if norm == "" || fi == nil || si == nil {
+		return
+	}
+	publishedManifest.Store(&rcuManifestSnapshot{
+		norm:     norm,
+		fi:       fi,
+		sessions: si,
+		m:        m,
+		views:    views,
+	})
+}
+
+func clearRCUManifest(norm string) {
+	cur := publishedManifest.Load()
+	if cur != nil && (norm == "" || cur.norm == norm) {
+		publishedManifest.CompareAndSwap(cur, nil)
+	}
+}
 
 func scavengeIdleHeap() {
 	now := time.Now().UnixNano()
@@ -31,6 +58,12 @@ func scavengeIdleHeap() {
 	}
 	runtime.GC()
 	debug.FreeOSMemory()
+}
+
+// ScavengeIdleHeap triggers a debounced GC and OS page release so multiple idle
+// cache timers firing close together do not run back-to-back stop-the-world sweeps.
+func ScavengeIdleHeap() {
+	scavengeIdleHeap()
 }
 
 // indexSnapshot holds all cached manifest and derived state for one index
@@ -56,9 +89,6 @@ type indexSnapshot struct {
 	byPath      map[string]*cachedBucketDir
 	byPathOrder []string
 
-	derivedGen   uint64
-	derivedTimer *time.Timer
-
 	cooccurStat os.FileInfo
 	cooccurMap  map[string][]string
 
@@ -72,16 +102,7 @@ type indexSnapshot struct {
 	fileCountOK     bool
 }
 
-func (s *indexSnapshot) stopDerivedTimer() {
-	s.derivedGen++
-	if s.derivedTimer != nil {
-		s.derivedTimer.Stop()
-		s.derivedTimer = nil
-	}
-}
-
 func (s *indexSnapshot) clearHeavyDerived() {
-	s.stopDerivedTimer()
 	s.catalogSig, s.catalogIdx, s.catalogOK = "", nil, false
 	s.byPath = nil
 	s.byPathOrder = nil
@@ -149,9 +170,6 @@ func (s *snapshotStore) touchLocked(norm string) {
 	if norm == "" {
 		return
 	}
-	if cur := s.byDir[norm]; cur != nil && (cur.manifestOK || cur.hasDerived()) {
-		scheduleDerivedEvictionLocked(norm, cur)
-	}
 	for i, d := range s.order {
 		if d == norm {
 			if i == len(s.order)-1 {
@@ -166,9 +184,8 @@ func (s *snapshotStore) touchLocked(norm string) {
 	for len(s.order) > maxCachedSnapshots {
 		oldest := s.order[0]
 		s.order = s.order[1:]
-		if evicted := s.byDir[oldest]; evicted != nil {
-			evicted.stopDerivedTimer()
-		}
+		clearRCUManifest(oldest)
+		rotatePinnedDirRoot(oldest)
 		delete(s.byDir, oldest)
 	}
 }
@@ -205,6 +222,8 @@ func invalidateSnapshot(dir string) {
 	if norm == "" {
 		return
 	}
+	clearRCUManifest(norm)
+	rotatePinnedDirRoot(norm)
 	dropRecordOffsetsCache(norm)
 	dropTermDFCache(norm)
 	snapshots.mu.Lock()
@@ -233,6 +252,10 @@ func invalidateDerivedSnapshot(dir string) {
 func moveSnapshot(tmp, dir string) {
 	src := normSnapshotDir(tmp)
 	dst := normSnapshotDir(dir)
+	clearRCUManifest(src)
+	clearRCUManifest(dst)
+	rotatePinnedDirRoot(src)
+	rotatePinnedDirRoot(dst)
 	dropRecordOffsetsCache(src)
 	dropRecordOffsetsCache(dst)
 	dropTermDFCache(src)
@@ -242,9 +265,6 @@ func moveSnapshot(tmp, dir string) {
 	var srcSnap *indexSnapshot
 	if src != "" {
 		srcSnap = snapshots.byDir[src]
-		if srcSnap != nil {
-			srcSnap.stopDerivedTimer()
-		}
 		delete(snapshots.byDir, src)
 		if i := slices.Index(snapshots.order, src); i >= 0 {
 			snapshots.order = slices.Delete(snapshots.order, i, i+1)
@@ -261,6 +281,7 @@ func moveSnapshot(tmp, dir string) {
 		dstSnap.m = srcSnap.m
 		dstSnap.manifestOK = true
 		dstSnap.views = srcSnap.views
+		publishRCUManifest(dst, dstSnap.fi, dstSnap.sessions, dstSnap.m, dstSnap.views)
 	}
 	dstSnap.epoch = snapshots.nextEpochLocked()
 	snapshots.touchLocked(dst)
@@ -289,14 +310,11 @@ func invalidateAllFixes() {
 }
 
 func resetAllSnapshots() {
+	clearRCUManifest("")
+	resetPinnedDirRoots()
 	resetRecordOffsetsCache()
 	resetTermDFCache()
 	snapshots.mu.Lock()
-	for _, snap := range snapshots.byDir {
-		if snap != nil {
-			snap.stopDerivedTimer()
-		}
-	}
 	snapshots.order = nil
 	snapshots.byDir = map[string]*indexSnapshot{}
 	snapshots.mu.Unlock()
@@ -307,6 +325,9 @@ func resetAllSnapshotsForTest() {
 }
 
 func cachedViewsFor(m Manifest) *metaViews {
+	if pub := publishedManifest.Load(); pub != nil && pub.views != nil && sameTable(pub.views.sessions, m.Sessions) {
+		return pub.views
+	}
 	snapshots.mu.Lock()
 	for _, d := range slices.Backward(snapshots.order) {
 		snap := snapshots.byDir[d]
@@ -380,46 +401,25 @@ func storeManifestAtEpoch(dir string, wantEpoch uint64, fi, si os.FileInfo, m Ma
 	if snap.manifestOK && (!sameGeneration(snap.fi, fi) || !sameGeneration(snap.sessions, si)) {
 		snap.clearDerived()
 		snap.epoch = snapshots.nextEpochLocked()
+		rotatePinnedDirRoot(norm)
 	}
 	snap.fi, snap.sessions = fi, si
 	snap.m, snap.manifestOK = m, true
 	snap.views = &metaViews{sessions: m.Sessions}
 	snap.tombGlobalFI, snap.tombMirrorFI = nil, nil
 	snap.visibleM, snap.visibleOK, snap.visibleViews = Manifest{}, false, nil
+	publishRCUManifest(norm, fi, si, m, snap.views)
 	snapshots.touchLocked(norm)
 	return true
-}
-
-func scheduleDerivedEvictionLocked(norm string, snap *indexSnapshot) {
-	if snap == nil || derivedCacheIdle <= 0 {
-		return
-	}
-	snap.derivedGen++
-	gen := snap.derivedGen
-	if snap.derivedTimer != nil {
-		snap.derivedTimer.Stop()
-	}
-	snap.derivedTimer = time.AfterFunc(derivedCacheIdle, func() {
-		snapshots.mu.Lock()
-		cur := snapshots.byDir[norm]
-		evicted := false
-		if cur == snap && cur.derivedGen == gen {
-			cur.clearAll()
-			evicted = true
-		}
-		snapshots.mu.Unlock()
-		if evicted {
-			dropSubBucketDirCache(norm)
-			dropRecordOffsetsCache(norm)
-			scavengeIdleHeap()
-		}
-	})
 }
 
 func snapshotIsWarm(dir string) bool {
 	norm := normSnapshotDir(dir)
 	if norm == "" {
 		return false
+	}
+	if pub := publishedManifest.Load(); pub != nil && pub.norm == norm {
+		return true
 	}
 	snapshots.mu.Lock()
 	snap := snapshots.byDir[norm]
@@ -428,12 +428,31 @@ func snapshotIsWarm(dir string) bool {
 	return warm
 }
 
-// TrimCaches drops transient in-memory manifest, bucket, and experience caches
-// for dir so a long-running unified daemon never retains duplicate session
-// catalogs across idle periods alongside serve.Engine's own RCU snapshot.
+// TrimDerivedCaches drops heavy transient posting, bucket, offset, and
+// experience caches for dir while keeping the lock-free RCU Manifest warm so
+// unified `deja daemon` and standalone `deja mcp` never re-decode sessions.bin
+// between idle turns (#5386).
+func TrimDerivedCaches(dir string) {
+	norm := normSnapshotDir(dir)
+	if norm != "" {
+		snapshots.mu.Lock()
+		if snap := snapshots.byDir[norm]; snap != nil {
+			snap.clearDerived()
+		}
+		snapshots.mu.Unlock()
+		dropSubBucketDirCache(norm)
+		dropRecordOffsetsCache(norm)
+	}
+	invalidateExperienceMemo(dir)
+}
+
+// TrimCaches drops all in-memory manifest, pinned-root, bucket, and experience
+// caches for dir (used on vault lock, engine shutdown, and cold keeper checks).
 func TrimCaches(dir string) {
 	norm := normSnapshotDir(dir)
 	if norm != "" {
+		clearRCUManifest(norm)
+		rotatePinnedDirRoot(norm)
 		snapshots.mu.Lock()
 		if snap := snapshots.byDir[norm]; snap != nil {
 			snap.clearAll()
@@ -457,7 +476,6 @@ func storeCatalogAtEpoch(dir string, wantEpoch uint64, sig string, idx *tokenInd
 		return false
 	}
 	snap.catalogSig, snap.catalogIdx, snap.catalogOK = sig, idx, true
-	scheduleDerivedEvictionLocked(norm, snap)
 	snapshots.touchLocked(norm)
 	return true
 }
@@ -488,7 +506,6 @@ func storeBucketDirAtEpoch(dir string, wantEpoch uint64, p string, d *cachedBuck
 		snap.byPathOrder = append(snap.byPathOrder, p)
 	}
 	snap.byPath[p] = d
-	scheduleDerivedEvictionLocked(norm, snap)
 	snapshots.touchLocked(norm)
 	return true
 }

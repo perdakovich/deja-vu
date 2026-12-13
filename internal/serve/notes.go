@@ -8,12 +8,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 const (
@@ -287,9 +287,5 @@ func clipNoteBody(s string) string {
 	if len(s) <= maxNoteBodyBytes {
 		return s
 	}
-	cut := maxNoteBodyBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "…"
+	return utf8cut.Bytes(s, maxNoteBodyBytes) + "…"
 }

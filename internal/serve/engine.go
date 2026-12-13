@@ -27,11 +27,11 @@ import (
 )
 
 const (
-	searchCacheCap        = 16
-	sessionCacheCap       = 32
-	snippetCacheCap       = 512
+	searchCacheCap        = 64
+	sessionCacheCap       = 64
+	snippetCacheCap       = 1024
 	maxCachedSessionBytes = 2 << 20  // 2 MiB max single cached transcript
-	maxSessionCacheBytes  = 16 << 20 // 16 MiB total sessionCache cap
+	maxSessionCacheBytes  = 48 << 20 // 48 MiB total sessionCache cap
 )
 
 type catalogEntry struct {
@@ -56,31 +56,23 @@ type catalogEntry struct {
 	touchedLow     []string
 	glueFiles      []string
 	glueFilesReady bool
-	cmdsLow        []string
 	titleLow       string
 	rawTitleLow    string
 	settledLow     string
 	projectLow     string
 	noteLow        string
 	facets         []string
-	facetSet       map[string]bool // optional override used only in synthetic unit tests
 	parentKey      string
 	collapsedUnder string
 	childEntries   []*catalogEntry
 }
 
 func (e *catalogEntry) hasFacet(tok string) bool {
-	if e == nil {
-		return false
-	}
-	if len(e.facetSet) > 0 && e.facetSet[tok] {
-		return true
-	}
-	return slices.Contains(e.facets, tok)
+	return e != nil && slices.Contains(e.facets, tok)
 }
 
 func (e *catalogEntry) hasAnyFacets() bool {
-	return e != nil && (len(e.facets) > 0 || len(e.facetSet) > 0)
+	return e != nil && len(e.facets) > 0
 }
 
 func (e *catalogEntry) eachFacet(fn func(string)) {
@@ -89,11 +81,6 @@ func (e *catalogEntry) eachFacet(fn func(string)) {
 	}
 	for _, f := range e.facets {
 		fn(f)
-	}
-	for f := range e.facetSet {
-		if !slices.Contains(e.facets, f) {
-			fn(f)
-		}
 	}
 }
 
@@ -394,6 +381,16 @@ func (e *Engine) ReloadIfStale() error {
 		cur.vec != nil && baseVecStamp(cur.vecStamp) == baseVecStamp(vecStamp) && baseVecStamp(vecStamp) != "" {
 		nextVec := openSidecarHandle(e.cfg.IndexDir)
 		if nextVec != nil {
+			if dek, vErr := vault.CheckUnlocked(e.cfg.IndexDir); vErr != nil {
+				e.reloadMu.Unlock()
+				_ = nextVec.retire()
+				if errors.Is(vErr, vault.ErrLocked) || errors.Is(vErr, vault.ErrKeyUnavailable) {
+					e.purgeForVaultLock()
+				}
+				return vErr
+			} else if len(dek) > 0 {
+				clear(dek)
+			}
 			shallow := *cur
 			shallow.vec = nextVec
 			shallow.vecStamp = nextVec.stamp
@@ -403,6 +400,16 @@ func (e *Engine) ReloadIfStale() error {
 				e.reloadMu.Unlock()
 				_ = nextVec.retire()
 				return nil
+			}
+			prev := e.snapPtr.Load()
+			if prev == nil {
+				prev = e.snap
+			}
+			if prev != cur || nextVec.isClosed() {
+				e.mu.Unlock()
+				e.reloadMu.Unlock()
+				_ = nextVec.retire()
+				return e.ReloadIfStale()
 			}
 			prevVec := cur.vec
 			e.snap = &shallow
@@ -691,7 +698,7 @@ func rollupChildSignalsForFacets(ent *catalogEntry) (index.SessionMeta, []string
 
 func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, error) {
 	dir := e.cfg.IndexDir
-	metas, err := index.AllMeta(dir)
+	metas, err := index.AllMetaShared(dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
@@ -887,7 +894,7 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	for _, t := range topics {
 		topicSlugs = append(topicSlugs, t.slug)
 	}
-	index.TrimCaches(dir)
+	index.TrimDerivedCaches(dir)
 	return &catalogSnapshot{
 		stamp:          index.Stamp(dir),
 		topicsStamp:    curTopicsStamp,
@@ -936,16 +943,6 @@ func buildCatalogEntryInterned(meta index.SessionMeta, fact index.SessionFact, i
 	meta.Harness = intern(meta.Harness)
 	meta.Project = intern(meta.Project)
 	meta.From = intern(meta.From)
-	for i, p := range meta.Touched {
-		meta.Touched[i] = intern(p)
-	}
-	if len(meta.ToolCalls) > 0 {
-		tc := make(map[string]int, len(meta.ToolCalls))
-		for k, v := range meta.ToolCalls {
-			tc[intern(k)] = v
-		}
-		meta.ToolCalls = tc
-	}
 	cmds := make([]string, 0, len(fact.Commands))
 	for _, c := range fact.Commands {
 		txt := intern(safeLine(index.BareCommand(c.Text)))

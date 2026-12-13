@@ -90,7 +90,7 @@ func KeepFresh(dir string, every time.Duration, onStale func(), progress io.Writ
 func (k *freshKeeper) check(onStale func(), progress io.Writer) {
 	// No index yet, or one that must be rebuilt before it answers: the first
 	// query builds it, as it did before there was a keeper.
-	if _, ok := servable(k.dir); autoUpdatesOff() || !ok {
+	if _, ok := servable(k.dir); autoUpdatesOffFor(k.dir) || !ok {
 		return
 	}
 	// Patient with the lock: a search in this same process holds it while it

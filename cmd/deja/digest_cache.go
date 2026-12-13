@@ -876,7 +876,7 @@ func warmupCompletedRecently(dir string, now time.Time) bool {
 }
 
 func requestWarmup(dir string) {
-	if os.Getenv("DEJA_WARMUP_SENTINEL") != "" || installBuildsIndex || index.Manual() {
+	if os.Getenv("DEJA_WARMUP_SENTINEL") != "" || installBuildsIndex || index.Manual() || index.IsReadOnly(dir) {
 		return
 	}
 	if err := atomicfile.MkdirSharedAll(dir); err != nil {

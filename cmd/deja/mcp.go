@@ -140,18 +140,17 @@ func serveMCPAs(dir string, r io.Reader, w io.Writer, contextOnly bool) error {
 }
 
 func serveMCPBuffered(dir string, br *bufio.Reader, w io.Writer, contextOnly bool, sess *mcpClientSession, authToken string) error {
-	return serveMCPBufferedWithHooks(dir, br, w, contextOnly, sess, authToken, nil, nil)
+	return serveMCPBufferedWithHooks(dir, br, w, contextOnly, sess, authToken, mcpActivityHooks{})
 }
 
-func serveMCPBufferedWithHooks(dir string, br *bufio.Reader, w io.Writer, contextOnly bool, sess *mcpClientSession, authToken string, onStart, onDone func()) error {
+func serveMCPBufferedWithHooks(dir string, br *bufio.Reader, w io.Writer, contextOnly bool, sess *mcpClientSession, authToken string, hooks mcpActivityHooks) error {
 	if sess == nil {
 		sess = newMCPClientSession(newMCPConn())
 	}
 	enc := json.NewEncoder(w)
 	srv := newMCPServer(dir, enc)
 	srv.contextOnly = contextOnly
-	srv.onStart = onStart
-	srv.onDone = onDone
+	srv.hooks = hooks
 	for {
 		if werr := srv.writeErr(); werr != nil {
 			srv.wait()
@@ -1121,6 +1120,9 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 	case "origin":
 		return recordedMCPAnswerFor(dir, connID, usage.KindOrigin, func() (string, int, error) { return mcpOriginFor(dir, name, raw, clientName) })
 	case "remember":
+		if index.IsReadOnly(dir) {
+			return "", errors.New("remember: daemon is running in --read-only mode")
+		}
 		var a mcpRememberArgs
 		if err := decodeToolArgs(name, raw, &a); err != nil {
 			return "", err

@@ -18,6 +18,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
 	"github.com/vshulcz/deja-vu/internal/nfcfold"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/search"
@@ -136,7 +137,7 @@ func termDFPolicySig(dir string) string {
 			}
 		}
 	}
-	return p + "|" + statSig + "|" + tombSig + "|" + os.Getenv("DEJA_POLICY_FILE") + "|" + os.Getenv("XDG_CONFIG_HOME") + "|" + os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY") + "|" + os.Getenv("DEJA_EXCLUDE_HARNESSES")
+	return p + "|" + statSig + "|" + tombSig + "|" + os.Getenv("DEJA_POLICY_FILE") + "|" + ospaths.Host().ConfigHome() + "|" + os.Getenv("DEJA_AUTORECALL_LOCAL_ONLY") + "|" + os.Getenv("DEJA_EXCLUDE_HARNESSES")
 }
 
 func lookupOrComputeTermDF(dir string, m *Manifest, terms []string) (corpusSessions int, avgWords float64, df map[string]int) {

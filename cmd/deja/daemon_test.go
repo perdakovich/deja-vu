@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,7 +134,7 @@ func TestDaemonUnifiedServeMCPAndUnixSocketWithLiveReload(t *testing.T) {
 	dir, repoDir := seedDaemonFixture(t)
 	t.Chdir(repoDir)
 
-	daemonArgs := []string{"--addr", "127.0.0.1:0", "--http", "127.0.0.1:0", "--read-only", "--no-open"}
+	daemonArgs := []string{"--addr", "127.0.0.1:0", "--http", "127.0.0.1:0", "--no-open"}
 	if runtime.GOOS == "windows" {
 		daemonArgs = append(daemonArgs, "--unix-socket", "off")
 	} else {
@@ -294,7 +296,7 @@ func TestDaemonPanicIsolationAcrossServeMCPAndUnixSocket(t *testing.T) {
 		return origMCPHandler(d, req)
 	}
 
-	daemonArgs := []string{"--addr", "127.0.0.1:0", "--http", "127.0.0.1:0", "--read-only", "--no-open"}
+	daemonArgs := []string{"--addr", "127.0.0.1:0", "--http", "127.0.0.1:0", "--no-open"}
 	if runtime.GOOS == "windows" {
 		daemonArgs = append(daemonArgs, "--unix-socket", "off")
 	} else {
@@ -550,5 +552,120 @@ func TestDaemonRequireClientsPolicyAndLockedVaultBoot(t *testing.T) {
 	code, _, body := doServeTestReq(t, httpClient, http.MethodGet, boundLocked.ServeURL+"/api/meta", nil, "")
 	if code != http.StatusOK || !strings.Contains(string(body), `"total_sessions":2`) {
 		t.Fatalf("GET /api/meta after vault.Unlock: code=%d body=%s", code, string(body))
+	}
+}
+
+func TestDaemonReadOnlyLivePolicyAndActiveOpsLease(t *testing.T) {
+	dir, repoDir := seedDaemonFixture(t)
+	t.Chdir(repoDir)
+
+	// 1. Project-scoped "cli" allowlist ("work/alpha") must prevent :8071 startup
+	// because :8071 serves multi-project catalog responses without per-client scoping.
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	restrictedCLI := `{"clients":{"cli":{"read":true,"projects":["work/alpha"]}}}`
+	if err := os.WriteFile(policyPath, []byte(restrictedCLI), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", policyPath)
+	stopImmediate := make(chan struct{})
+	close(stopImmediate)
+	if err := daemonUntil(dir, []string{"--addr", "127.0.0.1:0", "--http", "off", "--unix-socket", "off", "--read-only"}, nil, stopImmediate, nil); err == nil {
+		t.Fatal("expected :8071 startup to reject project-restricted cli client")
+	}
+
+	// 2. Boot under permissive policy with --read-only, verify MCP remember is refused,
+	// verify live policy.json revocation immediately blocks :8071 with 403 Forbidden,
+	// and verify mcpActivityHooks.enterOp never underflows under concurrent POST /mcp.
+	if err := os.WriteFile(policyPath, []byte(`{"require_clients":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bound, _, stopDaemon := startTestUnifiedDaemon(t, dir, []string{
+		"--addr", "127.0.0.1:0",
+		"--http", "127.0.0.1:0",
+		"--unix-socket", "off",
+		"--read-only",
+		"--no-open",
+	})
+	defer stopDaemon()
+
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	mcpURL := "http://" + bound.MCPHTTPAddr + "/mcp"
+
+	// MCP remember under --read-only must fail and write nothing to notes.
+	remReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpURL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deja","arguments":{"mode":"remember","q":"READONLY_BLOCKED_NOTE","project":"app"}}}`))
+	remReq.Header.Set("Content-Type", "application/json")
+	remResp, err := httpClient.Do(remReq)
+	if err != nil {
+		t.Fatalf("MCP remember under --read-only: %v", err)
+	}
+	var remBuf bytes.Buffer
+	_, _ = remBuf.ReadFrom(remResp.Body)
+	_ = remResp.Body.Close()
+	if !strings.Contains(remBuf.String(), "read-only") {
+		t.Fatalf("expected --read-only refusal from MCP remember, got: %s", remBuf.String())
+	}
+
+	code, _, body := doServeTestReq(t, httpClient, http.MethodGet, bound.ServeURL+"/api/notes", nil, "")
+	if code != http.StatusOK || strings.Contains(string(body), "READONLY_BLOCKED_NOTE") {
+		t.Fatalf("GET /api/notes unexpectedly contained blocked note: code=%d body=%s", code, string(body))
+	}
+
+	// Live runtime policy revocation must immediately block :8071 without restart.
+	if err := os.WriteFile(policyPath, []byte(`{"clients":{"cli":{"read":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = doServeTestReq(t, httpClient, http.MethodGet, bound.ServeURL+"/api/search?q=veloxdialer", nil, "")
+	if code != http.StatusForbidden {
+		t.Fatalf("GET /api/search after live cli.read=false revocation = %d, want 403 Forbidden", code)
+	}
+
+	// Restore permissive policy and verify :8071 recovers immediately.
+	if err := os.WriteFile(policyPath, []byte(`{"require_clients":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = doServeTestReq(t, httpClient, http.MethodGet, bound.ServeURL+"/api/meta", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/meta after policy restore = %d, want 200 OK", code)
+	}
+
+	// 3. Verify mcpActivityHooks.enterOp never underflows an active sibling lease
+	// when POST /mcp completes (both inline ping and worker tools/call).
+	var active atomic.Int64
+	var touches atomic.Int64
+	hooks := mcpActivityHooks{
+		enterOp: func() func() {
+			active.Add(1)
+			var once sync.Once
+			return func() {
+				once.Do(func() { active.Add(-1) })
+			}
+		},
+		touch: func() { touches.Add(1) },
+	}
+	siblingLeave := hooks.enter()
+	mux := newMCPHTTPHandlerWithHooks(dir, false, "", false, hooks)
+	for _, rpc := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deja","arguments":{"mode":"orient"}}}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8788/mcp", strings.NewReader(rpc))
+		req.Host = "127.0.0.1:8788"
+		req.RemoteAddr = "127.0.0.1:54321"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("mux POST /mcp code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if got := active.Load(); got != 1 {
+			t.Fatalf("active sibling lease clobbered after POST /mcp: got %d, want 1", got)
+		}
+	}
+	siblingLeave()
+	if got := active.Load(); got != 0 || touches.Load() < 2 {
+		t.Fatalf("after siblingLeave active=%d (want 0), touches=%d (want >=2)", got, touches.Load())
 	}
 }

@@ -139,17 +139,13 @@ func serveMCPUnixSocketUntil(dir, rawPath string, contextOnly bool, stop <-chan 
 	}, mcpProgress())()
 
 	token := strings.TrimSpace(os.Getenv("DEJA_MCP_TOKEN"))
-	return serveBoundMCPUnixSocket(dir, ln, contextOnly, token, nil, stop)
+	return serveBoundMCPUnixSocketWithHooks(dir, ln, contextOnly, token, mcpActivityHooks{}, stop)
 }
 
-func serveBoundMCPUnixSocket(dir string, ln net.Listener, contextOnly bool, token string, onActivity func(), stop <-chan struct{}) error {
-	return serveBoundMCPUnixSocketWithHooks(dir, ln, contextOnly, token, nil, onActivity, stop)
-}
-
-func serveBoundMCPUnixSocketWithHooks(dir string, ln net.Listener, contextOnly bool, token string, onStart, onActivity func(), stop <-chan struct{}) error {
+func serveBoundMCPUnixSocketWithHooks(dir string, ln net.Listener, contextOnly bool, token string, hooks mcpActivityHooks, stop <-chan struct{}) error {
 	httpLn := newChannelListener(ln.Addr())
 	httpSrv := &http.Server{
-		Handler:           withTransportRecover("mcp-unix-http", newMCPHTTPHandlerWithHooks(dir, contextOnly, token, true, onStart, onActivity)),
+		Handler:           withTransportRecover("mcp-unix-http", newMCPHTTPHandlerWithHooks(dir, contextOnly, token, true, hooks)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -213,7 +209,7 @@ func serveBoundMCPUnixSocketWithHooks(dir string, ln net.Listener, contextOnly b
 			go func(c net.Conn) {
 				defer wg.Done()
 				defer untrackConn(c)
-				handleAcceptedMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, onStart, onActivity, stop)
+				handleAcceptedMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, hooks, stop)
 			}(conn)
 		}
 	}()
@@ -251,14 +247,10 @@ func serveBoundMCPUnixSocketWithHooks(dir string, ln net.Listener, contextOnly b
 const mcpUnixCloseDrainTimeout = 500 * time.Millisecond
 
 func handleAcceptedMCPUnixConn(dir string, contextOnly bool, token string, c net.Conn, httpLn *channelListener, stop <-chan struct{}) {
-	handleAcceptedMCPUnixConnWithActivity(dir, contextOnly, token, c, httpLn, nil, stop)
+	handleAcceptedMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, mcpActivityHooks{}, stop)
 }
 
-func handleAcceptedMCPUnixConnWithActivity(dir string, contextOnly bool, token string, c net.Conn, httpLn *channelListener, onActivity func(), stop <-chan struct{}) {
-	handleAcceptedMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, nil, onActivity, stop)
-}
-
-func handleAcceptedMCPUnixConnWithHooks(dir string, contextOnly bool, token string, c net.Conn, httpLn *channelListener, onStart, onActivity func(), stop <-chan struct{}) {
+func handleAcceptedMCPUnixConnWithHooks(dir string, contextOnly bool, token string, c net.Conn, httpLn *channelListener, hooks mcpActivityHooks, stop <-chan struct{}) {
 	handedToHTTP := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -268,7 +260,7 @@ func handleAcceptedMCPUnixConnWithHooks(dir string, contextOnly bool, token stri
 			}
 		}
 	}()
-	handedToHTTP = serveMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, onStart, onActivity, stop)
+	handedToHTTP = serveMCPUnixConnWithHooks(dir, contextOnly, token, c, httpLn, hooks, stop)
 	if !handedToHTTP {
 		closeMCPUnixConn(c)
 	}
@@ -287,14 +279,10 @@ func closeMCPUnixConn(c net.Conn) {
 // HTTP, LSP Content-Length framing, or raw newline JSON-RPC over the Unix
 // socket. Returns true when HTTP takes ownership of closing conn.
 func serveMCPUnixConn(dir string, contextOnly bool, token string, conn net.Conn, httpLn *channelListener, stop <-chan struct{}) bool {
-	return serveMCPUnixConnWithActivity(dir, contextOnly, token, conn, httpLn, nil, stop)
+	return serveMCPUnixConnWithHooks(dir, contextOnly, token, conn, httpLn, mcpActivityHooks{}, stop)
 }
 
-func serveMCPUnixConnWithActivity(dir string, contextOnly bool, token string, conn net.Conn, httpLn *channelListener, onActivity func(), stop <-chan struct{}) bool {
-	return serveMCPUnixConnWithHooks(dir, contextOnly, token, conn, httpLn, nil, onActivity, stop)
-}
-
-func serveMCPUnixConnWithHooks(dir string, contextOnly bool, token string, conn net.Conn, httpLn *channelListener, onStart, onActivity func(), stop <-chan struct{}) bool {
+func serveMCPUnixConnWithHooks(dir string, contextOnly bool, token string, conn net.Conn, httpLn *channelListener, hooks mcpActivityHooks, stop <-chan struct{}) bool {
 	br := bufio.NewReaderSize(conn, 64*1024)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -303,10 +291,8 @@ func serveMCPUnixConnWithHooks(dir string, contextOnly bool, token string, conn 
 	b := first[0]
 	sess := newMCPClientSession(newMCPConn())
 	if b == '{' || b == '[' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-		_ = serveMCPBufferedWithHooks(dir, br, conn, contextOnly, sess, token, onStart, onActivity)
-		if onActivity != nil {
-			onActivity()
-		}
+		_ = serveMCPBufferedWithHooks(dir, br, conn, contextOnly, sess, token, hooks)
+		hooks.notify()
 		return false
 	}
 	firstLine, err := br.ReadSlice('\n')
@@ -322,17 +308,13 @@ func serveMCPUnixConnWithHooks(dir string, contextOnly bool, token string, conn 
 		return httpLn.enqueue(pconn, stop)
 	}
 	if looksLikeContentLengthHeader(firstLine) {
-		serveMCPContentLengthWithHooks(dir, contextOnly, token, sess, append([]byte(nil), firstLine...), br, conn, onStart, onActivity)
-		if onActivity != nil {
-			onActivity()
-		}
+		serveMCPContentLengthWithHooks(dir, contextOnly, token, sess, append([]byte(nil), firstLine...), br, conn, hooks)
+		hooks.notify()
 		return false
 	}
 	combined := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(append([]byte(nil), firstLine...)), br), 64*1024)
-	_ = serveMCPBufferedWithHooks(dir, combined, conn, contextOnly, sess, token, onStart, onActivity)
-	if onActivity != nil {
-		onActivity()
-	}
+	_ = serveMCPBufferedWithHooks(dir, combined, conn, contextOnly, sess, token, hooks)
+	hooks.notify()
 	return false
 }
 
@@ -377,16 +359,15 @@ func (w *contentLengthWriter) Write(p []byte) (int, error) {
 }
 
 func serveMCPContentLength(dir string, contextOnly bool, token string, sess *mcpClientSession, firstHeader []byte, br *bufio.Reader, w io.Writer) {
-	serveMCPContentLengthWithHooks(dir, contextOnly, token, sess, firstHeader, br, w, nil, nil)
+	serveMCPContentLengthWithHooks(dir, contextOnly, token, sess, firstHeader, br, w, mcpActivityHooks{})
 }
 
-func serveMCPContentLengthWithHooks(dir string, contextOnly bool, token string, sess *mcpClientSession, firstHeader []byte, br *bufio.Reader, w io.Writer, onStart, onDone func()) {
+func serveMCPContentLengthWithHooks(dir string, contextOnly bool, token string, sess *mcpClientSession, firstHeader []byte, br *bufio.Reader, w io.Writer, hooks mcpActivityHooks) {
 	cw := &contentLengthWriter{dst: w}
 	enc := json.NewEncoder(cw)
 	srv := newMCPServer(dir, enc)
 	srv.contextOnly = contextOnly
-	srv.onStart = onStart
-	srv.onDone = onDone
+	srv.hooks = hooks
 
 	pendingHeader := firstHeader
 	for {

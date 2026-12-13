@@ -77,7 +77,7 @@ func EnsureChecked(c *FreshCheck, force bool, progress io.Writer) error {
 	if err := ensureVaultUnlocked(c.dir); err != nil {
 		return err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(c.dir) {
 		return manualCheck(c.dir)
 	}
 	unlock, err := lockDir(c.dir)
@@ -281,7 +281,7 @@ func Ensure(dir string, harness string, force bool, progress io.Writer) error {
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return manualCheck(dir)
 	}
 	unlock, err := lockDir(dir)
@@ -366,7 +366,7 @@ func EnsureUnlessBusy(dir string, progress io.Writer) (bool, error) {
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return false, err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return false, manualCheck(dir)
 	}
 	unlock, ok, err := tryLockDir(dir)
@@ -401,7 +401,7 @@ func EnsureNoWait(dir string, progress io.Writer) (bool, error) {
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return false, err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return false, manualCheck(dir)
 	}
 	if err := checkIndexPath(dir); err != nil {
@@ -430,7 +430,7 @@ func EnsureForSearch(dir string, o query.Options, force bool, progress io.Writer
 	if err := ensureVaultUnlocked(dir); err != nil {
 		return err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return manualCheck(dir)
 	}
 	unlock, err := lockDir(dir)
@@ -460,7 +460,7 @@ func EnsureForSearchNoWait(dir string, o query.Options, progress io.Writer) (bus
 	if unlockErr := ensureVaultUnlocked(dir); unlockErr != nil {
 		return false, unlockErr
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return false, manualCheck(dir)
 	}
 	unlock, ok, err := tryLockDir(dir)
@@ -577,7 +577,7 @@ func EnsureForSearchCoverage(dir string, o query.Options, progress io.Writer) (C
 // the work on, how many transcripts are new or changed since the snapshot and
 // how many it found; zeros when it did not walk or could not tell.
 func ensureForSearchStale(dir string, o query.Options, progress io.Writer) (bool, int, int, error) {
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return false, 0, 0, manualCheck(dir)
 	}
 	if k := keptFresh(dir); k != nil {

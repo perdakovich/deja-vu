@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 const (
@@ -50,26 +52,7 @@ func canonicalIndexDir(dir string) string {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	dir = filepath.Clean(dir)
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Clean(resolved)
-	}
-	// If the leaf directory does not exist yet, resolve its parent so symlinked
-	// parents like /tmp -> /private/tmp still canonicalize identically.
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-			return filepath.Clean(filepath.Join(resolved, filepath.Base(dir)))
-		}
-	}
-	return dir
-}
-
-func daemonAddr() string {
-	if v := strings.TrimSpace(os.Getenv(envDejaDaemonAddr)); v != "" {
-		return v
-	}
-	return defaultDaemonAddr
+	return resolveExistingAncestors(dir)
 }
 
 // resolveExistingAncestors canonicalizes symlinks on the deepest existing
@@ -106,15 +89,8 @@ func defaultDaemonUnixSocketPath() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	var stateRoot string
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-		stateRoot = xdg
-	} else if home := strings.TrimSpace(os.Getenv("HOME")); home != "" && filepath.IsAbs(home) {
-		stateRoot = filepath.Join(home, ".local", "state")
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.IsAbs(home) {
-		stateRoot = filepath.Join(home, ".local", "state")
-	}
-	if stateRoot == "" {
+	stateRoot := ospaths.Host().StateHome()
+	if !filepath.IsAbs(stateRoot) {
 		return ""
 	}
 	return filepath.Join(resolveExistingAncestors(stateRoot), "deja", "mcp.sock")
@@ -211,9 +187,9 @@ func tryDaemonCLI(dir, cwd, command string, args []string, stdin string, stdout,
 
 	if sock := defaultDaemonUnixSocketPath(); sock != "" {
 		if fi, statErr := os.Lstat(sock); statErr == nil && fi.Mode()&os.ModeSymlink == 0 && isSocketMode(fi.Mode()) {
-			handled, mismatch, runErr := doDaemonCLIPost("unix", sock, "http://localhost/cli", wantDir, payload, stdout, stderr)
-			if handled || mismatch {
-				return handled, runErr
+			handled, _, runErr := doDaemonCLIPost("unix", sock, "http://localhost/cli", wantDir, payload, stdout, stderr)
+			if handled {
+				return true, runErr
 			}
 		}
 	}

@@ -21,8 +21,10 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	srcpkg "github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 const (
@@ -950,14 +952,12 @@ func resolveTransmuteStateDir() (string, error) {
 	if custom := strings.TrimSpace(os.Getenv("DEJA_TRANSMUTE_DIR")); custom != "" {
 		return filepath.Clean(custom), nil
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+	host := ospaths.Host()
+	if xdg := host.XDGStateHome(); xdg != "" {
 		return filepath.Join(filepath.Clean(xdg), "deja", "transmute"), nil
 	}
-	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
-		return filepath.Join(filepath.Clean(home), ".local", "state", "deja", "transmute"), nil
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(filepath.Clean(home), ".local", "state", "deja", "transmute"), nil
+	if host.Home != "" {
+		return filepath.Join(filepath.Clean(host.StateHome()), "deja", "transmute"), nil
 	}
 	return filepath.Join(os.TempDir(), fmt.Sprintf("deja-%d", os.Getuid()), "transmute"), nil
 }
@@ -1966,10 +1966,7 @@ func clipUTF8Bytes(s string, maxBytes int) string {
 		return suffix
 	}
 	cut := maxBytes - len(suffix)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return strings.TrimSpace(s[:cut]) + suffix
+	return strings.TrimSpace(utf8cut.Bytes(s, cut)) + suffix
 }
 
 type openTransmuteItemReq struct {

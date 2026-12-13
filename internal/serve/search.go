@@ -21,6 +21,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 var trailingShardSuffixRE = regexp.MustCompile(`(?:\s*(?:\(\d+\)|#\d+|\[part\s*\d+\]))+$`)
@@ -880,9 +881,6 @@ func countCatalogAndHitsDF(entries []*catalogEntry, terms []string, msgHits map[
 			touched = ent.touchedLow
 		}
 		cmds := ent.commands
-		if len(cmds) == 0 {
-			cmds = ent.cmdsLow
-		}
 		for _, term := range terms {
 			if (matchedTerms != nil && matchedTerms[term]) ||
 				containsTermFold(titleText, term) ||
@@ -1390,9 +1388,6 @@ func scoreEntryDetailedWithIDF(ent *catalogEntry, pre *messageScoreHits, pq Pars
 		touched = ent.touchedLow
 	}
 	cmds := ent.commands
-	if len(cmds) == 0 {
-		cmds = ent.cmdsLow
-	}
 	titleText := entryTitleText(ent)
 	rawTitleText := entryRawTitleText(ent)
 	projectText := entryProjectText(ent)
@@ -3835,11 +3830,7 @@ func clipMessageBody(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "\n… [truncated]"
+	return utf8cut.Bytes(s, maxBytes) + "\n… [truncated]"
 }
 
 func clipMessageBodyForHarness(harness, s string, maxBytes int) string {
@@ -3866,9 +3857,5 @@ func clipUTF8Prefix(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	return utf8cut.Bytes(s, maxBytes)
 }

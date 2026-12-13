@@ -49,12 +49,17 @@ func readManifestCached(dir string) (Manifest, error) {
 	norm := normSnapshotDir(dir)
 	warmFileIdentity(fi)
 	warmFileIdentity(si)
+	if pub := publishedManifest.Load(); pub != nil && pub.norm == norm && sameGeneration(pub.fi, fi) && sameGeneration(pub.sessions, si) {
+		return pub.m, nil
+	}
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
 	if snap.manifestOK && sameGeneration(snap.fi, fi) && sameGeneration(snap.sessions, si) {
 		snapshots.touchLocked(norm)
 		m := snap.m
+		views := snap.views
 		snapshots.mu.Unlock()
+		publishRCUManifest(norm, fi, si, m, views)
 		return m, nil
 	}
 	wantEpoch := snap.epoch
@@ -143,6 +148,7 @@ func cacheManifest(dir string, fi, si os.FileInfo, m Manifest) {
 		if snap.manifestOK || snap.hasDerived() {
 			snap.clearDerived()
 			snap.epoch = snapshots.nextEpochLocked()
+			rotatePinnedDirRoot(norm)
 		}
 		snap.fi, snap.sessions = fi, si
 		snap.m, snap.manifestOK = m, true
@@ -153,6 +159,7 @@ func cacheManifest(dir string, fi, si os.FileInfo, m Manifest) {
 			snap.views = &metaViews{sessions: m.Sessions}
 		}
 	}
+	publishRCUManifest(norm, fi, si, m, snap.views)
 	snapshots.touchLocked(norm)
 	snapshots.mu.Unlock()
 }

@@ -831,7 +831,7 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 
 	dfEntries := []*catalogEntry{
 		{touchedLow: []string{"/a/unique_file_tok.go"}},
-		{cmdsLow: []string{"systemctl restart unique_cmd_tok"}},
+		{commands: []string{"systemctl restart unique_cmd_tok"}},
 	}
 	dfMap := countCatalogTermDF(dfEntries, []string{"unique_file_tok", "unique_cmd_tok"})
 	if dfMap["unique_file_tok"] != 1 || dfMap["unique_cmd_tok"] != 1 {
@@ -865,11 +865,11 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 			},
 		},
 	}
-	entEmergent := &catalogEntry{primaryRepo: "tmp-ai", facetSet: map[string]bool{"topic:umbrella": true, "topic:tight": true}}
+	entEmergent := &catalogEntry{primaryRepo: "tmp-ai", facets: []string{"topic:umbrella", "topic:tight"}}
 	if got := laneIDForEntry(entEmergent, autoSnap); got != "topic:tight" {
 		t.Fatalf("laneIDForEntry emergent specificity = %q, want topic:tight", got)
 	}
-	entCurated := &catalogEntry{primaryRepo: "tmp-ai", facetSet: map[string]bool{"topic:tight": true, "topic:browser": true}}
+	entCurated := &catalogEntry{primaryRepo: "tmp-ai", facets: []string{"topic:tight", "topic:browser"}}
 	if got := laneIDForEntry(entCurated, autoSnap); got != "topic:browser" {
 		t.Fatalf("laneIDForEntry curated priority = %q, want topic:browser", got)
 	}
@@ -883,7 +883,7 @@ func TestSessionFocusCarveClipGraphLanesAndOpenGBEdgeCases(t *testing.T) {
 	gemArchCard := parsedTopic{slug: "gemini-web", domain: "knowledge", updatedTime: now.Add(-24 * time.Hour)}
 	webDrift := &catalogEntry{meta: index.SessionMeta{Harness: "gemini-web", Updated: now}}
 	otherWeb := &catalogEntry{meta: index.SessionMeta{Harness: "ai-mode", Updated: now}}
-	readOnlyCLI := &catalogEntry{meta: index.SessionMeta{Harness: "claude", Updated: now}, facetSet: map[string]bool{}}
+	readOnlyCLI := &catalogEntry{meta: index.SessionMeta{Harness: "claude", Updated: now}}
 	if !isCuratedDriftEpisode(webDrift, gemArchCard) || isCuratedDriftEpisode(otherWeb, gemArchCard) || isCuratedDriftEpisode(readOnlyCLI, gemArchCard) {
 		t.Fatal("isCuratedDriftEpisode web/read-only branches failed")
 	}

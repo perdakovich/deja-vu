@@ -219,27 +219,27 @@ func TestTopicsParseMatchRedactionAndDrift(t *testing.T) {
 		ID: "old-1", Harness: "claude", Project: "Projects/apinet",
 		Title: "Older apinet refactor", Updated: time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC),
 	}, index.SessionFact{})
-	older.facetSet = map[string]bool{"repo:apinet": true}
+	older.facets = []string{"repo:apinet"}
 
 	newer1 := buildCatalogEntry(index.SessionMeta{
 		ID: "new-1", Harness: "antigravity", Project: "Projects/apinet",
 		Title: "Newer apinet quota fix", Updated: time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
 	}, index.SessionFact{})
-	newer1.facetSet = map[string]bool{"repo:apinet": true}
+	newer1.facets = []string{"repo:apinet"}
 
 	newer2 := buildCatalogEntry(index.SessionMeta{
 		ID: "new-2", Harness: "codex", Project: "tmp/ai",
 		Title: "Deploy check", Updated: time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC),
 		SessionDerived: index.SessionDerived{Touched: []string{"/home/dev/Projects/apinet/main.go"}},
 	}, index.SessionFact{})
-	newer2.facetSet = map[string]bool{"repo:apinet": true}
+	newer2.facets = []string{"repo:apinet"}
 
 	newerSpawned := buildCatalogEntry(index.SessionMeta{
 		ID: "sp-1", Harness: "claude", Project: "Projects/apinet",
 		Title: "Subagent worker", Kind: model.KindSubagent,
 		Updated: time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC),
 	}, index.SessionFact{})
-	newerSpawned.facetSet = map[string]bool{"repo:apinet": true}
+	newerSpawned.facets = []string{"repo:apinet"}
 
 	snap := &catalogSnapshot{
 		entries: []*catalogEntry{newerSpawned, newer1, newer2, older},
@@ -276,8 +276,8 @@ func TestTopicsParseMatchRedactionAndDrift(t *testing.T) {
 	if !entryMatchesTopic(&catalogEntry{touchedLow: []string{"/root/apinet/a.go"}}, topics[0]) {
 		t.Fatal("touchedLow match failed")
 	}
-	if !entryMatchesTopic(&catalogEntry{cmdsLow: []string{"ssh apinet"}}, topics[0]) {
-		t.Fatal("cmdsLow match failed")
+	if !entryMatchesTopic(&catalogEntry{commands: []string{"ssh apinet"}}, topics[0]) {
+		t.Fatal("commands match failed")
 	}
 	if entryMatchesTopic(&catalogEntry{projectLow: "other"}, topics[0]) {
 		t.Fatal("unrelated entry matched topic")

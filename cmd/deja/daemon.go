@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,9 +43,8 @@ func trimDaemonIdleCaches(dir string, eng *serve.Engine) {
 	repoCheck.Clear()
 	codexRolloutCache.Clear()
 	embed.TrimIdleCaches()
-	index.TrimCaches(dir)
-	runtime.GC()
-	debug.FreeOSMemory()
+	index.TrimDerivedCaches(dir)
+	index.ScavengeIdleHeap()
 }
 
 type daemonOptions struct {
@@ -79,6 +79,33 @@ func isDisabledListenerSetting(v string) bool {
 	return false
 }
 
+func takeDaemonFlagValue(args []string, i *int, allowEmpty bool, errMsg string) (string, error) {
+	a := args[*i]
+	if _, raw, hasEq := strings.Cut(a, "="); hasEq {
+		v := strings.TrimSpace(raw)
+		if v == "" && !allowEmpty {
+			return "", errors.New(errMsg)
+		}
+		return v, nil
+	}
+	if *i+1 >= len(args) || strings.HasPrefix(args[*i+1], "-") {
+		return "", errors.New(errMsg)
+	}
+	*i++
+	v := strings.TrimSpace(args[*i])
+	if v == "" && !allowEmpty {
+		return "", errors.New(errMsg)
+	}
+	return v, nil
+}
+
+func applyListenerSetting(raw string) string {
+	if isDisabledListenerSetting(raw) {
+		return ""
+	}
+	return raw
+}
+
 func parseDaemonFlags(args []string) (daemonOptions, error) {
 	opts := daemonOptions{
 		addr:       serveDefaultAddr,
@@ -94,97 +121,33 @@ func parseDaemonFlags(args []string) (daemonOptions, error) {
 			opts.readOnly = true
 		case a == "--context-search", a == "-context-search":
 			opts.contextOnly = true
-		case a == "--addr", a == "-addr":
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+		case a == "--addr", a == "-addr", strings.HasPrefix(a, "--addr="), strings.HasPrefix(a, "-addr="):
+			v, err := takeDaemonFlagValue(args, &i, false, "daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+			if err != nil {
+				return daemonOptions{}, err
 			}
-			i++
-			v := strings.TrimSpace(args[i])
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
-			}
-			if isDisabledListenerSetting(v) {
-				opts.addr = ""
-			} else {
-				opts.addr = v
-			}
+			opts.addr = applyListenerSetting(v)
 			opts.addrSet = true
-		case strings.HasPrefix(a, "--addr="), strings.HasPrefix(a, "-addr="):
-			_, raw, _ := strings.Cut(a, "=")
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --addr requires a listen address (for example 127.0.0.1:8071) or off")
+		case a == "--http", a == "-http", strings.HasPrefix(a, "--http="), strings.HasPrefix(a, "-http="):
+			v, err := takeDaemonFlagValue(args, &i, false, "daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
+			if err != nil {
+				return daemonOptions{}, err
 			}
-			if isDisabledListenerSetting(v) {
-				opts.addr = ""
-			} else {
-				opts.addr = v
-			}
-			opts.addrSet = true
-		case a == "--http", a == "-http":
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
-			}
-			i++
-			v := strings.TrimSpace(args[i])
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
-			}
-			if isDisabledListenerSetting(v) {
-				opts.httpAddr = ""
-			} else {
-				opts.httpAddr = v
-			}
+			opts.httpAddr = applyListenerSetting(v)
 			opts.httpSet = true
-		case strings.HasPrefix(a, "--http="), strings.HasPrefix(a, "-http="):
-			_, raw, _ := strings.Cut(a, "=")
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --http requires a listen address (for example 127.0.0.1:8788) or off")
+		case a == "--unix-socket", a == "-unix-socket", strings.HasPrefix(a, "--unix-socket="), strings.HasPrefix(a, "-unix-socket="):
+			v, err := takeDaemonFlagValue(args, &i, false, "daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
+			if err != nil {
+				return daemonOptions{}, err
 			}
-			if isDisabledListenerSetting(v) {
-				opts.httpAddr = ""
-			} else {
-				opts.httpAddr = v
-			}
-			opts.httpSet = true
-		case a == "--unix-socket", a == "-unix-socket":
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
-			}
-			i++
-			v := strings.TrimSpace(args[i])
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
-			}
-			if isDisabledListenerSetting(v) {
-				opts.unixSocket = ""
-			} else {
-				opts.unixSocket = v
-			}
+			opts.unixSocket = applyListenerSetting(v)
 			opts.unixSet = true
-		case strings.HasPrefix(a, "--unix-socket="), strings.HasPrefix(a, "-unix-socket="):
-			_, raw, _ := strings.Cut(a, "=")
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				return daemonOptions{}, errors.New("daemon: --unix-socket requires a socket path (for example ~/.local/state/deja/mcp.sock) or off")
+		case a == "--topics-dir", a == "-topics-dir", strings.HasPrefix(a, "--topics-dir="), strings.HasPrefix(a, "-topics-dir="):
+			v, err := takeDaemonFlagValue(args, &i, true, "daemon: --topics-dir needs a path")
+			if err != nil {
+				return daemonOptions{}, err
 			}
-			if isDisabledListenerSetting(v) {
-				opts.unixSocket = ""
-			} else {
-				opts.unixSocket = v
-			}
-			opts.unixSet = true
-		case a == "--topics-dir", a == "-topics-dir":
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return daemonOptions{}, errors.New("daemon: --topics-dir needs a path")
-			}
-			i++
-			opts.topicsDir = strings.TrimSpace(args[i])
-			opts.topicsDirSet = true
-		case strings.HasPrefix(a, "--topics-dir="), strings.HasPrefix(a, "-topics-dir="):
-			_, raw, _ := strings.Cut(a, "=")
-			opts.topicsDir = strings.TrimSpace(raw)
+			opts.topicsDir = v
 			opts.topicsDirSet = true
 		case strings.HasPrefix(a, "-"):
 			return daemonOptions{}, unknownFlag("daemon", a, daemonFlags)
@@ -195,6 +158,7 @@ func parseDaemonFlags(args []string) (daemonOptions, error) {
 	if !opts.unixSet && len(opts.unixSocket) > 100 && (opts.addr != "" || opts.httpAddr != "") {
 		// Deeply nested temporary HOME directories can exceed sockaddr_un's
 		// 104-byte limit on macOS when --unix-socket was not explicitly requested.
+		fmt.Fprintf(os.Stderr, "deja: daemon skipping default unix socket %q (>100 bytes; pass --unix-socket <short-path> to enable)\n", opts.unixSocket)
 		opts.unixSocket = ""
 	}
 	if opts.addr == "" && opts.httpAddr == "" && opts.unixSocket == "" {
@@ -285,7 +249,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		if err := validateServeBind(opts.addr, serveToken); err != nil {
 			return err
 		}
-		if err := enforceClientPolicy(dir, "cli", cliClientName(), "read", ""); err != nil {
+		if err := enforceClientPolicy(dir, "cli", cliClientName(), "read", "*"); err != nil {
 			return err
 		}
 	}
@@ -344,7 +308,10 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		})
 	}
 
-	if !opts.readOnly {
+	if opts.readOnly {
+		stopRO := index.HoldReadOnly(dir)
+		defer stopRO()
+	} else {
 		_ = refreshWiringAfterUpgrade()
 		if _, vErr := vault.CheckUnlocked(dir); vErr == nil {
 			if _, ovErr := index.OverviewServable(dir); ovErr != nil {
@@ -415,6 +382,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		sessions = eng.SessionCount()
 	} else if ov, ovErr := index.OverviewServable(dir); ovErr == nil {
 		sessions = ov.Sessions
+		_, _ = index.AllMetaShared(dir)
 	}
 
 	// Return transient boot HeapIdle spans to the OS immediately so steady-state
@@ -461,14 +429,19 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 			_ = eng.TriggerReloadIfStaleAsync()
 		}
 	}
-	beginActivity := func() {
+	enterOp := func() func() {
 		activeOps.Add(1)
-	}
-	endActivity := func() {
-		if activeOps.Add(-1) < 0 {
-			activeOps.Store(0)
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				activeOps.Add(-1)
+				notifyActivity()
+			})
 		}
-		notifyActivity()
+	}
+	hooks := mcpActivityHooks{
+		enterOp: enterOp,
+		touch:   notifyActivity,
 	}
 	scheduleIdleTrim()
 
@@ -523,8 +496,15 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 	if serveLn != nil {
 		baseServe := serve.NewHandler(eng, serveToken)
 		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			beginActivity()
-			defer endActivity()
+			leave := enterOp()
+			defer leave()
+			if err := enforceClientPolicy(dir, "cli", cliClientName(), "read", "*"); err != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "{\"error\":"+strconv.Quote(err.Error())+"}\n")
+				return
+			}
 			baseServe.ServeHTTP(w, r)
 		})
 		if hook := daemonServeHook; hook != nil {
@@ -546,7 +526,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 
 	if mcpLn != nil {
 		mcpHTTP = &http.Server{
-			Handler:           withTransportRecover("mcp-http", newMCPHTTPHandlerWithHooks(dir, opts.contextOnly, mcpToken, false, beginActivity, endActivity)),
+			Handler:           withTransportRecover("mcp-http", newMCPHTTPHandlerWithHooks(dir, opts.contextOnly, mcpToken, false, hooks)),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		srvWG.Add(1)
@@ -563,7 +543,7 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 		srvWG.Add(1)
 		go func() {
 			defer srvWG.Done()
-			if uerr := serveBoundMCPUnixSocketWithHooks(dir, unixLn, opts.contextOnly, mcpToken, beginActivity, endActivity, childStop); uerr != nil {
+			if uerr := serveBoundMCPUnixSocketWithHooks(dir, unixLn, opts.contextOnly, mcpToken, hooks, childStop); uerr != nil {
 				errCh <- fmt.Errorf("daemon unix socket (%s): %w", sockPath, uerr)
 				triggerStop()
 			}

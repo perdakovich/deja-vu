@@ -326,7 +326,7 @@ func TestMCPAndCLIScopeHelpersUseExplicitStrictClient(t *testing.T) {
 			continue
 		}
 		base := filepath.Base(p)
-		isMCPFile := strings.HasPrefix(base, "mcp")
+		isMCPFile := strings.HasPrefix(base, "mcp") || base == "daemon.go"
 		f, perr := parser.ParseFile(fset, p, nil, 0)
 		if perr != nil {
 			t.Fatalf("parse %s: %v", p, perr)

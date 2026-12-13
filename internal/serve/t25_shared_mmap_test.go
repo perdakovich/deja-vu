@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -173,5 +174,84 @@ func TestEngineAndMCPShareRefCountedMmapAcrossConcurrentRotation(t *testing.T) {
 	}
 	if runtime.GOOS == "linux" && procMapsContains(embed.Path(indexDir)) {
 		t.Fatalf("leaked mmap mapping to %s in /proc/self/maps after both Engine and MCP handles closed", embed.Path(indexDir))
+	}
+}
+
+func TestReloadIfStaleWALOnlyFastPathHonorsPurgeForVaultLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	claudeRoot := filepath.Join(home, ".claude", "projects")
+	t.Setenv("DEJA_CLAUDE_ROOT", claudeRoot)
+	t.Setenv("DEJA_CODEX_ROOT", filepath.Join(home, "empty-codex"))
+	t.Setenv("DEJA_GEMINI_ROOT", filepath.Join(home, "empty-gemini"))
+	t.Setenv("DEJA_ANTIGRAVITY_ROOT", filepath.Join(home, "empty-agy"))
+	t.Setenv("DEJA_CURSOR_ROOT", filepath.Join(home, "empty-cursor"))
+	t.Setenv("DEJA_AIDER_ROOTS", filepath.Join(home, "empty-aider"))
+	t.Setenv("DEJA_OPENCODE_DB", filepath.Join(home, "empty-opencode.db"))
+
+	projSlug := "-home-dev-Projects-deja-vu"
+	writeJSONLLines(t, filepath.Join(claudeRoot, projSlug, "wal-lock.jsonl"), []string{
+		mustJSON(t, map[string]any{
+			"type": "user", "sessionId": "wal-lock", "cwd": "/home/dev/Projects/deja-vu",
+			"timestamp": "2026-11-26T10:00:00Z",
+			"message":   map[string]any{"role": "user", "content": "WAL reload lock safety check"},
+		}),
+	})
+	indexDir := filepath.Join(home, ".cache", "deja", "index.db")
+	if err := index.Ensure(indexDir, "", false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	const dim = 64
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		out := make([][]float32, len(req.Input))
+		for i := range req.Input {
+			v := make([]float32, dim)
+			v[0] = 1.0
+			out[i] = v
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": out})
+	}))
+	defer embedSrv.Close()
+	client := &embed.Client{URL: embedSrv.URL, Model: "nomic-embed-text"}
+	if _, err := embed.EmbedIndex(indexDir, client, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, AllowBootLocked: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	if eng.SessionCount() != 1 {
+		t.Fatalf("SessionCount = %d, want 1", eng.SessionCount())
+	}
+
+	// Simulate WAL stamp advance while purgeForVaultLock wipes the live catalog.
+	walPath := embed.Path(indexDir) + ".wal"
+	if err := os.WriteFile(walPath, []byte("invalid-wal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng.purgeForVaultLock()
+	if !eng.snapshot().purgedForLock || eng.SessionCount() != 0 {
+		t.Fatal("expected purgeForVaultLock to clear live catalog")
+	}
+	// ReloadIfStale against an unlocked non-vault directory must rebuild cleanly,
+	// whereas a locked vault must remain purged (never restoring a pre-purge snapshot).
+	_ = os.Remove(walPath)
+	if err := eng.ReloadIfStale(); err != nil {
+		t.Fatalf("ReloadIfStale after unlock recovery: %v", err)
+	}
+	if eng.SessionCount() != 1 {
+		t.Fatalf("SessionCount after clean reload = %d, want 1", eng.SessionCount())
 	}
 }

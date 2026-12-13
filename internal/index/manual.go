@@ -20,6 +20,54 @@ const ManualEnv = "DEJA_NO_AUTO_INDEX"
 // the index.
 var explicitBuilds atomic.Int32
 
+var (
+	readOnlyMu   sync.RWMutex
+	readOnlyDirs = map[string]int{}
+)
+
+// HoldReadOnly suppresses automatic index updates and mutations for dir for the
+// lifetime of a read-only server (such as `deja daemon --read-only`), returning
+// its undo closure.
+func HoldReadOnly(dir string) func() {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return func() {}
+	}
+	readOnlyMu.Lock()
+	readOnlyDirs[norm]++
+	readOnlyMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			readOnlyMu.Lock()
+			if n := readOnlyDirs[norm] - 1; n <= 0 {
+				delete(readOnlyDirs, norm)
+			} else {
+				readOnlyDirs[norm] = n
+			}
+			readOnlyMu.Unlock()
+		})
+	}
+}
+
+// IsReadOnly reports whether dir is currently pinned read-only via HoldReadOnly.
+func IsReadOnly(dir string) bool {
+	if dir == "" {
+		dir = DefaultDir()
+	}
+	norm := normSnapshotDir(dir)
+	if norm == "" {
+		return false
+	}
+	readOnlyMu.RLock()
+	held := readOnlyDirs[norm] > 0
+	readOnlyMu.RUnlock()
+	return held
+}
+
 // AllowBuild marks this process as one asked to write the index, so Ensure
 // builds whatever the switch says. It returns the undo.
 func AllowBuild() func() {
@@ -46,6 +94,10 @@ func Manual() bool {
 // own account.
 func autoUpdatesOff() bool {
 	return explicitBuilds.Load() == 0 && Manual()
+}
+
+func autoUpdatesOffFor(dir string) bool {
+	return autoUpdatesOff() || IsReadOnly(dir)
 }
 
 // ManualStopError is the error an Ensure returns when automatic updates are off

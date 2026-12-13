@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/digest"
@@ -16,6 +15,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
+	"github.com/vshulcz/deja-vu/internal/utf8cut"
 )
 
 // verbatimContextBudget caps two-step verbatim turn zoom replies at 8 KB.
@@ -534,23 +534,21 @@ func trimVerbatimAtRowBoundary(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	// Find the last complete line ending at or before cut.
-	if nl := strings.LastIndexByte(s[:cut], '\n'); nl >= 0 {
-		return s[:nl]
+	head := utf8cut.Bytes(s, limit)
+	// Find the last complete line ending at or before head.
+	if nl := strings.LastIndexByte(head, '\n'); nl >= 0 {
+		return head[:nl]
 	}
 	// Single mega-line with no newlines at all: fall back to a clean space or
 	// UTF-8 boundary without splitting a Markdown pipe cell mid-token if possible.
-	if pipe := strings.LastIndexByte(s[:cut], '|'); pipe > cut/2 {
-		return strings.TrimRight(s[:pipe+1], " ")
+	cut := len(head)
+	if pipe := strings.LastIndexByte(head, '|'); pipe > cut/2 {
+		return strings.TrimRight(head[:pipe+1], " ")
 	}
-	if sp := strings.LastIndexByte(s[:cut], ' '); sp > cut/2 {
-		return s[:sp]
+	if sp := strings.LastIndexByte(head, ' '); sp > cut/2 {
+		return head[:sp]
 	}
-	return s[:cut]
+	return head
 }
 
 // _ prevents unused-import churn if sources stays referenced via metaVisible.

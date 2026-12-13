@@ -68,6 +68,24 @@ var mcpInline = map[string]bool{
 	"prompts/list": true, "resources/templates/list": true,
 }
 
+type mcpActivityHooks struct {
+	enterOp func() func()
+	touch   func()
+}
+
+func (h mcpActivityHooks) enter() func() {
+	if h.enterOp != nil {
+		return h.enterOp()
+	}
+	return func() {}
+}
+
+func (h mcpActivityHooks) notify() {
+	if h.touch != nil {
+		h.touch()
+	}
+}
+
 type mcpServer struct {
 	dir   string
 	enc   *json.Encoder
@@ -76,8 +94,7 @@ type mcpServer struct {
 	// contextOnly serves the External Context profile instead of deja's tool.
 	contextOnly bool
 	handler     func(string, rpcRequest) (any, int, string)
-	onStart     func()
-	onDone      func()
+	hooks       mcpActivityHooks
 
 	mu      sync.Mutex
 	werr    error
@@ -243,12 +260,8 @@ func (s *mcpServer) run(req rpcRequest, w *mcpWork) {
 	if req.Method == "tools/call" && !s.contextOnly {
 		req.served = &served
 	}
-	if s.onStart != nil {
-		s.onStart()
-	}
-	if s.onDone != nil {
-		defer s.onDone()
-	}
+	leave := s.hooks.enter()
+	defer leave()
 	result, code, msg := s.handle(req)
 	<-s.slots
 	s.mu.Lock()

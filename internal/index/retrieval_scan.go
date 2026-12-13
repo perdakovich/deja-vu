@@ -34,7 +34,7 @@ func SearchWithRecoveryDetailed(dir string, o query.Options, progress io.Writer)
 	if err == nil || !IsCorrupt(err) {
 		return r, err
 	}
-	if autoUpdatesOff() {
+	if autoUpdatesOffFor(dir) {
 		return SearchResult{}, &ManualStopError{damagedOrOutdated(err) + ", and automatic indexing is off — rebuild it with: deja index --rebuild"}
 	}
 	if progress != nil {

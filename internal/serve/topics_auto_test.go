@@ -36,10 +36,6 @@ func makeTopicTestEntry(id, harness, project, title, settled string, updated tim
 	facets, primaryRepo := extractSessionFacets(ent.meta, ent.commands, ent.isSpawned, ent.isPreserved, len(ent.childEntries), rules)
 	ent.facets = facets
 	ent.primaryRepo = primaryRepo
-	ent.facetSet = make(map[string]bool, len(facets))
-	for _, f := range facets {
-		ent.facetSet[f] = true
-	}
 	return ent
 }
 

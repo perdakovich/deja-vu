@@ -450,7 +450,7 @@ func (c *autoTopicCatalog) railItems() []TopicRailItem {
 
 // buildAutoTopics constructs the Hybrid Curated + Emergent Topic Catalog over
 // the in-memory catalogEntry slice in <15ms without reading records.bin or vectors,
-// stamping "topic:<slug>" into each matching entry's facetSet for exact extent parity.
+// stamping "topic:<slug>" into each matching entry's facets slice for exact extent parity.
 func buildAutoTopics(entries []*catalogEntry, curated []parsedTopic, rules FacetRules, now time.Time) *autoTopicCatalog {
 	return buildAutoTopicsWithVectors(entries, curated, rules, now, true, "")
 }
@@ -526,9 +526,6 @@ func buildAutoTopicsWithSidecar(entries []*catalogEntry, curated []parsedTopic, 
 			tok := "topic:" + c.slug
 			for _, docIdx := range c.docIndices {
 				ent := docs[docIdx].entry
-				if ent.facetSet != nil {
-					ent.facetSet[tok] = true
-				}
 				if !slices.Contains(ent.facets, tok) {
 					ent.facets = append(ent.facets, tok)
 					if !dirtySeen[ent] {
