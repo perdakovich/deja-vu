@@ -51,6 +51,9 @@ func TestAntigravityBoardTimeLocalVsRFC3339(t *testing.T) {
 func TestAntigravityRootsDeduplicatesSymlinkedBrainAndKeepsCacheProject(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("AGY_ACP_GEMINI_DIR", "")
 	t.Setenv("DEJA_ANTIGRAVITY_ROOT", "")
 
 	// rootA (~/.gemini/antigravity) sorts first alphabetically, holds cache/,

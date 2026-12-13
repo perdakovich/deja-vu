@@ -833,6 +833,8 @@ func hermeticEnv(t *testing.T) string {
 	t.Setenv("DEJA_ZED_ROOT", filepath.Join(tmp, "zed"))
 	t.Setenv("DEJA_ZED_DB", "")
 	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("AGY_ACP_GEMINI_DIR", "")
 	t.Setenv("FLATPAK_XDG_DATA_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("CODEX_HOME", "")

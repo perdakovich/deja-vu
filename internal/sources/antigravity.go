@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/ospaths"
 )
 
 var (
@@ -56,14 +57,35 @@ func antigravityRawRoots() []string {
 	if v := os.Getenv("DEJA_ANTIGRAVITY_ROOT"); v != "" {
 		return []string{v}
 	}
-	roots, err := filepath.Glob(filepath.Join(Home(), ".gemini", "antigravity*"))
-	if err != nil {
-		return nil
-	}
 	var out []string
-	for _, root := range roots {
-		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
-			out = append(out, root)
+	addDir := func(p string) {
+		if p == "" {
+			return
+		}
+		if fi, statErr := os.Stat(p); statErr == nil && fi.IsDir() {
+			out = append(out, p)
+		}
+	}
+	if roots, err := filepath.Glob(filepath.Join(Home(), ".gemini", "antigravity*")); err == nil {
+		for _, root := range roots {
+			addDir(root)
+		}
+	}
+	stateHome := ospaths.XDGStateHome()
+	if stateHome == "" {
+		if home := Home(); home != "" {
+			stateHome = filepath.Join(home, ".local", "state")
+		}
+	}
+	if stateHome != "" {
+		addDir(filepath.Join(stateHome, "agy-acp", "gemini_home", "antigravity-cli"))
+	}
+	if dir := strings.TrimSpace(os.Getenv("AGY_ACP_GEMINI_DIR")); dir != "" {
+		cliDir := filepath.Join(dir, "antigravity-cli")
+		if fi, statErr := os.Stat(cliDir); statErr == nil && fi.IsDir() {
+			out = append(out, cliDir)
+		} else if brainFI, brainErr := os.Stat(filepath.Join(dir, "brain")); brainErr == nil && brainFI.IsDir() {
+			addDir(dir)
 		}
 	}
 	return out
@@ -90,8 +112,10 @@ func dedupeAntigravityFiles(paths []string) []string {
 }
 
 // AntigravityRoots lists the deduplicated Antigravity data dirs under
-// ~/.gemini, collapsing symlinked roots or symlinked brain/ directories onto
-// their canonical non-symlinked target so shared stores are never walked twice.
+// ~/.gemini and isolated agy-acp stores ($XDG_STATE_HOME/agy-acp/gemini_home/
+// antigravity-cli or $AGY_ACP_GEMINI_DIR), collapsing symlinked roots or
+// symlinked brain/ directories onto their canonical non-symlinked target so
+// shared stores are never walked twice.
 func AntigravityRoots() []string {
 	if v := os.Getenv("DEJA_ANTIGRAVITY_ROOT"); v != "" {
 		return []string{v}
@@ -187,7 +211,7 @@ func AntigravitySidecarFiles() []string {
 			// find (review of #3377).
 			if parts[0] != "brain" {
 				switch parts[0] {
-				case "cache", "mcp", "plugins", "updater", "tmp":
+				case "cache", "mcp", "plugins", "plugin_data", "state", "updater", "tmp":
 					return true
 				}
 				switch filepath.Base(p) {

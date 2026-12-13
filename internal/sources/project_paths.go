@@ -180,7 +180,7 @@ func parseCommandArgToken(s string) string {
 }
 
 var agentScratchSegments = []string{
-	"/.claude/", "/.gemini/", "/.agents/", "/.codex/",
+	"/.claude/", "/.gemini/", "/agy-acp/gemini_home/", "/.agents/", "/.codex/",
 	"/.qoder/", "/.cursor/", "/.windsurf/", "/.kiro/",
 	"/.roo/", "/.cline/", "/.zcode/", "/.codebuddy/", "/.trae/",
 	"/scratchpad/", "/tasks/", "/.cache/", "/claude-501/",

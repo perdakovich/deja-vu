@@ -670,6 +670,8 @@ func TestAntigravityTranscriptsEnvOverride(t *testing.T) {
 
 func TestAntigravityRootsGlob(t *testing.T) {
 	t.Setenv("DEJA_ANTIGRAVITY_ROOT", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("AGY_ACP_GEMINI_DIR", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -684,6 +686,164 @@ func TestAntigravityRootsGlob(t *testing.T) {
 	if len(roots) != 1 || roots[0] != want {
 		t.Fatalf("roots = %v, want %s", roots, want)
 	}
+}
+
+func TestAntigravityRootsDiscoversAgyACPAndDeduplicates(t *testing.T) {
+	t.Run("default home fallback state dir", func(t *testing.T) {
+		t.Setenv("DEJA_ANTIGRAVITY_ROOT", "")
+		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("AGY_ACP_GEMINI_DIR", "")
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		acpRoot := filepath.Join(home, ".local", "state", "agy-acp", "gemini_home", "antigravity-cli")
+		logsDir := filepath.Join(acpRoot, "brain", "acp-conv-1", ".system_generated", "logs")
+		stateDir := filepath.Join(acpRoot, "state")
+		for _, d := range []string{logsDir, stateDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		transcript := filepath.Join(logsDir, "transcript.jsonl")
+		if err := os.WriteFile(transcript, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-13T17:38:09Z","content":"hello from acp"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		modelState := filepath.Join(stateDir, "agy_acp_session_models.json")
+		if err := os.WriteFile(modelState, []byte(`{"acp-conv-1":"gemini-4"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		roots := AntigravityRoots()
+		if len(roots) != 1 || roots[0] != acpRoot {
+			t.Fatalf("AntigravityRoots() = %v, want [%s]", roots, acpRoot)
+		}
+		files := AntigravityTranscripts()
+		if len(files) != 1 || files[0] != transcript {
+			t.Fatalf("AntigravityTranscripts() = %v, want [%s]", files, transcript)
+		}
+		sidecars := AntigravitySidecarFiles()
+		if !slices.Contains(sidecars, modelState) {
+			t.Errorf("AntigravitySidecarFiles() missing %q: %v", modelState, sidecars)
+		}
+	})
+
+	t.Run("XDG_STATE_HOME and AGY_ACP_GEMINI_DIR nested and direct", func(t *testing.T) {
+		t.Setenv("DEJA_ANTIGRAVITY_ROOT", "")
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		xdgState := filepath.Join(t.TempDir(), "state")
+		t.Setenv("XDG_STATE_HOME", xdgState)
+		xdgACP := filepath.Join(xdgState, "agy-acp", "gemini_home", "antigravity-cli")
+		if err := os.MkdirAll(filepath.Join(xdgACP, "brain"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// AGY_ACP_GEMINI_DIR with nested antigravity-cli/ directory.
+		customGemini := filepath.Join(t.TempDir(), "gemini_home")
+		customNested := filepath.Join(customGemini, "antigravity-cli")
+		if err := os.MkdirAll(filepath.Join(customNested, "brain"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGY_ACP_GEMINI_DIR", customGemini)
+
+		roots := AntigravityRoots()
+		if !slices.Contains(roots, xdgACP) || !slices.Contains(roots, customNested) || len(roots) != 2 {
+			t.Fatalf("AntigravityRoots() = %v, want [%s %s]", roots, xdgACP, customNested)
+		}
+
+		// AGY_ACP_GEMINI_DIR pointing directly at an antigravity store root.
+		directDir := filepath.Join(t.TempDir(), "direct-store")
+		if err := os.MkdirAll(filepath.Join(directDir, "brain"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGY_ACP_GEMINI_DIR", directDir)
+
+		roots = AntigravityRoots()
+		if !slices.Contains(roots, xdgACP) || !slices.Contains(roots, directDir) || len(roots) != 2 {
+			t.Fatalf("AntigravityRoots() direct = %v, want [%s %s]", roots, xdgACP, directDir)
+		}
+
+		// AGY_ACP_GEMINI_DIR pointing at a non-store gemini_home (no antigravity-cli/
+		// and no brain/ dir, only skills/config) must NOT be added as a store root.
+		nonStoreDir := filepath.Join(t.TempDir(), "gemini_home_empty")
+		if err := os.MkdirAll(filepath.Join(nonStoreDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(nonStoreDir, "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nonStoreDir, "config", "mcp_config.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGY_ACP_GEMINI_DIR", nonStoreDir)
+
+		roots = AntigravityRoots()
+		if slices.Contains(roots, nonStoreDir) || len(roots) != 1 || roots[0] != xdgACP {
+			t.Fatalf("AntigravityRoots() non-store = %v, want only [%s]", roots, xdgACP)
+		}
+		for _, sc := range AntigravitySidecarFiles() {
+			if strings.HasPrefix(sc, nonStoreDir) {
+				t.Errorf("AntigravitySidecarFiles() walked non-store dir: %s", sc)
+			}
+		}
+	})
+
+	t.Run("symlink dedupe across gemini and agy-acp stores", func(t *testing.T) {
+		t.Setenv("DEJA_ANTIGRAVITY_ROOT", "")
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		xdgState := filepath.Join(t.TempDir(), "state")
+		t.Setenv("XDG_STATE_HOME", xdgState)
+
+		geminiRoot := filepath.Join(home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(filepath.Join(geminiRoot, "brain", "conv-1", ".system_generated", "logs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		transcript := filepath.Join(geminiRoot, "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+		if err := os.WriteFile(transcript, []byte(`{"step_index":0,"source":"USER_EXPLICIT","created_at":"2026-12-13T17:38:09Z","content":"hi"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlink the agy-acp root's brain/ to ~/.gemini/antigravity-cli/brain.
+		acpRoot := filepath.Join(xdgState, "agy-acp", "gemini_home", "antigravity-cli")
+		if err := os.MkdirAll(acpRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(geminiRoot, "brain"), filepath.Join(acpRoot, "brain")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		// Point AGY_ACP_GEMINI_DIR at a symlink to the same gemini_home.
+		symGemini := filepath.Join(t.TempDir(), "sym-gemini")
+		if err := os.Symlink(filepath.Dir(acpRoot), symGemini); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		t.Setenv("AGY_ACP_GEMINI_DIR", symGemini)
+
+		roots := AntigravityRoots()
+		if len(roots) != 1 || roots[0] != geminiRoot {
+			t.Fatalf("AntigravityRoots() = %v, want single canonical root [%s]", roots, geminiRoot)
+		}
+		if got := AntigravityTranscripts(); len(got) != 1 {
+			t.Fatalf("AntigravityTranscripts() = %v, want 1 deduplicated transcript", got)
+		}
+	})
+
+	t.Run("agy-acp scratch paths ignored during project inference", func(t *testing.T) {
+		messages := []model.Message{
+			{Role: RoleFiles, Text: "/Users/me/.local/state/agy-acp/gemini_home/skills/deja/SKILL.md"},
+			{Role: RoleFiles, Text: "/Users/me/.local/state/agy-acp/gemini_home/antigravity-cli/brain/1234/plan.md"},
+			{Role: RoleFiles, Text: "/Users/me/coding/api-gateway/cmd/main.go\n/Users/me/coding/api-gateway/internal/db/pool.go"},
+		}
+		if got := antigravityProjectFromFiles(messages); got != "coding/api-gateway" {
+			t.Fatalf("antigravityProjectFromFiles() = %q, want %q", got, "coding/api-gateway")
+		}
+	})
 }
 
 // Antigravity puts prose and tool transcripts in the same MODEL stream, and

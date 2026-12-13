@@ -1942,6 +1942,8 @@ func hermeticEnv(t *testing.T) string {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "home", ".local", "share"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "home", ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "home", ".cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "home", ".local", "state"))
+	t.Setenv("AGY_ACP_GEMINI_DIR", "")
 	t.Setenv("DEJA_CLAUDE_ROOT", filepath.Join(tmp, "claude"))
 	t.Setenv("DEJA_CODEX_ROOT", filepath.Join(tmp, "codex"))
 	t.Setenv("DEJA_OPENCODE_DB", filepath.Join(tmp, "opencode.db"))
