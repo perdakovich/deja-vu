@@ -7,6 +7,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/redact"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 // RedactCompactionContext copies c and redacts every transcript-derived text
@@ -61,7 +62,7 @@ func RedactCompactionContext(c model.CompactionContext) model.CompactionContext 
 	}
 	c.Freshness.Head = limitContextText(redactContextText(c.Freshness.Head), contextFactBytes)
 	c.Freshness.Branch = limitContextText(redactContextText(c.Freshness.Branch), contextFactBytes)
-	c.Freshness.WorktreeState = limitContextText(redactContextText(c.Freshness.WorktreeState), contextFactBytes)
+	c.Freshness.WorktreeState = redactWorktreeState(c.Freshness.WorktreeState)
 	c.Freshness.Error = limitContextText(redactContextText(c.Freshness.Error), contextFactBytes)
 	return boundCompactionContext(c)
 }
@@ -128,7 +129,7 @@ func boundCompactionContext(c model.CompactionContext) model.CompactionContext {
 		case len(c.Tests) > 0:
 			c.Tests = c.Tests[1:]
 		case len(c.Modified) > 0:
-			c.Modified = c.Modified[1:]
+			c.Modified = dropLowestPriorityFile(c.Modified, c.Freshness.WorktreeState)
 		case len(c.Conclusions) > 0:
 			c.Conclusions = c.Conclusions[1:]
 		case len(c.Gaps) > 1:
@@ -222,7 +223,7 @@ func renderContext(c model.CompactionContext, byteBudget int, header string, com
 	// drops the list first: the render budget cuts from the bottom, so whatever
 	// is printed last is what a tight packet loses.
 	addFactSection(&b, &omittedAny, limit, "Assistant-reported conclusions", c.Conclusions)
-	addFactSection(&b, &omittedAny, limit, "Modified in this session", c.Modified)
+	addFilesSection(&b, &omittedAny, limit, c.Modified, c.Freshness.WorktreeState)
 	addTestSection(&b, &omittedAny, limit, c.Tests)
 	if omittedAny && b.Len()+len(omitted) <= byteBudget {
 		b.WriteString(omitted)
@@ -332,6 +333,145 @@ func addFactSection(b *strings.Builder, omitted *bool, limit int, title string, 
 	b.WriteString("\n" + title + "\n")
 	for _, fact := range facts {
 		line := "- " + fact.Text + provenanceSuffix(fact.Provenance) + "\n"
+		if b.Len()+len(line) > limit {
+			*omitted = true
+			return
+		}
+		b.WriteString(line)
+	}
+}
+
+func redactWorktreeState(state string) string {
+	state = redactContextText(state)
+	sepIdx := strings.Index(state, worktreeDirtyPartialSep)
+	sepLen := len(worktreeDirtyPartialSep)
+	if sepIdx < 0 {
+		sepIdx = strings.Index(state, worktreeDirtySep)
+		sepLen = len(worktreeDirtySep)
+	}
+	if sepIdx < 0 {
+		return limitContextText(state, contextFactBytes)
+	}
+	if len(state) <= maxWorktreeStateBytes {
+		return state
+	}
+	prefix := limitContextText(state[:sepIdx], contextFactBytes)
+	rest := state[sepIdx+sepLen:]
+	head := prefix + worktreeDirtyPartialSep
+	if len(head) >= maxWorktreeStateBytes {
+		return limitContextText(head, maxWorktreeStateBytes)
+	}
+	budget := maxWorktreeStateBytes - len(head)
+	if len(rest) > budget {
+		cut := UTF8SafeCut(rest, budget)
+		if lastTab := strings.LastIndex(cut, worktreeDirtyDelim); lastTab >= 0 {
+			cut = cut[:lastTab]
+		} else {
+			cut = ""
+		}
+		rest = cut
+	}
+	return head + rest
+}
+
+func dropLowestPriorityFile(files []model.ContextFact, worktreeState string) []model.ContextFact {
+	if len(files) <= 1 {
+		return nil
+	}
+	dirty, hasGit, gitComplete := ParseWorktreeState(worktreeState)
+	for i := len(files) - 1; i >= 0; i-- {
+		if ClassifyFileTemperature(files[i], dirty, hasGit, gitComplete) == FileTempSkip {
+			return append(files[:i:i], files[i+1:]...)
+		}
+	}
+	for i := range files {
+		if temp := ClassifyFileTemperature(files[i], dirty, hasGit, gitComplete); temp != FileTempHot {
+			return append(files[:i:i], files[i+1:]...)
+		}
+	}
+	return files[1:]
+}
+
+func addFilesSection(b *strings.Builder, omitted *bool, limit int, files []model.ContextFact, worktreeState string) {
+	if len(files) == 0 {
+		return
+	}
+	dirty, hasGit, gitComplete := ParseWorktreeState(worktreeState)
+	if !hasGit {
+		var edited, skipped []model.ContextFact
+		for _, f := range files {
+			if f.Provenance.Role == sources.RoleFiles {
+				skipped = append(skipped, f)
+			} else {
+				edited = append(edited, f)
+			}
+		}
+		addFactSection(b, omitted, limit, "Modified in this session", edited)
+		addSkipFilesSection(b, omitted, limit, skipped)
+		return
+	}
+
+	var hot, clean, unverified, skipped []model.ContextFact
+	for _, f := range files {
+		switch ClassifyFileTemperature(f, dirty, hasGit, gitComplete) {
+		case FileTempHot:
+			hot = append(hot, f)
+		case FileTempClean:
+			clean = append(clean, f)
+		case FileTempSkip:
+			skipped = append(skipped, f)
+		case FileTempUnknown:
+			unverified = append(unverified, f)
+		}
+	}
+	const title = "Session files (HOT=dirty, clean=committed, [skip]=read-only)"
+	if b.Len()+len("\n"+title+"\n") > limit {
+		*omitted = true
+		return
+	}
+	b.WriteString("\n" + title + "\n")
+	writeLine := func(line string) bool {
+		if b.Len()+len(line) > limit {
+			*omitted = true
+			return false
+		}
+		b.WriteString(line)
+		return true
+	}
+	for _, f := range hot {
+		if !writeLine("- [HOT] " + f.Text + provenanceSuffix(f.Provenance) + "\n") {
+			return
+		}
+	}
+	for _, f := range clean {
+		if !writeLine("- [clean] " + f.Text + provenanceSuffix(f.Provenance) + "\n") {
+			return
+		}
+	}
+	for _, f := range unverified {
+		if !writeLine("- " + f.Text + provenanceSuffix(f.Provenance) + "\n") {
+			return
+		}
+	}
+	for _, f := range skipped {
+		if !writeLine("- [skip] " + f.Text + "\n") {
+			return
+		}
+	}
+}
+
+func addSkipFilesSection(b *strings.Builder, omitted *bool, limit int, skipped []model.ContextFact) {
+	if len(skipped) == 0 {
+		return
+	}
+	const title = "Already inspected (read-only; skip re-reading)"
+	if b.Len()+len("\n"+title+"\n") > limit {
+		*omitted = true
+		return
+	}
+	b.WriteString("\n" + title + "\n")
+	for _, f := range skipped {
+		line := "- [skip] " + f.Text + "\n"
 		if b.Len()+len(line) > limit {
 			*omitted = true
 			return

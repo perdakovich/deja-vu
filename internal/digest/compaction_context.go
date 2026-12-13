@@ -17,6 +17,8 @@ const (
 	defaultContextRecords = 64
 	defaultContextText    = 32 << 10
 	defaultContextItems   = 8
+	defaultMaxSkipFiles   = 6
+	largeReadFileBytes    = 4 << 10
 	maxContextBytes       = 24 << 10
 	defaultRenderBudget   = 6 << 10
 	contextFactBytes      = 512
@@ -25,6 +27,26 @@ const (
 	// ceiling here so a direct caller cannot turn "find the last user request"
 	// into an unbounded walk through an enormous session.
 	maxContextScanBytes = 4 << 20
+
+	worktreeDirtySep        = ";dirty="
+	worktreeDirtyPartialSep = ";dirty+="
+	worktreeDirtyDelim      = "\t"
+	maxWorktreeDirtyBytes   = 1024
+	maxWorktreeStateBytes   = 1536
+)
+
+// FileTemperature classifies a session-touched file against live git state.
+type FileTemperature string
+
+const (
+	// FileTempHot marks a file that is currently modified, staged, or untracked in git.
+	FileTempHot FileTemperature = "hot"
+	// FileTempClean marks a file edited earlier in the session that is now clean in git.
+	FileTempClean FileTemperature = "clean"
+	// FileTempSkip marks a read-only inspected file that was never edited and is clean in git.
+	FileTempSkip FileTemperature = "skip"
+	// FileTempUnknown marks a file whose live git temperature is unavailable.
+	FileTempUnknown FileTemperature = ""
 )
 
 // ExtractOptions bounds the normalized transcript window examined at a
@@ -38,6 +60,10 @@ type ExtractOptions struct {
 	// SkipHeadMessages skips leading messages parsed from a byte-0 header before
 	// extracting the tail window, objective, or session goal.
 	SkipHeadMessages int
+	// DirtyFiles, when non-nil (even if empty), supplies live git dirty/untracked
+	// relative paths for file-temperature classification. Nil leaves git state
+	// absent for full backward compatibility.
+	DirtyFiles []string
 }
 
 func (o ExtractOptions) normalized() ExtractOptions {
@@ -78,7 +104,10 @@ func ExtractCompactionContext(s model.Session, opts ExtractOptions) model.Compac
 		c.Goal = goal
 	}
 	c.Rules = ExtractStandingRules(s, nil)
-	c.Modified = extractModifiedFiles(tail, opts.MaxItems, opts.Workspace)
+	c.Modified = extractSessionFiles(tail, opts.MaxItems, opts.Workspace)
+	if opts.DirtyFiles != nil {
+		c.Freshness.WorktreeState = FormatWorktreeState("", false, opts.DirtyFiles, true)
+	}
 	verdicts := runOutputVerdicts(tail.Messages)
 
 	for _, m := range slices.Backward(window) {
@@ -199,28 +228,51 @@ func reverseMessages(in []model.Message) []model.Message {
 	return out
 }
 
-func summaryObjective(s model.Session, m model.Message, fallbackRule model.ContextFact) model.ContextFact {
+func summaryObjective(s model.Session, m model.Message, fallbackRule, fallbackSynthetic model.ContextFact) model.ContextFact {
 	if fallbackRule.Text != "" {
 		return fallbackRule
 	}
 	if text := contextProse(compactionIntent(m.Text), contextObjectiveBytes); text != "" {
 		return model.ContextFact{Text: text, Provenance: contextRef(s, m)}
 	}
+	if fallbackSynthetic.Text != "" {
+		return fallbackSynthetic
+	}
 	return model.ContextFact{}
 }
 
 func contextObjective(s model.Session, window []model.Message) model.ContextFact {
 	var fallbackRule model.ContextFact
+	var fallbackSynthetic model.ContextFact
+	recordSyntheticFallback := func(m model.Message, raw string) {
+		if fallbackSynthetic.Text != "" || !isSyntheticDelegatedPrompt(raw) {
+			return
+		}
+		if text := contextProse(unwrapSyntheticOuterEnvelope(raw), contextObjectiveBytes); text != "" {
+			fallbackSynthetic = model.ContextFact{Text: text, Provenance: contextRef(s, m)}
+		}
+	}
 	for _, m := range slices.Backward(window) {
 		if isHostSummary(m) {
-			return summaryObjective(s, m, fallbackRule)
+			return summaryObjective(s, m, fallbackRule, fallbackSynthetic)
 		}
-		if m.Role != "user" || IsAgentArtifact(m.Text) {
+		if m.Role != "user" {
+			continue
+		}
+		if isSyntheticDelegatedPrompt(m.Text) {
+			recordSyntheticFallback(m, m.Text)
+			continue
+		}
+		if IsAgentArtifact(m.Text) {
 			continue
 		}
 		raw := unwrapHandoffPrompt(m.Text, false)
 		text := contextProse(raw, contextObjectiveBytes)
-		if text != "" && !trivialContinuation(text) && !notARequest(raw) {
+		if text != "" && !trivialContinuation(text) {
+			if notARequest(raw) {
+				recordSyntheticFallback(m, raw)
+				continue
+			}
 			if onlyStandingRules(raw) {
 				if fallbackRule.Text == "" {
 					fallbackRule = model.ContextFact{Text: text, Provenance: contextRef(s, m)}
@@ -237,18 +289,29 @@ func contextObjective(s model.Session, window []model.Message) model.ContextFact
 	scanned := 0
 	for _, m := range slices.Backward(s.Messages) {
 		if isHostSummary(m) {
-			return summaryObjective(s, m, fallbackRule)
+			return summaryObjective(s, m, fallbackRule, fallbackSynthetic)
 		}
-		if m.Role != "user" || IsAgentArtifact(m.Text) {
+		if m.Role != "user" {
 			continue
 		}
 		scanned += len(m.Text)
 		if scanned > maxContextScanBytes {
 			break
 		}
+		if isSyntheticDelegatedPrompt(m.Text) {
+			recordSyntheticFallback(m, m.Text)
+			continue
+		}
+		if IsAgentArtifact(m.Text) {
+			continue
+		}
 		raw := unwrapHandoffPrompt(m.Text, false)
 		text := contextProse(raw, contextObjectiveBytes)
-		if text != "" && !trivialContinuation(text) && !notARequest(raw) {
+		if text != "" && !trivialContinuation(text) {
+			if notARequest(raw) {
+				recordSyntheticFallback(m, raw)
+				continue
+			}
 			if onlyStandingRules(raw) {
 				if fallbackRule.Text == "" {
 					fallbackRule = model.ContextFact{Text: text, Provenance: contextRef(s, m)}
@@ -272,6 +335,9 @@ func contextObjective(s model.Session, window []model.Message) model.ContextFact
 			return model.ContextFact{Text: text, Provenance: contextRef(s, m)}
 		}
 		break
+	}
+	if fallbackSynthetic.Text != "" {
+		return fallbackSynthetic
 	}
 	return model.ContextFact{}
 }
@@ -534,40 +600,304 @@ func reverseFacts(items []model.ContextFact)         { slices.Reverse(items) }
 func reverseTests(items []model.ContextTest)         { slices.Reverse(items) }
 func reverseOpenItems(items []model.ContextOpenItem) { slices.Reverse(items) }
 
-// extractModifiedFiles collects the files modified by edit/write records in
-// the session (in transcript order, newest set capped at maxItems) so a
-// resumed agent after compaction sees which files were already updated without
-// re-reading each one to check.
-func extractModifiedFiles(s model.Session, maxItems int, workspace string) []model.ContextFact {
+type readFileCandidate struct {
+	path     string
+	reads    int
+	maxBytes int64
+	lastIdx  int
+	ref      model.ContextRef
+}
+
+// extractSessionFiles collects files edited/written in the session (in
+// transcript order, newest set capped at maxItems) followed by read-only
+// inspected files (never edited in the session, prioritizing large or
+// repeatedly read reference material for [skip] tombstones).
+func extractSessionFiles(s model.Session, maxItems int, workspace string) []model.ContextFact {
 	if maxItems <= 0 {
 		maxItems = defaultContextItems
 	}
-	var rev []model.ContextFact
+	var editedRev []model.ContextFact
+	editedSet := map[string]bool{}
+	readStats := map[string]*readFileCandidate{}
 	scanned := 0
-	for _, m := range slices.Backward(s.Messages) {
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		m := s.Messages[i]
 		scanned += len(m.Text)
 		if scanned > maxContextScanBytes {
 			break
 		}
-		if m.Role != sources.RoleEdit && m.Role != sources.RoleWrote {
-			continue
-		}
-		path, _, _ := strings.Cut(m.Text, "\n")
-		path = strings.TrimSpace(path)
-		if path == "" || len(path) > 200 || strings.ContainsAny(stripDriveLetterPrefix(path), " \t\"'`$(){}[]=;:,*") {
-			continue
-		}
-		norm := normalizeModifiedFilePath(path, workspace)
-		if norm == "" || hasFact(rev, norm) {
-			continue
-		}
-		rev = append(rev, model.ContextFact{Text: norm, Provenance: contextRef(s, m)})
-		if len(rev) >= maxItems {
-			break
+		switch m.Role {
+		case sources.RoleEdit, sources.RoleWrote:
+			path, _, _ := strings.Cut(m.Text, "\n")
+			path = strings.TrimSpace(path)
+			if path == "" || len(path) > 200 || strings.ContainsAny(stripDriveLetterPrefix(path), " \t\"'`$(){}[]=;:,*") {
+				continue
+			}
+			norm := normalizeModifiedFilePath(path, workspace)
+			if norm == "" {
+				continue
+			}
+			editedSet[norm] = true
+			if len(editedRev) < maxItems && !hasFact(editedRev, norm) {
+				editedRev = append(editedRev, model.ContextFact{Text: norm, Provenance: contextRef(s, m)})
+			}
+		case sources.RoleFiles:
+			paths := parseReadFilePaths(m.Text)
+			if len(paths) == 0 {
+				continue
+			}
+			var outBytes int64
+			if len(paths) == 1 && i+1 < len(s.Messages) && s.Messages[i+1].Role == sources.RoleToolOutput {
+				outBytes = int64(len(s.Messages[i+1].Text))
+			}
+			seenInMsg := map[string]bool{}
+			for _, rawPath := range paths {
+				norm := normalizeModifiedFilePath(rawPath, workspace)
+				if norm == "" || norm == "." || strings.HasSuffix(norm, "/") || seenInMsg[norm] {
+					continue
+				}
+				seenInMsg[norm] = true
+				stat := readStats[norm]
+				if stat == nil {
+					stat = &readFileCandidate{
+						path:    norm,
+						lastIdx: i,
+						ref:     contextRef(s, m),
+					}
+					readStats[norm] = stat
+				}
+				stat.reads++
+				if outBytes > stat.maxBytes {
+					stat.maxBytes = outBytes
+				}
+			}
 		}
 	}
-	reverseFacts(rev)
-	return rev
+	reverseFacts(editedRev)
+	if len(readStats) == 0 {
+		return editedRev
+	}
+	skipCandidates := make([]readFileCandidate, 0, len(readStats))
+	for norm, stat := range readStats {
+		if editedSet[norm] {
+			continue
+		}
+		if workspace != "" {
+			if info, err := os.Stat(filepath.Join(workspace, filepath.FromSlash(norm))); err == nil {
+				if info.IsDir() {
+					continue
+				}
+				if info.Size() > stat.maxBytes {
+					stat.maxBytes = info.Size()
+				}
+			}
+		}
+		skipCandidates = append(skipCandidates, *stat)
+	}
+	if len(skipCandidates) == 0 {
+		return editedRev
+	}
+	slices.SortFunc(skipCandidates, compareReadFileCandidates)
+	maxSkip := min(maxItems, defaultMaxSkipFiles)
+	if len(skipCandidates) > maxSkip {
+		skipCandidates = skipCandidates[:maxSkip]
+	}
+	out := make([]model.ContextFact, 0, len(editedRev)+len(skipCandidates))
+	out = append(out, editedRev...)
+	for _, cand := range skipCandidates {
+		out = append(out, model.ContextFact{Text: cand.path, Provenance: cand.ref})
+	}
+	return out
+}
+
+func compareReadFileCandidates(a, b readFileCandidate) int {
+	aHeavy := a.reads >= 2 || a.maxBytes >= largeReadFileBytes
+	bHeavy := b.reads >= 2 || b.maxBytes >= largeReadFileBytes
+	if aHeavy != bHeavy {
+		if aHeavy {
+			return -1
+		}
+		return 1
+	}
+	aBoth := a.reads >= 2 && a.maxBytes >= largeReadFileBytes
+	bBoth := b.reads >= 2 && b.maxBytes >= largeReadFileBytes
+	if aBoth != bBoth {
+		if aBoth {
+			return -1
+		}
+		return 1
+	}
+	if a.reads != b.reads {
+		if a.reads > b.reads {
+			return -1
+		}
+		return 1
+	}
+	if a.maxBytes != b.maxBytes {
+		if a.maxBytes > b.maxBytes {
+			return -1
+		}
+		return 1
+	}
+	if a.lastIdx != b.lastIdx {
+		if a.lastIdx > b.lastIdx {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.path, b.path)
+}
+
+func parseReadFilePaths(text string) []string {
+	var out []string
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for tok := range strings.FieldsSeq(line) {
+			p := strings.TrimRight(strings.Trim(tok, " \t\n\r\"'`"), ",;:)")
+			if p == "" || len(p) > 200 || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
+				continue
+			}
+			if strings.ContainsAny(stripDriveLetterPrefix(p), " \t\"'`$(){}[]=;:,*") {
+				continue
+			}
+			if !looksLikeAPath(p) || throwawayPath(p) {
+				continue
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// FormatWorktreeState encodes a worktree fingerprint together with a bounded,
+// deterministic list of live git dirty/untracked relative paths. When partial
+// is true the string retains the "partial:" prefix and marks the dirty list
+// incomplete so callers never falsely classify unlisted files as clean.
+func FormatWorktreeState(hexDigest string, partial bool, dirtyPaths []string, complete bool) string {
+	prefix := hexDigest
+	if partial {
+		prefix = "partial:" + hexDigest
+		complete = false
+	}
+	seen := make(map[string]bool, len(dirtyPaths))
+	cleaned := make([]string, 0, len(dirtyPaths))
+	for _, raw := range dirtyPaths {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		norm := normalizeDirtyGitPath(raw)
+		if norm == "" {
+			complete = false
+			continue
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		cleaned = append(cleaned, norm)
+	}
+	slices.Sort(cleaned)
+
+	kept := make([]string, 0, len(cleaned))
+	used := 0
+	for _, p := range cleaned {
+		addLen := len(p)
+		if len(kept) > 0 {
+			addLen += len(worktreeDirtyDelim)
+		}
+		if used+addLen > maxWorktreeDirtyBytes {
+			complete = false
+			break
+		}
+		kept = append(kept, p)
+		used += addLen
+	}
+	sep := worktreeDirtySep
+	if !complete {
+		sep = worktreeDirtyPartialSep
+	}
+	return prefix + sep + strings.Join(kept, worktreeDirtyDelim)
+}
+
+// ParseWorktreeState extracts live git dirty/untracked relative paths encoded
+// in RepositoryFreshness.WorktreeState. known is false when the state carries
+// no dirty-file metadata (legacy or test values); complete is true only when
+// the dirty list reflects a full, uncapped worktree scan.
+func ParseWorktreeState(state string) (dirty map[string]bool, known, complete bool) {
+	var rest string
+	if idx := strings.Index(state, worktreeDirtyPartialSep); idx >= 0 {
+		rest = state[idx+len(worktreeDirtyPartialSep):]
+		known = true
+		complete = false
+	} else if idx := strings.Index(state, worktreeDirtySep); idx >= 0 {
+		rest = state[idx+len(worktreeDirtySep):]
+		known = true
+		complete = !strings.HasPrefix(state, "partial:")
+	} else {
+		return nil, false, false
+	}
+	dirty = map[string]bool{}
+	if rest == "" {
+		return dirty, known, complete
+	}
+	for item := range strings.SplitSeq(rest, worktreeDirtyDelim) {
+		if norm := normalizeDirtyGitPath(item); norm != "" {
+			dirty[norm] = true
+		}
+	}
+	return dirty, known, complete
+}
+
+// ClassifyFileTemperature classifies a single session-touched file fact against
+// live git dirty state decoded from worktreeState.
+func ClassifyFileTemperature(fact model.ContextFact, dirty map[string]bool, hasGit, gitComplete bool) FileTemperature {
+	if hasGit && isDirtyPath(fact.Text, dirty) {
+		return FileTempHot
+	}
+	if fact.Provenance.Role == sources.RoleFiles {
+		return FileTempSkip
+	}
+	if hasGit && gitComplete {
+		return FileTempClean
+	}
+	return FileTempUnknown
+}
+
+func normalizeDirtyGitPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.ContainsAny(p, "\t\n\r;") {
+		return ""
+	}
+	p = strings.ReplaceAll(p, `\`, "/")
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || p == "." || strings.HasPrefix(p, "/") {
+		return ""
+	}
+	return p
+}
+
+func isDirtyPath(path string, dirty map[string]bool) bool {
+	if len(dirty) == 0 {
+		return false
+	}
+	slash := strings.ReplaceAll(strings.TrimSpace(path), `\`, "/")
+	rel := strings.TrimPrefix(slash, "./")
+	if dirty[rel] {
+		return true
+	}
+	stripped := stripDriveLetterPrefix(slash)
+	if !strings.HasPrefix(stripped, "/") {
+		return false
+	}
+	for dirtyPath := range dirty {
+		if strings.Contains(dirtyPath, "/") && strings.HasSuffix(stripped, "/"+dirtyPath) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeModifiedFilePath(path, workspace string) string {

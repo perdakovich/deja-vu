@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/gitread"
 	"github.com/vshulcz/deja-vu/internal/model"
 )
@@ -25,22 +26,65 @@ const (
 	maxUntrackedFingerprintFiles     = 4096
 	maxUntrackedFingerprintFileBytes = 1 << 20
 	maxUntrackedFingerprintBytes     = 8 << 20
+	maxTrackedDirtyPaths             = 64
 )
 
+type dirtyPathSet struct {
+	seen   map[string]bool
+	list   []string
+	limit  int
+	capped bool
+}
+
+func newDirtyPathSet(limit int) *dirtyPathSet {
+	return &dirtyPathSet{
+		seen:  make(map[string]bool),
+		limit: limit,
+	}
+}
+
+func (d *dirtyPathSet) add(name string) {
+	if d == nil || !safeGitRelativePath(name) {
+		return
+	}
+	if d.seen[name] {
+		return
+	}
+	if len(d.list) >= d.limit {
+		d.capped = true
+		return
+	}
+	d.seen[name] = true
+	d.list = append(d.list, name)
+}
+
+func (d *dirtyPathSet) paths() []string {
+	if d == nil {
+		return nil
+	}
+	return d.list
+}
+
 // boundedWorktreeDigest fingerprints tracked changes and a bounded amount of
-// untracked content. It streams Git output and file bytes instead of retaining
-// either in memory. A partial: prefix means the scan could not verify every
-// untracked entry (because of a limit, an I/O error, a special file, or a
-// concurrent change); callers must not use such a value as a fresh hit.
+// untracked content, while capturing live dirty/untracked relative paths from
+// the same git streams (zero extra git spawns). A partial: prefix means the
+// scan could not verify every untracked entry (because of a limit, an I/O
+// error, a special file, or a concurrent change); callers must not use such a
+// value as a fresh hit.
 //
 // The caller first verifies that root is a Git worktree. The shared deadline
 // bounds all Git subprocesses together, including a very large tracked diff.
 func boundedWorktreeDigest(ctx context.Context, root string) string {
 	h := sha256.New()
+	dirty := newDirtyPathSet(maxTrackedDirtyPaths)
 
 	partial := false
+	statusCmd := []string{"status", "--porcelain=v1", "-z", "--untracked-files=no"}
+	hashWorktreeField(h, strings.Join(statusCmd, "\x00"))
+	if !hashGitStatusStream(ctx, h, root, dirty, statusCmd...) {
+		partial = true
+	}
 	for _, command := range [][]string{
-		{"status", "--porcelain=v1", "-z", "--untracked-files=no"},
 		{"diff", "--no-ext-diff", "--binary"},
 		{"diff", "--cached", "--no-ext-diff", "--binary"},
 	} {
@@ -49,15 +93,12 @@ func boundedWorktreeDigest(ctx context.Context, root string) string {
 			partial = true
 		}
 	}
-	if hashUntrackedStream(ctx, h, root) {
+	if hashUntrackedStreamCollect(ctx, h, root, dirty) {
 		partial = true
 	}
 
-	digest := hex.EncodeToString(h.Sum(nil))
-	if partial {
-		return "partial:" + digest
-	}
-	return digest
+	hexDigest := hex.EncodeToString(h.Sum(nil))
+	return digest.FormatWorktreeState(hexDigest, partial, dirty.paths(), !partial && !dirty.capped)
 }
 
 // compactionGitBudget bounds the seven git calls this function makes, together.
@@ -108,6 +149,50 @@ func compactionFreshness(root string) model.RepositoryFreshness {
 	return f
 }
 
+func hashGitStatusStream(ctx context.Context, h io.Writer, root string, dirty *dirtyPathSet, args ...string) bool {
+	cmd := gitread.Command(ctx, append([]string{"-C", root}, args...)...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false
+	}
+	if startErr := cmd.Start(); startErr != nil {
+		return false
+	}
+	defer closeAtDeadline(ctx, stdout)()
+
+	reader := bufio.NewReader(io.TeeReader(stdout, h))
+	skipOrig := false
+	ok := true
+	for {
+		entry, readErr := reader.ReadString('\x00')
+		if len(entry) > 0 {
+			if !strings.HasSuffix(entry, "\x00") {
+				ok = false
+				break
+			}
+			rec := strings.TrimSuffix(entry, "\x00")
+			if skipOrig {
+				skipOrig = false
+			} else if len(rec) >= 4 && rec[2] == ' ' {
+				x, y := rec[0], rec[1]
+				dirty.add(rec[3:])
+				if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+					skipOrig = true
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			ok = false
+			break
+		}
+	}
+	waitErr := cmd.Wait()
+	return ok && waitErr == nil
+}
+
 func hashGitStream(ctx context.Context, h io.Writer, root string, args ...string) bool {
 	cmd := gitread.Command(ctx, append([]string{"-C", root}, args...)...)
 	stdout, err := cmd.StdoutPipe()
@@ -134,12 +219,16 @@ func closeAtDeadline(ctx context.Context, stdout io.Closer) (stop func() bool) {
 
 // hashUntrackedStream returns true when the resulting fingerprint is partial.
 func hashUntrackedStream(ctx context.Context, h hash.Hash, root string) bool {
+	return hashUntrackedStreamCollect(ctx, h, root, nil)
+}
+
+func hashUntrackedStreamCollect(ctx context.Context, h hash.Hash, root string, dirty *dirtyPathSet) bool {
 	cmd := gitread.Command(ctx, "-C", root, "ls-files", "--others", "--exclude-standard", "-z")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return true
 	}
-	if err := cmd.Start(); err != nil {
+	if startErr := cmd.Start(); startErr != nil {
 		return true
 	}
 	defer closeAtDeadline(ctx, stdout)()
@@ -161,6 +250,7 @@ func hashUntrackedStream(ctx context.Context, h hash.Hash, root string) bool {
 				partial = true
 				break
 			}
+			dirty.add(name)
 			if !hashUntrackedFile(h, root, name, &used) {
 				partial = true
 			}
@@ -179,7 +269,7 @@ func hashUntrackedStream(ctx context.Context, h hash.Hash, root string) bool {
 		// result. This avoids walking or buffering an arbitrarily large list.
 		_ = cmd.Process.Kill()
 	}
-	if err := cmd.Wait(); err != nil && !partial {
+	if waitErr := cmd.Wait(); waitErr != nil && !partial {
 		partial = true
 	}
 	return partial
