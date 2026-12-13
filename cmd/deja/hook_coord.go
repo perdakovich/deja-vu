@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	coordGitLockStaleAfter = 10 * time.Minute
-	coordSpawnDedupWindow  = 5 * time.Second
+	coordGitLockStaleAfter       = 10 * time.Minute
+	coordSpawnDedupWindow        = 5 * time.Second
+	coordFailStreakStopThreshold = 3
 )
 
 var coordNow = time.Now
@@ -527,7 +528,7 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 		}
 	}
 	if action == coordActionNone || len(paths) == 0 {
-		return ""
+		return coordCheckFailStreakNotice(dir, view.SessionID, view.CWD)
 	}
 
 	postEvent := isPostToolEvent(view.EventName)
@@ -578,6 +579,9 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 				coordShortID(newestID),
 			))
 		}
+	}
+	if stopNotice := coordFailStreakNoticeLocked(&st, view.SessionID, view.CWD, nowUnix); stopNotice != "" {
+		warnings = append(warnings, stopNotice)
 	}
 
 	sess := ensureCoordSession(&st, view.SessionID, nowUnix)
@@ -1268,11 +1272,101 @@ func coordRecordCommandOutcome(dir, cwd, sessionID, cmd string, failed bool) int
 	if !failed && verifyNorm != "" {
 		wt, _ = resolveCoordGitWorktree(cwd)
 	}
-	return hookengine.NewCoordStore(dir).RecordOutcome(coordNow(), hookengine.CoordOutcome{
+	streak := hookengine.NewCoordStore(dir).RecordOutcome(coordNow(), hookengine.CoordOutcome{
 		SessionID: sessionID,
 		StreakKey: streakKey,
 		VerifyCmd: verifyNorm,
 		Worktree:  wt,
 		Failed:    failed,
 	})
+	if streakKey != "" && (!failed || streak == 1) {
+		coordClearFailStreakStopStamp(dir, streakKey)
+	}
+	return streak
+}
+
+func coordFailStreakStopStampKey(streakKey string) string {
+	return "fail-streak-stop:" + coordShortHash(streakKey)
+}
+
+func coordFormatFailStreakStopNotice(streak int) string {
+	if streak < coordFailStreakStopThreshold {
+		return ""
+	}
+	return fmt.Sprintf(
+		"3-strike circuit breaker: %d consecutive failures in this session — stop guessing, revert broken edits, and pivot or escalate",
+		streak,
+	)
+}
+
+func coordFailStreakNoticeLocked(st *coordState, sessionID, cwd string, nowUnix int64) string {
+	if st == nil {
+		return ""
+	}
+	streakKey := coordStreakStampKey(sessionID, cwd)
+	if streakKey == "" {
+		return ""
+	}
+	streak := int(st.Stamps[streakKey].Val)
+	if streak < coordFailStreakStopThreshold && strings.HasPrefix(sessionID, "anon-tool:") {
+		if cwdKey := coordStreakStampKey("", cwd); cwdKey != "" {
+			if cwdStreak := int(st.Stamps[cwdKey].Val); cwdStreak >= coordFailStreakStopThreshold {
+				streakKey = cwdKey
+				streak = cwdStreak
+			}
+		}
+	}
+	if streak < coordFailStreakStopThreshold {
+		return ""
+	}
+	stopKey := coordFailStreakStopStampKey(streakKey)
+	if stamped, seen := st.Stamps[stopKey]; seen && stamped.Val >= coordFailStreakStopThreshold {
+		return ""
+	}
+	if st.Stamps == nil {
+		st.Stamps = map[string]coordStamp{}
+	}
+	st.Stamps[stopKey] = coordStamp{AtUnix: nowUnix, Val: int64(streak)}
+	return coordFormatFailStreakStopNotice(streak)
+}
+
+func coordCheckFailStreakNotice(dir, sessionID, cwd string) string {
+	if dir == "" || recallIsOff() || isEphemeralMCPHelperSession(sessionID) || !coordPolicyAllows(cwd, "") {
+		return ""
+	}
+	if !hookengine.NewCoordStore(dir).Exists() {
+		return ""
+	}
+	now := coordNow()
+	nowUnix := now.UTC().Unix()
+
+	release := holdCoordLock(dir)
+	defer release()
+
+	st := loadCoordState(dir)
+	pruneCoordState(&st, now)
+	notice := coordFailStreakNoticeLocked(&st, sessionID, cwd, nowUnix)
+	if notice == "" {
+		return ""
+	}
+	saveCoordState(dir, st)
+	return defuseHostTriggers(notice)
+}
+
+func coordClearFailStreakStopStamp(dir, streakKey string) {
+	if dir == "" || streakKey == "" || !hookengine.NewCoordStore(dir).Exists() {
+		return
+	}
+	stopKey := coordFailStreakStopStampKey(streakKey)
+
+	release := holdCoordLock(dir)
+	defer release()
+
+	st := loadCoordState(dir)
+	if _, exists := st.Stamps[stopKey]; !exists {
+		return
+	}
+	delete(st.Stamps, stopKey)
+	pruneCoordState(&st, coordNow())
+	saveCoordState(dir, st)
 }

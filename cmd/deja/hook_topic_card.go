@@ -1,20 +1,28 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/gitread"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
-	wikiTopicLabelPrefix  = " — in wiki/topics/"
-	wikiTopicPromptPrefix = "topic wiki/topics/"
+	wikiTopicLabelPrefix      = " — in wiki/topics/"
+	wikiTopicPromptPrefix     = "topic wiki/topics/"
+	envTopicCardsDir          = "DEJA_TOPIC_CARDS_DIR"
+	wikiTopicStalePrefix      = " [stale: "
+	wikiTopicGitStaleTimeout  = 500 * time.Millisecond
+	wikiTopicMaxAnchoredFiles = 24
 )
 
 type wikiC3Item struct {
@@ -27,10 +35,45 @@ func stripTopicFactSuffix(tail string) string {
 	if !strings.HasPrefix(tail, wikiTopicLabelPrefix) {
 		return tail
 	}
-	if j := strings.Index(tail[len(wikiTopicLabelPrefix):], " — "); j >= 0 {
-		return tail[:len(wikiTopicLabelPrefix)+j]
+	rest := tail[len(wikiTopicLabelPrefix):]
+	cut := len(rest)
+	if j := strings.Index(rest, " — "); j >= 0 && j < cut {
+		cut = j
 	}
-	return tail
+	if j := strings.Index(rest, wikiTopicStalePrefix); j >= 0 && j < cut {
+		cut = j
+	}
+	return tail[:len(wikiTopicLabelPrefix)+cut]
+}
+
+// resolveSharedTopicCardsDir locates the fallback shared 5C wiki/topics
+// directory for repositories without a local wiki/topics/ folder.
+func resolveSharedTopicCardsDir() string {
+	if env, ok := os.LookupEnv(envTopicCardsDir); ok {
+		if isDisabledDirSetting(env) {
+			return ""
+		}
+		return existingDir(strings.TrimSpace(env))
+	}
+	if env, ok := os.LookupEnv(envTopicsDir); ok {
+		if isDisabledDirSetting(env) {
+			return ""
+		}
+		return existingDir(strings.TrimSpace(env))
+	}
+	home := strings.TrimSpace(sources.Home())
+	if home == "" {
+		return ""
+	}
+	for _, cand := range []string{
+		filepath.Join(home, "Projects", "beanp", "wiki", "topics"),
+		filepath.Join(home, "src", "phorge.lan", "source", "beanp", "wiki", "topics"),
+	} {
+		if dir := existingDir(cand); dir != "" {
+			return dir
+		}
+	}
+	return ""
 }
 
 // wikiTopicDecisionForFile resolves <repo>/wiki/topics/<slug>.md for path and
@@ -53,15 +96,40 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 	if root == "" || !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(root)) {
 		return "", false
 	}
+	gitProbe := probe
+	if filepath.IsAbs(path) {
+		gitProbe = filepath.Dir(filepath.Clean(path))
+	}
+	gitRoot, _ := resolveCoordGitWorktree(gitProbe)
+	if gitRoot == "" {
+		gitRoot = root
+	}
 	rel := wikiRepoRelSlash(root, path)
+	if rel == "" && gitRoot != "" && gitRoot != root {
+		rel = wikiRepoRelSlash(gitRoot, path)
+	}
 	if rel == "" || strings.HasPrefix(rel, "wiki/topics/") || strings.HasPrefix(rel, ".deja/") || strings.HasPrefix(rel, ".git/") {
 		return "", false
 	}
 	topicsDir := filepath.Join(root, "wiki", "topics")
-	if st, err := os.Stat(topicsDir); err != nil || !st.IsDir() {
-		return "", false
+	inRepo := false
+	if st, statErr := os.Stat(topicsDir); statErr == nil && st.IsDir() {
+		inRepo = true
+	} else {
+		topicsDir = resolveSharedTopicCardsDir()
+		if topicsDir == "" {
+			return "", false
+		}
+		if topicsRoot := sources.RepoRoot(topicsDir); topicsRoot != "" && !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(topicsRoot)) {
+			return "", false
+		}
 	}
-	cardName, rawCard := resolveWikiTopicCard(root, topicsDir, rel)
+	var cardName, rawCard string
+	if inRepo {
+		cardName, rawCard = resolveWikiTopicCard(root, topicsDir, rel)
+	} else {
+		cardName, rawCard = resolveCrossRepoWikiTopicCard(root, topicsDir, rel)
+	}
 	if cardName == "" || rawCard == "" {
 		return "", false
 	}
@@ -94,6 +162,9 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 		if used != nil && used(clause) {
 			continue
 		}
+		if stale := wikiTopicStalenessTag(gitRoot, root, rawCard, rel); stale != "" {
+			clause += stale
+		}
 		return clause, true
 	}
 	if isTest {
@@ -106,6 +177,9 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 	clause := prefix + overview
 	if used != nil && used(clause) {
 		return "", false
+	}
+	if stale := wikiTopicStalenessTag(gitRoot, root, rawCard, rel); stale != "" {
+		clause += stale
 	}
 	return clause, false
 }
@@ -588,15 +662,7 @@ func resolvePromptTopicsDir(cwd string, pol policy.Policy, clientName string) (t
 			}
 		}
 	}
-	var fallback string
-	if env, ok := os.LookupEnv(envTopicsDir); ok {
-		if isDisabledDirSetting(env) {
-			return "", cwdRoot, false
-		}
-		fallback = existingDir(strings.TrimSpace(env))
-	} else if home := strings.TrimSpace(sources.Home()); home != "" {
-		fallback = existingDir(filepath.Join(home, "Projects", "beanp", "wiki", "topics"))
-	}
+	fallback := resolveSharedTopicCardsDir()
 	if fallback == "" {
 		return "", cwdRoot, false
 	}
@@ -665,10 +731,20 @@ func topicCardMatchesRepoRoot(rawCard, fileSlug, cwdRoot string) bool {
 	}
 	rootSlash := filepath.ToSlash(filepath.Clean(cwdRoot))
 	repoBase := strings.ToLower(filepath.Base(cwdRoot))
-	slugLow := strings.ToLower(fileSlug)
-	if repoBase != "" && (slugLow == repoBase ||
-		(len(slugLow) >= 3 && (strings.HasPrefix(repoBase, slugLow+"-") || strings.HasPrefix(slugLow, repoBase+"-")))) {
-		return true
+	if repoBase != "" {
+		normRepo := strings.ReplaceAll(repoBase, "_", "-")
+		primary, aliases := parseWikiTopicSlugsAndAliases(fileSlug, rawCard)
+		for _, k := range append(primary, aliases...) {
+			if strings.Contains(k, " ") {
+				continue
+			}
+			nk := strings.ReplaceAll(k, "_", "-")
+			if nk == normRepo ||
+				(len(nk) >= 3 && !genericCrossRepoSlugs[nk] && strings.HasPrefix(normRepo, nk+"-")) ||
+				(len(normRepo) >= 3 && !genericCrossRepoSlugs[normRepo] && strings.HasPrefix(nk, normRepo+"-")) {
+				return true
+			}
+		}
 	}
 	homeSlash := ""
 	if h := strings.TrimSpace(sources.Home()); h != "" {
@@ -851,7 +927,432 @@ func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(
 		if used != nil && used(line) {
 			continue
 		}
+		if cwdRoot != "" {
+			gitRoot, _ := resolveCoordGitWorktree(cwd)
+			if gitRoot == "" {
+				gitRoot = cwdRoot
+			}
+			if stale := wikiTopicStalenessTag(gitRoot, cwdRoot, m.rawCard, ""); stale != "" {
+				line += stale
+			}
+		}
 		return line, m.cardName, true
 	}
 	return "", "", false
+}
+
+var genericCrossRepoSlugs = map[string]bool{
+	"app": true, "api": true, "bin": true, "cli": true, "cmd": true,
+	"dev": true, "docs": true, "home": true, "lib": true, "main": true,
+	"ops": true, "pkg": true, "repo": true, "scripts": true, "src": true,
+	"test": true, "tests": true, "tmp": true, "web": true, "work": true,
+}
+
+// resolveCrossRepoWikiTopicCard matches a shared 5C topic card to the current
+// repository root using C4 pointers, repo/project slug prefixes, and file-path
+// keywords, returning empty strings when no card belongs to this repository.
+func resolveCrossRepoWikiTopicCard(root, topicsDir, rel string) (string, string) {
+	entries, err := os.ReadDir(topicsDir)
+	if err != nil {
+		return "", ""
+	}
+	bestScore := 0
+	var bestName, bestRaw string
+	for i, de := range entries {
+		if i >= 128 || de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		lowName := strings.ToLower(name)
+		if !strings.HasSuffix(lowName, ".md") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") ||
+			lowName == "readme.md" || lowName == "index.md" {
+			continue
+		}
+		raw, readErr := readBoundedTopicFile(filepath.Join(topicsDir, name))
+		if readErr != nil || raw == "" {
+			continue
+		}
+		fileSlug := strings.TrimSuffix(name, filepath.Ext(name))
+		score := scoreCrossRepoTopicCard(raw, fileSlug, root, rel)
+		if score > bestScore || (score > 0 && score == bestScore && name < bestName) {
+			bestScore = score
+			bestName = name
+			bestRaw = raw
+		}
+	}
+	return bestName, bestRaw
+}
+
+func scoreCrossRepoTopicCard(rawCard, fileSlug, root, rel string) int {
+	cleanRoot := filepath.Clean(root)
+	repoBase := strings.ToLower(filepath.Base(cleanRoot))
+	if repoBase == "" || repoBase == "." || repoBase == "/" {
+		return 0
+	}
+	normRepo := strings.ReplaceAll(repoBase, "_", "-")
+	c4Score := scoreCrossRepoC4Match(rawCard, cleanRoot, repoBase, normRepo, rel)
+	slugScore := scoreCrossRepoSlugMatch(rawCard, fileSlug, normRepo)
+	base := max(c4Score, slugScore)
+	if c4Score > 0 && slugScore > 0 {
+		base = c4Score + slugScore
+	}
+	if base == 0 {
+		return 0
+	}
+	if rel != "" {
+		if mentionsWikiRelPath(rel, rawCard) || repoEntryMentionsFile(cleanRoot, filepath.Join(cleanRoot, filepath.FromSlash(rel)), rawCard) {
+			base += 25
+		}
+		if crossRepoRelMatchesSlugKeywords(rel, fileSlug) {
+			base += 15
+		}
+	}
+	return base
+}
+
+func scoreCrossRepoSlugMatch(rawCard, fileSlug, normRepo string) int {
+	primary, aliases := parseWikiTopicSlugsAndAliases(fileSlug, rawCard)
+	best := 0
+	scoreKey := func(k string, exactScore, prefixScore, reverseScore int) {
+		if strings.Contains(k, " ") {
+			return
+		}
+		nk := strings.ReplaceAll(strings.ToLower(k), "_", "-")
+		if nk == "" {
+			return
+		}
+		sc := 0
+		switch {
+		case nk == normRepo:
+			sc = exactScore
+		case len(nk) >= 3 && !genericCrossRepoSlugs[nk] && strings.HasPrefix(normRepo, nk+"-"):
+			sc = prefixScore + min(len(nk), 20)
+		case len(normRepo) >= 3 && !genericCrossRepoSlugs[normRepo] && strings.HasPrefix(nk, normRepo+"-"):
+			sc = reverseScore
+		}
+		if sc > best {
+			best = sc
+		}
+	}
+	for _, k := range primary {
+		scoreKey(k, 80, 50, 35)
+	}
+	for _, k := range aliases {
+		scoreKey(k, 70, 40, 30)
+	}
+	return best
+}
+
+func scoreCrossRepoC4Match(rawCard, cleanRoot, repoBase, normRepo, rel string) int {
+	rootSlash := filepath.ToSlash(cleanRoot)
+	homeSlash := ""
+	if h := strings.TrimSpace(sources.Home()); h != "" {
+		homeSlash = filepath.ToSlash(filepath.Clean(h))
+	}
+	inC4 := false
+	best := 0
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			low := strings.ToLower(trim)
+			inC4 = strings.HasPrefix(low, "## 4.") || strings.Contains(low, "(c4)") || strings.Contains(low, "connections")
+			continue
+		}
+		if !inC4 || trim == "" || trim == "---" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(trim), "sibling topic") {
+			continue
+		}
+		norm := expandWikiTilde(trim, homeSlash)
+		if rel != "" && (containsBoundedSubpath(norm, rootSlash+"/"+rel) ||
+			(strings.Contains(trim, "~/") && (containsBoundedSubpath(trim, "~/Projects/"+repoBase+"/"+rel) || containsBoundedSubpath(trim, "~/"+repoBase+"/"+rel)))) {
+			return 100
+		}
+		if containsBoundedSubpath(norm, rootSlash) ||
+			(strings.Contains(trim, "~/") && (containsBoundedSubpath(trim, "~/Projects/"+repoBase) || containsBoundedSubpath(trim, "~/"+repoBase))) {
+			if best < 60 {
+				best = 60
+			}
+			continue
+		}
+		if len(repoBase) >= 4 && !genericCrossRepoSlugs[normRepo] {
+			lowNorm := strings.ToLower(norm)
+			if strings.Contains(lowNorm, "/source/"+repoBase+".git") ||
+				((strings.Contains(lowNorm, "file:///") || strings.Contains(trim, "~/")) && containsBoundedSubpath(lowNorm, "/"+repoBase)) {
+				if best < 45 {
+					best = 45
+				}
+			}
+		}
+	}
+	return best
+}
+
+func crossRepoRelMatchesSlugKeywords(rel, fileSlug string) bool {
+	slugParts := map[string]bool{}
+	for p := range strings.SplitSeq(strings.ReplaceAll(strings.ToLower(fileSlug), "_", "-"), "-") {
+		if len(p) >= 3 && !genericCrossRepoSlugs[p] {
+			slugParts[p] = true
+		}
+	}
+	if len(slugParts) == 0 {
+		return false
+	}
+	for seg := range strings.SplitSeq(rel, "/") {
+		base := strings.TrimSuffix(strings.ToLower(seg), strings.ToLower(filepath.Ext(seg)))
+		for tok := range strings.SplitSeq(strings.ReplaceAll(base, "_", "-"), "-") {
+			if slugParts[tok] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var wikiUpdatedLayouts = []string{
+	time.RFC3339,
+	time.RFC3339Nano,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05Z07:00",
+	"2006-01-02 15:04:05",
+	"2006-01-02",
+}
+
+func parseWikiTopicUpdated(rawCard string) (time.Time, string) {
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			break
+		}
+		k, v, ok := strings.Cut(trim, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "updated") {
+			continue
+		}
+		rawVal := strings.Trim(strings.TrimSpace(v), "`\"'")
+		if rawVal == "" {
+			return time.Time{}, ""
+		}
+		for _, layout := range wikiUpdatedLayouts {
+			if t, parseErr := time.Parse(layout, rawVal); parseErr == nil {
+				return t, rawVal
+			}
+		}
+		return time.Time{}, ""
+	}
+	return time.Time{}, ""
+}
+
+func isUsableGitRepo(gitRoot string) bool {
+	if strings.TrimSpace(gitRoot) == "" {
+		return false
+	}
+	dotGit := filepath.Join(gitRoot, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return false
+	}
+	if fi.IsDir() {
+		_, headErr := os.Stat(filepath.Join(dotGit, "HEAD"))
+		return headErr == nil
+	}
+	return fi.Mode().IsRegular()
+}
+
+func extractWikiTopicAnchoredFiles(gitRoot, mainRoot, rawCard, curRel string) []string {
+	var out []string
+	seen := map[string]bool{}
+	gitSlash := filepath.ToSlash(filepath.Clean(gitRoot))
+	mainSlash := ""
+	if mainRoot != "" {
+		mainSlash = filepath.ToSlash(filepath.Clean(mainRoot))
+	}
+	repoBase := strings.ToLower(filepath.Base(filepath.Clean(gitRoot)))
+	if mainRoot != "" {
+		if mb := strings.ToLower(filepath.Base(filepath.Clean(mainRoot))); mb != "" && mb != "." && mb != "/" {
+			repoBase = mb
+		}
+	}
+	homeSlash := ""
+	if h := strings.TrimSpace(sources.Home()); h != "" {
+		homeSlash = filepath.ToSlash(filepath.Clean(h))
+	}
+
+	addRel := func(cand string) {
+		if len(out) >= wikiTopicMaxAnchoredFiles {
+			return
+		}
+		cand = strings.TrimSpace(cand)
+		cand = strings.Trim(cand, "`\"'()[]{}<>,;:")
+		if cand == "" || strings.HasPrefix(cand, "#") || strings.ContainsAny(cand, " \t\r\n*?") {
+			return
+		}
+		if strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
+			return
+		}
+		if after, ok := strings.CutPrefix(cand, "file://"); ok {
+			cand = after
+		}
+		cand = expandWikiTilde(cand, homeSlash)
+		if idx := strings.IndexByte(cand, '#'); idx >= 0 {
+			cand = cand[:idx]
+		}
+		var rel string
+		if strings.HasPrefix(cand, "/") {
+			cleanAbs := filepath.ToSlash(filepath.Clean(cand))
+			switch {
+			case gitSlash != "" && strings.HasPrefix(cleanAbs, gitSlash+"/"):
+				rel = strings.TrimPrefix(cleanAbs, gitSlash+"/")
+			case mainSlash != "" && strings.HasPrefix(cleanAbs, mainSlash+"/"):
+				rel = strings.TrimPrefix(cleanAbs, mainSlash+"/")
+			case repoBase != "" && len(repoBase) >= 3:
+				lowAbs := strings.ToLower(cleanAbs)
+				marker := "/" + repoBase + "/"
+				if pos := strings.LastIndex(lowAbs, marker); pos >= 0 {
+					rel = cleanAbs[pos+len(marker):]
+				}
+			}
+		} else {
+			if strings.HasPrefix(cand, "-") || strings.HasPrefix(cand, "$") || strings.HasPrefix(cand, "~") {
+				return
+			}
+			rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(cand)), "./")
+		}
+		rel = strings.TrimRight(rel, "/")
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") ||
+			strings.HasPrefix(rel, "wiki/topics/") || strings.HasPrefix(rel, ".git/") || strings.HasPrefix(rel, ".deja/") {
+			return
+		}
+		if seen[rel] {
+			return
+		}
+		if _, statErr := os.Stat(filepath.Join(gitRoot, filepath.FromSlash(rel))); statErr != nil {
+			return
+		}
+		seen[rel] = true
+		out = append(out, rel)
+	}
+
+	if curRel != "" && mentionsWikiRelPath(curRel, rawCard) {
+		addRel(curRel)
+	}
+
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			low := strings.ToLower(trim)
+			if strings.HasPrefix(low, "## 5.") || strings.Contains(low, "(c5)") || strings.Contains(low, "cheatsheet") {
+				break
+			}
+			continue
+		}
+		if trim == "" || strings.Contains(strings.ToLower(trim), "sibling topic") {
+			continue
+		}
+		extractFileURLCandidates(trim, addRel)
+		extractBacktickCandidates(trim, addRel)
+	}
+	return out
+}
+
+func extractFileURLCandidates(line string, emit func(string)) {
+	rest := line
+	for {
+		idx := strings.Index(rest, "file://")
+		if idx < 0 {
+			return
+		}
+		rest = rest[idx:]
+		end := strings.IndexAny(rest, " \t)\"'<>`")
+		if end < 0 {
+			emit(rest)
+			return
+		}
+		emit(rest[:end])
+		rest = rest[end:]
+	}
+}
+
+func extractBacktickCandidates(line string, emit func(string)) {
+	rest := line
+	for {
+		start := strings.IndexByte(rest, '`')
+		if start < 0 {
+			return
+		}
+		rest = rest[start+1:]
+		end := strings.IndexByte(rest, '`')
+		if end < 0 {
+			return
+		}
+		span := strings.TrimSpace(rest[:end])
+		if strings.Contains(span, "/") || (strings.Contains(span, ".") && !strings.ContainsAny(span, " \t")) {
+			emit(span)
+		}
+		rest = rest[end+1:]
+	}
+}
+
+func wikiTopicStalenessTag(gitRoot, mainRoot, rawCard, curRel string) string {
+	if strings.TrimSpace(gitRoot) == "" {
+		return ""
+	}
+	updatedAt, updatedLabel := parseWikiTopicUpdated(rawCard)
+	if updatedAt.IsZero() || updatedLabel == "" {
+		return ""
+	}
+	if !isUsableGitRepo(gitRoot) {
+		return ""
+	}
+	anchored := extractWikiTopicAnchoredFiles(gitRoot, mainRoot, rawCard, curRel)
+	if len(anchored) == 0 {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wikiTopicGitStaleTimeout)
+	defer cancel()
+	args := make([]string, 0, 9+len(anchored))
+	args = append(args,
+		"-C", gitRoot,
+		"log", "-n", "1",
+		"--format=%ct",
+		"--name-only",
+		"--after="+updatedAt.UTC().Format(time.RFC3339),
+		"--",
+	)
+	args = append(args, anchored...)
+	rawOut, err := gitread.Command(ctx, args...).Output()
+	if err != nil || len(rawOut) == 0 {
+		return ""
+	}
+	var commitUnix int64
+	parsedTime := false
+	staleFile := ""
+	for line := range strings.SplitSeq(string(rawOut), "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+		if !parsedTime {
+			ts, parseErr := strconv.ParseInt(trim, 10, 64)
+			if parseErr != nil {
+				return ""
+			}
+			commitUnix = ts
+			parsedTime = true
+			continue
+		}
+		rel := filepath.ToSlash(trim)
+		if staleFile == "" || (curRel != "" && rel == curRel) {
+			staleFile = rel
+		}
+	}
+	if !parsedTime || commitUnix <= updatedAt.Unix() || staleFile == "" {
+		return ""
+	}
+	safeFile := search.SafePath(staleFile)
+	safeUpdated := search.SafeText(updatedLabel)
+	if safeFile == "" || safeUpdated == "" {
+		return ""
+	}
+	return wikiTopicStalePrefix + safeFile + " changed since " + safeUpdated + "]"
 }

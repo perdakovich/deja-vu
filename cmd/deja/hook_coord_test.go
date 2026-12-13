@@ -830,3 +830,132 @@ func TestCoordSkipsMCPHelperSessionsAndPlainInputField(t *testing.T) {
 		t.Fatalf("expected parallel edit radar after apply_patch input, got %q", warn)
 	}
 }
+
+func TestCoordFailStreakCircuitBreakerAndReset(t *testing.T) {
+	hermeticEnv(t)
+	hostsNoWarmup(t)
+	dir := index.DefaultDir()
+	_ = withFrozenCoordClock(t, time.Date(2026, 5, 1, 19, 0, 0, 0, time.UTC))
+
+	repo := filepath.Join(t.TempDir(), "breaker-repo")
+	makeFakeGitRepo(t, repo)
+	appFile := filepath.Join(repo, "app.go")
+	if err := os.WriteFile(appFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	failCmd := func(sid string) {
+		t.Helper()
+		coordRunAfterHook(t, dir, map[string]any{
+			"hook_event_name": "PostToolUseFailure",
+			"tool_name":       "Bash",
+			"tool_input":      map[string]any{"command": "go test ./..."},
+			"tool_response":   map[string]any{"output": "FAIL ./...\nexit code 1"},
+			"session_id":      sid,
+			"cwd":             repo,
+		})
+	}
+
+	// Strikes 1 and 2 stay silent on subsequent tool hooks.
+	failCmd("sess-breaker")
+	failCmd("sess-breaker")
+	if out := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "go test ./..."},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	}); out != "" {
+		t.Fatalf("FailStreak=2 must not trigger circuit breaker, got %q", out)
+	}
+
+	// Strike 3 emits a single concise deterministic stop notice on the next tool call.
+	failCmd("sess-breaker")
+	warn := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "go test ./..."},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	})
+	if !strings.Contains(warn, "3-strike circuit breaker: 3 consecutive failures") ||
+		!strings.Contains(warn, "stop guessing") ||
+		!strings.Contains(warn, "revert broken edits") {
+		t.Fatalf("expected deterministic 3-strike circuit breaker notice, got %q", warn)
+	}
+
+	// Repeated tool calls within the same unbroken failure streak are deduplicated.
+	if dup := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": appFile},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	}); dup != "" {
+		t.Fatalf("expected 3-strike notice to deduplicate within same streak, got %q", dup)
+	}
+
+	// Other sessions in the same repo are unaffected.
+	if other := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "go test ./..."},
+		"session_id":      "sess-isolated",
+		"cwd":             repo,
+	}); other != "" {
+		t.Fatalf("unrelated session must not receive another session's circuit breaker, got %q", other)
+	}
+
+	// Reset via coordResetFailStreak clears both streak and stop stamp cleanly.
+	coordResetFailStreak(dir, "sess-breaker", repo)
+	st := loadCoordState(dir)
+	streakKey := coordStreakStampKey("sess-breaker", repo)
+	if _, exists := st.Stamps[streakKey]; exists {
+		t.Fatalf("coordResetFailStreak did not clear streak stamp %q", streakKey)
+	}
+	if _, exists := st.Stamps[coordFailStreakStopStampKey(streakKey)]; exists {
+		t.Fatalf("coordResetFailStreak did not clear circuit breaker stop stamp")
+	}
+
+	// After reset, 2 new failures remain silent and the 3rd fires freshly on an Edit tool call.
+	failCmd("sess-breaker")
+	failCmd("sess-breaker")
+	if out := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": appFile},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	}); out != "" {
+		t.Fatalf("expected silence at strike 2 after reset, got %q", out)
+	}
+
+	failCmd("sess-breaker")
+	reWarn := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": appFile},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	})
+	if !strings.Contains(reWarn, "3-strike circuit breaker: 3 consecutive failures") {
+		t.Fatalf("expected 3-strike circuit breaker to fire again after reset on Edit, got %q", reWarn)
+	}
+
+	// Reset via passing PostToolUse command also clears the streak and stop stamp cleanly.
+	coordRunAfterHook(t, dir, map[string]any{
+		"hook_event_name": "PostToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "go test ./..."},
+		"tool_response":   map[string]any{"output": "ok\tbreaker-repo\t0.01s"},
+		"session_id":      "sess-breaker",
+		"cwd":             repo,
+	})
+	stAfterPass := loadCoordState(dir)
+	if _, exists := stAfterPass.Stamps[streakKey]; exists {
+		t.Fatalf("passing command did not clear fail streak stamp")
+	}
+	if _, exists := stAfterPass.Stamps[coordFailStreakStopStampKey(streakKey)]; exists {
+		t.Fatalf("passing command did not clear circuit breaker stop stamp")
+	}
+}

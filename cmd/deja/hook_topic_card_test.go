@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -367,5 +368,274 @@ Board: #foreign
 	}
 	if strings.Contains(orientOut, "_TEMPLATE") {
 		t.Errorf("orient output leaked _TEMPLATE.md:\n%s", orientOut)
+	}
+}
+
+func TestWikiTopicCardCrossRepoFallbackAndAntiLeakage(t *testing.T) {
+	tmp := hermeticEnv(t)
+	dir := filepath.Join(tmp, "index.db")
+	t.Setenv("DEJA_INDEX_DIR", dir)
+
+	sharedDir := filepath.Join(tmp, "shared-topics")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envTopicCardsDir, sharedDir)
+
+	sharedCards := map[string]string{
+		"deja.md": `# TOPIC: deja
+
+Topic: deja
+Board: #deja
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Redaction Order**: Strip invisible runes in ` + "`cmd/deja/daemon.go`" + ` before masking secrets.
+2. **Policy Gate**: Thread explicit clientName through every MCP entrypoint.
+`,
+		"phasma.md": `# TOPIC: phasma
+
+Topic: phasma
+Board: #phasma
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Static GeoHub Law**: Never mutate EU-Par-GeoHub when rotating donors in ` + "`smartsub/phasma_smart_sub.py`" + `.
+`,
+		"homelab.md": `# TOPIC: homelab
+
+Topic: homelab
+Board: #infra
+Aliases: homelab-infra, korol-config
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Systemd Reload Discipline**: Always validate unit files before daemon-reload.
+`,
+		"apinet.md": `# TOPIC: apinet
+
+Topic: apinet
+Board: #apinet
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Proxy-Bypass Guard**: Pass --noproxy '*' for local LAN endpoints.
+`,
+		"browser.md": `# TOPIC: browser
+
+Topic: browser
+Board: #gb
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Token Ceiling**: Keep stdout under 4 KB.
+
+## 4. Connections & Canonical Pointers (C4)
+- **Subsystem Root**: ` + "`~/Projects/beanp/src/gb`" + `
+`,
+	}
+	for name, body := range sharedCards {
+		if err := os.WriteFile(filepath.Join(sharedDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	makeRepoFile := func(repoName, rel, body string) (string, string) {
+		t.Helper()
+		repoRoot := filepath.Join(tmp, "repos", repoName)
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return repoRoot, full
+	}
+
+	dejaRoot, dejaFile := makeRepoFile("deja-vu", "cmd/deja/daemon.go", "package main\n")
+	phasmaRoot, phasmaFile := makeRepoFile("phasma-infra", "smartsub/phasma_smart_sub.py", "def run():\n    return 0\n")
+	korolRoot, korolFile := makeRepoFile("korol-config", "systemd/korol.service", "[Unit]\nDescription=korol\n")
+	apinetRoot, apinetFile := makeRepoFile("apinet-ops", "scripts/apinet_watchdog.py", "def check():\n    return True\n")
+	unrelatedRoot, unrelatedFile := makeRepoFile("unrelated-service", "cmd/main.go", "package main\n")
+
+	// 1. deja-vu -> deja.md via DEJA_TOPIC_CARDS_DIR.
+	outDeja := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-1","cwd":%q}`, dejaFile, dejaRoot))
+	if !strings.Contains(outDeja, "in wiki/topics/deja.md [Board: #deja]: [C3] Redaction Order") {
+		t.Fatalf("expected deja-vu to match deja.md from DEJA_TOPIC_CARDS_DIR, got:\n%s", outDeja)
+	}
+
+	// 2. phasma-infra -> phasma.md.
+	outPhasma := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-2","cwd":%q}`, phasmaFile, phasmaRoot))
+	if !strings.Contains(outPhasma, "in wiki/topics/phasma.md [Board: #phasma]: [C3] Static GeoHub Law") {
+		t.Fatalf("expected phasma-infra to match phasma.md, got:\n%s", outPhasma)
+	}
+
+	// 3. korol-config -> homelab.md via Aliases.
+	outKorol := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-3","cwd":%q}`, korolFile, korolRoot))
+	if !strings.Contains(outKorol, "in wiki/topics/homelab.md [Board: #infra]: [C3] Systemd Reload Discipline") {
+		t.Fatalf("expected korol-config to match homelab.md via alias, got:\n%s", outKorol)
+	}
+
+	// 4. apinet-ops -> apinet.md.
+	outApinet := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-4","cwd":%q}`, apinetFile, apinetRoot))
+	if !strings.Contains(outApinet, "in wiki/topics/apinet.md [Board: #apinet]: [C3] Proxy-Bypass Guard") {
+		t.Fatalf("expected apinet-ops to match apinet.md, got:\n%s", outApinet)
+	}
+
+	// 5. Unrelated repository must not leak any shared card.
+	if outUnrelated := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-5","cwd":%q}`, unrelatedFile, unrelatedRoot)); strings.Contains(outUnrelated, "wiki/topics/") {
+		t.Fatalf("unrelated repo leaked a shared topic card:\n%s", outUnrelated)
+	}
+
+	// 6. Explicit disable via DEJA_TOPIC_CARDS_DIR=off silences fallback.
+	t.Setenv(envTopicCardsDir, "off")
+	if outOff := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-xrepo-off","cwd":%q}`, dejaFile, dejaRoot)); strings.Contains(outOff, "wiki/topics/") {
+		t.Fatalf("DEJA_TOPIC_CARDS_DIR=off should silence fallback, got:\n%s", outOff)
+	}
+
+	// 7. Default HOME fallback order: ~/src/phorge.lan/source/beanp/wiki/topics, then ~/Projects/beanp/wiki/topics.
+	t.Setenv(envTopicCardsDir, "")
+	if err := os.Unsetenv(envTopicCardsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envTopicsDir, "")
+	if err := os.Unsetenv(envTopicsDir); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(tmp, "home")
+	phorgeTopics := filepath.Join(homeDir, "src", "phorge.lan", "source", "beanp", "wiki", "topics")
+	if err := os.MkdirAll(phorgeTopics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(phorgeTopics, "deja.md"), []byte(sharedCards["deja.md"]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveSharedTopicCardsDir(); got != phorgeTopics {
+		t.Fatalf("resolveSharedTopicCardsDir() = %q, want %q", got, phorgeTopics)
+	}
+	projectsTopics := filepath.Join(homeDir, "Projects", "beanp", "wiki", "topics")
+	if err := os.MkdirAll(projectsTopics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveSharedTopicCardsDir(); got != projectsTopics {
+		t.Fatalf("resolveSharedTopicCardsDir() should prefer Projects/beanp over src/phorge.lan, got %q want %q", got, projectsTopics)
+	}
+}
+
+func TestWikiTopicCardGitStalenessWarning(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	tmp := hermeticEnv(t)
+	dir := filepath.Join(tmp, "index.db")
+	t.Setenv("DEJA_INDEX_DIR", dir)
+
+	sharedDir := filepath.Join(tmp, "shared-topics")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envTopicCardsDir, sharedDir)
+
+	repo := filepath.Join(tmp, "repos", "deja-vu")
+	daemonFile := filepath.Join(repo, "cmd", "deja", "daemon.go")
+	otherFile := filepath.Join(repo, "cmd", "deja", "other.go")
+	if err := os.MkdirAll(filepath.Dir(daemonFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitRun := func(date string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"GIT_AUTHOR_DATE="+date,
+			"GIT_COMMITTER_DATE="+date,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	gitRun("2026-12-09T10:00:00Z", "init")
+	if err := os.WriteFile(daemonFile, []byte("package main\nfunc runDaemon() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherFile, []byte("package main\nfunc other() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("2026-12-09T10:00:00Z", "add", ".")
+	gitRun("2026-12-09T10:00:00Z", "commit", "-m", "initial")
+
+	const cardUpdated = "2026-12-09T12:00:00Z"
+	dejaCard := `# TOPIC: deja
+
+Topic: deja
+Board: #deja
+Updated: ` + cardUpdated + `
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Single-Process RCU Daemon**: Keep ` + "`cmd/deja/daemon.go`" + ` panic-isolated.
+
+## 4. Connections & Canonical Pointers (C4)
+- **Repository Root**: [` + filepath.ToSlash(repo) + `](file://` + filepath.ToSlash(repo) + `)
+- **Daemon Entry**: [` + "`cmd/deja/daemon.go`" + `](file://` + filepath.ToSlash(daemonFile) + `)
+`
+	if err := os.WriteFile(filepath.Join(sharedDir, "deja.md"), []byte(dejaCard), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh card (commit at 10:00Z <= Updated 12:00Z): no staleness tag.
+	freshOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-stale-1","cwd":%q}`, daemonFile, repo))
+	if !strings.Contains(freshOut, "in wiki/topics/deja.md [Board: #deja]: [C3] Single-Process RCU Daemon") {
+		t.Fatalf("expected deja.md C3 injection, got:\n%s", freshOut)
+	}
+	if strings.Contains(freshOut, "[stale:") {
+		t.Fatalf("fresh card must not emit staleness warning, got:\n%s", freshOut)
+	}
+
+	// 2. Commit after Updated touching only an unanchored file: still no staleness tag.
+	if err := os.WriteFile(otherFile, []byte("package main\nfunc other() { _ = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("2026-12-10T10:00:00Z", "add", "cmd/deja/other.go")
+	gitRun("2026-12-10T10:00:00Z", "commit", "-m", "touch unanchored file")
+
+	unanchoredOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-stale-2","cwd":%q}`, daemonFile, repo))
+	if strings.Contains(unanchoredOut, "[stale:") {
+		t.Fatalf("unanchored file commit must not trigger staleness warning, got:\n%s", unanchoredOut)
+	}
+
+	// 3. Commit after Updated touching anchored cmd/deja/daemon.go: appends concise staleness tag.
+	if err := os.WriteFile(daemonFile, []byte("package main\nfunc runDaemon() { _ = 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("2026-12-11T15:30:00Z", "add", "cmd/deja/daemon.go")
+	gitRun("2026-12-11T15:30:00Z", "commit", "-m", "update daemon")
+
+	staleOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-stale-3","cwd":%q}`, daemonFile, repo))
+	wantTag := "[stale: cmd/deja/daemon.go changed since " + cardUpdated + "]"
+	if !strings.Contains(staleOut, wantTag) {
+		t.Fatalf("expected staleness warning %q, got:\n%s", wantTag, staleOut)
+	}
+
+	// 4. stripTopicFactSuffix / dedupeFact ignore the trailing [stale: ...] tag.
+	staleTail := " — in wiki/topics/deja.md [Board: #deja]: [C3] Single-Process RCU Daemon " + wantTag
+	cleanTail := " — in wiki/topics/deja.md [Board: #deja]: [C3] Single-Process RCU Daemon"
+	if got := stripTopicFactSuffix(staleTail); got != cleanTail {
+		t.Fatalf("stripTopicFactSuffix(stale) = %q, want %q", got, cleanTail)
+	}
+	if dedupeFact("daemon.go"+staleTail) != dedupeFact("topic wiki/topics/deja.md [Board: #deja]: [C3] Single-Process RCU Daemon") {
+		t.Fatalf("dedupeFact mismatch with staleness suffix")
+	}
+
+	// 5. Non-git directory is a clean best-effort no-op.
+	nonGitDir := filepath.Join(tmp, "plain-dir")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if tag := wikiTopicStalenessTag(nonGitDir, nonGitDir, dejaCard, "cmd/deja/daemon.go"); tag != "" {
+		t.Fatalf("non-git dir must produce empty staleness tag, got %q", tag)
 	}
 }
