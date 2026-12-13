@@ -11,6 +11,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/search"
 )
 
@@ -84,12 +85,16 @@ func tuiSearchRead(dir string, o search.Options) ([]search.Hit, int, error) {
 		hits := search.ErrorHits(ss, o.Query)
 		if o.Sort == search.SortDate {
 			search.ByDate(hits)
+		} else if !o.Regex {
+			hits = tuiFinalizeBestHits(dir, o, hits)
 		}
 		return hits, len(hits), nil
 	case search.TierRelevance:
 		hits := markStrictHits(search.RelevanceHitsWeighted(ss, index.RelevanceMatchTerms(o.Query), result.TermIDF), result)
 		if o.Sort == search.SortDate {
 			search.ByDate(hits)
+		} else if !o.Regex {
+			hits = tuiFinalizeBestHits(dir, o, hits)
 		}
 		return hits, len(hits), nil
 	}
@@ -105,8 +110,80 @@ func tuiSearchRead(dir string, o search.Options) ([]search.Hit, int, error) {
 	if result.Tier == search.TierClose && o.FuzzyVariants == nil {
 		o.FuzzyVariants = result.Variants
 	}
-	d, err := search.RunDetailed(ss, o)
+	var postRank func([]search.Hit) []search.Hit
+	if o.Sort != search.SortDate && !o.Regex && o.Session == "" {
+		lookup := tuiParentLookup(dir, o)
+		postRank = func(hits []search.Hit) []search.Hit {
+			return search.HumanFirstRank(hits, lookup)
+		}
+	}
+	d, err := search.RunDetailedWithPostRank(ss, o, postRank)
 	return d.Hits, d.Total, err
+}
+
+func tuiFinalizeBestHits(dir string, o search.Options, hits []search.Hit) []search.Hit {
+	hits = search.ViewAsOf(hits, o.Query, o.Clock())
+	if o.Session == "" {
+		hits = search.HumanFirstRank(hits, tuiParentLookup(dir, o))
+	}
+	search.LiftNotesAboveTheirSource(hits)
+	return hits
+}
+
+func tuiParentLookup(dir string, o search.Options) search.ParentLookup {
+	return parentLookupForOptions(dir, policy.ActivationSearch, activeClientForPolicy(), o, nil, true)
+}
+
+func parentLookupForOptions(dir, activation, clientName string, o search.Options, live map[string]bool, liveKnown bool) search.ParentLookup {
+	base := index.ParentSessionLookup(dir)
+	pol := policy.Load()
+	dirCache := map[string]string{}
+	wants := o.ProjectWants()
+	var cut time.Time
+	if o.Since > 0 {
+		cut = o.Clock().Add(-o.Since)
+	}
+	return func(harness, id string) (model.Session, bool) {
+		parent, ok := base(harness, id)
+		if !ok {
+			return model.Session{}, false
+		}
+		if o.ExcludeSessions[parent.ID] || (parent.OrigID != "" && o.ExcludeSessions[parent.OrigID]) {
+			return model.Session{}, false
+		}
+		if o.Harness != "" && !strings.EqualFold(parent.Harness, o.Harness) {
+			return model.Session{}, false
+		}
+		if o.From != "" {
+			if strings.EqualFold(o.From, "local") {
+				if parent.From != "" {
+					return model.Session{}, false
+				}
+			} else if !strings.EqualFold(parent.From, o.From) {
+				return model.Session{}, false
+			}
+		}
+		if !cut.IsZero() && parent.Updated.Before(cut) {
+			return model.Session{}, false
+		}
+		if len(wants) > 0 && !query.ProjectAnyMatches(parent.Project, parent.From, wants) {
+			return model.Session{}, false
+		}
+		if !policyAllowsProjectForClient(pol, activation, clientName, parent.Project) {
+			return model.Session{}, false
+		}
+		if pol.IgnoredCached(parent.Path, "", parent.Project, dirCache) {
+			return model.Session{}, false
+		}
+		if liveKnown {
+			if live[parent.ID] || (parent.OrigID != "" && live[parent.OrigID]) {
+				return model.Session{}, false
+			}
+		} else if activation == policy.ActivationMCP && len(withoutLiveSessions(dir, []model.Session{parent})) == 0 {
+			return model.Session{}, false
+		}
+		return parent, true
+	}
 }
 
 // tuiIndexSearch is the index search the list runs; a test counts what it

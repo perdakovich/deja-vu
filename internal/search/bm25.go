@@ -203,6 +203,8 @@ func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments 
 	for _, doc := range documents {
 		score := 0.0
 		matchedIDF, queryIDF := 0.0, 0.0
+		isNote := doc.hit.Session.Harness == notesHarness
+		hasUserMatch := false
 		for i, tf := range doc.termCount {
 			if i >= len(df) {
 				break
@@ -227,13 +229,17 @@ func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments 
 			bm25TF := (float64(tf) * (bm25K1 + 1)) / (float64(tf) + bm25K1*norm)
 			flooredTF := math.Sqrt(bm25TF*bm25TF + bm25PlusDelta*bm25PlusDelta)
 			term := idf * flooredTF
-			if doc.userCount[i] > 0 {
+			if doc.userCount[i] > 0 && !isNote {
+				hasUserMatch = true
 				term += idf * (float64(doc.userCount[i]) * (bm25K1 + 1)) / (float64(tf) + bm25K1*norm) * (userRoleBoost - 1)
 			}
 			score += term
 		}
 		if emptyQuery {
 			score = float64(doc.hit.Count)
+		}
+		if hasUserMatch {
+			score *= humanTurnPrior
 		}
 		score *= proximityBoost(doc.minWindow, queryTokenCount)
 		score *= titleBoost(doc.titleHits, queryTokenCount)
@@ -294,7 +300,7 @@ func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments 
 		if doc.hit.Session.GaveUp && !decided && doc.hit.Session.Lifecycle != "accepted" {
 			score *= gaveUpPenalty
 		}
-		score *= freshnessDecay(doc.hit.Session.Updated, now)
+		score *= freshnessDecay(doc.hit.Session.Updated, now) * sameDayRecencyBoost(doc.hit.Session.Updated, now, queryTokenCount)
 		doc.hit.Score = score
 		cov := 1.0
 		if queryIDF > 0 && !emptyQuery {
@@ -504,6 +510,34 @@ func freshnessDecay(updated, now time.Time) float64 {
 		return 1
 	}
 	return freshnessFloor + (1-freshnessFloor)/(1+age)
+}
+
+const (
+	sameDayRecencyMaxNav  = 0.25
+	sameDayRecencyMaxLong = 0.05
+)
+
+// sameDayRecencyBoost rewards active same-day sessions (<24h old) smoothly
+// down to 1.0 at >=24h. Short 1-2 term navigational queries receive up to +25%
+// so today's human threads beat multi-day tool-output marathons, while 3+ term
+// descriptive queries keep a gentle +5% cap so sharp older answers still
+// outrank vague same-day mentions.
+func sameDayRecencyBoost(updated, now time.Time, queryTokenCount int) float64 {
+	if updated.IsZero() || now.IsZero() || queryTokenCount <= 0 {
+		return 1
+	}
+	age := now.Sub(updated).Hours() / 24
+	if age >= 1 {
+		return 1
+	}
+	boost := sameDayRecencyMaxLong
+	if queryTokenCount <= 2 {
+		boost = sameDayRecencyMaxNav
+	}
+	if age <= 0 {
+		return 1 + boost
+	}
+	return 1 + boost*(1-age)
 }
 
 // windowScanLimit bounds how many places of one token are enumerated when

@@ -324,6 +324,49 @@ func FindByIdentity(dir, harness, id string) (model.Session, bool, error) {
 	return FindByIdentityInRoles(dir, harness, id, nil)
 }
 
+// ParentSessionLookup returns a lazy manifest-only lookup closure that resolves
+// (harness, id) to its Session metadata without reading records.bin.
+func ParentSessionLookup(dir string) func(harness, id string) (model.Session, bool) {
+	var (
+		loaded bool
+		ok     bool
+		m      Manifest
+	)
+	return func(harness, id string) (model.Session, bool) {
+		if id == "" {
+			return model.Session{}, false
+		}
+		if !loaded {
+			loaded = true
+			d := dir
+			if d == "" {
+				d = DefaultDir()
+			}
+			unlock, locked, lockErr := tryLockDir(d)
+			if lockErr != nil {
+				return model.Session{}, false
+			}
+			var readErr error
+			m, readErr = readVisibleManifest(d)
+			if locked {
+				unlock()
+			}
+			if readErr != nil || mustRebuildBeforeAnswering(m, version) {
+				return model.Session{}, false
+			}
+			ok = true
+		}
+		if !ok {
+			return model.Session{}, false
+		}
+		meta, found := metaForIdentity(m, harness, id)
+		if !found {
+			return model.Session{}, false
+		}
+		return sessionFromMeta(meta), true
+	}
+}
+
 // FindByIdentityInRoles is FindByIdentity decoding only records matching roles.
 func FindByIdentityInRoles(dir, harness, id string, roles map[string]bool) (model.Session, bool, error) {
 	if dir == "" {

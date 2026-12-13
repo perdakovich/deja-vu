@@ -151,8 +151,11 @@ func poolScores(cands []PoolCandidate, o Options, share float64) (score, est []f
 		// A title is the person's opening prompt unless the agent opened the
 		// session, so a word in it is a word the person said: the role boost
 		// counts it once.
-		if titleHits > 0 && !c.Session.AgentTitle {
+		if titleHits > 0 && !c.Session.AgentTitle && c.Session.Harness != notesHarness {
 			s += (bm25K1 + 1) / (tf + bm25K1*norm) * (userRoleBoost - 1)
+		}
+		if isHumanConversation(c.Session) && c.Session.Title != "" && c.Session.Harness != notesHarness {
+			s *= humanTurnPrior
 		}
 		s *= titleBoost(titleHits, len(qtoks))
 		loggedID := model.LoggedID(c.Session.ID)
@@ -169,7 +172,7 @@ func poolScores(cands []PoolCandidate, o Options, share float64) (score, est []f
 		}
 		// Not the give-up penalty: a session that also decided something is
 		// exempt from it, and only the text says whether it did.
-		score[i] = s * freshnessDecay(c.Session.Updated, now)
+		score[i] = s * freshnessDecay(c.Session.Updated, now) * sameDayRecencyBoost(c.Session.Updated, now, len(qtoks))
 	}
 	return score, est
 }

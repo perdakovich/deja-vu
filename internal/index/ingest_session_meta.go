@@ -493,6 +493,10 @@ func sessionTexts(ss []model.Session) []sessionText {
 func sessionRowTitle(s model.Session) (string, bool) {
 	title := s.Title
 	agentTitle := s.AgentTitle
+	if title != "" && s.Harness != model.NotesHarness && (agentTitle || !hasUserMessage(s.Messages)) && isClosingBoilerplateTitle(title) {
+		title = ""
+		agentTitle = false
+	}
 	if title == "" {
 		// A session with no user turn borrows the assistant's opening line
 		// (#692), and one that is only tool output is named after its first
@@ -878,7 +882,8 @@ func carriedText(harness, role, text string) string {
 func retitleWrappedPaste(s *model.Session) {
 	if strings.Contains(s.Title, "<pasted_content id=") ||
 		strings.HasPrefix(s.Title, "# AGENTS.md instructions for ") ||
-		(strings.HasPrefix(s.Title, "# AGENTS.md instructions") && strings.Contains(s.Title, "<INSTRUCTIONS>")) {
+		(strings.HasPrefix(s.Title, "# AGENTS.md instructions") && strings.Contains(s.Title, "<INSTRUCTIONS>")) ||
+		(s.Harness != model.NotesHarness && (s.AgentTitle || !hasUserMessage(s.Messages)) && isClosingBoilerplateTitle(s.Title)) {
 		s.Title = ""
 		s.AgentTitle = false
 	}

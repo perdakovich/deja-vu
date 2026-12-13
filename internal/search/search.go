@@ -4,6 +4,7 @@ package search
 import (
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -152,9 +153,10 @@ type Hit struct {
 func (h Hit) QuotedMessages() []string { return h.quoted }
 
 const (
-	bm25K1        = 1.2
-	bm25B         = 0.75
-	userRoleBoost = 1.3
+	bm25K1         = 1.2
+	bm25B          = 0.75
+	userRoleBoost  = 1.65
+	humanTurnPrior = 1.15
 )
 
 type bm25Document struct {
@@ -626,9 +628,12 @@ func renderSnippets(hits []Hit, o Options, n int) {
 			continue
 		}
 		for _, text := range hits[i].snipTexts {
+			if len(hits[i].Snippets) >= 3 {
+				break
+			}
 			// A message that was only deja's credit line has no words left
 			// once it is stripped, and printed as an empty bullet (#4247).
-			if sn := snippet(text, o.Query, re); sn != "" {
+			if sn := snippet(text, o.Query, re); sn != "" && !slices.Contains(hits[i].Snippets, sn) {
 				hits[i].Snippets = append(hits[i].Snippets, sn)
 				hits[i].quoted = append(hits[i].quoted, text)
 			}
@@ -647,7 +652,7 @@ func Run(ss []model.Session, o Options) ([]Hit, error) {
 // RunWithCorpus runs BM25 search scoring with explicit global corpus statistics
 // so Exact-Tier multi-word AND queries retain true IDF separation across terms.
 func RunWithCorpus(ss []model.Session, o Options, stats CorpusStats) ([]Hit, error) {
-	r, err := runDetailedKeepingWithCorpus(ss, o, nil, &stats)
+	r, err := runDetailedKeepingWithCorpus(ss, o, nil, nil, &stats)
 	return r.Hits, err
 }
 
@@ -677,10 +682,16 @@ func RunDetailed(ss []model.Session, o Options) (Results, error) {
 // before the cap, so what it drops neither fills a slot nor counts in the
 // total.
 func RunDetailedKeeping(ss []model.Session, o Options, keep func([]Hit) []Hit) (Results, error) {
-	return runDetailedKeepingWithCorpus(ss, o, keep, nil)
+	return runDetailedKeepingWithCorpus(ss, o, keep, nil, nil)
 }
 
-func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep func([]Hit) []Hit, stats *CorpusStats) (Results, error) {
+// RunDetailedWithPostRank is RunDetailed with postRank applied after ViewAsOf
+// and before LiftNotesAboveTheirSource and CapHits.
+func RunDetailedWithPostRank(ss []model.Session, o Options, postRank func([]Hit) []Hit) (Results, error) {
+	return runDetailedKeepingWithCorpus(ss, o, nil, postRank, nil)
+}
+
+func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep, postRank func([]Hit) []Hit, stats *CorpusStats) (Results, error) {
 	hits, err := runScoredWithCorpus(ss, o, stats)
 	if err != nil {
 		return Results{}, err
@@ -691,6 +702,9 @@ func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep func([]Hit
 	if o.Sort != SortDate && !o.Regex {
 		hits = CausalSurvival(hits, cwdRepo())
 		hits = ViewAsOf(hits, o.Query, o.Clock())
+		if postRank != nil {
+			hits = postRank(hits)
+		}
 		LiftNotesAboveTheirSource(hits)
 	}
 	r := Results{Total: len(hits), Tier: setTier(o)}

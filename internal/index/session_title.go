@@ -171,7 +171,7 @@ func earliestTitle(ms []model.Message, role string) string {
 			continue
 		}
 		t := strings.TrimSpace(msg.Text)
-		if !titleWorthy(t) {
+		if !titleWorthyForRole(role, t) {
 			continue
 		}
 		switch {
@@ -262,6 +262,87 @@ func titleWorthy(t string) bool {
 	// previous conversation…" — which notAsked has rejected all along (review
 	// of #3328).
 	return strings.TrimSpace(t) != "" && !harnessPreamble(t)
+}
+
+// titleWorthyForRole applies titleWorthy for every role and additionally skips
+// mechanical handback lines on assistant turns only (never user prompts, so a
+// human-prompted session is never misclassified as AgentTitle).
+func titleWorthyForRole(role, t string) bool {
+	if !titleWorthy(t) {
+		return false
+	}
+	return role != "assistant" || !isClosingBoilerplateTitle(t)
+}
+
+func hasUserMessage(ms []model.Message) bool {
+	for _, m := range ms {
+		if m.Role == "user" && strings.TrimSpace(m.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+var handbackOpeners = map[string]bool{
+	"report": true, "response": true, "message": true, "summary": true,
+	"findings": true, "results": true, "analysis": true, "answer": true,
+	"reply": true, "update": true, "status": true, "handoff": true,
+	"sent": true, "delivered": true, "reported": true, "forwarded": true,
+	"returned": true, "done": true, "completed": true,
+}
+
+// isClosingBoilerplateTitle reports whether text is a mechanical subagent or
+// worker handback line (such as "Report sent to caller via send_message.")
+// that carries no topical signal for a session title.
+func isClosingBoilerplateTitle(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\n') || strings.HasSuffix(trimmed, "?") || len([]rune(trimmed)) > 140 {
+		return false
+	}
+	low := strings.ToLower(strings.TrimRight(trimmed, ".!:; "))
+	for _, prefix := range []string{
+		"report sent to caller",
+		"response sent to caller",
+		"message sent to caller",
+		"summary sent to caller",
+		"findings sent to caller",
+		"results sent to caller",
+		"analysis sent to caller",
+		"answer sent to caller",
+		"update sent to caller",
+		"status sent to caller",
+		"sent report to caller",
+		"sent response to caller",
+		"sent findings to caller",
+		"sent results to caller",
+		"sent summary to caller",
+		"sent message to parent",
+		"sent to caller via send_message",
+		"sent to parent via send_message",
+		"sent to coordinator via send_message",
+		"reply sent via send_message",
+		"handed back to caller",
+		"handed off to caller",
+		"returned report to caller",
+		"posted report to ",
+		"posted findings to ",
+		"subagent completed",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	if len([]rune(trimmed)) <= 80 && strings.Contains(low, "via send_message") {
+		fields := strings.Fields(low)
+		if len(fields) > 0 && handbackOpeners[strings.Trim(fields[0], ":-—–,()[]")] {
+			for _, verb := range []string{"sent", "delivered", "reported", "forwarded", "returned"} {
+				if strings.Contains(low, verb) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // widenThinSourceTitle gives a name too short to name anything way to the

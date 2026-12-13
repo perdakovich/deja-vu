@@ -368,7 +368,7 @@ func (imp *importer) noteTitle(meta *SessionMeta, key string, sr SyncRecord, tex
 	// speech rather than harness plumbing.
 	// A user turn always wins; the assistant's first sentence fills in
 	// when there is none, the same order ingest uses (#692).
-	if rank := titleRank(sr.Role); rank > 0 && titleWorthy(strings.TrimSpace(text)) {
+	if rank := titleRank(sr.Role); rank > 0 && titleWorthyForRole(sr.Role, strings.TrimSpace(text)) {
 		better := rank > imp.titleRankOf[key]
 		sameRank := rank == imp.titleRankOf[key] && !sr.Time.IsZero() && sr.Time.Before(imp.titleAt[key])
 		if _, seen := imp.titleAt[key]; !seen || better || sameRank {

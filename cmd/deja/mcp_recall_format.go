@@ -1085,9 +1085,16 @@ func recallRankFromWithLiveForClient(dir, q string, o search.Options, result ind
 	o.Semantic = semantic
 	if !o.Regex && o.Sort != search.SortDate {
 		hits = search.ViewAsOf(hits, o.Query, o.Clock())
+		if o.Session == "" {
+			hits = search.HumanFirstRank(hits, recallParentLookup(dir, o, live, liveKnown, clientName))
+		}
 		search.LiftNotesAboveTheirSource(hits)
 	}
 	return result, o, hits, policyHidden, nil
+}
+
+func recallParentLookup(dir string, o search.Options, live map[string]bool, liveKnown bool, clientName string) search.ParentLookup {
+	return parentLookupForOptions(dir, policy.ActivationMCP, clientName, o, live, liveKnown)
 }
 
 // inProjectHits keeps the hits whose session belongs to one of names.

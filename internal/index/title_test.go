@@ -83,6 +83,119 @@ func TestSessionTitleFallsBackToTheAssistant(t *testing.T) {
 	}
 }
 
+func TestSessionRowTitleFiltersClosingBoilerplate(t *testing.T) {
+	at := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+
+	t.Run("skips mechanical handback assistant turn", func(t *testing.T) {
+		s := model.Session{
+			ID:      "sub-1",
+			Harness: "antigravity",
+			Messages: []model.Message{
+				{Role: "assistant", Text: "Report sent to caller via send_message.", Time: at},
+				{Role: "assistant", Text: "Found retry timeout bug in internal/db/pool.go", Time: at.Add(time.Second)},
+			},
+		}
+		title, agentTitle := sessionRowTitle(s)
+		if title != "Found retry timeout bug in internal/db/pool.go" || !agentTitle {
+			t.Fatalf("sessionRowTitle() = (%q, %v), want real assistant turn with agentTitle=true", title, agentTitle)
+		}
+	})
+
+	t.Run("replaces boilerplate source title with real turn", func(t *testing.T) {
+		s := model.Session{
+			ID:         "sub-2",
+			Harness:    "antigravity",
+			Title:      "Report sent to caller via send_message.",
+			AgentTitle: true,
+			Messages: []model.Message{
+				{Role: "user", Text: "Investigate pgbouncer timeout spikes", Time: at},
+				{Role: "assistant", Text: "Report sent to caller via send_message.", Time: at.Add(time.Minute)},
+			},
+		}
+		title, agentTitle := sessionRowTitle(s)
+		if title != "Investigate pgbouncer timeout spikes" || agentTitle {
+			t.Fatalf("sessionRowTitle() = (%q, %v), want user turn with agentTitle=false", title, agentTitle)
+		}
+	})
+
+	t.Run("boilerplate-only session falls back to borrowed harness title", func(t *testing.T) {
+		s := model.Session{
+			ID:      "sub-only-boiler",
+			Harness: "antigravity",
+			Messages: []model.Message{
+				{Role: "assistant", Text: "Findings sent to caller via send_message.", Time: at},
+			},
+		}
+		title, agentTitle := sessionRowTitle(s)
+		if !TitleIsBorrowed(title) || agentTitle {
+			t.Fatalf("sessionRowTitle() = (%q, %v), want borrowed harness output title", title, agentTitle)
+		}
+	})
+
+	t.Run("human question about send_message is preserved", func(t *testing.T) {
+		s := model.Session{
+			ID:      "human-q",
+			Harness: "antigravity",
+			Messages: []model.Message{
+				{Role: "user", Text: "how do I send a reply via send_message?", Time: at},
+			},
+		}
+		title, agentTitle := sessionRowTitle(s)
+		if title != "how do I send a reply via send_message?" || agentTitle {
+			t.Fatalf("sessionRowTitle() = (%q, %v), want human question preserved", title, agentTitle)
+		}
+	})
+
+	t.Run("user turn matching boilerplate phrase is never filtered or marked AgentTitle", func(t *testing.T) {
+		s := model.Session{
+			ID:      "human-exact",
+			Harness: "antigravity",
+			Messages: []model.Message{
+				{Role: "user", Text: "Report sent to caller via send_message.", Time: at},
+				{Role: "assistant", Text: "That string comes from subagent handback.", Time: at.Add(time.Second)},
+			},
+		}
+		title, agentTitle := sessionRowTitle(s)
+		if title != "Report sent to caller via send_message." || agentTitle {
+			t.Fatalf("sessionRowTitle() = (%q, %v), want exact user prompt with agentTitle=false", title, agentTitle)
+		}
+	})
+
+	t.Run("questions and declarative debugging lines are not filtered", func(t *testing.T) {
+		for _, text := range []string{
+			"Report sent to caller?",
+			"fix bug where status was delivered via send_message after timeout",
+			"investigate why report was sent via send_message twice",
+		} {
+			if isClosingBoilerplateTitle(text) {
+				t.Errorf("isClosingBoilerplateTitle(%q) = true, want false", text)
+			}
+		}
+		for _, text := range []string{
+			"Report sent to caller via send_message.",
+			"Findings delivered to coordinator via send_message.",
+			"Done — sent to parent via send_message.",
+		} {
+			if !isClosingBoilerplateTitle(text) {
+				t.Errorf("isClosingBoilerplateTitle(%q) = false, want true", text)
+			}
+		}
+	})
+
+	t.Run("retitleWrappedPaste clears boilerplate title on rebuild", func(t *testing.T) {
+		s := model.Session{
+			ID:         "sub-rebuild",
+			Harness:    "antigravity",
+			Title:      "Report sent to caller via send_message.",
+			AgentTitle: true,
+		}
+		retitleWrappedPaste(&s)
+		if s.Title != "" || s.AgentTitle {
+			t.Fatalf("retitleWrappedPaste kept boilerplate title: %+v", s)
+		}
+	})
+}
+
 // Taking whichever line sat first in the file disagreed with the import path,
 // which orders by time — so one store titled locally and the same store
 // imported elsewhere could disagree (#769).
