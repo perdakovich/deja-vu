@@ -133,6 +133,9 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 		if !ok || o.ExcludeSessions[meta.ID] || o.CutRecord(meta.ID, r.Time) {
 			return
 		}
+		if !sessionIDPrefixMatches(meta, o.Session) {
+			return
+		}
 		if o.Harness != "" && !harnessMatches(meta.Harness, o.Harness) {
 			return
 		}
@@ -187,6 +190,9 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 			if !ok || metaIgnoredOrExcluded(pol, excluded, meta) || o.ExcludeSessions[meta.ID] {
 				return false
 			}
+			if !sessionIDPrefixMatches(meta, o.Session) {
+				return false
+			}
 			if o.Harness != "" && !harnessMatches(meta.Harness, o.Harness) {
 				return false
 			}
@@ -206,7 +212,9 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 			roles = nil
 			keepKey = nil
 		}
-		if err := eachRecordInRolesWhere(filepath.Join(dir, "records.bin"), tablesFromManifest(m), roles, keepKey, func(r Record) {
+		recordsPath := filepath.Join(dir, "records.bin")
+		tbl := tablesFromManifest(m)
+		onRecord := func(r Record) {
 			if wholeLogScanned != nil {
 				wholeLogScanned()
 			}
@@ -215,8 +223,48 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 			} else {
 				misses++
 			}
-		}); err != nil {
-			return nil, 0, err
+		}
+		// When manifest filters narrow the candidate set to a small handful of
+		// sessions (such as `session:<prefix> \` where queryKeys is empty),
+		// read only those sessions via recoffsets.bin instead of scanning the
+		// entire records.bin log.
+		addressed := false
+		if wholeLogScanned == nil && len(m.Sessions) > 0 {
+			const addressedScanMaxSessions = 64
+			var wantKeys map[string]bool
+			tooMany := false
+			for k := range m.Sessions {
+				if !keepKey(k) {
+					continue
+				}
+				if len(wantKeys) >= addressedScanMaxSessions {
+					tooMany = true
+					break
+				}
+				if wantKeys == nil {
+					wantKeys = make(map[string]bool, 8)
+				}
+				wantKeys[k] = true
+			}
+			if !tooMany {
+				addressed = true
+				if len(wantKeys) == 0 {
+					f, openErr := openRecordFile(recordsPath, tbl)
+					if openErr != nil {
+						return nil, 0, openErr
+					}
+					_ = f.Close()
+					return nil, 0, nil
+				}
+				if scanErr := eachRecordForKeysInRoles(recordsPath, tbl, wantKeys, roles, onRecord); scanErr != nil {
+					return nil, 0, scanErr
+				}
+			}
+		}
+		if !addressed {
+			if scanErr := eachRecordInRolesWhere(recordsPath, tbl, roles, keepKey, onRecord); scanErr != nil {
+				return nil, 0, scanErr
+			}
 		}
 	}
 	out := make([]model.Session, 0, len(by))
@@ -669,8 +717,18 @@ func fromMatches(sessionFrom, want string) bool {
 	return strings.EqualFold(sessionFrom, want)
 }
 
+func sessionIDPrefixMatches(meta SessionMeta, want string) bool {
+	if want == "" {
+		return true
+	}
+	return strings.HasPrefix(meta.ID, want) || (meta.OrigID != "" && strings.HasPrefix(meta.OrigID, want))
+}
+
 func sessionMetaMatches(meta SessionMeta, o query.Options) bool {
 	if o.ExcludeSessions[meta.ID] {
+		return false
+	}
+	if !sessionIDPrefixMatches(meta, o.Session) {
 		return false
 	}
 	if o.Harness != "" && !harnessMatches(meta.Harness, o.Harness) {

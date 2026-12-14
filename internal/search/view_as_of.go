@@ -89,6 +89,204 @@ var (
 	rePortSlot         = regexp.MustCompile(`(?i)\bport\s*(?:=|:|to|on|is|at)?\s*(\d{2,5})\b`)
 )
 
+// harnessCloseTagPrefixes lists every closing tag handled by
+// digest.StripClosedHarnessBlocks (harnessBlockTags + user_query + instructions).
+var harnessCloseTagPrefixes = []string{
+	"task-notification", "system-reminder", "teammate-message",
+	"local-command-", "command-", "bash-",
+	"environment_context", "user_instructions", "permissions instructions",
+	"skill-context", "meta", "hook_result", "hook_context", "deja-recall",
+	"attached_files", "additional_data", "user_query", "instructions",
+}
+
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasPrefixFoldASCII(s, prefixLower string) bool {
+	if len(s) < len(prefixLower) {
+		return false
+	}
+	for i := range len(prefixLower) {
+		if asciiLowerByte(s[i]) != prefixLower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII finds needleLower (pure lowercase ASCII) in s ignoring ASCII
+// case without allocating a lowercased copy of s. Uses SIMD strings.IndexByte
+// bounded to the next lowercase hit so rare letters skip kilobytes per call
+// and frequent letters never rescan the tail for uppercase.
+func indexFoldASCII(s, needleLower string) int {
+	n := len(needleLower)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	first := needleLower[0]
+	isLetter := first >= 'a' && first <= 'z'
+	hiFirst := first - ('a' - 'A')
+	limit := len(s) - n
+	off := 0
+	for off <= limit {
+		window := s[off : limit+1]
+		var step int
+		if isLetter {
+			loIdx := strings.IndexByte(window, first)
+			if loIdx == 0 {
+				step = 0
+			} else {
+				hiWindow := window
+				if loIdx > 0 {
+					hiWindow = window[:loIdx]
+				}
+				hiIdx := strings.IndexByte(hiWindow, hiFirst)
+				if hiIdx >= 0 {
+					step = hiIdx
+				} else if loIdx >= 0 {
+					step = loIdx
+				} else {
+					return -1
+				}
+			}
+		} else {
+			step = strings.IndexByte(window, first)
+			if step < 0 {
+				return -1
+			}
+		}
+		i := off + step
+		matched := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+		off = i + 1
+	}
+	return -1
+}
+
+func containsFoldASCII(s, needleLower string) bool {
+	return indexFoldASCII(s, needleLower) >= 0
+}
+
+// containsWordPrefixFoldASCII matches textContainsWordPrefix(lower(s), prefixLower)
+// for pure lowercase ASCII prefixLower without allocating a lowercased copy of s.
+func containsWordPrefixFoldASCII(s, prefixLower string) bool {
+	if prefixLower == "" {
+		return false
+	}
+	off := 0
+	for off < len(s) {
+		idx := indexFoldASCII(s[off:], prefixLower)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if pos == 0 {
+			return true
+		}
+		if b := s[pos-1]; b < utf8.RuneSelf {
+			if !isASCIIAlphaNum(b) {
+				return true
+			}
+		} else {
+			prev, _ := utf8.DecodeLastRuneInString(s[:pos])
+			if !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
+				return true
+			}
+		}
+		off = pos + len(prefixLower)
+	}
+	return false
+}
+
+func mayHaveClosedHarnessBlock(s string) bool {
+	off := 0
+	for off < len(s) {
+		idx := strings.Index(s[off:], "</")
+		if idx < 0 {
+			return false
+		}
+		p := off + idx + 2
+		for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+			p++
+		}
+		rem := s[p:]
+		for _, tag := range harnessCloseTagPrefixes {
+			if hasPrefixFoldASCII(rem, tag) {
+				return true
+			}
+		}
+		off = p
+	}
+	return false
+}
+
+func mayHaveBareHarnessTag(s string) bool {
+	off := 0
+	for off < len(s) {
+		idx := strings.IndexByte(s[off:], '<')
+		if idx < 0 {
+			return false
+		}
+		p := off + idx + 1
+		if p < len(s) && s[p] == '/' {
+			p++
+		}
+		rem := s[p:]
+		if hasPrefixFoldASCII(rem, "task-notification") ||
+			hasPrefixFoldASCII(rem, "deja-recall") ||
+			hasPrefixFoldASCII(rem, "system-reminder") {
+			return true
+		}
+		off = p
+	}
+	return false
+}
+
+func mayHaveSnippetBoilerplate(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.IndexByte(s, '<') >= 0 && (mayHaveClosedHarnessBlock(s) || mayHaveBareHarnessTag(s)) {
+		return true
+	}
+	if strings.IndexByte(s, '[') >= 0 &&
+		(containsFoldASCII(s, "some output was dropped") || containsFoldASCII(s, "output truncated")) {
+		return true
+	}
+	if containsFoldASCII(s, "output was truncated") {
+		return true
+	}
+	return containsFoldASCII(s, "task description:")
+}
+
 // stripSnippetBoilerplate removes harness truncation and wrapper notices before
 // token overlap or subject extraction so boilerplate never inflates or masks
 // real semantic overlap.
@@ -96,27 +294,31 @@ func stripSnippetBoilerplate(s string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.ContainsRune(s, '<') {
-		s = digest.StripClosedHarnessBlocks(s)
-		s = reBareHarnessTag.ReplaceAllString(s, " ")
+	if strings.IndexByte(s, '<') >= 0 {
+		if mayHaveClosedHarnessBlock(s) {
+			s = digest.StripClosedHarnessBlocks(s)
+		}
+		if mayHaveBareHarnessTag(s) {
+			s = reBareHarnessTag.ReplaceAllString(s, " ")
+		}
 	}
-	if strings.ContainsRune(s, '[') {
+	if strings.IndexByte(s, '[') >= 0 &&
+		(containsFoldASCII(s, "some output was dropped") || containsFoldASCII(s, "output truncated")) {
 		s = reBracketDropped.ReplaceAllString(s, " ")
 	}
-	if strings.Contains(strings.ToLower(s), "truncated") {
+	if containsFoldASCII(s, "output was truncated") {
 		s = reToolTruncNotice.ReplaceAllString(s, " ")
 	}
-	if strings.Contains(strings.ToLower(s), "task description:") {
+	if containsFoldASCII(s, "task description:") {
 		s = reTaskDescPrefix.ReplaceAllString(s, " ")
 	}
 	return s
 }
 
-func snippetWordSet(h Hit) map[string]bool {
+func snippetWordSetFromClean(cleanSnips, lowSnips []string) map[string]bool {
 	set := map[string]bool{}
-	for _, sn := range h.Snippets {
-		cleaned := stripSnippetBoilerplate(sn)
-		for raw := range strings.FieldsSeq(lower(cleaned)) {
+	for idx, low := range lowSnips {
+		for raw := range strings.FieldsSeq(low) {
 			w := strings.TrimFunc(raw, func(r rune) bool {
 				return unicode.IsPunct(r) || unicode.IsSymbol(r)
 			})
@@ -128,11 +330,25 @@ func snippetWordSet(h Hit) map[string]bool {
 				set[w] = true
 			}
 		}
-		for _, b := range cjkfold.Bigrams(cleaned) {
+		for _, b := range cjkfold.Bigrams(cleanSnips[idx]) {
 			set[b] = true
 		}
 	}
 	return set
+}
+
+func snippetWordSet(h Hit) map[string]bool {
+	if len(h.Snippets) == 0 {
+		return map[string]bool{}
+	}
+	cleanSnips := make([]string, len(h.Snippets))
+	lowSnips := make([]string, len(h.Snippets))
+	for i, sn := range h.Snippets {
+		c := stripSnippetBoilerplate(sn)
+		cleanSnips[i] = c
+		lowSnips[i] = lower(c)
+	}
+	return snippetWordSetFromClean(cleanSnips, lowSnips)
 }
 
 // viewAsOfStem computes a conservative ASCII word stem for >=5-char English
@@ -196,31 +412,137 @@ func textContainsWordPrefix(low, prefix string) bool {
 	return false
 }
 
-func hitHolds(h Hit, term string) bool {
-	if sessionHolds(h.Session, term) {
-		return true
-	}
-	for _, sn := range h.Snippets {
-		if strings.Contains(lower(stripSnippetBoilerplate(sn)), term) {
-			return true
+type queryTermSpec struct {
+	term       string
+	stem       string
+	stemPrefix bool
+	ascii      bool
+	cjkFolded  string
+	checkCJK   bool
+}
+
+func buildQueryTermSpecs(qTerms []string) []queryTermSpec {
+	specs := make([]queryTermSpec, len(qTerms))
+	for i, t := range qTerms {
+		ascii := isASCIIString(t)
+		var ft string
+		var checkCJK bool
+		if !ascii {
+			ft = cjkfold.String(t)
+			checkCJK = ft != t || cjkfold.HasCJK(t)
+		}
+		stem := viewAsOfStem(t)
+		specs[i] = queryTermSpec{
+			term:       t,
+			stem:       stem,
+			stemPrefix: stem != "" && strings.HasPrefix(t, stem),
+			ascii:      ascii,
+			cjkFolded:  ft,
+			checkCJK:   checkCJK,
 		}
 	}
-	if stem := viewAsOfStem(term); stem != "" {
-		for _, sn := range h.Snippets {
-			if textContainsWordPrefix(lower(stripSnippetBoilerplate(sn)), stem) {
-				return true
+	return specs
+}
+
+// evalHitQueryTerms evaluates all query terms for one hit in a single pass
+// over precomputed lowered snippets and (only for terms still unmatched) a
+// single pass over h.Session.Messages with zero-alloc SIMD ASCII scanning.
+func evalHitQueryTerms(h Hit, lowSnips []string, specs []queryTermSpec) map[string]bool {
+	m := make(map[string]bool, len(specs))
+	rem := make([]queryTermSpec, 0, len(specs))
+	for _, sp := range specs {
+		matched := false
+		for _, ls := range lowSnips {
+			if strings.Contains(ls, sp.term) || (sp.stem != "" && textContainsWordPrefix(ls, sp.stem)) {
+				matched = true
+				break
 			}
 		}
-		for _, m := range h.Session.Messages {
-			if m.Role == "wrote" {
-				continue
-			}
-			if textContainsWordPrefix(lower(stripSnippetBoilerplate(m.Text)), stem) {
-				return true
-			}
+		if matched {
+			m[sp.term] = true
+		} else {
+			rem = append(rem, sp)
 		}
 	}
-	return false
+	if len(rem) == 0 || len(h.Session.Messages) == 0 {
+		return m
+	}
+	for _, msg := range h.Session.Messages {
+		if len(rem) == 0 {
+			break
+		}
+		txt := msg.Text
+		if txt == "" {
+			continue
+		}
+		var lowMsg, cjkMsg, cleanMsg string
+		var lowReady, cjkReady, cleanReady bool
+		var hasCloseTag, closeTagChecked bool
+		isWrote := msg.Role == "wrote"
+		nextRem := rem[:0]
+		for _, sp := range rem {
+			hit := false
+			stemPresent := true
+			if sp.ascii {
+				if sp.stemPrefix {
+					// When stem is a prefix of term (all ASCII stems except -ied -> -y),
+					// a single scan for stem short-circuits both exact and stem checks
+					// when absent from txt.
+					if !containsFoldASCII(txt, sp.stem) {
+						stemPresent = false
+					} else {
+						hit = containsFoldASCII(txt, sp.term)
+					}
+				} else {
+					hit = containsFoldASCII(txt, sp.term)
+				}
+			} else {
+				if !lowReady {
+					lowMsg = lower(txt)
+					lowReady = true
+				}
+				if strings.Contains(lowMsg, sp.term) {
+					hit = true
+				} else if sp.checkCJK {
+					if !cjkReady {
+						cjkMsg = cjkfold.String(lowMsg)
+						cjkReady = true
+					}
+					hit = strings.Contains(cjkMsg, sp.cjkFolded)
+				}
+			}
+			if !hit && !isWrote && sp.stem != "" {
+				// Only inspect boilerplate when raw txt actually contains the stem
+				// (or has a closing harness tag `</` whose removal could join words).
+				needCheck := stemPresent
+				if !needCheck {
+					if !closeTagChecked {
+						hasCloseTag = strings.Contains(txt, "</")
+						closeTagChecked = true
+					}
+					needCheck = hasCloseTag
+				}
+				if needCheck {
+					if !cleanReady && mayHaveSnippetBoilerplate(txt) {
+						cleanMsg = stripSnippetBoilerplate(txt)
+						cleanReady = true
+					}
+					if cleanReady {
+						hit = containsWordPrefixFoldASCII(cleanMsg, sp.stem)
+					} else if stemPresent {
+						hit = containsWordPrefixFoldASCII(txt, sp.stem)
+					}
+				}
+			}
+			if hit {
+				m[sp.term] = true
+			} else {
+				nextRem = append(nextRem, sp)
+			}
+		}
+		rem = nextRem
+	}
+	return m
 }
 
 func isWebChatHarness(h string) bool {
@@ -320,8 +642,7 @@ func addSlot(dst map[string]map[string]bool, k, v string) {
 	dst[k][v] = true
 }
 
-func extractSlotsFromText(dst map[string]map[string]bool, text string) {
-	text = stripSnippetBoilerplate(text)
+func extractSlotsFromCleanText(dst map[string]map[string]bool, text string) {
 	if len(text) > 16384 {
 		text = text[:16384]
 	}
@@ -338,10 +659,14 @@ func extractSlotsFromText(dst map[string]map[string]bool, text string) {
 	}
 }
 
-func extractConfigSlots(h Hit) map[string]map[string]bool {
+func extractSlotsFromText(dst map[string]map[string]bool, text string) {
+	extractSlotsFromCleanText(dst, stripSnippetBoilerplate(text))
+}
+
+func extractConfigSlotsWithCleanSnips(h Hit, cleanSnips []string) map[string]map[string]bool {
 	slots := map[string]map[string]bool{}
-	for _, sn := range h.Snippets {
-		extractSlotsFromText(slots, sn)
+	for _, sn := range cleanSnips {
+		extractSlotsFromCleanText(slots, sn)
 	}
 	budget := 32768
 	for _, m := range h.Session.Messages {
@@ -400,9 +725,12 @@ func sessionHasFailedCommand(s model.Session) bool {
 		if m.Role != "command" && m.Role != roleToolOutput {
 			continue
 		}
-		low := lower(m.Text)
+		txt := m.Text
+		if containsFoldASCII(txt, "exit status 0") || containsFoldASCII(txt, "exit code 0") {
+			continue
+		}
 		for _, cue := range failedCommandCues {
-			if strings.Contains(low, cue) && !strings.Contains(low, "exit status 0") && !strings.Contains(low, "exit code 0") {
+			if containsFoldASCII(txt, cue) {
 				return true
 			}
 		}
@@ -426,9 +754,8 @@ var stateUpdateCues = []string{
 	"заменили", "теперь ", "сейчас ", "в итоге",
 }
 
-func hasStateUpdateCue(h Hit) bool {
-	for _, sn := range h.Snippets {
-		low := lower(stripSnippetBoilerplate(sn))
+func hasStateUpdateCueInLowSnips(lowSnips []string) bool {
+	for _, low := range lowSnips {
 		for _, cue := range stateUpdateCues {
 			if strings.Contains(low, cue) {
 				return true
@@ -463,6 +790,21 @@ func hasCurrentStateCue(q string) bool {
 	return false
 }
 
+type viewAsOfHitCache struct {
+	cleanSnips            []string
+	lowSnips              []string
+	snips                 map[string]bool
+	holds                 map[string]bool
+	slots                 map[string]map[string]bool
+	slotsComputed         bool
+	stateCue              bool
+	stateCueComputed      bool
+	failedCmd             bool
+	failedCmdComputed     bool
+	settledRepair         bool
+	settledRepairComputed bool
+}
+
 // promoteLatestInCluster promotes the newest authoritative superseder into the
 // leading slot held by an earlier pass it directly supersedes across 4
 // deterministic channels (HEAD survival, config-slot mutation, gave-up repair,
@@ -470,34 +812,65 @@ func hasCurrentStateCue(q string) bool {
 func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 	n := min(len(hits), earlierAttemptWindow)
 	qTerms := viewAsOfQueryTerms(queryStr)
+	qSpecs := buildQueryTermSpecs(qTerms)
 	repoRoot := cwdRepo()
 	queryHasCurrCue := hasCurrentStateCue(queryStr)
 
-	// Precompute per-hit query term membership, page-local DF, and snippets;
-	// config slots are extracted lazily only when a pair reaches Channel 2.
+	// Precompute per-hit cleaned/lowered snippets, word sets, query term
+	// membership, and page-local DF in a single pass; config slots, state cues,
+	// and repair/failure signals are memoized lazily per hit.
 	df := make(map[string]int, len(qTerms))
-	holds := make([]map[string]bool, n)
-	snips := make([]map[string]bool, n)
-	slots := make([]map[string]map[string]bool, n)
-	slotsComputed := make([]bool, n)
+	cache := make([]viewAsOfHitCache, n)
 	slotAt := func(idx int) map[string]map[string]bool {
-		if !slotsComputed[idx] {
-			slots[idx] = extractConfigSlots(hits[idx])
-			slotsComputed[idx] = true
+		c := &cache[idx]
+		if !c.slotsComputed {
+			c.slots = extractConfigSlotsWithCleanSnips(hits[idx], c.cleanSnips)
+			c.slotsComputed = true
 		}
-		return slots[idx]
+		return c.slots
+	}
+	stateCueAt := func(idx int) bool {
+		c := &cache[idx]
+		if !c.stateCueComputed {
+			c.stateCue = hasStateUpdateCueInLowSnips(c.lowSnips)
+			c.stateCueComputed = true
+		}
+		return c.stateCue
+	}
+	failedCmdAt := func(idx int) bool {
+		c := &cache[idx]
+		if !c.failedCmdComputed {
+			c.failedCmd = sessionHasFailedCommand(hits[idx].Session)
+			c.failedCmdComputed = true
+		}
+		return c.failedCmd
+	}
+	settledRepairAt := func(idx int) bool {
+		c := &cache[idx]
+		if !c.settledRepairComputed {
+			c.settledRepair = sessionHasSettledRepair(hits[idx].Session)
+			c.settledRepairComputed = true
+		}
+		return c.settledRepair
 	}
 	for i := range n {
-		snips[i] = snippetWordSet(hits[i])
-		if len(qTerms) > 0 {
-			m := make(map[string]bool, len(qTerms))
-			for _, t := range qTerms {
-				if hitHolds(hits[i], t) {
-					m[t] = true
-					df[t]++
-				}
+		snipsLen := len(hits[i].Snippets)
+		cleanSnips := make([]string, snipsLen)
+		lowSnips := make([]string, snipsLen)
+		for k, sn := range hits[i].Snippets {
+			cleaned := stripSnippetBoilerplate(sn)
+			cleanSnips[k] = cleaned
+			lowSnips[k] = lower(cleaned)
+		}
+		cache[i].cleanSnips = cleanSnips
+		cache[i].lowSnips = lowSnips
+		cache[i].snips = snippetWordSetFromClean(cleanSnips, lowSnips)
+		if len(qSpecs) > 0 {
+			m := evalHitQueryTerms(hits[i], lowSnips, qSpecs)
+			for t := range m {
+				df[t]++
 			}
-			holds[i] = m
+			cache[i].holds = m
 		}
 	}
 
@@ -534,13 +907,13 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		if cand.Session.Updated.After(now) && cand.Session.Updated.UTC().Format("2006-01-02") != now.UTC().Format("2006-01-02") {
 			return false
 		}
-		ov := snippetOverlap(snips[i], snips[j])
+		ov := snippetOverlap(cache[i].snips, cache[j].snips)
 		sharedFile := sharedTouchedTarget(stale.Session, cand.Session)
 		markedByCand := stale.SupersededBy != "" && stale.SupersededBy == cand.Session.ID
 
 		// Score & marathon parity gate (relaxed for concise updates vs verbose marathons;
 		// TierRelevance uses countdown ranks as Score, so allow top-10 relevance candidates).
-		hasStateCue := queryHasCurrCue || hasStateUpdateCue(cand)
+		hasStateCue := queryHasCurrCue || stateCueAt(j)
 		if j > i {
 			if stale.Tier == TierRelevance {
 				if j >= min(10, n) {
@@ -591,7 +964,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 			for _, t := range evalTerms {
 				w2 := termWeight[t] * termWeight[t]
 				denW2 += w2
-				if holds[j][t] {
+				if cache[j].holds[t] {
 					matchedCount++
 					numW2 += w2
 					if df[t] <= specificDFCap {
@@ -618,7 +991,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 					hasSpecific = true
 				}
 			}
-			rareOK := holds[j][evalTerms[0]] || (len(evalTerms) >= 3 && holds[j][evalTerms[1]] && matchedCount >= len(evalTerms)-1)
+			rareOK := cache[j].holds[evalTerms[0]] || (len(evalTerms) >= 3 && cache[j].holds[evalTerms[1]] && matchedCount >= len(evalTerms)-1)
 			if !rareOK || !hasSpecific {
 				return false
 			}
@@ -643,7 +1016,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		if stale.Session.GaveUp && !cand.Session.GaveUp && (sharedFile || ov >= 0.12 || len(staleMatched) >= 1) {
 			return true
 		}
-		if sessionHasFailedCommand(stale.Session) && sessionHasSettledRepair(cand.Session) && (sharedFile || ov >= 0.15) {
+		if (sharedFile || ov >= 0.15) && failedCmdAt(i) && settledRepairAt(j) {
 			return true
 		}
 		// Channel 4: IDF-squared subject-anchor coverage + content/state gate.
@@ -681,7 +1054,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		// Collect query terms held by stale (already ordered rarest-first).
 		var staleMatched []string
 		for _, t := range qTerms {
-			if holds[i][t] {
+			if cache[i].holds[t] {
 				staleMatched = append(staleMatched, t)
 			}
 		}
@@ -742,10 +1115,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		stale.Score, stale.LexRaw = loScore, loLex
 		hits[i] = latest
 		hits[bestIdx] = stale
-		holds[i], holds[bestIdx] = holds[bestIdx], holds[i]
-		snips[i], snips[bestIdx] = snips[bestIdx], snips[i]
-		slots[i], slots[bestIdx] = slots[bestIdx], slots[i]
-		slotsComputed[i], slotsComputed[bestIdx] = slotsComputed[bestIdx], slotsComputed[i]
+		cache[i], cache[bestIdx] = cache[bestIdx], cache[i]
 		promoted[clusterID(latest.Session.Project, latest.Session.ID)] = true
 	}
 	// In ViewAsOf mode, a hit should only carry "[earlier attempt]" when its

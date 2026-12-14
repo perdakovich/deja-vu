@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/vshulcz/deja-vu/internal/vault"
@@ -200,32 +201,272 @@ func openBucketDir(p string) ([]bucketEntry, *indexBlobFile, error) {
 	return entries, f, nil
 }
 
-// readBucketDir parses the directory of the bucket file f, just opened, which
-// fi describes. f is left open.
-func readBucketDir(f io.ReaderAt, fi os.FileInfo) ([]bucketEntry, error) {
-	bucketDirReads.Add(1)
-	var plainSize int64
+// bucketReaderPool reuses 4 KiB bufio.Readers across bucket directory parses.
+var bucketReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReader(nil)
+	},
+}
+
+// bucketArenaPool reuses temporary byte arenas during bucket directory parsing
+// so reading hundreds of buckets does not churn transient heap buffers.
+var bucketArenaPool = sync.Pool{}
+
+const maxPooledBucketArena = 4 << 20
+
+func getBucketArena(wantCap int) []byte {
+	if p := bucketArenaPool.Get(); p != nil {
+		b := *(p.(*[]byte)) //nolint:forcetypeassert // pool holds only *[]byte
+		if cap(b) >= wantCap {
+			return b[:0]
+		}
+	}
+	return make([]byte, 0, wantCap)
+}
+
+func putBucketArena(b []byte) {
+	if cap(b) == 0 || cap(b) > maxPooledBucketArena {
+		return
+	}
+	b = b[:0]
+	bucketArenaPool.Put(&b)
+}
+
+// compactBucketEntry packs one bucket directory entry without Go pointers so
+// Go's GC marks the slice noscan (zero per-token pointer scanning overhead)
+// and halves per-entry memory compared to bucketEntry (16 B vs 32 B).
+type compactBucketEntry struct {
+	off    uint64
+	n      uint32
+	tokEnd uint32
+}
+
+// compactBucketDir stores one bucket file's directory in a single contiguous
+// token slab plus a pointer-free entry slice. Entry i's token is
+// slab[start:entries[i].tokEnd] where start = 0 for i == 0 else entries[i-1].tokEnd.
+type compactBucketDir struct {
+	path    string
+	stat    os.FileInfo
+	slab    string
+	entries []compactBucketEntry
+}
+
+func (d compactBucketDir) token(i int) string {
+	var start uint32
+	if i > 0 {
+		start = d.entries[i-1].tokEnd
+	}
+	return d.slab[start:d.entries[i].tokEnd]
+}
+
+func (d compactBucketDir) toBucketDir() bucketDir {
+	out := make([]bucketEntry, len(d.entries))
+	var start uint32
+	for i, e := range d.entries {
+		out[i] = bucketEntry{
+			tok: d.slab[start:e.tokEnd],
+			off: e.off,
+			n:   e.n,
+		}
+		start = e.tokEnd
+	}
+	return bucketDir{path: d.path, stat: d.stat, entries: out}
+}
+
+func compactFromBucketDir(bd bucketDir) (compactBucketDir, bool) {
+	if bd.entries == nil {
+		return compactBucketDir{}, false
+	}
+	if len(bd.entries) == 0 {
+		return compactBucketDir{path: bd.path, stat: bd.stat, entries: []compactBucketEntry{}}, true
+	}
+	total := 0
+	for _, e := range bd.entries {
+		total += len(e.tok)
+	}
+	if uint64(total) > math.MaxUint32 {
+		return compactBucketDir{}, false
+	}
+	arena := getBucketArena(total)
+	entries := make([]compactBucketEntry, len(bd.entries))
+	for i, e := range bd.entries {
+		arena = append(arena, e.tok...)
+		entries[i] = compactBucketEntry{
+			off:    e.off,
+			n:      e.n,
+			tokEnd: uint32(len(arena)), //nolint:gosec // checked <= math.MaxUint32 above
+		}
+	}
+	slab := string(arena)
+	putBucketArena(arena)
+	return compactBucketDir{
+		path:    bd.path,
+		stat:    bd.stat,
+		slab:    slab,
+		entries: entries,
+	}, true
+}
+
+func bucketPlainSize(f io.ReaderAt, fi os.FileInfo) (int64, error) {
 	switch bf := f.(type) {
 	case *indexBlobFile:
 		switch {
 		case bf.sealed:
-			plainSize = int64(len(bf.plain))
+			return int64(len(bf.plain)), nil
 		case fi != nil:
-			plainSize = fi.Size()
+			return fi.Size(), nil
 		default:
-			var err error
-			plainSize, err = bf.PlainSize()
-			if err != nil {
-				return nil, err
-			}
+			return bf.PlainSize()
 		}
 	default:
 		if fi != nil {
-			plainSize = fi.Size()
+			return fi.Size(), nil
 		}
+		return 0, nil
 	}
-	r := bufio.NewReader(io.NewSectionReader(f, 0, plainSize))
-	return parseBucketDir(r, uint64(plainSize))
+}
+
+func openCompactBucketDir(p string) (string, []compactBucketEntry, *indexBlobFile, error) {
+	f, err := openIndexBlobFile(p)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return "", nil, nil, err
+	}
+	slab, entries, err := readCompactBucketDir(f, fi)
+	if err != nil {
+		_ = f.Close()
+		return "", nil, nil, err
+	}
+	return slab, entries, f, nil
+}
+
+func readCompactBucketDir(f io.ReaderAt, fi os.FileInfo) (string, []compactBucketEntry, error) {
+	bucketDirReads.Add(1)
+	plainSize, err := bucketPlainSize(f, fi)
+	if err != nil {
+		return "", nil, err
+	}
+	br := bucketReaderPool.Get().(*bufio.Reader) //nolint:forcetypeassert // pool holds only *bufio.Reader
+	br.Reset(io.NewSectionReader(f, 0, plainSize))
+	slab, entries, perr := parseCompactBucketDir(br, uint64(plainSize)) //nolint:gosec // plainSize is non-negative
+	br.Reset(nil)
+	bucketReaderPool.Put(br)
+	return slab, entries, perr
+}
+
+func parseCompactBucketDir(r *bufio.Reader, fileSize uint64) (string, []compactBucketEntry, error) {
+	var magicBuf [8]byte
+	magic := magicBuf[:len(bucketMagic)]
+	if _, err := io.ReadFull(r, magic); err != nil {
+		return "", nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
+	}
+	if !bytes.Equal(magic, bucketMagic) {
+		return "", nil, fmt.Errorf("%w: %s", errCorruptIndex, wrongBucketFormat(magic))
+	}
+	count, err := binary.ReadUvarint(r)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
+	}
+	if count > fileSize/2 {
+		return "", nil, fmt.Errorf("%w: bucket directory claims %d entries in %d bytes", errCorruptIndex, count, fileSize)
+	}
+	if count == 0 {
+		return "", []compactBucketEntry{}, nil
+	}
+	dirLen := uint64(len(bucketMagic)) + uint64(uvarintLen(count)) //nolint:gosec // lengths are non-negative
+	if dirLen > fileSize {
+		return "", nil, fmt.Errorf("%w: bucket directory exceeds bucket size %d", errCorruptIndex, fileSize)
+	}
+	remBytes := fileSize - dirLen
+	entries := make([]compactBucketEntry, count)
+	arenaCap := int(min(remBytes, max(count*16, 64))) //nolint:gosec // bounded by fileSize
+	arena := getBucketArena(arenaCap)
+	defer func() { putBucketArena(arena) }()
+	for i := range count {
+		ln, rErr := binary.ReadUvarint(r)
+		if rErr != nil {
+			return "", nil, fmt.Errorf("%w: %w", errCorruptIndex, rErr)
+		}
+		lnVar := uint64(uvarintLen(ln)) //nolint:gosec // lengths are non-negative
+		if ln > fileSize || lnVar > fileSize-dirLen || ln > fileSize-dirLen-lnVar {
+			return "", nil, fmt.Errorf("%w: token length %d exceeds bucket size %d", errCorruptIndex, ln, fileSize)
+		}
+		start := len(arena)
+		need := start + int(ln) //nolint:gosec // bounded by fileSize above
+		if uint64(need) > math.MaxUint32 {
+			return "", nil, fmt.Errorf("%w: bucket token slab exceeds 4 GiB", errCorruptIndex)
+		}
+		if need > cap(arena) {
+			grow := min(uint64(max(cap(arena)*2, need)), remBytes) //nolint:gosec // non-negative slice lengths
+			next := make([]byte, start, grow)
+			copy(next, arena)
+			arena = next
+		}
+		arena = arena[:need]
+		if _, rErr = io.ReadFull(r, arena[start:need]); rErr != nil {
+			return "", nil, fmt.Errorf("%w: %w", errCorruptIndex, rErr)
+		}
+		size, sErr := binary.ReadUvarint(r)
+		if sErr != nil {
+			return "", nil, fmt.Errorf("%w: %w", errCorruptIndex, sErr)
+		}
+		if size > math.MaxUint32 || size > fileSize {
+			return "", nil, fmt.Errorf("%w: posting block of %d bytes in a %d byte bucket", errCorruptIndex, size, fileSize)
+		}
+		sizeVar := uint64(uvarintLen(size)) //nolint:gosec // lengths are non-negative
+		entryBytes := lnVar + ln + sizeVar
+		if entryBytes > fileSize-dirLen {
+			return "", nil, fmt.Errorf("%w: bucket directory exceeds bucket size %d", errCorruptIndex, fileSize)
+		}
+		dirLen += entryBytes
+		entries[i] = compactBucketEntry{off: ln, n: uint32(size), tokEnd: uint32(need)} //nolint:gosec // bounded above
+	}
+	pos := dirLen
+	live := entries[:0]
+	var prevEnd uint32
+	writePos := 0
+	for i := range entries {
+		start := prevEnd
+		end := entries[i].tokEnd
+		tokBytes := arena[start:end]
+		prevEnd = end
+		off := pos
+		if uint64(entries[i].n) > fileSize-pos {
+			return "", nil, fmt.Errorf("%w: posting block of %d bytes in a %d byte bucket", errCorruptIndex, entries[i].n, fileSize)
+		}
+		pos += uint64(entries[i].n)
+		if isBlankedWord(string(tokBytes)) {
+			continue
+		}
+		if writePos != int(start) {
+			copy(arena[writePos:], tokBytes)
+		}
+		writePos += len(tokBytes)
+		entries[i].off = off
+		entries[i].tokEnd = uint32(writePos) //nolint:gosec // writePos <= len(arena) <= math.MaxUint32
+		live = append(live, entries[i])
+	}
+	return string(arena[:writePos]), live, nil
+}
+
+// readBucketDir parses the directory of the bucket file f, just opened, which
+// fi describes. f is left open.
+func readBucketDir(f io.ReaderAt, fi os.FileInfo) ([]bucketEntry, error) {
+	bucketDirReads.Add(1)
+	plainSize, err := bucketPlainSize(f, fi)
+	if err != nil {
+		return nil, err
+	}
+	br := bucketReaderPool.Get().(*bufio.Reader) //nolint:forcetypeassert // pool holds only *bufio.Reader
+	br.Reset(io.NewSectionReader(f, 0, plainSize))
+	entries, perr := parseBucketDir(br, uint64(plainSize)) //nolint:gosec // plainSize is non-negative
+	br.Reset(nil)
+	bucketReaderPool.Put(br)
+	return entries, perr
 }
 
 func parseBucketDir(r *bufio.Reader, fileSize uint64) ([]bucketEntry, error) {
@@ -266,12 +507,13 @@ func parseBucketDir(r *bufio.Reader, fileSize uint64) ([]bucketEntry, error) {
 		return nil, fmt.Errorf("%w: bucket directory exceeds bucket size %d", errCorruptIndex, fileSize)
 	}
 	remBytes := fileSize - dirLen
-	arenaCap := min(remBytes, max(count*16, 64))
-	arena := make([]byte, 0, arenaCap)
+	arenaCap := int(min(remBytes, max(count*16, 64))) //nolint:gosec // bounded by fileSize
+	arena := getBucketArena(arenaCap)
+	defer func() { putBucketArena(arena) }()
 	for i := range count {
-		ln, err := binary.ReadUvarint(r)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
+		ln, rErr := binary.ReadUvarint(r)
+		if rErr != nil {
+			return nil, fmt.Errorf("%w: %w", errCorruptIndex, rErr)
 		}
 		lnVar := uint64(uvarintLen(ln)) //nolint:gosec // lengths are non-negative
 		if ln > fileSize || lnVar > fileSize-dirLen || ln > fileSize-dirLen-lnVar {
@@ -286,12 +528,12 @@ func parseBucketDir(r *bufio.Reader, fileSize uint64) ([]bucketEntry, error) {
 			arena = next
 		}
 		arena = arena[:need]
-		if _, err = io.ReadFull(r, arena[start:need]); err != nil {
-			return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
+		if _, rErr = io.ReadFull(r, arena[start:need]); rErr != nil {
+			return nil, fmt.Errorf("%w: %w", errCorruptIndex, rErr)
 		}
-		size, err := binary.ReadUvarint(r)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errCorruptIndex, err)
+		size, sErr := binary.ReadUvarint(r)
+		if sErr != nil {
+			return nil, fmt.Errorf("%w: %w", errCorruptIndex, sErr)
 		}
 		// MaxUint32 alone is not a bound: a bucket claiming four gigabytes for
 		// one token is an out-of-memory kill rather than a corrupt-index

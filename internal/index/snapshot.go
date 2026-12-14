@@ -190,6 +190,41 @@ func (s *snapshotStore) touchLocked(norm string) {
 	}
 }
 
+func (s *snapshotStore) touchLockedEvicted(norm string) []string {
+	if norm == "" {
+		return nil
+	}
+	for i, d := range s.order {
+		if d == norm {
+			if i == len(s.order)-1 {
+				return nil
+			}
+			copy(s.order[i:], s.order[i+1:])
+			s.order[len(s.order)-1] = norm
+			return nil
+		}
+	}
+	s.order = append(s.order, norm)
+	var evicted []string
+	for len(s.order) > maxCachedSnapshots {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		clearRCUManifest(oldest)
+		rotatePinnedDirRoot(oldest)
+		delete(s.byDir, oldest)
+		evicted = append(evicted, oldest)
+	}
+	return evicted
+}
+
+func dropEvictedDerivedCaches(dirs []string) {
+	for _, d := range dirs {
+		dropSubBucketDirCache(d)
+		dropRecordOffsetsCache(d)
+		dropTermDFCache(d)
+	}
+}
+
 func (s *snapshotStore) getOrCreateLocked(norm string) *indexSnapshot {
 	if norm == "" {
 		return &indexSnapshot{epoch: s.nextEpochLocked()}
@@ -224,14 +259,16 @@ func invalidateSnapshot(dir string) {
 	}
 	clearRCUManifest(norm)
 	rotatePinnedDirRoot(norm)
+	dropSubBucketDirCache(norm)
 	dropRecordOffsetsCache(norm)
 	dropTermDFCache(norm)
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
 	snap.clearAll()
 	snap.epoch = snapshots.nextEpochLocked()
-	snapshots.touchLocked(norm)
+	evicted := snapshots.touchLockedEvicted(norm)
 	snapshots.mu.Unlock()
+	dropEvictedDerivedCaches(evicted)
 }
 
 func invalidateDerivedSnapshot(dir string) {
@@ -239,14 +276,16 @@ func invalidateDerivedSnapshot(dir string) {
 	if norm == "" {
 		return
 	}
+	dropSubBucketDirCache(norm)
 	dropRecordOffsetsCache(norm)
 	dropTermDFCache(norm)
 	snapshots.mu.Lock()
 	snap := snapshots.getOrCreateLocked(norm)
 	snap.clearDerived()
 	snap.epoch = snapshots.nextEpochLocked()
-	snapshots.touchLocked(norm)
+	evicted := snapshots.touchLockedEvicted(norm)
 	snapshots.mu.Unlock()
+	dropEvictedDerivedCaches(evicted)
 }
 
 func moveSnapshot(tmp, dir string) {
@@ -256,12 +295,14 @@ func moveSnapshot(tmp, dir string) {
 	clearRCUManifest(dst)
 	rotatePinnedDirRoot(src)
 	rotatePinnedDirRoot(dst)
+	dropSubBucketDirCache(src)
+	dropSubBucketDirCache(dst)
 	dropRecordOffsetsCache(src)
 	dropRecordOffsetsCache(dst)
 	dropTermDFCache(src)
 	dropTermDFCache(dst)
 	snapshots.mu.Lock()
-	defer snapshots.mu.Unlock()
+	var evicted []string
 	var srcSnap *indexSnapshot
 	if src != "" {
 		srcSnap = snapshots.byDir[src]
@@ -270,21 +311,22 @@ func moveSnapshot(tmp, dir string) {
 			snapshots.order = slices.Delete(snapshots.order, i, i+1)
 		}
 	}
-	if dst == "" {
-		return
+	if dst != "" {
+		dstSnap := snapshots.getOrCreateLocked(dst)
+		dstSnap.clearAll()
+		if srcSnap != nil && srcSnap.manifestOK {
+			dstSnap.fi = srcSnap.fi
+			dstSnap.sessions = srcSnap.sessions
+			dstSnap.m = srcSnap.m
+			dstSnap.manifestOK = true
+			dstSnap.views = srcSnap.views
+			publishRCUManifest(dst, dstSnap.fi, dstSnap.sessions, dstSnap.m, dstSnap.views)
+		}
+		dstSnap.epoch = snapshots.nextEpochLocked()
+		evicted = snapshots.touchLockedEvicted(dst)
 	}
-	dstSnap := snapshots.getOrCreateLocked(dst)
-	dstSnap.clearAll()
-	if srcSnap != nil && srcSnap.manifestOK {
-		dstSnap.fi = srcSnap.fi
-		dstSnap.sessions = srcSnap.sessions
-		dstSnap.m = srcSnap.m
-		dstSnap.manifestOK = true
-		dstSnap.views = srcSnap.views
-		publishRCUManifest(dst, dstSnap.fi, dstSnap.sessions, dstSnap.m, dstSnap.views)
-	}
-	dstSnap.epoch = snapshots.nextEpochLocked()
-	snapshots.touchLocked(dst)
+	snapshots.mu.Unlock()
+	dropEvictedDerivedCaches(evicted)
 }
 
 func invalidateFixesFor(dir string) {
@@ -312,6 +354,7 @@ func invalidateAllFixes() {
 func resetAllSnapshots() {
 	clearRCUManifest("")
 	resetPinnedDirRoots()
+	resetSubBucketDirCache()
 	resetRecordOffsetsCache()
 	resetTermDFCache()
 	snapshots.mu.Lock()
@@ -393,15 +436,17 @@ func storeManifestAtEpoch(dir string, wantEpoch uint64, fi, si os.FileInfo, m Ma
 	warmFileIdentity(fi)
 	warmFileIdentity(si)
 	snapshots.mu.Lock()
-	defer snapshots.mu.Unlock()
 	snap := snapshots.byDir[norm]
 	if snap == nil || snap.epoch != wantEpoch {
+		snapshots.mu.Unlock()
 		return false
 	}
+	genChanged := false
 	if snap.manifestOK && (!sameGeneration(snap.fi, fi) || !sameGeneration(snap.sessions, si)) {
 		snap.clearDerived()
 		snap.epoch = snapshots.nextEpochLocked()
 		rotatePinnedDirRoot(norm)
+		genChanged = true
 	}
 	snap.fi, snap.sessions = fi, si
 	snap.m, snap.manifestOK = m, true
@@ -409,7 +454,13 @@ func storeManifestAtEpoch(dir string, wantEpoch uint64, fi, si os.FileInfo, m Ma
 	snap.tombGlobalFI, snap.tombMirrorFI = nil, nil
 	snap.visibleM, snap.visibleOK, snap.visibleViews = Manifest{}, false, nil
 	publishRCUManifest(norm, fi, si, m, snap.views)
-	snapshots.touchLocked(norm)
+	evicted := snapshots.touchLockedEvicted(norm)
+	snapshots.mu.Unlock()
+	if genChanged {
+		dropSubBucketDirCache(norm)
+		dropTermDFCache(norm)
+	}
+	dropEvictedDerivedCaches(evicted)
 	return true
 }
 
@@ -442,6 +493,7 @@ func TrimDerivedCaches(dir string) {
 		snapshots.mu.Unlock()
 		dropSubBucketDirCache(norm)
 		dropRecordOffsetsCache(norm)
+		dropTermDFCache(norm)
 	}
 	invalidateExperienceMemo(dir)
 }
@@ -460,6 +512,7 @@ func TrimCaches(dir string) {
 		snapshots.mu.Unlock()
 		dropSubBucketDirCache(norm)
 		dropRecordOffsetsCache(norm)
+		dropTermDFCache(norm)
 	}
 	invalidateExperienceMemo(dir)
 }
@@ -469,14 +522,43 @@ func storeCatalogAtEpoch(dir string, wantEpoch uint64, sig string, idx *tokenInd
 	if norm == "" {
 		return false
 	}
+	// Deduplicate bucket directories between catalogIdx and subBucketDirCache:
+	// move bucket entries into the pointer-free compact subBucketDirCache and
+	// retain only paths on idx.dirs so catalogIdx does not pin hundreds of MiB
+	// of duplicate []bucketEntry slices and millions of GC pointers.
+	var pathOnly []bucketDir
+	seededSubCache := false
+	if idx != nil && len(idx.dirs) > 0 {
+		snapshots.mu.Lock()
+		snap := snapshots.byDir[norm]
+		okEpoch := snap != nil && snap.epoch == wantEpoch
+		snapshots.mu.Unlock()
+		if !okEpoch {
+			return false
+		}
+		seedSubBucketDirCache(norm, idx.dirs)
+		seededSubCache = true
+		pathOnly = make([]bucketDir, len(idx.dirs))
+		for i, d := range idx.dirs {
+			pathOnly[i] = bucketDir{path: d.path}
+		}
+	}
 	snapshots.mu.Lock()
-	defer snapshots.mu.Unlock()
 	snap := snapshots.byDir[norm]
 	if snap == nil || snap.epoch != wantEpoch {
+		snapshots.mu.Unlock()
+		if seededSubCache {
+			dropSubBucketDirCache(norm)
+		}
 		return false
 	}
+	if pathOnly != nil {
+		idx.dirs = pathOnly
+	}
 	snap.catalogSig, snap.catalogIdx, snap.catalogOK = sig, idx, true
-	snapshots.touchLocked(norm)
+	evicted := snapshots.touchLockedEvicted(norm)
+	snapshots.mu.Unlock()
+	dropEvictedDerivedCaches(evicted)
 	return true
 }
 

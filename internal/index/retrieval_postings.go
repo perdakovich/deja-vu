@@ -648,10 +648,10 @@ func compoundQueryTokens(toks []string) ([]string, map[string]string) {
 	return out, apart
 }
 
-const maxSubBucketCacheDirs = 16
+const maxSubBucketCacheDirs = maxCachedSnapshots
 
 type subBucketDirEntry struct {
-	dirs map[string]bucketDir
+	dirs map[string]compactBucketDir
 }
 
 var subBucketDirCache = struct {
@@ -684,22 +684,104 @@ func dropSubBucketDirCache(dir string) {
 	subBucketDirCache.mu.Unlock()
 }
 
-// substringBucketDirsCached returns cached bucket directories for dir,
-// validating each file's identity/size/mtime and opening only new or changed
-// .bin/.ov files. If an overlay is retired mid-listing, it retries once.
-func substringBucketDirsCached(dir string) ([]bucketDir, error) {
-	dirs, err := readSubstringBucketDirsCached(dir)
+func resetSubBucketDirCache() {
+	subBucketDirCache.mu.Lock()
+	subBucketDirCache.byDir = map[string]*subBucketDirEntry{}
+	subBucketDirCache.order = nil
+	subBucketDirCache.mu.Unlock()
+}
+
+// seedSubBucketDirCache converts bucketDirs produced by tokenCatalogDirs into
+// compact pointer-free entries in subBucketDirCache, reusing unchanged cached
+// buckets so catalog and substring paths never retain duplicate bucket dirs.
+func seedSubBucketDirCache(dir string, dirs []bucketDir) {
+	if len(dirs) == 0 {
+		return
+	}
+	hasEntries := false
+	for _, d := range dirs {
+		if d.entries != nil {
+			hasEntries = true
+			break
+		}
+	}
+	if !hasEntries {
+		return
+	}
+	key := subBucketCacheKey(dir)
+	var prev map[string]compactBucketDir
+	subBucketDirCache.mu.Lock()
+	if e := subBucketDirCache.byDir[key]; e != nil {
+		prev = e.dirs
+	}
+	subBucketDirCache.mu.Unlock()
+
+	next := make(map[string]compactBucketDir, len(dirs))
+	for _, d := range dirs {
+		if d.path == "" || d.entries == nil {
+			continue
+		}
+		if cur, ok := prev[d.path]; ok && cur.entries != nil && sameBucketFileStat(d.stat, cur.stat) {
+			next[d.path] = cur
+			continue
+		}
+		if cbd, ok := compactFromBucketDir(d); ok {
+			warmFileIdentity(cbd.stat)
+			next[d.path] = cbd
+		}
+	}
+	if len(next) == 0 {
+		return
+	}
+	storeSubBucketDirCache(key, next)
+}
+
+func storeSubBucketDirCache(key string, next map[string]compactBucketDir) {
+	subBucketDirCache.mu.Lock()
+	subBucketDirCache.byDir[key] = &subBucketDirEntry{dirs: next}
+	if idx := slices.Index(subBucketDirCache.order, key); idx >= 0 {
+		subBucketDirCache.order = slices.Delete(subBucketDirCache.order, idx, idx+1)
+	}
+	subBucketDirCache.order = append(subBucketDirCache.order, key)
+	for len(subBucketDirCache.order) > maxSubBucketCacheDirs {
+		oldest := subBucketDirCache.order[0]
+		subBucketDirCache.order = subBucketDirCache.order[1:]
+		delete(subBucketDirCache.byDir, oldest)
+	}
+	subBucketDirCache.mu.Unlock()
+}
+
+// substringCompactDirsCached returns compact pointer-free cached bucket
+// directories for dir, validating each file's identity/size/mtime and opening
+// only new or changed .bin/.ov files. If an overlay is retired mid-listing, it
+// retries once.
+func substringCompactDirsCached(dir string) ([]compactBucketDir, error) {
+	dirs, err := readSubstringCompactDirsCached(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return readSubstringBucketDirsCached(dir)
+		return readSubstringCompactDirsCached(dir)
 	}
 	return dirs, err
+}
+
+// substringBucketDirsCached returns cached bucket directories for dir as
+// []bucketDir, backed by the compact subBucketDirCache.
+func substringBucketDirsCached(dir string) ([]bucketDir, error) {
+	compact, err := substringCompactDirsCached(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]bucketDir, len(compact))
+	for i, c := range compact {
+		out[i] = c.toBucketDir()
+	}
+	return out, nil
 }
 
 func sameBucketFileStat(a, b os.FileInfo) bool {
 	return a != nil && b != nil && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
 }
 
-func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
+func readSubstringCompactDirsCached(dir string) ([]compactBucketDir, error) {
 	if dek, vErr := indexDEKForDir(dir); vErr != nil {
 		dropSubBucketDirCache(dir)
 		return nil, vErr
@@ -719,7 +801,7 @@ func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
 		subBucketDirListed()
 	}
 	key := subBucketCacheKey(dir)
-	var prev map[string]bucketDir
+	var prev map[string]compactBucketDir
 	subBucketDirCache.mu.Lock()
 	if e := subBucketDirCache.byDir[key]; e != nil {
 		prev = e.dirs
@@ -727,15 +809,24 @@ func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
 	subBucketDirCache.mu.Unlock()
 
 	var snapCatalog []bucketDir
+	var snapByPath map[string]*cachedBucketDir
 	snapshots.mu.Lock()
-	if snap := snapshots.byDir[key]; snap != nil && snap.catalogOK && snap.catalogIdx != nil {
-		snapCatalog = snap.catalogIdx.dirs
+	if snap := snapshots.byDir[key]; snap != nil {
+		if snap.catalogOK && snap.catalogIdx != nil {
+			snapCatalog = snap.catalogIdx.dirs
+		}
+		if len(snap.byPath) > 0 {
+			snapByPath = make(map[string]*cachedBucketDir, len(snap.byPath))
+			for k, v := range snap.byPath {
+				snapByPath[k] = v
+			}
+		}
 	}
 	snapshots.mu.Unlock()
-	var snapByPath map[string]bucketDir
+	var snapCatalogByPath map[string]bucketDir
 
-	next := make(map[string]bucketDir, len(entries))
-	out := make([]bucketDir, 0, len(entries))
+	next := make(map[string]compactBucketDir, len(entries))
+	out := make([]compactBucketDir, 0, len(entries))
 	for _, de := range entries {
 		if de.IsDir() || !isPostingsFile(de.Name()) {
 			continue
@@ -760,19 +851,32 @@ func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
 			continue
 		}
 		if len(snapCatalog) > 0 {
-			if snapByPath == nil {
-				snapByPath = make(map[string]bucketDir, len(snapCatalog))
+			if snapCatalogByPath == nil {
+				snapCatalogByPath = make(map[string]bucketDir, len(snapCatalog))
 				for _, sb := range snapCatalog {
-					snapByPath[sb.path] = sb
+					if sb.entries != nil {
+						snapCatalogByPath[sb.path] = sb
+					}
 				}
 			}
-			if bd, ok := snapByPath[p]; ok && bd.entries != nil && sameBucketFileStat(fi, bd.stat) {
-				out = append(out, bd)
-				next[p] = bd
+			if bd, ok := snapCatalogByPath[p]; ok && bd.entries != nil && sameBucketFileStat(fi, bd.stat) {
+				if cbd, cok := compactFromBucketDir(bd); cok {
+					warmFileIdentity(cbd.stat)
+					out = append(out, cbd)
+					next[p] = cbd
+					continue
+				}
+			}
+		}
+		if cached, ok := snapByPath[p]; ok && cached != nil && cached.entries != nil && sameBucketFileStat(fi, cached.stat) {
+			if cbd, cok := compactFromBucketDir(bucketDir{path: p, stat: cached.stat, entries: cached.entries}); cok {
+				warmFileIdentity(cbd.stat)
+				out = append(out, cbd)
+				next[p] = cbd
 				continue
 			}
 		}
-		hdr, f, oerr := openBucketDir(p)
+		slab, hdr, f, oerr := openCompactBucketDir(p)
 		if oerr != nil {
 			return nil, oerr
 		}
@@ -782,26 +886,15 @@ func readSubstringBucketDirsCached(dir string) ([]bucketDir, error) {
 			return nil, serr
 		}
 		if hdr == nil {
-			hdr = []bucketEntry{}
+			hdr = []compactBucketEntry{}
 		}
 		warmFileIdentity(stat)
-		bd := bucketDir{path: p, stat: stat, entries: hdr}
+		bd := compactBucketDir{path: p, stat: stat, slab: slab, entries: hdr}
 		out = append(out, bd)
 		next[p] = bd
 	}
 
-	subBucketDirCache.mu.Lock()
-	subBucketDirCache.byDir[key] = &subBucketDirEntry{dirs: next}
-	if idx := slices.Index(subBucketDirCache.order, key); idx >= 0 {
-		subBucketDirCache.order = slices.Delete(subBucketDirCache.order, idx, idx+1)
-	}
-	subBucketDirCache.order = append(subBucketDirCache.order, key)
-	for len(subBucketDirCache.order) > maxSubBucketCacheDirs {
-		oldest := subBucketDirCache.order[0]
-		subBucketDirCache.order = subBucketDirCache.order[1:]
-		delete(subBucketDirCache.byDir, oldest)
-	}
-	subBucketDirCache.mu.Unlock()
+	storeSubBucketDirCache(key, next)
 	return out, nil
 }
 
@@ -816,23 +909,180 @@ func intersectSubstringPostingsDead(dir string, bare []string, dead []int64) ([]
 	if len(bare) > 3 {
 		bare = bare[:3] // the first three as typed; keep the expansion bounded
 	}
-	dirs, err := substringBucketDirsCached(dir)
+	dirs, err := substringCompactDirsCached(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(dirs) == 0 {
 		return nil, nil, nil
 	}
-	if posts, variants, ok, err := substringPostingsFrom(dirs, bare, dead); ok || err != nil {
+	if posts, variants, ok, err := substringPostingsFromCompact(dirs, bare, dead); ok || err != nil {
 		return posts, variants, err
 	}
 	dropSubBucketDirCache(dir)
-	dirs, err = substringBucketDirsCached(dir)
+	dirs, err = substringCompactDirsCached(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	posts, variants, _, err := substringPostingsFrom(dirs, bare, dead)
+	posts, variants, _, err := substringPostingsFromCompact(dirs, bare, dead)
 	return posts, variants, err
+}
+
+func slabMayContainAny(slab string, bare []string) bool {
+	if slab == "" {
+		return false
+	}
+	for _, b := range bare {
+		if strings.Contains(slab, b) {
+			return true
+		}
+	}
+	return false
+}
+
+func finalizeSubstringPostings(perTok []map[int64]posting, variants map[string][]string, dead []int64) ([]posting, map[string][]string) {
+	set := perTok[0]
+	for _, m := range perTok[1:] {
+		next := map[int64]posting{}
+		for off, p := range m {
+			if _, ok := set[off]; ok {
+				next[off] = p
+			}
+		}
+		set = next
+		if len(set) == 0 {
+			return nil, nil
+		}
+	}
+	out := make([]posting, 0, len(set))
+	for _, p := range set {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Off < out[j].Off })
+	out = liveOnly(out, dead)
+	for token := range variants {
+		sort.Strings(variants[token])
+	}
+	return out, variants
+}
+
+// substringPostingsFromCompact scans compact pointer-free bucket directories
+// using a whole-bucket SIMD slab pre-check and binary-searched entry jumps.
+func substringPostingsFromCompact(dirs []compactBucketDir, bare []string, dead []int64) (_ []posting, _ map[string][]string, ok bool, _ error) {
+	perTok := make([]map[int64]posting, len(bare))
+	variants := make(map[string][]string, len(bare))
+	for i := range perTok {
+		perTok[i] = map[int64]posting{}
+	}
+	for _, bd := range dirs {
+		var f *indexBlobFile
+		var err error
+		if bd.entries == nil {
+			bd.slab, bd.entries, f, err = openCompactBucketDir(bd.path)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, nil, false, err
+			}
+		}
+		if !slabMayContainAny(bd.slab, bare) {
+			if f != nil {
+				_ = f.Close()
+			}
+			continue
+		}
+		refreshed := false
+		for {
+			restart := false
+			vanished := false
+			for i, b := range bare {
+				if b == "" {
+					continue
+				}
+				searchOff := 0
+				for searchOff < len(bd.slab) {
+					idx := strings.Index(bd.slab[searchOff:], b)
+					if idx < 0 {
+						break
+					}
+					pos := uint32(searchOff + idx) //nolint:gosec // slab length <= math.MaxUint32
+					ei := sort.Search(len(bd.entries), func(k int) bool { return bd.entries[k].tokEnd > pos })
+					if ei >= len(bd.entries) {
+						break
+					}
+					searchOff = int(bd.entries[ei].tokEnd)
+					tok := strings.TrimPrefix(bd.token(ei), "t")
+					if !strings.Contains(tok, b) {
+						continue
+					}
+					if f == nil {
+						if f, err = openIndexBlobFile(bd.path); err != nil {
+							if os.IsNotExist(err) && isOverlay(bd.path) {
+								vanished = true
+								break
+							}
+							return nil, nil, false, nil //nolint:nilerr // not ok: the caller refreshes dir cache
+						}
+						if bd.stat != nil {
+							if fi, serr := f.Stat(); serr != nil || !sameBucketFileStat(fi, bd.stat) {
+								_ = f.Close()
+								f = nil
+								if refreshed {
+									return nil, nil, false, nil
+								}
+								refreshed = true
+								newSlab, newEntries, rf, rerr := openCompactBucketDir(bd.path)
+								if rerr != nil {
+									if os.IsNotExist(rerr) && isOverlay(bd.path) {
+										vanished = true
+										break
+									}
+									if os.IsNotExist(rerr) {
+										return nil, nil, false, nil //nolint:nilerr // not ok: caller refreshes dir cache
+									}
+									return nil, nil, false, rerr
+								}
+								bd.slab = newSlab
+								bd.entries = newEntries
+								f = rf
+								restart = true
+								break
+							}
+						}
+					}
+					if !slices.Contains(variants[b], tok) {
+						variants[b] = append(variants[b], tok)
+					}
+					e := bd.entries[ei]
+					buf := make([]byte, e.n)
+					if _, rErr := f.ReadAt(buf, int64(e.off)); rErr != nil { //nolint:gosec // offsets validated on open
+						_ = f.Close()
+						return nil, nil, false, fmt.Errorf("%w: %w", errCorruptIndex, rErr)
+					}
+					posts, dErr := decodePostingBlock(buf)
+					if dErr != nil {
+						_ = f.Close()
+						return nil, nil, false, dErr
+					}
+					for _, p := range posts {
+						perTok[i][p.Off] = p
+					}
+				}
+				if restart || vanished {
+					break
+				}
+			}
+			if !restart {
+				break
+			}
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	out, outVariants := finalizeSubstringPostings(perTok, variants, dead)
+	return out, outVariants, true, nil
 }
 
 // substringPostingsFrom intersects, word by word, the postings of every token
