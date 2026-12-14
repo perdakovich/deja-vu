@@ -883,6 +883,9 @@ func tryEmbedIncrementalDJV3(ctx context.Context, dir string, snap *index.Record
 		for i, g := range batchGroups {
 			sampleOffsets[i] = g.sampleOffset
 		}
+		if beforeEmbedBatchRead != nil {
+			beforeEmbedBatchRead(batches, sampleOffsets)
+		}
 		loaded, rerr := snap.ReadRecordsAt(sampleOffsets)
 		if rerr != nil {
 			if len(deltaForWAL) > 0 {
@@ -898,10 +901,16 @@ func tryEmbedIncrementalDJV3(ctx context.Context, dir string, snap *index.Record
 		for i, g := range batchGroups {
 			rec, ok := recByOff[g.sampleOffset]
 			if !ok {
-				return Sidecar{}, true, fmt.Errorf("missing record at offset %d during embed", g.sampleOffset)
+				if len(deltaForWAL) > 0 {
+					_ = flushWAL(totalExisting + len(addedVecs))
+				}
+				return Sidecar{}, true, fmt.Errorf("%w: missing record at offset %d during embed", errSnapshotRecordShift, g.sampleOffset)
 			}
 			if RecordIdent(rec) != g.sampleIdent {
-				return Sidecar{}, true, fmt.Errorf("record identity mismatch at offset %d during embed", g.sampleOffset)
+				if len(deltaForWAL) > 0 {
+					_ = flushWAL(totalExisting + len(addedVecs))
+				}
+				return Sidecar{}, true, fmt.Errorf("%w: record identity mismatch at offset %d during embed", errSnapshotRecordShift, g.sampleOffset)
 			}
 			txt, tok := prepareEmbedText(rec.Text)
 			if !tok {
@@ -966,6 +975,15 @@ func tryEmbedIncrementalDJV3(ctx context.Context, dir string, snap *index.Record
 // ErrIndexBusy is returned when another process is actively updating the vector sidecar.
 var ErrIndexBusy = errors.New("embedding sidecar is already being updated by another process")
 
+// errSnapshotRecordShift marks a mid-pass record mismatch/disappearance on a
+// snapshot so embedIndex can reopen a fresh snapshot and retry once cleanly.
+var errSnapshotRecordShift = errors.New("snapshot record shifted")
+
+// beforeEmbedBatchRead, when non-nil, runs right before ReadRecordsAt on each
+// batch in embedIndexOnce / tryEmbedIncrementalDJV3 (test hook for simulating
+// mid-pass record shifts).
+var beforeEmbedBatchRead func(batchIndex int, sampleOffsets []int64)
+
 func acquireEmbedLock(dir string) (func(), error) {
 	lockPath := Path(dir) + ".lock"
 	if err := atomicfile.MkdirSharedAll(filepath.Dir(lockPath)); err != nil {
@@ -995,11 +1013,18 @@ func EmbedIndex(dir string, client *Client, keep func(index.Record) bool) (Sidec
 // EmbedIndexOnly embeds the index's records and updates the sidecar on disk
 // without materializing unpacked float32 vectors in memory on incremental runs.
 func EmbedIndexOnly(dir string, client *Client, keep func(index.Record) bool) error { //nolint:revive // paired with EmbedIndex
+	return EmbedIndexOnlyContext(context.Background(), dir, client, keep)
+}
+
+// EmbedIndexOnlyContext embeds the index's records and updates the sidecar on
+// disk while honoring ctx, without materializing unpacked float32 vectors in
+// memory on incremental runs.
+func EmbedIndexOnlyContext(ctx context.Context, dir string, client *Client, keep func(index.Record) bool) error { //nolint:revive // paired with EmbedIndexOnly
 	if client.AsyncBatch() {
-		_, err := IndexContext(context.Background(), dir, client, keep)
+		_, err := IndexContext(ctx, dir, client, keep)
 		return err
 	}
-	_, err := embedIndex(context.Background(), dir, client, keep, false)
+	_, err := embedIndex(ctx, dir, client, keep, false)
 	return err
 }
 
@@ -1026,6 +1051,20 @@ func embedIndex(ctx context.Context, dir string, client *Client, keep func(index
 		clear(dek)
 	}
 
+	for attempt := range 2 {
+		out, runErr := embedIndexOnce(ctx, dir, client, keep, wantSidecar, vaultEncrypted)
+		if runErr == nil {
+			return out, nil
+		}
+		if attempt == 0 && errors.Is(runErr, errSnapshotRecordShift) && ctx.Err() == nil {
+			continue
+		}
+		return Sidecar{}, runErr
+	}
+	return Sidecar{}, errSnapshotRecordShift
+}
+
+func embedIndexOnce(ctx context.Context, dir string, client *Client, keep func(index.Record) bool, wantSidecar, vaultEncrypted bool) (Sidecar, error) {
 	snap, err := index.OpenRecordSnapshot(dir)
 	if err != nil {
 		return Sidecar{}, fmt.Errorf("read index records: %w", err)
@@ -1457,6 +1496,9 @@ func embedIndex(ctx context.Context, dir string, client *Client, keep func(index
 		for i, g := range batchGroups {
 			sampleOffsets[i] = g.sampleOffset
 		}
+		if beforeEmbedBatchRead != nil {
+			beforeEmbedBatchRead(batches, sampleOffsets)
+		}
 		loaded, rerr := snap.ReadRecordsAt(sampleOffsets)
 		if rerr != nil {
 			if len(old.Vectors) > 0 {
@@ -1475,10 +1517,22 @@ func embedIndex(ctx context.Context, dir string, client *Client, keep func(index
 		for i, g := range batchGroups {
 			r, ok := recByOff[g.sampleOffset]
 			if !ok {
-				return Sidecar{}, fmt.Errorf("missing record at offset %d during embed", g.sampleOffset)
+				if len(old.Vectors) > 0 {
+					old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
+					if werr := flushWALDelta(len(old.Vectors)); werr != nil {
+						_ = write(dir, old)
+					}
+				}
+				return Sidecar{}, fmt.Errorf("%w: missing record at offset %d during embed", errSnapshotRecordShift, g.sampleOffset)
 			}
 			if RecordIdent(r) != g.sampleIdent {
-				return Sidecar{}, fmt.Errorf("record identity mismatch at offset %d during embed", g.sampleOffset)
+				if len(old.Vectors) > 0 {
+					old.Model, old.Generation, old.Covered = storedModel, gen, len(old.Vectors)
+					if werr := flushWALDelta(len(old.Vectors)); werr != nil {
+						_ = write(dir, old)
+					}
+				}
+				return Sidecar{}, fmt.Errorf("%w: record identity mismatch at offset %d during embed", errSnapshotRecordShift, g.sampleOffset)
 			}
 			txt, tok := prepareEmbedText(r.Text)
 			if !tok {

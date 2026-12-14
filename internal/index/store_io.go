@@ -135,6 +135,17 @@ func openRecordLog(dir string) (*os.File, *recordTables, error) {
 	return f, t, nil
 }
 
+// activeRecordSnapshots tracks open RecordSnapshot handles in this process so
+// an appending replacePass defers in-place record scrubbing until no snapshot
+// is reading the shared records.bin inode.
+var activeRecordSnapshots atomic.Int64
+
+// recordSnapshotBusy reports whether any in-process RecordSnapshot or
+// cross-process embedder lock is currently active for dir.
+func recordSnapshotBusy(dir string) bool {
+	return activeRecordSnapshots.Load() > 0 || embedLockHeld(dir)
+}
+
 // RecordSnapshot pins a single coherent index generation via os.OpenRoot (dirfd)
 // and holds records.bin open across WalkRecords and ReadRecordsAt on POSIX so a
 // concurrent swapIndexDir + clearParked cycle cannot shift offsets mid-run.
@@ -184,6 +195,13 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 	if len(dek) > 0 {
 		defer clear(dek)
 	}
+	activeRecordSnapshots.Add(1)
+	committed := false
+	defer func() {
+		if !committed {
+			activeRecordSnapshots.Add(-1)
+		}
+	}()
 	var lastErr error
 	for attempt := range 3 {
 		before := manifestGeneration(dir)
@@ -298,6 +316,7 @@ func OpenRecordSnapshot(dir string) (*RecordSnapshot, error) {
 			_ = rf.Close()
 			rf = nil
 		}
+		committed = true
 		return &RecordSnapshot{
 			dir:             dir,
 			gen:             gen,
@@ -324,6 +343,7 @@ func (s *RecordSnapshot) Close() error {
 		return nil
 	}
 	s.closed = true
+	activeRecordSnapshots.Add(-1)
 	if s.f != nil {
 		err := s.f.Close()
 		s.f = nil

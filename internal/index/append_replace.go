@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 )
@@ -41,6 +42,14 @@ const appendPendingFile = "append.pending"
 // replacing pass writes the log again.
 const deadShareCompact = 4
 
+// compactionCooldownMinBytes gates compaction hysteresis to large stores so
+// small test indexes keep the standard 25% rewrite threshold.
+var compactionCooldownMinBytes int64 = 64 << 20
+
+// compactionCooldown relaxes the dead-byte cap to 50% shortly after a full
+// rewrite of a large log so active sessions do not thrash back-to-back rewrites.
+var compactionCooldown = 30 * time.Minute
+
 // appendReplacing turns the append off, for a test's control.
 var appendReplacing = true
 
@@ -52,10 +61,22 @@ var beforeAppendSwap func() error
 // it to simulate a transient lock refusal during recovery.
 var truncateRecordsFile = os.Truncate
 
+func deadBytesExceedCompactLimit(old Manifest) bool {
+	if old.DeadBytes*deadShareCompact <= old.RecordsSize {
+		return false
+	}
+	if old.RecordsSize >= compactionCooldownMinBytes {
+		if genTime, err := time.Parse(time.RFC3339Nano, old.Generation); err == nil && time.Since(genTime) < compactionCooldown {
+			return old.DeadBytes*2 > old.RecordsSize
+		}
+	}
+	return true
+}
+
 // appendsInPlace stages tmp from dir's files and reports whether the pass may
 // append to the log. False leaves tmp empty, and the pass writes the log anew.
 func appendsInPlace(dir, tmp string, old Manifest) bool {
-	if !appendReplacing || old.RecordsSize <= 0 || old.DeadBytes*deadShareCompact > old.RecordsSize {
+	if !appendReplacing || old.RecordsSize <= 0 || deadBytesExceedCompactLimit(old) {
 		return false
 	}
 	if _, pErr := os.Stat(filepath.Join(dir, appendPendingFile)); pErr == nil || !os.IsNotExist(pErr) {
@@ -449,6 +470,9 @@ func restamp(p string, before, after [sha256.Size]byte) {
 // passing through unchanged. Only a lock holder calls it.
 func recoverScrub(dir string) {
 	if _, err := os.Stat(filepath.Join(dir, scrubPendingFile)); err != nil {
+		return
+	}
+	if recordSnapshotBusy(dir) {
 		return
 	}
 	m, err := readManifest(dir)

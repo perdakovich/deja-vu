@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -117,19 +118,31 @@ func tryLockWriteFile(lockPath string) (func(), bool, error) {
 	}, true, nil
 }
 
-// lockDirHeld probes whether another open handle holds dir+".lock" without
-// creating files, parent directories, or touching permissions on dir.
-func lockDirHeld(dir string) bool {
-	f, err := os.Open(dir + ".lock")
+// lockPathHeld probes whether another open handle holds lockPath without
+// creating files, parent directories, or touching permissions.
+func lockPathHeld(lockPath string) bool {
+	f, err := os.Open(lockPath)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = f.Close() }()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.Is(err, syscall.EWOULDBLOCK)
+	if ferr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
+		return errors.Is(ferr, syscall.EWOULDBLOCK)
 	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return false
+}
+
+// lockDirHeld probes whether another open handle holds dir+".lock" without
+// creating files, parent directories, or touching permissions on dir.
+func lockDirHeld(dir string) bool {
+	return lockPathHeld(dir + ".lock")
+}
+
+// embedLockHeld probes whether another process holds the vector sidecar embed
+// lock for dir without creating files or directories.
+func embedLockHeld(dir string) bool {
+	return lockPathHeld(strings.TrimSuffix(dir, string(os.PathSeparator)) + ".vectors.bin.lock")
 }
 
 func setgidDirGID(path string) (int, bool) {

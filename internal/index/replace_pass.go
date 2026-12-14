@@ -420,15 +420,25 @@ func (rp *replacePass) swap() error {
 			return hookErr
 		}
 	}
-	if rp.appending && len(rp.dead) > 0 {
+	_, priorScrubErr := os.Stat(filepath.Join(rp.dir, scrubPendingFile))
+	priorScrubPending := rp.appending && priorScrubErr == nil
+	if rp.appending && (len(rp.dead) > 0 || priorScrubPending) {
 		if markErr := markScrubPending(rp.tmp); markErr != nil {
 			return markErr
 		}
 	}
 	swapErr := swapIndexDir(rp.dir, rp.tmp)
 	rp.swapped = swapErr == nil
-	if rp.swapped && len(rp.dead) > 0 {
-		scrubSwapped(rp.dir, rp.m, rp.dead)
+	scrubOffs := rp.dead
+	if priorScrubPending {
+		scrubOffs = rp.m.DeadRecords
+	}
+	if rp.swapped && !recordSnapshotBusy(rp.dir) {
+		if len(scrubOffs) > 0 {
+			scrubSwapped(rp.dir, rp.m, scrubOffs)
+		} else if priorScrubPending {
+			_ = os.Remove(filepath.Join(rp.dir, scrubPendingFile))
+		}
 	}
 	return swapErr
 }

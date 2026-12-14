@@ -266,7 +266,7 @@ func leftBehind(dir string) bool {
 	if _, err := os.Stat(dir + ".tmp"); err == nil {
 		return true
 	}
-	if _, err := os.Stat(filepath.Join(dir, scrubPendingFile)); err == nil {
+	if _, err := os.Stat(filepath.Join(dir, scrubPendingFile)); err == nil && !recordSnapshotBusy(dir) {
 		return true
 	}
 	return len(parkedDirs(dir)) > 0

@@ -18,7 +18,7 @@ import (
 
 // copyCheckFullCutoff bounds full-log copy decoding; longer non-note sessions
 // hash their raw record frames and decode only LastTurn candidates.
-const copyCheckFullCutoff = 256
+const copyCheckFullCutoff = 32
 
 // recallConclusionsFullCutoff bounds full-session decoding for recall
 // conclusions when recordoffsets.bin covers the log and user turns >= longTurns.
