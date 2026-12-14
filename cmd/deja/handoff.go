@@ -51,64 +51,59 @@ type handoverArgs struct {
 	fresh       bool
 }
 
-func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string, splitHarnesses bool, dir string, args []string) (handoverArgs, error) {
-	out := handoverArgs{target: defaultTarget}
-	isTransmute := cmdName == "transmute"
-	if isTransmute {
-		args = splitKnownValueFlags(args, "--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher")
-	} else {
-		args = splitKnownValueFlags(args, "--to", "--project", "--harness")
-	}
+func parseHandoffArgs(dir string, args []string) (handoverArgs, error) {
+	out := handoverArgs{}
+	args = splitKnownValueFlags(args, "--to", "--project", "--harness")
 	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--to":
-			// Empty as well as absent: an empty value fell through the
-			// `target != ""` gate below and printed the paste-only handoff, so
-			// a scripted `--to "$AGENT"` with the variable unset read like a
-			// handoff to an agent (#1647).
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --to needs an agent name: %s", cmdName, strings.Join(handoffTargets(), ", "))
-			}
-			out.target = args[i+1]
-			out.targetSet = true
-			i++
-		case args[i] == "--project":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --project needs a project name", cmdName)
-			}
-			out.project = args[i+1]
-			i++
-		case args[i] == "--harness":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --harness needs a source name", cmdName)
-			}
-			candH := args[i+1]
-			if err := checkHarness(&candH); err != nil {
+		switch args[i] {
+		case "--to", "--project", "--harness", "--exec":
+			adv, err := consumeCommonHandoverFlag(&out, "handoff", args, i)
+			if err != nil {
 				return handoverArgs{}, err
 			}
-			if out.harness != "" && !strings.EqualFold(out.harness, candH) {
-				return handoverArgs{}, fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, candH, out.rawSelector)
+			i += adv
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				return handoverArgs{}, unknownFlag("handoff", args[i], handoffFlags)
 			}
-			out.harness = candH
-			i++
-		case args[i] == "--exec":
-			out.doExec = true
-		case isTransmute && args[i] == "--at-turn":
+			if err := consumeHandoverSelector(&out, "handoff", "hand off", false, false, dir, args[i]); err != nil {
+				return handoverArgs{}, err
+			}
+		}
+	}
+	if err := finalizeHandoverTarget(&out, "handoff", "hand off", false); err != nil {
+		return handoverArgs{}, err
+	}
+	return out, nil
+}
+
+func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
+	out := handoverArgs{target: "antigravity"}
+	args = splitKnownValueFlags(args, "--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher")
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--to", "--project", "--harness", "--exec":
+			adv, err := consumeCommonHandoverFlag(&out, "transmute", args, i)
+			if err != nil {
+				return handoverArgs{}, err
+			}
+			i += adv
+		case "--at-turn":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --at-turn needs a positive turn number (>= 1)", cmdName)
+				return handoverArgs{}, errors.New("transmute: --at-turn needs a positive turn number (>= 1)")
 			}
 			n, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
 			if err != nil || n <= 0 {
-				return handoverArgs{}, fmt.Errorf("%s: --at-turn needs a positive turn number (>= 1), got %q", cmdName, args[i+1])
+				return handoverArgs{}, fmt.Errorf("transmute: --at-turn needs a positive turn number (>= 1), got %q", args[i+1])
 			}
 			if out.atTurn > 0 && out.atTurn != n {
-				return handoverArgs{}, fmt.Errorf("%s: --at-turn %d conflicts with selector turn @T%d", cmdName, n, out.atTurn)
+				return handoverArgs{}, fmt.Errorf("transmute: --at-turn %d conflicts with selector turn @T%d", n, out.atTurn)
 			}
 			out.atTurn = n
 			i++
-		case isTransmute && args[i] == "--merge":
+		case "--merge":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --merge needs a session selector", cmdName)
+				return handoverArgs{}, errors.New("transmute: --merge needs a session selector")
 			}
 			rawM := strings.TrimPrefix(strings.TrimSpace(args[i+1]), "deja://session/")
 			if p0, p1, hasSlash := strings.Cut(rawM, "/"); hasSlash && p0 != "" && p1 != "" {
@@ -116,11 +111,11 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 			}
 			cleanM, turnM, terr := serve.ParseTransmuteTurnSelector(rawM)
 			if terr != nil {
-				return handoverArgs{}, fmt.Errorf("%s: %w", cmdName, terr)
+				return handoverArgs{}, fmt.Errorf("transmute: %w", terr)
 			}
 			selM, serr := cliarg.ParseSelector(cleanM)
 			if serr != nil || strings.TrimSpace(selM.Clean) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --merge needs a session selector", cmdName)
+				return handoverArgs{}, errors.New("transmute: --merge needs a session selector")
 			}
 			item := handoverMergeItem{
 				rawSelector: selM.Clean,
@@ -136,87 +131,140 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 			}
 			out.merges = append(out.merges, item)
 			i++
-		case isTransmute && args[i] == "--goal":
+		case "--goal":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --goal needs directive text", cmdName)
+				return handoverArgs{}, errors.New("transmute: --goal needs directive text")
 			}
 			out.goal = strings.TrimSpace(args[i+1])
 			i++
-		case isTransmute && args[i] == "--spine-file":
+		case "--spine-file":
 			out.spineFile = true
-		case isTransmute && args[i] == "--herdr":
+		case "--herdr":
 			if out.launcher == "terminal" {
-				return handoverArgs{}, fmt.Errorf("%s: --herdr conflicts with --launcher terminal", cmdName)
+				return handoverArgs{}, errors.New("transmute: --herdr conflicts with --launcher terminal")
 			}
 			out.herdr = true
 			out.launcher = "herdr"
 			out.doExec = true
-		case isTransmute && args[i] == "--launcher":
+		case "--launcher":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, fmt.Errorf("%s: --launcher takes auto, herdr, or terminal", cmdName)
+				return handoverArgs{}, errors.New("transmute: --launcher takes auto, herdr, or terminal")
 			}
 			mode := strings.ToLower(strings.TrimSpace(args[i+1]))
 			switch mode {
 			case "auto", "herdr", "terminal":
 			default:
-				return handoverArgs{}, fmt.Errorf("%s: --launcher takes auto, herdr, or terminal, not %q", cmdName, args[i+1])
+				return handoverArgs{}, fmt.Errorf("transmute: --launcher takes auto, herdr, or terminal, not %q", args[i+1])
 			}
 			if out.herdr && mode == "terminal" {
-				return handoverArgs{}, fmt.Errorf("%s: --herdr conflicts with --launcher terminal", cmdName)
+				return handoverArgs{}, errors.New("transmute: --herdr conflicts with --launcher terminal")
 			}
 			out.launcher = mode
 			i++
-		case isTransmute && args[i] == "--fresh":
+		case "--fresh":
 			out.fresh = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				return handoverArgs{}, unknownFlag(cmdName, args[i], knownFlags)
+				return handoverArgs{}, unknownFlag("transmute", args[i], transmuteFlags)
 			}
-			raw := args[i]
-			if splitHarnesses {
-				raw = strings.TrimPrefix(strings.TrimSpace(raw), "deja://session/")
-				if p0, p1, hasSlash := strings.Cut(raw, "/"); hasSlash && p0 != "" && p1 != "" {
-					raw = p0 + ":" + p1
-				}
+			if err := consumeHandoverSelector(&out, "transmute", "transmute", true, true, dir, args[i]); err != nil {
+				return handoverArgs{}, err
 			}
-			if isTransmute {
-				cleanSel, parsedTurn, terr := serve.ParseTransmuteTurnSelector(raw)
-				if terr != nil {
-					return handoverArgs{}, fmt.Errorf("%s: %w", cmdName, terr)
-				}
-				if parsedTurn > 0 {
-					if out.atTurn > 0 && out.atTurn != parsedTurn {
-						return handoverArgs{}, fmt.Errorf("%s: --at-turn %d conflicts with selector %q", cmdName, out.atTurn, args[i])
-					}
-					out.atTurn = parsedTurn
-				}
-				raw = cleanSel
-			}
-			sel, serr := cliarg.ParseSelector(raw)
-			if serr != nil {
-				return handoverArgs{}, idPrefixNeeded(dir, cmdName+": empty session id prefix",
-					fmt.Sprintf("%s: empty session id prefix (see `deja last`, or omit the argument to %s the latest session)", cmdName, verb))
-			}
-			// The last one used to win, so a stray word replaced the id and
-			// the refusal named it as the session that was missing (#2251).
-			if out.rawSelector != "" {
-				return handoverArgs{}, fmt.Errorf("%s takes one id-prefix — got %q and %q", cmdName, out.rawSelector, args[i])
-			}
-			out.rawSelector = sel.Clean
-			if splitHarnesses && sel.Harness != "" {
-				candH := sel.Harness
-				if checkHarness(&candH) == nil {
-					if out.harness != "" && !strings.EqualFold(out.harness, candH) {
-						return handoverArgs{}, fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, out.harness, args[i])
-					}
-					out.harness = candH
-					out.prefix = sel.ID
-					continue
-				}
-			}
-			out.prefix = sel.Clean
 		}
 	}
+	if err := finalizeHandoverTarget(&out, "transmute", "transmute", true); err != nil {
+		return handoverArgs{}, err
+	}
+	return out, nil
+}
+
+func consumeCommonHandoverFlag(out *handoverArgs, cmdName string, args []string, i int) (int, error) {
+	switch args[i] {
+	case "--to":
+		// Empty as well as absent: an empty value fell through the
+		// `target != ""` gate below and printed the paste-only handoff, so
+		// a scripted `--to "$AGENT"` with the variable unset read like a
+		// handoff to an agent (#1647).
+		if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+			return 0, fmt.Errorf("%s: --to needs an agent name: %s", cmdName, strings.Join(handoffTargets(), ", "))
+		}
+		out.target = args[i+1]
+		out.targetSet = true
+		return 1, nil
+	case "--project":
+		if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+			return 0, fmt.Errorf("%s: --project needs a project name", cmdName)
+		}
+		out.project = args[i+1]
+		return 1, nil
+	case "--harness":
+		if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+			return 0, fmt.Errorf("%s: --harness needs a source name", cmdName)
+		}
+		candH := args[i+1]
+		if err := checkHarness(&candH); err != nil {
+			return 0, err
+		}
+		if out.harness != "" && !strings.EqualFold(out.harness, candH) {
+			return 0, fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, candH, out.rawSelector)
+		}
+		out.harness = candH
+		return 1, nil
+	case "--exec":
+		out.doExec = true
+		return 0, nil
+	}
+	return 0, nil
+}
+
+func consumeHandoverSelector(out *handoverArgs, cmdName, verb string, splitHarnesses, isTransmute bool, dir, rawArg string) error {
+	raw := rawArg
+	if splitHarnesses {
+		raw = strings.TrimPrefix(strings.TrimSpace(raw), "deja://session/")
+		if p0, p1, hasSlash := strings.Cut(raw, "/"); hasSlash && p0 != "" && p1 != "" {
+			raw = p0 + ":" + p1
+		}
+	}
+	if isTransmute {
+		cleanSel, parsedTurn, terr := serve.ParseTransmuteTurnSelector(raw)
+		if terr != nil {
+			return fmt.Errorf("%s: %w", cmdName, terr)
+		}
+		if parsedTurn > 0 {
+			if out.atTurn > 0 && out.atTurn != parsedTurn {
+				return fmt.Errorf("%s: --at-turn %d conflicts with selector %q", cmdName, out.atTurn, rawArg)
+			}
+			out.atTurn = parsedTurn
+		}
+		raw = cleanSel
+	}
+	sel, serr := cliarg.ParseSelector(raw)
+	if serr != nil {
+		return idPrefixNeeded(dir, cmdName+": empty session id prefix",
+			fmt.Sprintf("%s: empty session id prefix (see `deja last`, or omit the argument to %s the latest session)", cmdName, verb))
+	}
+	// The last one used to win, so a stray word replaced the id and
+	// the refusal named it as the session that was missing (#2251).
+	if out.rawSelector != "" {
+		return fmt.Errorf("%s takes one id-prefix — got %q and %q", cmdName, out.rawSelector, rawArg)
+	}
+	out.rawSelector = sel.Clean
+	if splitHarnesses && sel.Harness != "" {
+		candH := sel.Harness
+		if checkHarness(&candH) == nil {
+			if out.harness != "" && !strings.EqualFold(out.harness, candH) {
+				return fmt.Errorf("%s: --harness %s conflicts with selector %q", cmdName, out.harness, rawArg)
+			}
+			out.harness = candH
+			out.prefix = sel.ID
+			return nil
+		}
+	}
+	out.prefix = sel.Clean
+	return nil
+}
+
+func finalizeHandoverTarget(out *handoverArgs, cmdName, verb string, splitHarnesses bool) error {
 	if out.target != "" {
 		norm := strings.ToLower(strings.TrimSpace(out.target))
 		if canon, ok := handoffAlias[norm]; ok {
@@ -228,16 +276,16 @@ func parseHandoverArgs(cmdName, defaultTarget, verb string, knownFlags []string,
 	out.pasteOnly = out.target == "" || handoffPasteOnly[out.target]
 	if !out.pasteOnly {
 		if _, ok := handoffCommand(out.target, ""); !ok {
-			return handoverArgs{}, fmt.Errorf("don't know how to %s to %q; targets: %s (or omit --to and paste the digest anywhere)", verb, out.target, strings.Join(handoffTargets(), ", "))
+			return fmt.Errorf("don't know how to %s to %q; targets: %s (or omit --to and paste the digest anywhere)", verb, out.target, strings.Join(handoffTargets(), ", "))
 		}
 	}
 	if out.pasteOnly && out.doExec {
 		if out.target == "" {
-			return handoverArgs{}, fmt.Errorf("%s --exec needs --to <agent>: %s", cmdName, strings.Join(handoffTargets(), ", "))
+			return fmt.Errorf("%s --exec needs --to <agent>: %s", cmdName, strings.Join(handoffTargets(), ", "))
 		}
-		return handoverArgs{}, fmt.Errorf("%s has no CLI prompt entry — run `deja %s --to %s` and paste the digest into a new chat", out.target, cmdName, out.target)
+		return fmt.Errorf("%s has no CLI prompt entry — run `deja %s --to %s` and paste the digest into a new chat", out.target, cmdName, out.target)
 	}
-	return out, nil
+	return nil
 }
 
 func isHandoverPathIgnored(pol policy.Policy, rawPath, project string, dirCache map[string]string) bool {
@@ -289,7 +337,7 @@ func resolveHandoverSession(dir string, p handoverArgs, cmdName, verb string) (m
 }
 
 func runHandoff(dir string, args []string, stdout io.Writer) error {
-	p, err := parseHandoverArgs("handoff", "", "hand off", handoffFlags, false, dir, args)
+	p, err := parseHandoffArgs(dir, args)
 	if err != nil {
 		return err
 	}

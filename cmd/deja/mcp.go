@@ -523,7 +523,7 @@ func dejaToolDescription() string {
 		b.WriteString(spec.Summary)
 		b.WriteByte('\n')
 	}
-	b.WriteString("Cite helpful hits once: \"déjà vu: <what> (deja:<id>)\". Say nothing about recalls that did not help.")
+	b.WriteString("Cite helpful hits in one line: \"déjà vu: <what> (deja:<id>)\". Say nothing about recalls that did not help.")
 	return b.String()
 }
 

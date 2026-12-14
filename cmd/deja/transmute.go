@@ -54,7 +54,7 @@ func defaultTransmuteExecRunner(spec transmuteExecSpec) error {
 // via repeatable --merge) into a v2 continuation seed, defaulting --to
 // antigravity (`agy -i`) and supporting direct Herdr UDS tab spawning (--herdr).
 func runTransmute(dir string, args []string, stdout io.Writer) error {
-	p, err := parseHandoverArgs("transmute", "antigravity", "transmute", transmuteFlags, true, dir, args)
+	p, err := parseTransmuteArgs(dir, args)
 	if err != nil {
 		return err
 	}

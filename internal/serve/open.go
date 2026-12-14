@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/digest"
+	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
@@ -660,7 +661,7 @@ func ResolveSessionWorkDir(path, project string) string {
 	}
 
 	proj := strings.TrimSpace(project)
-	if proj == "" || strings.EqualFold(proj, "history") || strings.HasPrefix(strings.ToLower(proj), "imported:") {
+	if proj == "" || strings.EqualFold(proj, "history") || model.IsImportedProject(strings.ToLower(proj)) {
 		return ""
 	}
 	if filepath.IsAbs(proj) {
