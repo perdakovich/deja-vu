@@ -195,8 +195,10 @@ func ParseDeepSeekFile(path string) ([]model.Session, error) {
 	// the deltas are all there is.
 	var pending []string
 	var pendingAt time.Time
+	var forkCreatedAt time.Time
 	cwd := ""
 	calls := map[string]*deepSeekCall{}
+	openCalls := map[string]bool{}
 	flush := func() {
 		text := strings.TrimSpace(strings.Join(pending, ""))
 		pending = nil
@@ -220,25 +222,48 @@ func ParseDeepSeekFile(path string) ([]model.Session, error) {
 		typ, _ := e["type"].(string)
 		data, _ := e["data"].(map[string]any)
 		at := parseTimeAny(e["time"])
+		if at.IsZero() {
+			at = parseTimeAny(e["time0"])
+		}
+		if typ != "session" && !forkCreatedAt.IsZero() && !at.IsZero() && at.Before(forkCreatedAt) {
+			continue
+		}
 		switch typ {
 		case "session":
-			if id, _ := e["id"].(string); id != "" {
-				s.ID = strings.TrimPrefix(id, "session-")
+			if id, _ := e["id"].(string); strings.TrimSpace(id) != "" {
+				s.ID = strings.TrimPrefix(strings.TrimSpace(id), "session-")
 			}
 			if dir, _ := e["cwd"].(string); dir != "" {
 				cwd = dir
 				s.Project = projectName(dir)
 			}
-			// A subagent or subagent_fork run is its own log, beside its
-			// parent's, and the header names the parent. Read without it, the
-			// parent's recall answered with its own sub-agents.
-			if origin, _ := e["origin"].(string); origin == "subagent" {
-				s.Kind = "subagent"
-				if p, _ := e["parentSession"].(string); p != "" {
-					s.Parent = strings.TrimPrefix(p, "session-")
+			// Both spawned subagents (`origin: "subagent"`) and manual UI forks
+			// record their source under `parentSession`. A seeded UI fork
+			// (`isSeeded: true`) copies the parent's events at their original
+			// timestamps ahead of the child's own turns, so events stamped
+			// before the fork header's createdAt belong to the parent.
+			createdAt := parseTimeAny(e["createdAt"])
+			origin, _ := e["origin"].(string)
+			parentID := ""
+			if p, _ := e["parentSession"].(string); strings.TrimSpace(p) != "" {
+				parentID = strings.TrimPrefix(strings.TrimSpace(p), "session-")
+			}
+			if model.SpawnedKind(origin) {
+				s.Kind = origin
+			}
+			if parentID != "" && parentID != s.ID {
+				s.Parent = parentID
+				if !model.SpawnedKind(origin) {
+					s.Kind = model.KindFork
 				}
 			}
-			s.Touch(parseTimeAny(e["createdAt"]))
+			forkCreatedAt = time.Time{}
+			if s.Kind == model.KindFork {
+				if isSeeded, _ := e["isSeeded"].(bool); isSeeded && !createdAt.IsZero() {
+					forkCreatedAt = createdAt
+				}
+			}
+			s.Touch(createdAt)
 		case "session/title":
 			// The last one wins. dsh names a session twice — a stand-in it cuts
 			// out of the opening message, then the real one when its title
@@ -270,11 +295,10 @@ func ParseDeepSeekFile(path string) ([]model.Session, error) {
 			// A run of three or more consecutive deltas is stored as one packed
 			// row rather than as the events themselves, so a reader that knows
 			// only `assistant/chunk` loses exactly the long answers.
-			chunkAt := parseTimeAny(e["time0"])
 			for _, part := range deepSeekPackedTexts(data["texts"]) {
 				pending = append(pending, part)
-				pendingAt = chunkAt
-				s.Touch(chunkAt)
+				pendingAt = at
+				s.Touch(at)
 			}
 		case "assistant/message":
 			// The complete message supersedes whatever of it was streamed.
@@ -289,21 +313,33 @@ func ParseDeepSeekFile(path string) ([]model.Session, error) {
 		case "tool/call":
 			flush()
 			now, call := deepSeekWorkRecords(data, cwd, at)
-			if id, _ := data["callId"].(string); id != "" && call != nil {
-				// The commands are the last of what the call stands for now.
-				call.commandAt = len(s.Messages) + len(now) - call.commands
-				calls[id] = call
+			if id, _ := data["callId"].(string); id != "" {
+				openCalls[id] = true
+				if call != nil {
+					// The commands are the last of what the call stands for now.
+					call.commandAt = len(s.Messages) + len(now) - call.commands
+					calls[id] = call
+				}
 			}
 			s.Messages = append(s.Messages, now...)
 		case "tool/result":
-			flush()
 			msg, _ := data["message"].(map[string]any)
-			text := deepSeekToolText(msg["content"])
 			source, _ := msg["source"].(map[string]any)
 			id, _ := source["callId"].(string)
-			if call := calls[id]; call != nil && !deepSeekResultFailed(msg) {
+			if id == "" {
+				id, _ = msg["toolCallId"].(string)
+			}
+			if id != "" && !openCalls[id] {
+				continue
+			}
+			delete(openCalls, id)
+			flush()
+			text := deepSeekToolText(msg["content"])
+			if call := calls[id]; call != nil {
 				delete(calls, id)
-				s.Messages = append(s.Messages, call.settle(s.Messages, text)...)
+				if !deepSeekResultFailed(msg) {
+					s.Messages = append(s.Messages, call.settle(s.Messages, text)...)
+				}
 			}
 			if text != "" {
 				s.Touch(at)

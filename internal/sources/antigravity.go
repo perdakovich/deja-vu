@@ -192,9 +192,9 @@ func AntigravityRoots() []string {
 
 // AntigravitySidecarFiles lists what an Antigravity store keeps beside the
 // transcript deja reads: the full log, the chunk files it is written in, the
-// message records and the metadata beside a plan. Everything lives under
-// `.system_generated`, so the row could say nothing about any of it until
-// #3377.
+// message, step-output and background-task records, and the metadata beside a
+// plan. Everything lives under `.system_generated`, so the row could say
+// nothing about any of it until #3377.
 func AntigravitySidecarFiles() []string {
 	var out []string //nolint:prealloc // each root adds an unknown number of files
 	for _, root := range AntigravityRoots() {
@@ -234,9 +234,9 @@ func AntigravitySidecarFiles() []string {
 				return fileExists(filepath.Join(filepath.Dir(p), "transcript.jsonl"))
 			}
 			// A conversation's scratch/ directory, internal teamwork prompts,
-			// swarm metadata beside board.jsonl, and the parent's
-			// .system_generated/subagents/<child>.json descriptors are not
-			// transcripts deja failed to read (#5765).
+			// swarm metadata beside board.jsonl, spilled step outputs,
+			// background task logs, and .system_generated/subagents/<child>.json
+			// descriptors are not transcripts deja failed to read (#5765).
 			if len(parts) >= 3 && parts[2] == "scratch" {
 				return true
 			}
@@ -244,6 +244,9 @@ func AntigravitySidecarFiles() []string {
 				return true
 			}
 			if strings.HasSuffix(dir, "/.system_generated/swarm") && base != "board.jsonl" {
+				return true
+			}
+			if len(parts) >= 5 && parts[2] == ".system_generated" && (parts[3] == "steps" || parts[3] == "tasks") {
 				return true
 			}
 			return strings.Contains(dir, "/.system_generated/messages") ||
