@@ -106,15 +106,16 @@ func mcpResultText(result any) string {
 	return content[0]["text"]
 }
 
-// mcpLateLabel names a tool call by its mode and query, the way the agent
-// wrote them.
+// mcpLateLabel names a tool call by its mode and query (or batch qs[]),
+// the way the agent wrote them.
 func mcpLateLabel(req rpcRequest) string {
 	var p struct {
 		Name      string `json:"name"`
 		Arguments struct {
-			Mode  string `json:"mode"`
-			Query string `json:"query"`
-			Q     string `json:"q"`
+			Mode  string   `json:"mode"`
+			Query string   `json:"query"`
+			Q     string   `json:"q"`
+			Qs    []string `json:"qs"`
 		} `json:"arguments"`
 	}
 	_ = json.Unmarshal(req.Params, &p)
@@ -126,8 +127,19 @@ func mcpLateLabel(req rpcRequest) string {
 	if strings.TrimSpace(q) == "" {
 		q = p.Arguments.Q
 	}
-	if strings.TrimSpace(q) == "" {
+	queries := collectRecallBatchQueries(q, p.Arguments.Qs)
+	if len(queries) == 0 {
 		return what
 	}
-	return what + " " + `"` + clampEcho(q) + `"`
+	if len(queries) == 1 {
+		if strings.TrimSpace(q) != "" && len(p.Arguments.Qs) == 0 {
+			return what + " " + `"` + clampEcho(q) + `"`
+		}
+		return what + " " + `"` + clampEcho(queries[0]) + `"`
+	}
+	quoted := make([]string, len(queries))
+	for i, item := range queries {
+		quoted[i] = `"` + clampEcho(item) + `"`
+	}
+	return what + " [" + clampEcho(strings.Join(quoted, ", ")) + "]"
 }

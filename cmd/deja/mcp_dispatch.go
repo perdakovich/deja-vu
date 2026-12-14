@@ -30,9 +30,10 @@ import (
 // 2 times of 47 and moved on, so a recall that found something rides on top of
 // the next reply instead.
 
-// mcpWorkers is how many requests may read the index at once. Search is
-// already parallel inside one query, so more than this buys little.
-const mcpWorkers = 4
+// mcpWorkers is how many read-only requests may run against the index at once.
+// Raised from 4 to 16 so multi-agent waves of 8-16 concurrent recall calls do
+// not queue behind embed I/O and trip the 20s deadline.
+const mcpWorkers = 16
 
 // mcpLateTTL is how long an answer that came in after its deadline waits for
 // the agent to ask again.

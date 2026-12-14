@@ -873,16 +873,14 @@ func callMCPRecallFor(dir string, raw json.RawMessage, served *int, clientName, 
 		inner := app.AssembleRecallBody(body, brief, blameHead, env)
 		return inner, dated + frameRecall(inner)
 	}
-	text, sessions, rawBytes, ids, projects, err := recallTextResultInFor(dir, howCwd(), a.Query, effectiveHarness, effectiveProject, clientName, int(a.Limit), int(a.Offset), budgetFor(recallPlainFrameOverhead))
+	prep, err := prepareRecallInFor(dir, howCwd(), a.Query, effectiveHarness, effectiveProject, clientName, int(a.Limit), int(a.Offset))
 	if err != nil {
 		return "", err
 	}
+	text, sessions, rawBytes, ids, projects := prep.render(budgetFor(recallPlainFrameOverhead))
 	inner, framed := assemble(text)
 	if recallFrameOverheadFor(inner) > recallPlainFrameOverhead && len(framed) > recallMCPBudget {
-		text, sessions, rawBytes, ids, projects, err = recallTextResultInFor(dir, howCwd(), a.Query, effectiveHarness, effectiveProject, clientName, int(a.Limit), int(a.Offset), budgetFor(recallFrameOverhead))
-		if err != nil {
-			return "", err
-		}
+		text, sessions, rawBytes, ids, projects = prep.render(budgetFor(recallFrameOverhead))
 		_, framed = assemble(text)
 	}
 	deliverEnv()

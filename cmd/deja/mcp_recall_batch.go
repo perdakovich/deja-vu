@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
@@ -33,9 +35,31 @@ func callMCPRecallBatch(dir string, queries []string, a mcpRecallArgs, served *i
 }
 
 const (
-	batchSurfaceMCP = "mcp"
-	batchSurfaceCLI = "cli"
+	batchSurfaceMCP         = "mcp"
+	batchSurfaceCLI         = "cli"
+	maxBatchSubqueryWorkers = 4
 )
+
+func runBatchSubQuery(dir, cwd, activation, clientName string, window int, sub *batchSubQuery) error {
+	if sub.ops.HasOps && sub.ops.Session != "" && strings.TrimSpace(sub.effectiveQ) == "" {
+		if text, id, ok := contextByIDWithActivationFor(dir, sub.ops.Session, clientName, activation, sub.harness); ok {
+			sub.sessionID = id.session
+			sub.directText = text
+			sub.directSize = id.size
+			sub.total = 1
+		}
+		return nil
+	}
+	r, err := rankRecallInWithActivationFor(dir, cwd, sub.raw, sub.harness, sub.project, clientName, activation, window)
+	if err != nil {
+		return err
+	}
+	attachLifecycles(dir, r.hits)
+	demoteRejected(r.hits)
+	sub.ranked = r
+	sub.total = len(r.hits) + r.unread
+	return nil
+}
 
 func callMCPRecallBatchFor(dir string, queries []string, a mcpRecallArgs, served *int, clientName, connID string) (string, error) {
 	return callRecallBatchInFor(dir, howCwd(), batchSurfaceMCP, policy.ActivationMCP, queries, a, served, clientName, connID)
@@ -120,27 +144,33 @@ func callRecallBatchInFor(dir, cwd, surface, activation string, queries []string
 	}
 	offset := int(a.Offset)
 
-	twins := twinSessionsForClient(dir, clientName)
-	for i := range subs {
-		sub := &subs[i]
-		if sub.ops.HasOps && sub.ops.Session != "" && strings.TrimSpace(sub.effectiveQ) == "" {
-			if text, id, ok := contextByIDWithActivationFor(dir, sub.ops.Session, clientName, activation, sub.harness); ok {
-				sub.sessionID = id.session
-				sub.directText = text
-				sub.directSize = id.size
-				sub.total = 1
-			}
-			continue
-		}
-		r, err := rankRecallInWithActivationFor(dir, cwd, sub.raw, sub.harness, sub.project, clientName, activation, offset+perLimit)
-		if err != nil {
+	window := offset + perLimit
+	if len(subs) == 1 {
+		if err := runBatchSubQuery(dir, cwd, activation, clientName, window, &subs[0]); err != nil {
 			return "", err
 		}
-		attachLifecycles(dir, r.hits)
-		demoteRejected(r.hits)
-		sub.ranked = r
-		sub.total = len(r.hits) + r.unread
+	} else if len(subs) > 1 {
+		workers := min(len(subs), maxBatchSubqueryWorkers)
+		sem := make(chan struct{}, workers)
+		errs := make([]error, len(subs))
+		var wg sync.WaitGroup
+		for i := range subs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				errs[idx] = runBatchSubQuery(dir, cwd, activation, clientName, window, &subs[idx])
+			}(i)
+		}
+		wg.Wait()
+		for _, subErr := range errs {
+			if subErr != nil {
+				return "", subErr
+			}
+		}
 	}
+	twins := twinSessionsForClient(dir, clientName)
 
 	var env string
 	deliverEnv := func() {}
@@ -218,17 +248,39 @@ func callRecallBatchInFor(dir, cwd, surface, activation string, queries []string
 	}
 	polDesc := policy.Load().Describe(activation)
 	for _, rec := range records {
-		usage.RecordServedFromInto(dir, usage.KindRecall, rec.text, connID, rec.sessions, rec.rawBytes, rec.ids, rec.projects, polDesc)
+		servedIDs := rec.ids
+		if offset > 0 {
+			servedIDs = nil
+		}
+		usage.RecordServedQueryFromInto(dir, usage.KindRecall, rec.query, rec.text, connID, rec.sessions, rec.rawBytes, servedIDs, rec.projects, polDesc)
 	}
 	return framed, nil
 }
 
 type batchUsageRecord struct {
+	query    string
 	text     string
 	sessions int
 	rawBytes int64
 	ids      []string
 	projects []string
+}
+
+func batchRank1SnippetCap(remRoom, otherHits int) int {
+	if remRoom <= 80 {
+		return max(80, remRoom)
+	}
+	otherReserve := min(otherHits*120, remRoom/2)
+	const tocReserve = 64
+	avail := remRoom - tocReserve - otherReserve
+	if avail < 160 && remRoom > 220 {
+		avail = min(remRoom-tocReserve, 240)
+	}
+	capBytes := max(120, min(520, avail))
+	if capBytes > remRoom {
+		capBytes = remRoom
+	}
+	return capBytes
 }
 
 func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offset, secBudget int, seen map[string]int, twins map[string][]string) (string, batchUsageRecord) {
@@ -238,12 +290,19 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 	if sub.ops.Topic != "" {
 		topicTag = " [topic:" + sub.ops.Topic + "]"
 	}
+	recQuery := strings.TrimSpace(sub.effectiveQ)
+	if recQuery == "" && sub.ops.Topic != "" {
+		recQuery = sub.ops.Topic
+	}
+	if recQuery == "" && sub.ops.Session != "" {
+		recQuery = sub.ops.Session
+	}
 
 	if sub.directText != "" {
 		key := sub.harness + ":" + sub.sessionID
 		if prevQ, dup := seen[key]; dup {
 			fmt.Fprintf(&b, "### Q%d: %q%s (session %s already shown under Q%d)\n", qNum, label, topicTag, recallListingLine(sub.sessionID), prevQ)
-			return strings.TrimRight(b.String(), "\n"), batchUsageRecord{text: b.String()}
+			return strings.TrimRight(b.String(), "\n"), batchUsageRecord{query: recQuery, text: b.String()}
 		}
 		seen[key] = qNum
 		fmt.Fprintf(&b, "### Q%d: %q%s (1 session)\n", qNum, label, topicTag)
@@ -253,6 +312,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 		}
 		out := strings.TrimRight(b.String(), "\n")
 		return out, batchUsageRecord{
+			query:    recQuery,
 			text:     out,
 			sessions: 1,
 			rawBytes: sub.directSize,
@@ -265,14 +325,14 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 		if offset >= len(hits) {
 			fmt.Fprintf(&b, "### Q%d: %q%s (no more matches at offset=%d; %d total)\n", qNum, label, topicTag, offset, sub.total)
 			out := strings.TrimRight(b.String(), "\n")
-			return out, batchUsageRecord{text: out}
+			return out, batchUsageRecord{query: recQuery, text: out}
 		}
 		hits = hits[offset:]
 	}
 	if len(hits) == 0 {
 		fmt.Fprintf(&b, "### Q%d: %q%s (0 matches)\n", qNum, label, topicTag)
 		out := strings.TrimRight(b.String(), "\n")
-		return out, batchUsageRecord{text: out}
+		return out, batchUsageRecord{query: recQuery, text: out}
 	}
 
 	fresh := make([]search.Hit, 0, min(len(hits), perLimit))
@@ -286,6 +346,8 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 			}
 			continue
 		}
+		h.Snippets = slices.Clone(h.Snippets)
+		h.Session.UserRules = slices.Clone(h.Session.UserRules)
 		fresh = append(fresh, h)
 		if len(fresh) >= perLimit {
 			break
@@ -294,15 +356,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 	if len(fresh) == 0 {
 		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched — all already shown above: %s)\n", qNum, label, topicTag, sub.total, strings.Join(dupIDs, ", "))
 		out := strings.TrimRight(b.String(), "\n")
-		return out, batchUsageRecord{text: out}
-	}
-
-	search.RenderSnippets(fresh, sub.ranked.o, -1)
-	decorateRecallHits(dir, fresh)
-	if dupCount > 0 {
-		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched, %d deduped)\n", qNum, label, topicTag, sub.total, dupCount)
-	} else {
-		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched)\n", qNum, label, topicTag, sub.total)
+		return out, batchUsageRecord{query: recQuery, text: out}
 	}
 
 	tocQ := sub.effectiveQ
@@ -310,22 +364,100 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 		tocQ = "topic:" + sub.ops.Topic
 	}
 
+	result := sub.ranked.result
+	qRel := quoteLoosenedQuery(tocQ, result.Tier)
+	strictShown := 0
+	for _, h := range fresh {
+		if h.Strict {
+			strictShown++
+		}
+	}
+	namesTheAsked := result.Tier == search.TierRelevance && len(fresh) > 0 &&
+		sessionNamesTheAsked(fresh[0].Session, qRel, result.TermIDF)
+	absent := namedSomethingAbsent(result.Variants)
+	if absent {
+		namesTheAsked = false
+	}
+	lone := result.LoneWord && absent
+	if lone && len(fresh) > loneWordPageHits {
+		fresh = fresh[:loneWordPageHits]
+	}
+	lead, skipped := leadHits(fresh, sub.ranked.added)
+	cover := bestCoverage(lead, qRel, result.TermIDF)
+	if skipped >= 0 && cover.at >= skipped {
+		cover.at++
+	}
+	covered := result.Tier == search.TierRelevance && strictShown == 0 && result.Directory == "" &&
+		!namesTheAsked && cover.aboutIt()
+
+	var lb strings.Builder
+	namesTheAsked, nothing := writeRecallLead(&lb, result, lead, qRel, strictShown, absent, namesTheAsked, cover, covered)
+
+	// Gate 0-lexical [semantic] rank-#1 results consistently with nothing-leads
+	// so unrelated semantic noise is never presented as a confident match.
+	semanticUnverified := false
+	if !nothing && len(fresh) > 0 && fresh[0].Tier == search.TierSemantic && fresh[0].Count == 0 && strictShown == 0 {
+		if !sessionNamesTheAsked(fresh[0].Session, qRel, result.TermIDF) && !cover.aboutIt() {
+			semanticUnverified = true
+			if lb.Len() == 0 {
+				fmt.Fprintln(&lb, "No lexical match; nearest by semantic similarity below — verify before acting.")
+			}
+		}
+	}
+	leadsOnly := nothing || semanticUnverified
+
+	search.RenderSnippets(fresh, sub.ranked.o, -1)
+	if !leadsOnly {
+		decorateRecallHits(dir, fresh)
+	} else if len(fresh) > 0 {
+		for i := range fresh {
+			markRecallHits(dir, fresh[i:i+1])
+			if hitHasLeadExcerpt(fresh[i]) {
+				break
+			}
+		}
+		fresh = filterNothingLeads(fresh, cover.terms, sub.ranked.added)
+	}
+
+	dedupSuffix := ""
+	if dupCount > 0 {
+		dedupSuffix = fmt.Sprintf(", %d deduped", dupCount)
+	}
+	switch {
+	case nothing:
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d ranked, none about it%s)\n", qNum, label, topicTag, sub.total, dedupSuffix)
+	case semanticUnverified:
+		fmt.Fprintf(&b, "### Q%d: %q%s (nearest by semantic similarity%s)\n", qNum, label, topicTag, dedupSuffix)
+	case result.Tier == search.TierRelevance && strictShown == 0 && namesTheAsked:
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d ranked by wording%s)\n", qNum, label, topicTag, sub.total, dedupSuffix)
+	default:
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched%s)\n", qNum, label, topicTag, sub.total, dedupSuffix)
+	}
+	if lb.Len() > 0 {
+		b.WriteString(lb.String())
+	}
+
 	served := 0
 	for i, h := range fresh {
 		var hb strings.Builder
 		roomLeft := secBudget - b.Len()
-		if i == 0 && roomLeft >= 240 {
+		switch {
+		case leadsOnly:
+			writeLeadLine(&hb, h, i, cover.terms)
+		case lone:
+			writeLoneWordHit(&hb, h, i)
+		case i == 0 && roomLeft >= 240:
 			writeRecallHitLine(&hb, h, i)
 			if line := lifecycleLine(h); line != "" {
 				fmt.Fprintf(&hb, "%s\n", line)
 			}
 			writeRecallHitMeta(&hb, h, twins)
-			snipCap := max(80, min(260, roomLeft-hb.Len()-90))
+			snipCap := batchRank1SnippetCap(roomLeft-hb.Len(), len(fresh)-1)
 			writeRecallHitSnippets(&hb, h.Snippets, snipCap, true)
 			if toc := recallHitTurnTOC(dir, tocQ, h, sub.ranked.o); toc != "" && b.Len()+hb.Len()+len(toc) <= secBudget {
 				hb.WriteString(toc)
 			}
-		} else {
+		default:
 			writeRecallConciseHit(&hb, h, i+2, roomLeft, twins)
 			// Restore 1-based hit index within this sub-query section.
 			s := strings.TrimPrefix(hb.String(), "\n")
@@ -354,6 +486,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 	raw, ids, projects := recallServedFacts(fresh, served)
 	out := strings.TrimRight(b.String(), "\n")
 	return out, batchUsageRecord{
+		query:    recQuery,
 		text:     out,
 		sessions: served,
 		rawBytes: raw,

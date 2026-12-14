@@ -29,24 +29,36 @@ import (
 func attachAnswers(dir string, hits []search.Hit) {
 	type pending struct {
 		hitIdx      int
+		quoted      []string
+		snippetCore string
 		matchedUser string
 	}
 	var want []index.Identity
 	var pend []pending
 	seen := map[string]bool{}
+	needToolOutput := false
 	for i := range hits {
 		h := &hits[i]
-		if len(h.Snippets) == 0 || len(h.Snippets) >= 3 {
+		if len(h.Snippets) == 0 || len(h.Snippets) >= 3 || shownAnswers(h.Snippets) > 0 {
 			continue
 		}
-		var matchedUser string
-		for _, m := range h.Session.Messages {
-			if m.Role == "user" {
-				matchedUser = m.Text
-				break
+		var quoted []string
+		for _, qm := range h.QuotedMessages() {
+			if strings.TrimSpace(qm) != "" && !digest.IsCompactionSummary(qm) {
+				quoted = append(quoted, qm)
 			}
 		}
-		if matchedUser == "" {
+		snipCore := primarySnippetCore(h.Snippets)
+		var matchedUser string
+		for _, m := range h.Session.Messages {
+			if m.Role == "tool-output" && len(quoted) > 0 && slices.Contains(quoted, m.Text) {
+				needToolOutput = true
+			}
+			if matchedUser == "" && m.Role == "user" {
+				matchedUser = m.Text
+			}
+		}
+		if len(quoted) == 0 && snipCore == "" && matchedUser == "" {
 			continue
 		}
 		id := index.Identity{Harness: h.Session.Harness, ID: h.Session.ID}
@@ -54,19 +66,28 @@ func attachAnswers(dir string, hits []search.Hit) {
 			seen[id.Key()] = true
 			want = append(want, id)
 		}
-		pend = append(pend, pending{hitIdx: i, matchedUser: matchedUser})
+		pend = append(pend, pending{
+			hitIdx:      i,
+			quoted:      quoted,
+			snippetCore: snipCore,
+			matchedUser: matchedUser,
+		})
 	}
 	if len(want) == 0 {
 		return
 	}
-	sessions, err := index.FindManyByIdentityInRoles(dir, want, map[string]bool{
+	roles := map[string]bool{
 		"user":               true,
 		"assistant":          true,
 		"edit":               true,
 		"wrote":              true,
 		"command":            true,
 		index.RoleStubOthers: true,
-	})
+	}
+	if needToolOutput {
+		roles["tool-output"] = true
+	}
+	sessions, err := index.FindManyByIdentityInRoles(dir, want, roles)
 	if err != nil {
 		return
 	}
@@ -80,16 +101,103 @@ func attachAnswers(dir string, hits []search.Hit) {
 		if !ok {
 			continue
 		}
-		for mi, m := range full.Messages {
-			if m.Role != "user" || m.Text != p.matchedUser {
-				continue
-			}
-			if a := search.AnswerAfter(full.Messages, mi); a != "" {
-				h.Snippets = append(h.Snippets, "→ "+a)
-			}
-			break
+		mi := matchedUserTurnIndex(full.Messages, p.quoted, p.snippetCore, p.matchedUser)
+		if mi < 0 {
+			continue
+		}
+		if a := search.AnswerAfter(full.Messages, mi); a != "" && !snippetAlreadyCarries(h.Snippets, a) {
+			h.Snippets = append(h.Snippets, "→ "+a)
 		}
 	}
+}
+
+func primarySnippetCore(snippets []string) string {
+	for _, sn := range snippets {
+		if strings.HasPrefix(sn, search.UserRuleLabel) || strings.HasPrefix(strings.TrimSpace(sn), "→ ") {
+			continue
+		}
+		s := strings.TrimSpace(sn)
+		s = strings.TrimPrefix(s, "…")
+		s = strings.TrimPrefix(s, "...")
+		s = strings.TrimSuffix(s, "…")
+		s = strings.TrimSuffix(s, "...")
+		s = strings.TrimSpace(s)
+		if len(s) >= 16 {
+			return s
+		}
+	}
+	return ""
+}
+
+func enclosingUserTurn(msgs []model.Message, idx int) int {
+	if idx < 0 || idx >= len(msgs) {
+		return -1
+	}
+	if msgs[idx].Role == "user" {
+		return idx
+	}
+	for u := idx - 1; u >= 0; u-- {
+		if msgs[u].Role == "user" {
+			return u
+		}
+	}
+	return -1
+}
+
+func matchedUserTurnIndex(msgs []model.Message, quoted []string, snippetCore, matchedUser string) int {
+	for _, qm := range quoted {
+		for idx, m := range msgs {
+			if m.Text == qm {
+				if u := enclosingUserTurn(msgs, idx); u >= 0 {
+					return u
+				}
+			}
+		}
+	}
+	if snippetCore != "" {
+		for idx, m := range msgs {
+			if strings.Contains(m.Text, snippetCore) {
+				if u := enclosingUserTurn(msgs, idx); u >= 0 {
+					return u
+				}
+			}
+		}
+	}
+	if matchedUser != "" {
+		for idx, m := range msgs {
+			if m.Role == "user" && m.Text == matchedUser {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
+func snippetAlreadyCarries(snippets []string, answer string) bool {
+	ans := strings.TrimSpace(answer)
+	if ans == "" {
+		return true
+	}
+	for _, sn := range snippets {
+		if strings.HasPrefix(sn, search.UserRuleLabel) {
+			continue
+		}
+		clean := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sn), "→ "))
+		clean = strings.TrimSpace(strings.Trim(clean, "…."))
+		if clean == "" {
+			continue
+		}
+		if sameFact(clean, ans) {
+			return true
+		}
+		if len(clean) >= 24 && strings.Contains(ans, clean) {
+			return true
+		}
+		if len(ans) >= 24 && strings.Contains(clean, ans) {
+			return true
+		}
+	}
+	return false
 }
 
 // conclusionsAboutIt keeps the conclusions that have something to do with what
@@ -501,7 +609,65 @@ func recallTextResultInCWD(dir, cwd, q, harness, project string, limit, offset, 
 	return recallTextResultInFor(dir, cwd, q, harness, project, cliClientName(), limit, offset, budget)
 }
 
-func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
+// preparedRecall holds the ranked, lifecycle-attached, snippet-rendered state
+// for a single recall call so budget re-renders (e.g. when a user-rule line
+// upgrades the frame header overhead) re-render directly from cached hits
+// without re-running search, ranking, or embedding.
+type preparedRecall struct {
+	static     bool
+	staticText string
+	staticCnt  int
+
+	direct        bool
+	directText    string
+	directQuery   string
+	directSession string
+	directSize    int64
+
+	dir      string
+	displayQ string
+	fixHead  string
+	offset   int
+	limit    int
+	total    int
+	demoted  int
+	about    bool
+	result   index.SearchResult
+	o        search.Options
+	hits     []search.Hit
+	twins    map[string][]string
+	cov      index.Coverage
+	added    string
+}
+
+func (p *preparedRecall) render(budget int) (string, int, int64, []string, []string) {
+	if p.static {
+		return p.staticText, p.staticCnt, 0, nil, nil
+	}
+	if p.direct {
+		text := fitContextDigest(p.directText, p.directQuery, p.directSession, budget+contextMCPBudget-recallMCPBudget)
+		return text, 1, p.directSize, []string{p.directSession}, nil
+	}
+	hitsCopy := make([]search.Hit, len(p.hits))
+	for i, h := range p.hits {
+		h.Snippets = slices.Clone(h.Snippets)
+		h.Session.UserRules = slices.Clone(h.Session.UserRules)
+		hitsCopy[i] = h
+	}
+	fixHead := p.fixHead
+	pageBudget := budget - len(fixHead)
+	if pageBudget < 200 {
+		pageBudget = budget
+		fixHead = ""
+	}
+	out, served, raw, ids, projects := recallPage(p.dir, p.displayQ, pageBudget, p.offset, p.limit, p.total, p.demoted, p.about, p.result, p.o, hitsCopy, p.twins, p.cov, p.added)
+	if fixHead != "" {
+		out = fixHead + out
+	}
+	return out, served, raw, ids, projects
+}
+
+func prepareRecallInFor(dir, cwd, q, harness, project, clientName string, limit, offset int) (*preparedRecall, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -511,7 +677,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 		effectiveHarness = ops.Harness
 	}
 	if err := checkHarness(&effectiveHarness); err != nil {
-		return "", 0, 0, nil, nil, asArgError(err)
+		return nil, asArgError(err)
 	}
 	effectiveProject := strings.TrimSpace(project)
 	if effectiveProject == "" {
@@ -531,13 +697,18 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 			if id.note != "" {
 				note = id.note + "\n"
 			}
-			text = fitContextDigest(note+text, ops.Session, id.session, budget+contextMCPBudget-recallMCPBudget)
-			return text, 1, id.size, []string{id.session}, nil, nil
+			return &preparedRecall{
+				direct:        true,
+				directText:    note + text,
+				directQuery:   ops.Session,
+				directSession: id.session,
+				directSize:    id.size,
+			}, nil
 		}
-		return emptyRecallAnswerPolicy(dir, ops.Session, 0), 0, 0, nil, nil, nil
+		return &preparedRecall{static: true, staticText: emptyRecallAnswerPolicy(dir, ops.Session, 0)}, nil
 	}
 	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" && ops.Topic == "" {
-		return "", 0, 0, nil, nil, argErrorf("query required")
+		return nil, argErrorf("query required")
 	}
 	displayQ := effectiveQ
 	if strings.TrimSpace(displayQ) == "" && ops.Topic != "" {
@@ -557,13 +728,18 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 			// A deep read, not a page: it gets recall_context's room and cut
 			// marker on top of what the caller reserved. It used to return
 			// before any budget applied, up to 3653 bytes over (#4023).
-			text = fitContextDigest(note+text, effectiveQ, id.session, budget+contextMCPBudget-recallMCPBudget)
-			return text, 1, id.size, []string{id.session}, nil, nil
+			return &preparedRecall{
+				direct:        true,
+				directText:    note + text,
+				directQuery:   effectiveQ,
+				directSession: id.session,
+				directSize:    id.size,
+			}, nil
 		}
 	}
 	r, err := rankRecallInFor(dir, cwd, q, effectiveHarness, effectiveProject, clientName, offset+limit)
 	if err != nil {
-		return "", 0, 0, nil, nil, err
+		return nil, err
 	}
 	var fixHead string
 	var fixCount int
@@ -574,7 +750,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	unread, about := r.unread, r.about
 	if len(hits) == 0 {
 		if fixHead != "" {
-			return strings.TrimSpace(fixHead), fixCount, 0, nil, nil, nil
+			return &preparedRecall{static: true, staticText: strings.TrimSpace(fixHead), staticCnt: fixCount}, nil
 		}
 		if ops.Topic != "" {
 			missQ := displayQ
@@ -582,11 +758,29 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 				missQ = topicRecallHeaderPrefix(ops.Topic) + effectiveQ
 			}
 			if cov.Stale && cov.Sessions > 0 && policyHidden == 0 {
-				return fmt.Sprintf("No prior deja sessions matched %q — %s.", clampEcho(missQ), coverageLine(cov)), 0, 0, nil, nil, nil
+				return &preparedRecall{static: true, staticText: fmt.Sprintf("No prior deja sessions matched %q — %s.", clampEcho(missQ), coverageLine(cov))}, nil
 			}
-			return emptyRecallAnswerPolicy(dir, missQ, policyHidden), 0, 0, nil, nil, nil
+			return &preparedRecall{static: true, staticText: emptyRecallAnswerPolicy(dir, missQ, policyHidden)}, nil
 		}
-		return recallMissAnswerFor(dir, effectiveQ, clientName, budget, cov, policyHidden)
+		if !looksLikeSessionID(effectiveQ) {
+			if text, id, ok := contextByIDFor(dir, effectiveQ, clientName); ok {
+				note := ""
+				if id.note != "" {
+					note = id.note + "\n"
+				}
+				return &preparedRecall{
+					direct:        true,
+					directText:    note + text,
+					directQuery:   effectiveQ,
+					directSession: id.session,
+					directSize:    id.size,
+				}, nil
+			}
+		}
+		if cov.Stale && cov.Sessions > 0 && policyHidden == 0 {
+			return &preparedRecall{static: true, staticText: fmt.Sprintf("No prior deja sessions matched %q — %s.", clampEcho(effectiveQ), coverageLine(cov))}, nil
+		}
+		return &preparedRecall{static: true, staticText: emptyRecallAnswerPolicy(dir, effectiveQ, policyHidden)}, nil
 	}
 	// Before the page is cut, not after: demoting inside the page is a no-op
 	// when every hit on it was rejected, and then the approaches the reader did
@@ -605,7 +799,10 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 			if result.Tier == search.TierRelevance {
 				what = "sessions ranked by wording"
 			}
-			return fmt.Sprintf("%sNo more %s for %q: %s total, offset %d.", topicRecallHeaderPrefix(ops.Topic), what, clampEcho(displayQ), app.AboutCount(total, about), offset), 0, 0, nil, nil, nil
+			return &preparedRecall{
+				static:     true,
+				staticText: fmt.Sprintf("%sNo more %s for %q: %s total, offset %d.", topicRecallHeaderPrefix(ops.Topic), what, clampEcho(displayQ), app.AboutCount(total, about), offset),
+			}, nil
 		}
 		hits = hits[offset:]
 	}
@@ -613,15 +810,30 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 		hits = hits[:limit]
 	}
 	search.RenderSnippets(hits, o, -1)
-	pageBudget := budget - len(fixHead)
-	if pageBudget < 200 {
-		pageBudget = budget
-		fixHead = ""
+	return &preparedRecall{
+		dir:      dir,
+		displayQ: displayQ,
+		fixHead:  fixHead,
+		offset:   offset,
+		limit:    limit,
+		total:    total,
+		demoted:  demoted,
+		about:    about,
+		result:   result,
+		o:        o,
+		hits:     hits,
+		twins:    twins,
+		cov:      cov,
+		added:    r.added,
+	}, nil
+}
+
+func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, limit, offset, budget int) (string, int, int64, []string, []string, error) {
+	prep, err := prepareRecallInFor(dir, cwd, q, harness, project, clientName, limit, offset)
+	if err != nil {
+		return "", 0, 0, nil, nil, err
 	}
-	out, served, raw, ids, projects := recallPage(dir, displayQ, pageBudget, offset, limit, total, demoted, about, result, o, hits, twins, cov, r.added)
-	if fixHead != "" {
-		out = fixHead + out
-	}
+	out, served, raw, ids, projects := prep.render(budget)
 	return out, served, raw, ids, projects, nil
 }
 
@@ -897,62 +1109,109 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		hits = inProjectHits(hits, pathScope)
 	}
 	if len(scope) > 0 {
-		po := o
-		po.Projects, po.PoolScope = scope, nil
-		// The project falls back to one word of two only where the machine
-		// did too: otherwise its guess would replace the machine's answer.
-		po.LoneWord = o.LoneWord && (len(hits) == 0 || dropsAWord(result.Variants))
-		// Every rung above the ranked tier came back empty for the whole
-		// machine, so it does for the project: start where that ended.
-		po.FellThrough = result.Fell
-		// Cut from the machine's search when that one read everything the
-		// project's would: a second search of a word most sessions hold
-		// cost as much again (#5486). And not run at all where no session
-		// is the project's, which used to walk every rung of the ladder to
-		// find nothing.
-		var pr index.SearchResult
-		var po2 search.Options
-		var ph []search.Hit
-		var phidden int
-		var perr error
-		if cut, ok := index.ScopedFrom(result, scope); ok {
-			pr, po2, ph, phidden, perr = recallRankFromWithLiveForClient(dir, effectiveQ, po, cut, live, true, clientName)
-		} else if index.AnyInScope(dir, scope) {
-			pr, po2, ph, phidden, perr = recallRankWithLiveForClient(dir, effectiveQ, po, live, true, clientName)
-		}
-		// The index filter matches names as substrings; kept are the
-		// sessions the hooks call this project's, by the same rule, so a
-		// directory that merely shares the name does not lead (#2333).
-		ph = inProjectHits(ph, scope)
-		// Even when another project matches the words better: there the
-		// words are someone else's PR or pool, here they are the decision
-		// this repository lives by, which is why the hook ranks inside the
-		// project only. The rest of the machine follows only from the same
-		// tier, so the lines above the page describe all of it.
-		if perr == nil && len(ph) > 0 {
-			rest := hitsNotIn(hits, ph)
-			if result.Tier != pr.Tier {
-				rest = nil
+		globalProj := inProjectHits(hits, scope)
+		switch {
+		case o2.Semantic:
+			// Pass 1 had zero lexical hits machine-wide and already ran
+			// semantic search globally: a project-scoped lexical search cannot
+			// succeed and a second semantic pass would duplicate the embed HTTP
+			// round-trip and full mmap scan. Reuse the project hits from Pass 1.
+			if len(globalProj) > 0 {
+				rest := hitsNotIn(hits, globalProj)
+				machine := hits
+				hits = slices.Concat(globalProj, rest)
+				if len(rest) > 0 {
+					before := hits
+					hits = withMachineBest(hits, machine, globalProj)
+					if len(hits) > 1 && (len(before) < 2 || hitKey(hits[1]) != hitKey(before[1])) {
+						added = hitKey(hits[1])
+					}
+				}
 			}
-			// What the two runs left unread: the machine's figure covers
-			// the project's sessions too, so the larger of the two.
-			if rest == nil {
-				unread, about = app.UnreadSessions(pr.Unread), app.UnreadEstimated(pr.Unread)
-			} else {
-				unread = max(app.UnreadSessions(pr.Unread), unread+len(hits)-len(ph)-len(rest))
-				about = about || app.UnreadEstimated(pr.Unread)
+		case len(hits) == 0 && len(result.Sessions) == 0:
+			// Machine-wide search returned nothing at every rung; narrowing to
+			// scope cannot match anything either.
+		case result.Tier == search.TierRelevance && result.Strict == 0 && result.Directory == "" &&
+			(result.Unread == nil || len(globalProj) >= max(o.Window, 5)):
+			// Pass 1 already read the full relevance pool (or returned at least
+			// a full window of project hits) with semantic reranking already
+			// applied. Promote those project hits without running a redundant
+			// second search or duplicate embed round-trip.
+			if len(globalProj) > 0 {
+				rest := hitsNotIn(hits, globalProj)
+				machine := hits
+				hits = slices.Concat(globalProj, rest)
+				if len(rest) > 0 {
+					before := hits
+					hits = withMachineBest(hits, machine, globalProj)
+					if len(hits) > 1 && (len(before) < 2 || hitKey(hits[1]) != hitKey(before[1])) {
+						added = hitKey(hits[1])
+					}
+				}
 			}
-			result, o2, policyHidden = pr, po2, phidden
-			// The machine's best answer keeps a place, from the same tier only,
-			// for the same reason.
-			machine := hits
-			hits = slices.Concat(ph, rest)
-			if rest != nil {
-				before := hits
-				hits = withMachineBest(hits, machine, ph)
-				// It only ever changes the second place.
-				if len(hits) > 1 && (len(before) < 2 || hitKey(hits[1]) != hitKey(before[1])) {
-					added = hitKey(hits[1])
+		default:
+			po := o
+			po.Projects, po.PoolScope = scope, nil
+			// Pass 1 already executed semantic rerank/rescue for this query;
+			// skip duplicate embed HTTP round-trips and full mmap scans on the
+			// project-scoped pass.
+			po.NoEmbed = true
+			// The project falls back to one word of two only where the machine
+			// did too: otherwise its guess would replace the machine's answer.
+			po.LoneWord = o.LoneWord && (len(hits) == 0 || dropsAWord(result.Variants))
+			// Every rung above the ranked tier came back empty for the whole
+			// machine, so it does for the project: start where that ended.
+			po.FellThrough = result.Fell
+			// Cut from the machine's search when that one read everything the
+			// project's would: a second search of a word most sessions hold
+			// cost as much again (#5486). And not run at all where no session
+			// is the project's, which used to walk every rung of the ladder to
+			// find nothing.
+			var pr index.SearchResult
+			var po2 search.Options
+			var ph []search.Hit
+			var phidden int
+			var perr error
+			if cut, ok := index.ScopedFrom(result, scope); ok {
+				pr, po2, ph, phidden, perr = recallRankFromWithLiveForClient(dir, effectiveQ, po, cut, live, true, clientName)
+			} else if index.AnyInScope(dir, scope) {
+				pr, po2, ph, phidden, perr = recallRankWithLiveForClient(dir, effectiveQ, po, live, true, clientName)
+			}
+			// The index filter matches names as substrings; kept are the
+			// sessions the hooks call this project's, by the same rule, so a
+			// directory that merely shares the name does not lead (#2333).
+			ph = inProjectHits(ph, scope)
+			// Even when another project matches the words better: there the
+			// words are someone else's PR or pool, here they are the decision
+			// this repository lives by, which is why the hook ranks inside the
+			// project only. The rest of the machine follows only from the same
+			// tier, so the lines above the page describe all of it.
+			if perr == nil && len(ph) > 0 {
+				rest := hitsNotIn(hits, ph)
+				if result.Tier != pr.Tier {
+					rest = nil
+				}
+				// What the two runs left unread: the machine's figure covers
+				// the project's sessions too, so the larger of the two.
+				if rest == nil {
+					unread, about = app.UnreadSessions(pr.Unread), app.UnreadEstimated(pr.Unread)
+				} else {
+					unread = max(app.UnreadSessions(pr.Unread), unread+len(hits)-len(ph)-len(rest))
+					about = about || app.UnreadEstimated(pr.Unread)
+				}
+				po2.NoEmbed = o.NoEmbed
+				result, o2, policyHidden = pr, po2, phidden
+				// The machine's best answer keeps a place, from the same tier only,
+				// for the same reason.
+				machine := hits
+				hits = slices.Concat(ph, rest)
+				if rest != nil {
+					before := hits
+					hits = withMachineBest(hits, machine, ph)
+					// It only ever changes the second place.
+					if len(hits) > 1 && (len(before) < 2 || hitKey(hits[1]) != hitKey(before[1])) {
+						added = hitKey(hits[1])
+					}
 				}
 			}
 		}
