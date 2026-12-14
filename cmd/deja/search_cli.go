@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,14 +39,19 @@ func cmdSearch(dir string, rest []string, sourceInstance string) error {
 //
 // `--rebuild` still waits: someone who asked for the rebuild wants its result.
 func ensureForCLISearch(dir string, o search.Options, force bool, progress io.Writer) error {
+	_, err := ensureForCLISearchCoverage(dir, o, force, progress)
+	return err
+}
+
+func ensureForCLISearchCoverage(dir string, o search.Options, force bool, progress io.Writer) (index.Coverage, error) {
 	if force {
 		// Asked for by hand, so it builds with automatic indexing off too.
 		defer index.AllowBuild()()
-		return index.EnsureForSearch(dir, o, true, progress)
+		return index.Coverage{}, index.EnsureForSearch(dir, o, true, progress)
 	}
 	cov, err := index.EnsureForSearchCoverage(dir, o, progress)
 	if err != nil {
-		return err
+		return cov, err
 	}
 	if line := manualIndexLine(dir); line != "" && progress != io.Discard {
 		saidManualIndex.Do(func() { fmt.Fprintln(progress, line) })
@@ -57,11 +63,11 @@ func ensureForCLISearch(dir string, o search.Options, force bool, progress io.Wr
 		// contradict anything — a new machine's first search said "answering
 		// from the index as it was" and then "the index is being rebuilt right
 		// now, run this again in a moment" (#3574).
-		if index.ReadableSnapshot(dir) {
+		if index.ReadableSnapshot(dir) && progress != io.Discard {
 			fmt.Fprintln(progress, "deja: "+coverageLine(cov))
 		}
 	}
-	return nil
+	return cov, nil
 }
 
 // runBareSearch is `deja <words>` — the form where the first word stood where a
@@ -136,32 +142,61 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 		}
 	}
 	o.SourceInstance = sourceInstance
+	if excludeIDs, excludeUpTo := cliSearchLiveExclusion(dir, o); len(excludeIDs) > 0 || len(excludeUpTo) > 0 {
+		o.ExcludeSessions = excludeIDs
+		o.ExcludeUpTo = excludeUpTo
+	}
 	worn := usage.WornSessionsForQuery(dir, o.Query)
 	o.RecallWorn = worn
 	o.RecallUtility = scopedRecallUtility(dir, worn, o.Clock())
-	prepareFirstIndexGreeting(dir)
-	if err = withBuildProgress(func() error { return ensureForCLISearch(dir, o, force, os.Stderr) }); err != nil {
+	progress := io.Writer(os.Stderr)
+	if o.JSON {
+		progress = io.Discard
+	} else {
+		prepareFirstIndexGreeting(dir)
+	}
+	var cov index.Coverage
+	runEnsure := func() error {
+		var ensureErr error
+		cov, ensureErr = ensureForCLISearchCoverage(dir, o, force, progress)
+		return ensureErr
+	}
+	if o.JSON {
+		err = timeBuild(runEnsure)
+	} else {
+		err = withBuildProgress(runEnsure)
+	}
+	if err != nil {
 		// A store that cannot be written still has an index that can be read:
 		// answering from it beats answering nothing (#904).
 		if !staleUnwritableIndex(dir, err) {
 			return ensureError(dir, err)
 		}
-		fmt.Fprintf(os.Stderr, "deja: answering from the index as it was — %v\n", ensureError(dir, err))
+		o.Stale = true
+		if !o.JSON {
+			fmt.Fprintf(os.Stderr, "deja: answering from the index as it was — %v\n", ensureError(dir, err))
+		}
 	}
-	maybeFirstIndexGreeting(dir)
+	if cov.Stale {
+		o.Stale = true
+	}
+	if !o.JSON {
+		maybeFirstIndexGreeting(dir)
+	}
 	// The page is all a capped search shows, so retrieval may rank a large
 	// match from the postings first and read only what can reach it (#5467).
 	if !o.All {
-		o.Window = o.Limit
-		if o.Window <= 0 {
-			o.Window = search.DefaultLimit
+		pageLimit := o.Limit
+		if pageLimit <= 0 {
+			pageLimit = search.DefaultLimit
 		}
+		o.Window = o.Offset + pageLimit
 		if pool := rerankCandidateLimit(dir, o); pool > o.Window {
 			o.Window = pool
 		}
 		o.Activation = policy.ActivationSearch
 	}
-	result, err := index.SearchWithRecoveryDetailed(dir, o, os.Stderr)
+	result, err := index.SearchWithRecoveryDetailed(dir, o, progress)
 	if err != nil {
 		return fmt.Errorf("search: %w", err)
 	}
@@ -176,11 +211,17 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	switch app.ApplySearchLadder(&o, searchLadderInput(result)) {
 	case app.RungExact:
 	case app.RungNeighbour:
-		printNeighbour(os.Stderr, result.Variants)
+		if !o.JSON {
+			printNeighbour(os.Stderr, result.Variants)
+		}
 	case app.RungStemmed:
-		printStemmed(os.Stderr, result.Variants)
+		if !o.JSON {
+			printStemmed(os.Stderr, result.Variants)
+		}
 	case app.RungFuzzy:
-		printFuzzy(os.Stderr, result.Variants)
+		if !o.JSON {
+			printFuzzy(os.Stderr, result.Variants)
+		}
 	}
 	// The relevance and error tiers hand back a ranked window, not the
 	// whole match: date order over them is the newest of that window, and
@@ -192,31 +233,10 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	if err != nil {
 		return err
 	}
-	hits, demoted := searchAfterRank(dir, hits, &o)
-	if note := demotedNote(hits, demoted); note != "" {
-		fmt.Fprintf(os.Stderr, "deja: %s\n", note)
-	}
-	if note := otherWordFormsNote(dir, o, hits); note != "" {
-		fmt.Fprint(os.Stderr, fitNotice(os.Stderr, note))
-	}
+	hits, demoted := searchAfterRankDated(dir, hits, &o, dated)
 	mistyped := false
-	if len(hits) == 0 {
-		mistyped = printSearchMiss(dir, o, policyHidden, sinceRaw, harnessRaw, hinted)
-	}
-	if o.Capped && len(hits) > 0 {
-		printSearchCapped(o, len(hits))
-	}
-	// The answer can also be short for a reason no flag lifts. Counted over the
-	// sessions holding every term, so an ordinary search in a store with a big
-	// ignored tree stays quiet (#2562).
-	//
-	// Only where there is an answer to be short: printNoMatches says the same
-	// thing on the way to "try fewer words", and a miss printed it twice
-	// (#2632).
-	if len(hits) > 0 {
-		if note := ignoredHiddenNoteFor("answer", index.IgnoredWithAllTerms(dir, query.Tokens(o.Query))); note != "" {
-			fmt.Fprint(os.Stderr, note)
-		}
+	if !o.JSON {
+		mistyped = printSearchNotices(dir, o, hits, demoted, policyHidden, sinceRaw, harnessRaw, hinted)
 	}
 	// The window this is being printed into, so the lines can be budgeted
 	// rather than assumed 80 wide. Only for a terminal: a pipe gets the whole
@@ -228,13 +248,8 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	// Mar 4, then Jun 22 (#45). The whole list reads newest first unless
 	// --sort relevance says otherwise; --json keeps the ranked order a script
 	// may rely on unless --sort date asks for this one (#5577).
-	if dated {
-		// The semantic tier and the demotion of rejected sessions reorder
-		// after retrieval; the date is the last word.
-		search.ByDate(hits)
-		if !o.JSON && len(hits) > 1 {
-			fmt.Fprintln(os.Stderr, "deja: "+newestFirstNote(o, len(hits), tierWindow, windowRead))
-		}
+	if dated && !o.JSON && len(hits) > 1 {
+		fmt.Fprintln(os.Stderr, "deja: "+newestFirstNote(o, len(hits), tierWindow, windowRead))
 	}
 	// Through a counter, so the log records what actually went out rather than
 	// a guess at it. `deja log` is the audit of what deja did, and the search
@@ -257,11 +272,53 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	// #2104, the brief and doctor count them, recall marks the one it quotes —
 	// search was the surface that printed "Jan 1 2099" beside an answer and left
 	// the reader to work out what it meant (#3595).
-	if n := stampedAheadHits(hits, time.Now()); n > 0 {
-		fmt.Fprintf(os.Stderr, "deja: %d session%s here stamped later than this machine's clock — a stamp that has not happened cannot be placed against the others\n",
-			n, pluralS(n))
+	if !o.JSON {
+		if n := stampedAheadHits(hits, time.Now()); n > 0 {
+			fmt.Fprintf(os.Stderr, "deja: %d session%s here stamped later than this machine's clock — a stamp that has not happened cannot be placed against the others\n",
+				n, pluralS(n))
+		}
 	}
 	return searchAfterPrint(dir, o, len(hits), bare, hinted, mistyped)
+}
+
+// printSearchNotices emits non-JSON stderr notices for demotions, alternate
+// word forms, misses, pagination caps, and ignored trees.
+func printSearchNotices(dir string, o search.Options, hits []search.Hit, demoted, policyHidden int, sinceRaw, harnessRaw string, hinted bool) bool {
+	if note := demotedNote(hits, demoted); note != "" {
+		fmt.Fprintf(os.Stderr, "deja: %s\n", note)
+	}
+	if note := otherWordFormsNote(dir, o, hits); note != "" {
+		fmt.Fprint(os.Stderr, fitNotice(os.Stderr, note))
+	}
+	mistyped := false
+	if len(hits) == 0 {
+		if o.Offset > 0 && o.Total > 0 {
+			fmt.Fprintf(os.Stderr, "deja: no more matches at offset %d (%s total)\n", o.Offset, searchTotalLabel(o))
+		} else {
+			mistyped = printSearchMiss(dir, o, policyHidden, sinceRaw, harnessRaw, hinted)
+		}
+	}
+	if o.Capped && len(hits) > 0 {
+		if o.Offset > 0 {
+			fmt.Fprintf(os.Stderr, "deja: showing %d-%d of %s\n", o.Offset+1, o.Offset+len(hits), searchTotalLabel(o))
+		} else {
+			printSearchCapped(o, len(hits))
+		}
+	}
+	if len(hits) > 0 {
+		if note := ignoredHiddenNoteFor("answer", index.IgnoredWithAllTerms(dir, query.Tokens(o.Query))); note != "" {
+			fmt.Fprint(os.Stderr, note)
+		}
+	}
+	return mistyped
+}
+
+func searchTotalLabel(o search.Options) string {
+	total := strconv.Itoa(o.Total)
+	if o.TotalEstimated {
+		return "about " + total
+	}
+	return total
 }
 
 // searchAfterPrint is what search says once the results are out: the hint
@@ -304,12 +361,23 @@ func searchAfterPrint(dir string, o search.Options, found int, bare, hinted, mis
 // semantic tier and the lifecycle marks. It returns the hits and how many
 // rejected ones were moved down.
 func searchAfterRank(dir string, hits []search.Hit, o *search.Options) ([]search.Hit, int) {
+	return searchAfterRankDated(dir, hits, o, o.Sort == search.SortDate)
+}
+
+func searchAfterRankDated(dir string, hits []search.Hit, o *search.Options, dated bool) ([]search.Hit, int) {
+	noticeWriter := io.Writer(os.Stderr)
+	if o.JSON {
+		noticeWriter = io.Discard
+	}
+	notice, closeNotice := noticeFileForWriter(noticeWriter)
+	defer closeNotice()
+
 	// A rerank reorders by meaning, which date order throws away again.
 	if !o.Regex && !o.NoEmbed && !embedOff() && o.Sort != search.SortDate {
-		hits = maybeRerank(dir, hits, *o, os.Stderr)
+		hits = maybeRerank(dir, hits, *o, notice)
 	}
 	var semantic bool
-	hits, semantic = maybeSemantic(dir, hits, *o, os.Stderr)
+	hits, semantic = maybeSemantic(dir, hits, *o, notice)
 	if semantic {
 		// The lexical hits were scoped by the trust policy above, but the
 		// semantic tier reaches the whole sidecar and brings back sessions of
@@ -333,15 +401,20 @@ func searchAfterRank(dir string, hits []search.Hit, o *search.Options) ([]search
 	// ones, so the pre-cap figure stands and `capped` says to distrust it.
 	attachLifecycles(dir, hits)
 	demoted := demoteRejected(hits)
-	attachMoved(hits)
 	if !o.Capped {
 		o.Total, o.TotalEstimated = len(hits), false
 	}
-	if !o.All {
-		var pageCapped bool
-		hits, pageCapped = capTierHits(hits, *o)
-		o.Capped = o.Capped || pageCapped
+	if dated {
+		// The semantic tier and the demotion of rejected sessions reorder
+		// after retrieval; the date is the last word.
+		search.ByDate(hits)
 	}
+	var pageCapped bool
+	hits, pageCapped = sliceSearchPage(hits, *o)
+	if pageCapped || len(hits) < o.Total {
+		o.Capped = true
+	}
+	attachMoved(hits)
 	return hits, demoted
 }
 
@@ -362,8 +435,26 @@ func searchLadderInput(r index.SearchResult) app.SearchLadderInput {
 // short and windowRead how much of it was read in date order.
 func searchTierHits(dir string, o *search.Options, result index.SearchResult, ss []model.Session, dated bool) (hits []search.Hit, tierWindow bool, windowRead int, err error) {
 	rankOpt := *o
-	if pool := rerankCandidateLimit(dir, *o); pool > rankOpt.Limit {
-		rankOpt.Limit = pool
+	rankOpt.Offset = 0
+	if rankOpt.All && (dated || rankOpt.Limit == 0) {
+		rankOpt.Limit = 0
+	} else {
+		switch result.Tier {
+		case search.TierError, search.TierRelevance:
+			if rankOpt.Limit > 0 {
+				rankOpt.Limit += o.Offset
+			}
+		default:
+			pageLimit := rankOpt.Limit
+			if pageLimit <= 0 {
+				pageLimit = search.DefaultLimit
+			}
+			rankOpt.Limit = o.Offset + pageLimit
+			rankOpt.All = false
+		}
+		if pool := rerankCandidateLimit(dir, *o); pool > rankOpt.Limit && (rankOpt.Limit > 0 || (result.Tier != search.TierError && result.Tier != search.TierRelevance)) {
+			rankOpt.Limit = pool
+		}
 	}
 	switch result.Tier {
 	case search.TierError:
@@ -371,7 +462,9 @@ func searchTierHits(dir string, o *search.Options, result index.SearchResult, ss
 		// neighbourhood the tier found. Re-scoring it as an ordinary run would
 		// zero it out — the word ladder already failed, which is why this tier
 		// fired at all.
-		fmt.Fprintln(os.Stderr, "deja: matched by error signature; showing the sessions that hit it")
+		if !o.JSON {
+			fmt.Fprintln(os.Stderr, "deja: matched by error signature; showing the sessions that hit it")
+		}
 		hits = search.ErrorHits(ss, o.Query)
 		o.Total, o.Capped = result.Total, result.Capped
 		tierWindow = result.Capped
@@ -392,11 +485,13 @@ func searchTierHits(dir string, o *search.Options, result index.SearchResult, ss
 		o.Capped = o.Capped || capped
 	case search.TierRelevance:
 		o.Strict = result.Strict
-		lead := relevanceLead(result.Strict)
-		if dated && result.Strict > 0 {
-			lead = strings.Replace(lead, "the rest below are ranked by relevance", "they come first and the rest after, each newest first", 1)
+		if !o.JSON {
+			lead := relevanceLead(result.Strict)
+			if dated && result.Strict > 0 {
+				lead = strings.Replace(lead, "the rest below are ranked by relevance", "they come first and the rest after, each newest first", 1)
+			}
+			fmt.Fprintln(os.Stderr, lead)
 		}
-		fmt.Fprintln(os.Stderr, lead)
 		hits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(o.Query, result), result.TermIDF), result)
 		relAt := len(hits)
 		hits = dropCopiedHits(dir, hits)
@@ -438,6 +533,7 @@ func searchTierHits(dir string, o *search.Options, result index.SearchResult, ss
 		if rerr == nil && o.Sort == search.SortDate && o.Window > 0 && len(detailed.Hits) < o.Window && detailed.Total > len(detailed.Hits) {
 			whole := *o
 			whole.Window, whole.Unread = 0, nil
+			whole.Offset, whole.Limit, whole.All = 0, rankOpt.Limit, rankOpt.All
 			if r2, err2 := index.SearchWithRecoveryDetailed(dir, whole, io.Discard); err2 == nil && r2.Tier == result.Tier {
 				ss2, _ := policyFilterSessionsCounted(policy.ActivationSearch, search.WithoutIgnored(r2.Sessions))
 				whole.Unread = r2.Unread

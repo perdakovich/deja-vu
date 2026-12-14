@@ -306,7 +306,7 @@ func TestEveryCLICommandAcceptsFlagEqualsValueAndRejectsEmptyEquals(t *testing.T
 
 	// 1. parseSearch must preserve literal `--flag=value` after `--`, reject
 	// typos like `--harnses=codex`, reject cross-command flags like
-	// `--before=30d`, and reject trailing `--bogus=1`.
+	// `--unforget=019fa282`, and reject trailing `--bogus=1`.
 	o, err := parseSearch([]string{"--", "--limit=5"})
 	if err != nil || o.Query != "--limit=5" {
 		t.Fatalf("parseSearch(-- --limit=5) = (%#v, %v), want Query='--limit=5'", o, err)
@@ -314,7 +314,7 @@ func TestEveryCLICommandAcceptsFlagEqualsValueAndRejectsEmptyEquals(t *testing.T
 	for _, bad := range [][]string{
 		{"--harnses=codex", "retry"},
 		{"--harnses=gemini", "retry"},
-		{"--before=30d", "retry"},
+		{"--unforget=019fa282", "retry"},
 		{"--settle=3f9a01c2", "retry"},
 		{"goroutines", "--bogus=1"},
 	} {
@@ -355,6 +355,9 @@ func TestEveryCLICommandAcceptsFlagEqualsValueAndRejectsEmptyEquals(t *testing.T
 	// 3. Every CLI command must reject empty `--flag=` before touching the index.
 	emptyFlagCases := [][]string{
 		{"search", "--limit=", "retry"},
+		{"search", "--offset=", "retry"},
+		{"search", "--after=", "retry"},
+		{"search", "--before=", "retry"},
 		{"search", "--project=", "retry"},
 		{"last", "--project="},
 		{"last", "--harness="},

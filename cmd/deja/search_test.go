@@ -435,7 +435,7 @@ func TestParseSearchDashDashEndsOptions(t *testing.T) {
 // would have found everything reported nothing (#2249).
 func TestParseSearchRejectsAFlagFromAnotherCommand(t *testing.T) {
 	for flag, command := range map[string]string{
-		"--offset":  "show",
+		"--view":    "inspect",
 		"--deep":    "doctor",
 		"--dry-run": "forget",
 		"--span":    "restore",

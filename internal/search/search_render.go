@@ -191,6 +191,9 @@ func Print(w io.Writer, hits []Hit, o Options) {
 		// characters to it, so a reader rendering the text got the reordering
 		// and the invisible instructions that SafeText exists to stop — on the
 		// one surface a dashboard reads (#3616).
+		if hits == nil {
+			hits = []Hit{}
+		}
 		for i := range hits {
 			hits[i] = safeHit(boundedHit(hits[i]))
 		}
@@ -204,6 +207,7 @@ func Print(w io.Writer, hits []Hit, o Options) {
 			TotalEstimated: o.TotalEstimated,
 			Strict:         o.Strict,
 			Capped:         o.Capped,
+			Stale:          o.Stale,
 			Withheld:       o.PolicyWithheld,
 			Hits:           hits,
 			Fuzzy:          o.Fuzzy,

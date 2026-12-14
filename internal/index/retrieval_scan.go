@@ -142,7 +142,7 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 		if !fromMatches(meta.From, o.From) {
 			return
 		}
-		if o.Since > 0 && meta.Updated.Before(o.Clock().Add(-o.Since)) {
+		if !o.TimeMatches(meta.Updated) {
 			return
 		}
 		if !recordServable(r.Role, o) {
@@ -196,7 +196,7 @@ func scanRecordsTextMisses(dir string, m Manifest, o query.Options, offsets []in
 			if !fromMatches(meta.From, o.From) {
 				return false
 			}
-			if o.Since > 0 && meta.Updated.Before(o.Clock().Add(-o.Since)) {
+			if !o.TimeMatches(meta.Updated) {
 				return false
 			}
 			return true
@@ -682,7 +682,7 @@ func sessionMetaMatches(meta SessionMeta, o query.Options) bool {
 	if !fromMatches(meta.From, o.From) {
 		return false
 	}
-	if o.Since > 0 && meta.Updated.Before(o.Clock().Add(-o.Since)) {
+	if !o.TimeMatches(meta.Updated) {
 		return false
 	}
 	return true

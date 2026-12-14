@@ -817,6 +817,12 @@ func activeFilters(o search.Options, sinceRaw, harnessRaw string) string {
 		}
 		parts = append(parts, "since "+since)
 	}
+	if !o.After.IsZero() {
+		parts = append(parts, "after "+formatSearchBoundForNotice(o.After, false))
+	}
+	if !o.Before.IsZero() {
+		parts = append(parts, "before "+formatSearchBoundForNotice(o.Before, true))
+	}
 	switch len(parts) {
 	case 0:
 		return ""
@@ -825,6 +831,17 @@ func activeFilters(o search.Options, sinceRaw, harnessRaw string) string {
 	default:
 		return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
 	}
+}
+
+func formatSearchBoundForNotice(t time.Time, endOfDay bool) string {
+	u := t.UTC()
+	if !endOfDay && u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
+		return u.Format("2006-01-02")
+	}
+	if endOfDay && u.Hour() == 23 && u.Minute() == 59 && u.Second() == 59 && u.Nanosecond() == 999999999 {
+		return u.Format("2006-01-02")
+	}
+	return u.Format(time.RFC3339)
 }
 
 // printSpellings names the words the close tier substituted. ctx uses this

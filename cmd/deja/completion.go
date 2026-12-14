@@ -80,7 +80,7 @@ _deja_completion() {
     local install_targets="%INSTALL_TARGETS% --all --auto"
 
     if (( COMP_CWORD == 1 )); then
-        COMPREPLY=( $(compgen -W "$commands --version -version --json --re --all --no-embed --harness --project --since --role --session --rebuild --limit --sort" -- "$cur") )
+        COMPREPLY=( $(compgen -W "$commands --version -version --json --re --all --no-embed --exclude-live --harness --project --since --after --before --role --session --rebuild --limit --offset --sort" -- "$cur") )
         return
     fi
 
@@ -463,10 +463,10 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "%ROLES%" -- "$cur") )
             elif [[ "$prev" == "--sort" ]]; then
                 COMPREPLY=( $(compgen -W "relevance date" -- "$cur") )
-            elif [[ "$prev" == "--project" || "$prev" == "--since" || "$prev" == "--session" || "$prev" == "--limit" ]]; then
+            elif [[ "$prev" == "--project" || "$prev" == "--since" || "$prev" == "--after" || "$prev" == "--before" || "$prev" == "--session" || "$prev" == "--limit" || "$prev" == "--offset" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--json --re --all --no-embed --harness --project --since --role --session --rebuild --limit --sort" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--json --re --all --no-embed --exclude-live --harness --project --since --after --before --role --session --rebuild --limit --offset --sort" -- "$cur") )
             fi
             ;;
     esac
@@ -544,7 +544,7 @@ _deja() {
   install_targets=(%INSTALL_TARGETS% --all --auto)
 
   if (( CURRENT == 2 )); then
-    _arguments '--version[print the version]' '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--sort=[order of the results]:order:(relevance date)'
+    _arguments '--version[print the version]' '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--exclude-live[omit active live sessions and subagent lineage]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--after=[only sessions on or after date]:date:' '--before=[only sessions on or before date]:date:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--offset=[skip leading matching sessions]:count:' '--sort=[order of the results]:order:(relevance date)'
     _describe -t commands 'deja command' commands
     return
   fi
@@ -745,7 +745,7 @@ _deja() {
     aider|brief|check|embed|goose|hook-antigravity|hook-codewhale|hook-embed|hook-goose|hook-goose-prompt|hook-mcp-call|hook-plan|hook-precompact|hook-refresh|hook-stop|reasonix-ext|share|sources|statusline|version|warmup|warmup-status)
       ;;
     *)
-      _arguments '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--sort=[order of the results]:order:(relevance date)'
+      _arguments '--json[print JSON]' '--re[interpret query as a regular expression]' '--all[include all results]' '--no-embed[skip semantic reranking]' '--exclude-live[omit active live sessions and subagent lineage]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--after=[only sessions on or after date]:date:' '--before=[only sessions on or before date]:date:' '--role=[filter by role]:role:(%ROLES%)' '--session=[only one session]:id:' '--rebuild[force a full rebuild]' '--limit=[max sessions to return (1-100)]:count:' '--offset=[skip leading matching sessions]:count:' '--sort=[order of the results]:order:(relevance date)'
       ;;
   esac
 }
@@ -767,12 +767,18 @@ complete -c deja -n '__deja_needs_command' -l all -d 'Include all results'
 complete -c deja -n '__fish_seen_subcommand_from search' -l all -d 'Include all results'
 complete -c deja -n '__deja_needs_command' -l no-embed -d 'Skip semantic reranking'
 complete -c deja -n '__fish_seen_subcommand_from search' -l no-embed -d 'Skip semantic reranking'
+complete -c deja -n '__deja_needs_command' -l exclude-live -d 'Omit active live sessions and subagent lineage'
+complete -c deja -n '__fish_seen_subcommand_from search' -l exclude-live -d 'Omit active live sessions and subagent lineage'
 complete -c deja -n '__deja_needs_command' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from search' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__deja_needs_command' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from search' -l project -r
 complete -c deja -n '__deja_needs_command' -l since -r
 complete -c deja -n '__fish_seen_subcommand_from search' -l since -r
+complete -c deja -n '__deja_needs_command' -l after -r -d 'Only sessions on or after date'
+complete -c deja -n '__fish_seen_subcommand_from search' -l after -r -d 'Only sessions on or after date'
+complete -c deja -n '__deja_needs_command' -l before -r -d 'Only sessions on or before date'
+complete -c deja -n '__fish_seen_subcommand_from search' -l before -r -d 'Only sessions on or before date'
 complete -c deja -n '__deja_needs_command' -l role -r -a '%ROLES%'
 complete -c deja -n '__fish_seen_subcommand_from search' -l role -r -a '%ROLES%'
 complete -c deja -n '__deja_needs_command' -l session -r
@@ -781,6 +787,8 @@ complete -c deja -n '__deja_needs_command' -l rebuild
 complete -c deja -n '__fish_seen_subcommand_from search' -l rebuild
 complete -c deja -n '__deja_needs_command' -l limit -r -d 'Max sessions to return (1-100)'
 complete -c deja -n '__fish_seen_subcommand_from search' -l limit -r -d 'Max sessions to return (1-100)'
+complete -c deja -n '__deja_needs_command' -l offset -r -d 'Skip leading matching sessions'
+complete -c deja -n '__fish_seen_subcommand_from search' -l offset -r -d 'Skip leading matching sessions'
 complete -c deja -n '__deja_needs_command' -l sort -x -a 'relevance date' -d 'Order of the results'
 complete -c deja -n '__fish_seen_subcommand_from search' -l sort -x -a 'relevance date' -d 'Order of the results'
 
@@ -1025,8 +1033,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
     $installTargets = @('%INSTALL_TARGETS%' -split ' ' | Where-Object { $_ }) + @('--all', '--auto')
     $handoffTargets = @('%HANDOFF_TARGETS%' -split ' ' | Where-Object { $_ })
     $defaultOptions = @(
-        '--json', '--re', '--all', '--no-embed', '--harness', '--project',
-        '--since', '--role', '--session', '--rebuild', '--limit', '--sort'
+        '--json', '--re', '--all', '--no-embed', '--exclude-live', '--harness', '--project',
+        '--since', '--after', '--before', '--role', '--session', '--rebuild', '--limit', '--offset', '--sort'
     )
 
     $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
@@ -1233,7 +1241,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 else { @('--offset', '--limit', '--filter', '--raw') }
             }
             { $_ -in @('aider', 'brief', 'check', 'embed', 'goose', 'hook-antigravity', 'hook-codewhale', 'hook-embed', 'hook-goose', 'hook-goose-prompt', 'hook-mcp-call', 'hook-plan', 'hook-precompact', 'hook-refresh', 'hook-stop', 'reasonix-ext', 'share', 'sources', 'statusline', 'version', 'warmup', 'warmup-status') } { @() }
-            default { if ($previous -eq '--harness') { $harnesses } elseif ($previous -eq '--role') { $roles } elseif ($previous -eq '--sort') { @('relevance', 'date') } elseif ($previous -in @('--project', '--since', '--session', '--limit')) { @() } else { $defaultOptions } }
+            default { if ($previous -eq '--harness') { $harnesses } elseif ($previous -eq '--role') { $roles } elseif ($previous -eq '--sort') { @('relevance', 'date') } elseif ($previous -in @('--project', '--since', '--after', '--before', '--session', '--limit', '--offset')) { @() } else { $defaultOptions } }
         }
     }
 

@@ -443,12 +443,16 @@ var commandSpecs = []CommandSpec{
 			{Name: "--re"},
 			{Name: "--all"},
 			{Name: "--no-embed"},
+			{Name: "--exclude-live"},
 			{Name: "--rebuild"},
 			{Name: "--harness", TakesValue: true},
 			{Name: "--project", TakesValue: true},
 			{Name: "--since", TakesValue: true},
+			{Name: "--after", TakesValue: true},
+			{Name: "--before", TakesValue: true},
 			{Name: "--role", TakesValue: true},
 			{Name: "--limit", TakesValue: true},
+			{Name: "--offset", TakesValue: true},
 			{Name: "--session", TakesValue: true},
 			{Name: "--sort", TakesValue: true},
 		},
@@ -602,7 +606,6 @@ var commandSpecs = []CommandSpec{
 // primaryFlagOwners fixes the message label for flags shared across several commands
 // so bare-search hints point at the command most callers actually meant.
 var primaryFlagOwners = map[string]string{
-	"--offset":           "show",
 	"--span":             "restore",
 	"--out":              "restore",
 	"--force":            "restore",
@@ -614,7 +617,6 @@ var primaryFlagOwners = map[string]string{
 	"--all-matches":      "forget",
 	"--list":             "forget",
 	"--unforget":         "forget",
-	"--before":           "forget",
 	"--sessions-from":    "forget",
 	"--defer-rebuild":    "forget",
 	"--to":               "handoff",
@@ -681,6 +683,7 @@ func buildFlagsOfOtherCommands() map[string]string {
 	inSearch := make(map[string]bool, len(searchFlags))
 	for _, f := range searchFlags {
 		inSearch[f] = true
+		delete(out, f)
 	}
 	for _, spec := range commandSpecs {
 		if spec.Name == "search" {

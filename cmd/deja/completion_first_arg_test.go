@@ -19,7 +19,7 @@ func TestZshFirstArgumentOffersBareSearchFlags(t *testing.T) {
 		t.Fatal("zsh completion first-argument block has no end")
 	}
 	block := script[start : start+end]
-	for _, flag := range []string{"--json", "--re", "--all", "--no-embed", "--harness", "--project", "--since", "--role", "--session", "--rebuild", "--limit", "--sort"} {
+	for _, flag := range []string{"--json", "--re", "--all", "--no-embed", "--exclude-live", "--harness", "--project", "--since", "--after", "--before", "--role", "--session", "--rebuild", "--limit", "--offset", "--sort"} {
 		if !strings.Contains(block, "'"+flag+"[") && !strings.Contains(block, "'"+flag+"=[") {
 			t.Errorf("zsh completion at the first argument does not offer %s", flag)
 		}

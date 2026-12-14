@@ -77,6 +77,7 @@ type searchJSONEnvelope struct {
 	// (#3815). Omitted when none did, which is the ordinary relevance case.
 	Strict   int                 `json:"strict,omitempty"`
 	Capped   bool                `json:"capped,omitempty"`
+	Stale    bool                `json:"stale,omitempty"`
 	Withheld int                 `json:"policy_withheld,omitempty"`
 	Hits     []Hit               `json:"hits"`
 	Fuzzy    bool                `json:"fuzzy,omitempty"`
@@ -293,7 +294,9 @@ func runScoredWithCorpus(ss []model.Session, o Options, explicitStats *CorpusSta
 		if o.Session != "" && !strings.HasPrefix(s.ID, o.Session) && !strings.HasPrefix(s.OrigID, o.Session) {
 			continue
 		}
-		if !cut.IsZero() && s.Updated.Before(cut) {
+		if (!cut.IsZero() && s.Updated.Before(cut)) ||
+			(!o.After.IsZero() && s.Updated.Before(o.After)) ||
+			(!o.Before.IsZero() && (s.Updated.IsZero() || s.Updated.After(o.Before))) {
 			continue
 		}
 		// The same name the envelope carries: docs/json-output.md calls them the
@@ -766,7 +769,7 @@ func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep, postRank 
 		}
 	}
 	var capped bool
-	r.Hits, capped = CapHits(hits, o.Limit, o.All)
+	r.Hits, capped = SliceHits(hits, o.Offset, o.Limit, o.All)
 	r.Capped = r.Capped || capped
 	// The unread sessions matched as well. What the trust policy withholds
 	// on Options.Activation is already out of them, so the total does not
@@ -793,13 +796,31 @@ const DefaultLimit = 15
 // through that path and printed the whole retrieval window instead: fifty
 // sessions for `--limit 3`, and fifty for no flag at all (#3345).
 func CapHits(hits []Hit, limit int, all bool) ([]Hit, bool) {
+	return SliceHits(hits, 0, limit, all)
+}
+
+// SliceHits skips offset leading hits and bounds the remainder to limit (or
+// DefaultLimit when limit == 0 and !all), reporting whether any matching hit
+// remained outside the returned window.
+func SliceHits(hits []Hit, offset, limit int, all bool) ([]Hit, bool) {
+	total := len(hits)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		if offset == 0 {
+			return hits, false
+		}
+		return hits[total:total], total > 0
+	}
+	out := hits[offset:]
 	if limit == 0 && !all {
 		limit = DefaultLimit
 	}
-	if limit > 0 && len(hits) > limit {
-		return hits[:limit], true
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
-	return hits, false
+	return out, len(out) < total
 }
 
 func setTier(o Options) string {

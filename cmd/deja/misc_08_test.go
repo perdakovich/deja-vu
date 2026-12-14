@@ -1242,10 +1242,16 @@ func flagArgsFor(flag string) []string {
 		return []string{"--project", "api", "q"}
 	case "--since":
 		return []string{"--since", "30d", "q"}
+	case "--after":
+		return []string{"--after", "2026-01-01", "q"}
+	case "--before":
+		return []string{"--before", "2026-12-31", "q"}
 	case "--role":
 		return []string{"--role", "user", "q"}
 	case "--limit":
 		return []string{"--limit", "15", "q"}
+	case "--offset":
+		return []string{"--offset", "5", "q"}
 	case "--session":
 		return []string{"--session", "01a00feb", "q"}
 	case "--sort":

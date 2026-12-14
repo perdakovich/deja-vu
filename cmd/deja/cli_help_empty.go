@@ -53,7 +53,9 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 			o.All = true
 		case "--no-embed":
 			o.NoEmbed = true
-		case "--harness", "--project", "--since", "--role", "--limit", "--session", "--sort":
+		case "--exclude-live":
+			o.ExcludeLive = true
+		case "--harness", "--project", "--since", "--after", "--before", "--role", "--limit", "--offset", "--session", "--sort":
 			if i+1 >= len(args) {
 				return o, false, fmt.Errorf("%s needs value", a)
 			}
@@ -79,8 +81,8 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 			case "--role":
 				o.Role = v
 			case "--session":
-				sel, err := cliarg.ParseSelector(v)
-				if err != nil {
+				sel, sErr := cliarg.ParseSelector(v)
+				if sErr != nil {
 					return o, false, fmt.Errorf("%s needs value", a)
 				}
 				o.Session = sel.Clean
@@ -94,15 +96,33 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 					return o, false, fmt.Errorf("--sort takes date or relevance, not %q", v)
 				}
 			case "--limit":
-				n, err := strconv.Atoi(v)
-				if err != nil || n < 1 || n > 100 {
+				n, lErr := strconv.Atoi(v)
+				if lErr != nil || n < 1 || n > 100 {
 					return o, false, errors.New("--limit needs an integer from 1 to 100")
 				}
 				o.Limit = n
+			case "--offset":
+				n, oErr := strconv.Atoi(v)
+				if oErr != nil || n < 0 || n > 1_000_000 {
+					return o, false, errors.New("--offset needs an integer from 0 to 1000000")
+				}
+				o.Offset = n
+			case "--after":
+				t, aErr := parseSearchTimeBound(a, v, false, o.Clock())
+				if aErr != nil {
+					return o, false, aErr
+				}
+				o.After = t
+			case "--before":
+				t, bErr := parseSearchTimeBound(a, v, true, o.Clock())
+				if bErr != nil {
+					return o, false, bErr
+				}
+				o.Before = t
 			default:
-				d, err := parseDur(v)
-				if err != nil {
-					return o, false, err
+				d, dErr := parseDur(v)
+				if dErr != nil {
+					return o, false, dErr
 				}
 				o.Since = d
 			}
@@ -130,6 +150,10 @@ func parseSearchWithAccess(args []string) (search.Options, bool, error) {
 			}
 			preDash = append(preDash, a)
 		}
+	}
+	if !o.After.IsZero() && !o.Before.IsZero() && o.After.After(o.Before) {
+		return o, false, fmt.Errorf("--after (%s) must not be later than --before (%s)",
+			o.After.UTC().Format(time.RFC3339), o.Before.UTC().Format(time.RFC3339))
 	}
 	// Parse inline key:value operators (role:, since:/after:, re:/regex:,
 	// session:, proj:/project:, harness:) identically across pre- and post-`--`
@@ -225,8 +249,8 @@ var (
 )
 
 var searchFlags = []string{
-	"--json", "--re", "--all", "--no-embed", "--rebuild",
-	"--harness", "--project", "--since", "--role", "--limit", "--session", "--sort",
+	"--json", "--re", "--all", "--no-embed", "--exclude-live", "--rebuild",
+	"--harness", "--project", "--since", "--after", "--before", "--role", "--limit", "--offset", "--session", "--sort",
 }
 
 // nearestSearchFlag names the search flag a token was probably meant to be.
@@ -296,6 +320,52 @@ func parseDurAny(s string) (time.Duration, error) {
 
 func durationError(s string) error {
 	return fmt.Errorf("%q is not a duration deja understands — try 30d, 12h, or 90m", s)
+}
+
+// parseSearchTimeBound parses --after and --before values: YYYY-MM-DD (UTC
+// 00:00:00 for --after, UTC 23:59:59.999999999 for --before so the named day is
+// included whole), RFC3339 / RFC3339Nano, "YYYY-MM-DD HH:MM:SS" (UTC), or a
+// positive relative duration (such as 30d, 2w, 12h) back from now.
+func parseSearchTimeBound(flag, raw string, endOfDay bool, now time.Time) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		if endOfDay {
+			return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, int(time.Second-time.Nanosecond), time.UTC), nil
+		}
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil {
+		return t.UTC(), nil
+	}
+	if wPre, ok := strings.CutSuffix(s, "w"); ok {
+		n, err := strconv.Atoi(wPre)
+		if err == nil {
+			if n <= 0 {
+				return time.Time{}, fmt.Errorf("%s needs a positive age or date, not %q", flag, raw)
+			}
+			if now.IsZero() {
+				now = time.Now()
+			}
+			days := min(n*7, maxDurationDays)
+			if days < 0 {
+				days = maxDurationDays
+			}
+			return now.UTC().Add(-time.Duration(days) * 24 * time.Hour), nil
+		}
+	}
+	if d, err := parseDurAny(s); err == nil {
+		if d <= 0 {
+			return time.Time{}, fmt.Errorf("%s needs a positive age or date, not %q", flag, raw)
+		}
+		if now.IsZero() {
+			now = time.Now()
+		}
+		return now.UTC().Add(-d), nil
+	}
+	return time.Time{}, fmt.Errorf("%s: %q is neither a date nor a duration — try 2026-10-05, 2026-10-05T15:04:05Z, or 30d", flag, raw)
 }
 
 func humanBytes(n int64) string {
@@ -875,6 +945,30 @@ func capTierHits(hits []search.Hit, o search.Options) ([]search.Hit, bool) {
 	// same two flags mean opposite things depending on which tier answered
 	// (review of #3345).
 	return search.CapHits(hits, o.Limit, false)
+}
+
+// sliceSearchPage applies --offset and --limit after ranking, reranking,
+// rejected-session demotion, and optional date sorting have produced the final
+// hit order. Relevance and error tiers keep their full 50-hit retrieval window
+// when neither --limit nor --offset caps them.
+func sliceSearchPage(hits []search.Hit, o search.Options) ([]search.Hit, bool) {
+	total := len(hits)
+	offset := max(o.Offset, 0)
+	if offset >= total {
+		if offset == 0 {
+			return hits, false
+		}
+		return hits[total:total], total > 0
+	}
+	out := hits[offset:]
+	limit := o.Limit
+	if limit == 0 && !o.All && o.Tier != search.TierRelevance && o.Tier != search.TierError {
+		limit = search.DefaultLimit
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, len(out) < total
 }
 
 // newestFirstNote is the line above a date-ordered answer. The exact tiers

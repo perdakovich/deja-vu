@@ -144,7 +144,9 @@ written against version 1:
 }
 ```
 
-`capped` is omitted when false. On the `close` and `stemmed` tiers a hit may
+`capped` is omitted when false. `stale` is set to `true` when the answer was
+served from an existing index snapshot while a background refresh is needed or
+running, and omitted otherwise. On the `close` and `stemmed` tiers a hit may
 carry `tier_detail`, which word of the query matched which spelling in the
 session (`connection->conection`); it is omitted on every other tier.
 

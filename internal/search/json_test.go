@@ -20,6 +20,7 @@ func TestSearchJSONKeysMatchTheDocumentedContract(t *testing.T) {
 	documented := map[string]bool{
 		// envelope
 		"schema_version": true, "tier": true, "total": true, "capped": true,
+		"stale":           true,
 		"policy_withheld": true, "hits": true, "fuzzy": true, "stemmed": true,
 		"strict":   true,
 		"semantic": true, "variants": true,
@@ -42,7 +43,7 @@ func TestSearchJSONKeysMatchTheDocumentedContract(t *testing.T) {
 	now := time.Now()
 	env := searchJSONEnvelope{
 		SchemaVersion: jsonout.Version, Tier: "exact", Total: 1, Strict: 1, Capped: true,
-		Withheld: 1, Fuzzy: true, Stemmed: true, Semantic: true,
+		Stale: true, Withheld: 1, Fuzzy: true, Stemmed: true, Semantic: true,
 		Variants: map[string][]string{"a": {"b"}},
 		Hits: []Hit{{
 			Session: model.Session{

@@ -75,9 +75,12 @@ type Options struct {
 	// server did, "local" for this machine's own work. Without it a history
 	// gathered from three machines is one undifferentiated pile, and there is
 	// no way to ask what any one of them has been doing.
-	From  string
-	Since time.Duration
-	Limit int
+	From   string
+	Since  time.Duration
+	After  time.Time
+	Before time.Time
+	Offset int
+	Limit  int
 	// Sort is the order of the answer: SortDate lists the newest match first,
 	// anything else ranks by relevance. Under Window the pool is then the
 	// newest matches rather than the best-scored ones, so the page is the
@@ -111,6 +114,8 @@ type Options struct {
 	Width                     int
 	All, JSON, Fuzzy, Stemmed bool
 	NoEmbed                   bool
+	ExcludeLive               bool                `json:"-"`
+	Stale                     bool                `json:"-"`
 	Semantic                  bool                `json:"-"`
 	SourceInstance            string              `json:"-"`
 	FuzzyVariants             map[string][]string `json:"-"`
@@ -409,6 +414,23 @@ func Tokens(s string) []string {
 		out = append(out, tok)
 	}
 	return out
+}
+
+// TimeMatches reports whether t falls within Since, After, and Before.
+func (o Options) TimeMatches(t time.Time) bool {
+	if (o.Since > 0 || !o.After.IsZero() || !o.Before.IsZero()) && t.IsZero() {
+		return false
+	}
+	if o.Since > 0 && t.Before(o.Clock().Add(-o.Since)) {
+		return false
+	}
+	if !o.After.IsZero() && t.Before(o.After) {
+		return false
+	}
+	if !o.Before.IsZero() && t.After(o.Before) {
+		return false
+	}
+	return true
 }
 
 // CutRecord reports whether a record of session id at t is one ExcludeUpTo

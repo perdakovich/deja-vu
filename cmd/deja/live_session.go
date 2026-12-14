@@ -14,6 +14,7 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/vault"
 )
@@ -46,7 +47,7 @@ const (
 	liveSessionWindow = 20 * time.Minute
 	// liveSessionsMax bounds the file. One row per agent working on this
 	// machine at once; the oldest goes when a new one arrives.
-	liveSessionsMax = 12
+	liveSessionsMax = 256
 )
 
 func liveSessionsPath(dir string) string { return dir + liveSessionsFile }
@@ -541,17 +542,66 @@ func spawnParent(sid string) string {
 
 // withoutLiveSessions drops the sessions an agent is inside from a result.
 //
-// Only the MCP surfaces use it. On the CLI the reader is a person who may well
-// want the session they are in — `deja last`, `deja show` and a plain search all
-// answer about it on purpose — and here the reader is the agent that wrote it:
-// it has that transcript in front of it already, and every byte of it on the
-// page is a byte the session holding the answer did not get.
+// On the CLI an interactive human reader may want the session they are in —
+// `deja last`, `deja show` and a plain terminal search answer about it on
+// purpose — while agent and swarm callers opt out via `--exclude-live`,
+// `DEJA_EXCLUDE_LIVE=1`, `DEJA_CALLER_SESSION`, or active harness detection.
 //
 // Everything is dropped rather than demoted. A hit that is the caller's own
 // question ranks first by wording however it is weighted, so demotion left it
 // on a page of five (#3945).
 func withoutLiveSessions(dir string, ss []model.Session) []model.Session {
 	return withoutExcludedSessions(ss, liveLineage(dir))
+}
+
+// cliSearchLiveExclusion resolves live-session and caller-lineage exclusions
+// for CLI `deja search` when requested via `--exclude-live`,
+// `DEJA_EXCLUDE_LIVE=1`, `DEJA_CALLER_SESSION`, or an active agent harness
+// environment (unless explicitly disabled with `DEJA_EXCLUDE_LIVE=0` or
+// narrowed to an explicit `--session`).
+func cliSearchLiveExclusion(dir string, o query.Options) (map[string]bool, map[string]time.Time) {
+	caller := strings.TrimSpace(os.Getenv("DEJA_CALLER_SESSION"))
+	envRaw := strings.ToLower(strings.TrimSpace(os.Getenv("DEJA_EXCLUDE_LIVE")))
+	envOn := envRaw == "1" || envRaw == "true" || envRaw == "yes" || envRaw == "on"
+	envOff := envRaw == "0" || envRaw == "false" || envRaw == "no" || envRaw == "off"
+
+	active := o.ExcludeLive
+	if !active && o.Session == "" {
+		active = envOn || (!envOff && (caller != "" || statusDetectActiveHarness() != ""))
+	}
+	if !active {
+		return nil, nil
+	}
+
+	excludeIDs, excludeUpTo := liveLineageCut(dir)
+	extraCaller := caller
+	if extraCaller == "" {
+		extraCaller = strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
+	}
+	if extraCaller != "" && !excludeIDs[extraCaller] {
+		cIDs, cUpTo := askerLineageCut(dir, extraCaller, "")
+		if len(cIDs) > 0 {
+			excludeIDs = maps.Clone(excludeIDs)
+			if excludeIDs == nil {
+				excludeIDs = make(map[string]bool, len(cIDs))
+			}
+			for id := range cIDs {
+				excludeIDs[id] = true
+			}
+		}
+		if len(cUpTo) > 0 {
+			excludeUpTo = maps.Clone(excludeUpTo)
+			if excludeUpTo == nil {
+				excludeUpTo = make(map[string]time.Time, len(cUpTo))
+			}
+			for id, cut := range cUpTo {
+				if prev, ok := excludeUpTo[id]; !ok || cut.After(prev) {
+					excludeUpTo[id] = cut
+				}
+			}
+		}
+	}
+	return excludeIDs, excludeUpTo
 }
 
 // withoutExcludedSessions drops sessions present in live without recomputing
