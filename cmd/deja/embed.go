@@ -194,6 +194,9 @@ func maybeRerank(dir string, hits []search.Hit, o search.Options, notice *os.Fil
 		return hits
 	}
 	saidSidecarStale.Store(false)
+	if !hasConfiguredEmbedEndpoint() {
+		return hits
+	}
 	client, err := embed.New()
 	if err != nil {
 		fmt.Fprintln(notice, "deja: semantic rerank unavailable; using lexical order")
@@ -243,6 +246,9 @@ func maybeSemantic(dir string, hits []search.Hit, o search.Options, notice *os.F
 		return hits, false
 	}
 	saidSidecarStale.Store(false)
+	if !hasConfiguredEmbedEndpoint() {
+		return hits, false
+	}
 	client, err := embed.New()
 	if err != nil {
 		return hits, false

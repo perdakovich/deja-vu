@@ -363,4 +363,19 @@ func TestDaemonIdleEmbedWorkerUpdatesSidecarAndRespectsGuards(t *testing.T) {
 	if after := runtime.NumGoroutine(); after > baseGoroutines+6 {
 		t.Fatalf("possible goroutine leak after daemon stop: before=%d after=%d", baseGoroutines, after)
 	}
+
+	// 4. Even when .vectors.bin exists on disk, unsetting DEJA_EMBED_URL keeps
+	// maybeRerank and maybeSemantic strictly opt-in (zero probes or warnings).
+	t.Setenv("DEJA_EMBED_URL", "")
+	beforeHits := embedHits.Load()
+	in := []search.Hit{{Session: model.Session{ID: "d1", Harness: "claude"}, Score: 1.5}}
+	if got := maybeRerank(dir, in, search.Options{Query: "daemon idle"}, os.Stderr); len(got) != 1 || got[0].Score != 1.5 {
+		t.Fatalf("maybeRerank without DEJA_EMBED_URL altered hits: %+v", got)
+	}
+	if _, used := maybeSemantic(dir, nil, search.Options{Query: "daemon idle"}, os.Stderr); used {
+		t.Fatal("maybeSemantic without DEJA_EMBED_URL unexpectedly fired")
+	}
+	if embedHits.Load() != beforeHits {
+		t.Fatalf("unset DEJA_EMBED_URL still probed embed endpoint (%d -> %d)", beforeHits, embedHits.Load())
+	}
 }
