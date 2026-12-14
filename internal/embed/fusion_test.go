@@ -358,6 +358,76 @@ func TestStrongLexicalBypassNeedsAllThreeSignals(t *testing.T) {
 	}
 }
 
+func TestStrongLexicalExactPoolConcreteVsAdversarial(t *testing.T) {
+	exactPool := func(scores ...float64) []search.Hit {
+		out := make([]search.Hit, len(scores))
+		for i, sc := range scores {
+			out[i] = search.Hit{LexRaw: sc, Score: sc, Tier: search.TierExact}
+		}
+		return out
+	}
+
+	narrowThree := exactPool(10.0, 9.6, 9.2)
+	for _, q := range []string{
+		"copyMessageShapes",
+		"scrubSwapped",
+		"internal/embed/rerank.go",
+		"internal/embed/rerank.go fusion",
+		"god-compiler.lock",
+		`"exact quoted phrase"`,
+	} {
+		if !StrongLexical(narrowThree, q) {
+			t.Errorf("StrongLexical(%q) with 3 narrow-margin exact hits = false, want true", q)
+		}
+	}
+
+	// Adversarial non-concrete queries (polysemous single words, multi-word
+	// exact, and RU->EN paraphrases) MUST NOT bypass semantic reranking even
+	// with >=3 exact hits.
+	for _, q := range []string{
+		"docker",
+		"auth",
+		"proxy",
+		"migration",
+		"sqlite lock",
+		"systemd memory",
+		"oauth callback",
+		"отключить прокси для локалхоста",
+	} {
+		if StrongLexical(narrowThree, q) {
+			t.Errorf("StrongLexical(%q) with 3 exact hits = true, want false (adversarial non-concrete)", q)
+		}
+	}
+
+	// Fewer than 3 positive-strength exact hits with a narrow lead must still
+	// defer to the dense leg.
+	mixedPool := []search.Hit{
+		{LexRaw: 10.0, Score: 10.0, Tier: search.TierExact},
+		{LexRaw: 9.5, Score: 9.5, Tier: search.TierExact},
+		{LexRaw: 0.0, Score: 0.0, Tier: search.TierExact},
+	}
+	if StrongLexical(mixedPool, "copyMessageShapes") {
+		t.Error("StrongLexical bypassed with zero-strength 3rd hit; want false")
+	}
+	closePool := []search.Hit{
+		{LexRaw: 10.0, Score: 10.0, Tier: search.TierClose},
+		{LexRaw: 9.5, Score: 9.5, Tier: search.TierClose},
+		{LexRaw: 9.0, Score: 9.0, Tier: search.TierClose},
+	}
+	if StrongLexical(closePool, "copyMessageShapes") {
+		t.Error("StrongLexical bypassed on TierClose hits; want false")
+	}
+
+	strictRelPool := []search.Hit{
+		{LexRaw: 10.0, Score: 10.0, Tier: search.TierRelevance, Strict: true},
+		{LexRaw: 9.6, Score: 9.6, Tier: search.TierRelevance, Strict: true},
+		{LexRaw: 9.2, Score: 9.2, Tier: search.TierRelevance, Strict: true},
+	}
+	if !StrongLexical(strictRelPool, "internal/embed/rerank.go fusion") {
+		t.Error("StrongLexical = false for 3 Strict TierRelevance hits on concrete path; want true")
+	}
+}
+
 // The sidecar's model name records the passage prefix it was embedded with.
 // "Document: " pairs with "Query: ", and with nothing configured that pairing
 // is applied; a configured prefix — even an empty one — is never overridden.

@@ -179,7 +179,7 @@ func rerankCandidateLimit(dir string, o search.Options) int {
 }
 
 func maybeRerank(dir string, hits []search.Hit, o search.Options, notice *os.File) []search.Hit {
-	if o.Regex || o.NoEmbed || embedOff() {
+	if o.Regex || o.NoEmbed || embedOff() || embed.StrongLexical(hits, o.Query) {
 		return hits
 	}
 	m, err := embed.OpenMmapCached(dir)

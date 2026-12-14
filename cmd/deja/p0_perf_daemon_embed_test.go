@@ -364,6 +364,29 @@ func TestDaemonIdleEmbedWorkerUpdatesSidecarAndRespectsGuards(t *testing.T) {
 		t.Fatalf("possible goroutine leak after daemon stop: before=%d after=%d", baseGoroutines, after)
 	}
 
+	// 3b. With DEJA_EMBED_URL configured and .vectors.bin populated, maybeRerank
+	// skips the embed HTTP call for 3+ narrow-margin exact hits on a concrete
+	// code symbol, while still invoking the dense leg for 3+ exact hits on
+	// multi-word / polysemous queries.
+	narrowThree := []search.Hit{
+		{Session: model.Session{ID: "d1", Harness: "claude"}, Score: 10.0, LexRaw: 10.0, Tier: search.TierExact},
+		{Session: model.Session{ID: "d2", Harness: "claude"}, Score: 9.6, LexRaw: 9.6, Tier: search.TierExact},
+		{Session: model.Session{ID: "d3", Harness: "claude"}, Score: 9.2, LexRaw: 9.2, Tier: search.TierExact},
+	}
+	beforeConcrete := embedHits.Load()
+	gotConcrete := maybeRerank(dir, append([]search.Hit(nil), narrowThree...), search.Options{Query: "copyMessageShapes", Tier: search.TierExact}, os.Stderr)
+	if embedHits.Load() != beforeConcrete {
+		t.Fatalf("maybeRerank probed embed endpoint for 3+ exact hits on concrete symbol (%d -> %d)", beforeConcrete, embedHits.Load())
+	}
+	if len(gotConcrete) != 3 || gotConcrete[0].Session.ID != "d1" || gotConcrete[0].Score != 10.0 {
+		t.Fatalf("maybeRerank altered concrete-symbol exact hits: %+v", gotConcrete)
+	}
+	beforeMulti := embedHits.Load()
+	_ = maybeRerank(dir, append([]search.Hit(nil), narrowThree...), search.Options{Query: "systemd memory", Tier: search.TierExact}, os.Stderr)
+	if embedHits.Load() <= beforeMulti {
+		t.Fatalf("maybeRerank unexpectedly skipped embed endpoint for multi-word exact query (%d -> %d)", beforeMulti, embedHits.Load())
+	}
+
 	// 4. Even when .vectors.bin exists on disk, unsetting DEJA_EMBED_URL keeps
 	// maybeRerank and maybeSemantic strictly opt-in (zero probes or warnings).
 	t.Setenv("DEJA_EMBED_URL", "")

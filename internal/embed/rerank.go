@@ -445,14 +445,22 @@ func fuseHybridScored(hits, extra []search.Hit, bg background, cosines map[strin
 	return out
 }
 
-// strongLexical reports whether the lexical answer is decisive enough that the
-// dense leg can only reorder noise below it, so the embedding call is skipped.
+// StrongLexical reports whether the lexical answer is decisive enough that the
+// dense leg can only add latency or reorder noise below it, so the embedding
+// call and vector scan are skipped.
 //
-// All three must hold: the top hit holds every word of the query; it leads the
-// second by at least 30% of its own strength; and the query names something
-// concrete — a quoted phrase, a path, an identifier — rather than describing
-// it. A paraphrase never names the thing, so it always reaches the dense leg,
-// which is the only one that can answer it.
+// Two rules qualify, both requiring a strict/exact top hit with positive
+// lexical evidence and a concrete name (quoted phrase, path, camelCase, or
+// code-symbol token — never ordinary prose or polysemous words):
+//  1. A decisive lead: the top hit leads the second by at least strongMargin (30%).
+//  2. A strong exact pool: at least strongExactMinHits (3) strict/exact hits
+//     with positive lexical evidence already match the concrete symbol, where
+//     multiple genuine sessions discussing the same identifier compress the
+//     top-1/top-2 margin below 30% without needing semantic rescue.
+func StrongLexical(hits []search.Hit, q string) bool {
+	return strongLexical(hits, q)
+}
+
 func strongLexical(hits []search.Hit, q string) bool {
 	if len(hits) == 0 {
 		return false
@@ -468,6 +476,9 @@ func strongLexical(hits []search.Hit, q string) bool {
 	if l1 <= 0 {
 		return false
 	}
+	if hasStrongExactPool(hits) {
+		return true
+	}
 	l2 := 0.0
 	if len(hits) > 1 {
 		l2 = lexStrength(hits[1])
@@ -475,8 +486,27 @@ func strongLexical(hits []search.Hit, q string) bool {
 	return (l1-l2)/l1 >= strongMargin
 }
 
-// strongMargin is the lead the top lexical hit needs over the second.
+// strongMargin is the lead the top lexical hit needs over the second when fewer
+// than strongExactMinHits strict/exact hits matched the concrete symbol.
 const strongMargin = 0.30
+
+// strongExactMinHits is the minimum number of strict/exact hits with positive
+// lexical evidence on a concrete symbol/path/phrase query needed to bypass
+// semantic reranking even when the top-1/top-2 BM25 margin is narrow.
+const strongExactMinHits = 3
+
+func hasStrongExactPool(hits []search.Hit) bool {
+	exact := 0
+	for _, h := range hits {
+		if (h.Strict || h.Tier == search.TierExact) && lexStrength(h) > 0 {
+			exact++
+			if exact >= strongExactMinHits {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // namesSomethingConcrete reports whether a query carries a quoted phrase, a
 // camelCase identifier, or a concrete symbol- or path-shaped token with a letter in it.
