@@ -232,6 +232,7 @@ Reference: [CLI commands](https://vshulcz.github.io/deja-vu/guide/commands.html)
 | `how` | Command or tool name (e.g. `go test`) | `project?`, `limit?` | Observed invocations and flags here. |
 | `orient` | Empty or project topic | `project?`, `limit?` | Frequent project commands and active files. |
 | `remember` | Fact or decision | `project?`, `tags?` | Persists note locally, or into `.deja/memory.jsonl` with `repo:` / `repo:rejected` / `repo:gotcha`. |
+| `promote` | Session id prefix | `state?`, `note?`, `tags?`, `project?`, `repo?` | Marks a session `accepted`, `rejected`, `superseded`, or `stale` as a curated note. |
 | `handoff` | Session id or harness name | `harness?`, `project?` | Structured task packet to resume in another agent (alias `transmute`). |
 | `inspect` | Session id or `harness:id` | `view?`, `harness?`, `filter?`, `offset?`, `limit?` | Structural session views (`session`, `state`, `spine`, `compactions`, `lineage`, `timeline`, `effects`, `resources`). |
 | `wip` | _(empty)_ | `project?`, `harness?` | Latest work-in-progress resume packet for this project. |

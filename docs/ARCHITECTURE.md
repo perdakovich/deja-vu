@@ -287,6 +287,7 @@ One tool, `deja`, with a required `mode`:
 - `how`: the real invocation for a tool here, from what agents ran.
 - `orient`: the project's recurring commands and the files its sessions open, for an agent that would otherwise find them by reading.
 - `remember`: stores one durable decision for later recall.
+- `promote`: marks a past session `accepted`, `rejected`, `superseded`, or `stale` (`deja promote`).
 - `handoff`: the packet `deja handoff` prints (alias `transmute`), for an agent that reaches deja only through MCP.
 - `inspect`: structural projections (`session`, `state`, `spine`, `compactions`, `lineage`, `timeline`, `effects`, `resources`) of one session via `internal/inspect`.
 - `wip`: the latest project session's resume packet (`deja wip`) over MCP.

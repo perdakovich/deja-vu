@@ -29,6 +29,7 @@ One tool, `deja`, called with a `mode`:
 | `how` | The real invocation for a build, test or deploy, from what ran here. |
 | `orient` | The commands past sessions ran in this project and the files they worked in. |
 | `remember` | Stores one durable decision for later recall. |
+| `promote` | Marks a past session `accepted`, `rejected`, `superseded`, or `stale`. |
 | `handoff` | Another session's state, to continue its work where it stopped. |
 | `inspect` | Structural session views (`state`, `spine`, `compactions`, `lineage`, `timeline`, `effects`, `resources`). |
 | `wip` | What the latest session in this project left in progress. |

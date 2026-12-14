@@ -54,6 +54,7 @@ One MCP tool, `deja`, with a `mode` argument (clients wired earlier can still ca
 - `how` — the real invocation for a tool here, with its real flags.
 - `orient` — the commands past sessions ran in this project and the files they worked in, before reading the tree.
 - `remember` — store one durable decision for a later session to recall.
+- `promote` — mark a past session `accepted`, `rejected`, `superseded`, or `stale` as a curated note.
 - `handoff` — another session's state, to continue its work: the goal, standing instructions, latest conclusions and where it stopped.
 - `inspect` — structural session projections (`session`, `state`, `spine`, `lineage`, `timeline`, `effects`, `resources`) for one session id.
 - `wip` — what the latest session in this project left in progress (goals, edits, decisions).
