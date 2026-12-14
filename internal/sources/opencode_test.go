@@ -2175,3 +2175,45 @@ func TestSortTurnsByTimeKeepsUnstampedTurnsInPlace(t *testing.T) {
 		t.Fatalf("order = %q, want %q", strings.Join(got, "|"), want)
 	}
 }
+
+func TestParseOpencodeDBDeltaSkipsBoundaryReemission(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+	db := filepath.Join(t.TempDir(), "opencode_boundary.db")
+	execSQLite(t, db, `
+create table session(id text primary key, project_id text, parent_id text, directory text, title text, time_created integer, time_updated integer);
+create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
+create table part(id text primary key, message_id text, session_id text, time_created integer, time_updated integer, data text);
+insert into session values('s1','p1',null,'/Users/alex/work/app','S1',1780000000000,1780000002000);
+insert into message values('m1','s1',1780000001000,1780000002000,'{"role":"user"}');
+insert into part values('p1','m1','s1',1780000001000,1780000002000,'{"type":"text","text":"boundary question"}');
+insert into session values('s2','p1',null,'/Users/alex/work/app','S2',1780000001000,1780000003000);
+insert into message values('m2','s2',1780000002000,1780000003000,'{"role":"user"}');
+insert into part values('p2','m2','s2',1780000002000,1780000003000,'{"type":"text","text":"second boundary"}');
+`)
+	all, err := ParseOpencodeDB(db)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ParseOpencodeDB: len=%d err=%v", len(all), err)
+	}
+	var maxUpdated time.Time
+	for _, s := range all {
+		if s.Updated.After(maxUpdated) {
+			maxUpdated = s.Updated
+		}
+	}
+	cur := CaptureOpencodeDBCursor(db)
+	if cur == "" {
+		t.Fatal("CaptureOpencodeDBCursor returned empty")
+	}
+
+	// Exact boundary watermark (without +10s buffer) must emit 0 sessions when cursor did not advance.
+	ResetSQLiteDecodedRows()
+	ss, nextCur, err := ParseOpencodeDBDelta(db, maxUpdated, cur)
+	if err != nil {
+		t.Fatalf("ParseOpencodeDBDelta boundary: %v", err)
+	}
+	if len(ss) != 0 || SQLiteDecodedRows() != 0 || nextCur != cur {
+		t.Fatalf("boundary delta re-emitted %d sessions (decoded=%d, curSame=%v), want 0", len(ss), SQLiteDecodedRows(), nextCur == cur)
+	}
+}

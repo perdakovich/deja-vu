@@ -29,9 +29,11 @@ import (
 // 1 GB opencode store, and the reporter caught it live only on the first call
 // of the day.
 //
-// With no `-wal` beside the file there are no uncheckpointed frames, so nothing
-// is being hidden by declaring the file immutable. That is the whole of the
-// condition: immutable unconditionally would lie to SQLite about writers.
+// With no `-wal` beside the file, or an empty (0-byte) `-wal` left after a
+// clean checkpoint, there are no uncheckpointed frames, so nothing is being
+// hidden by declaring the file immutable — and sqlite3 -readonly never touches
+// `-shm` mtime on every read. Non-empty `-wal` files MUST stay mutable so live
+// uncheckpointed WAL frames remain visible.
 func sqliteTarget(db string) string {
 	if !walAtRest(db) {
 		return db
@@ -39,7 +41,8 @@ func sqliteTarget(db string) string {
 	return "file:" + uriPath(db) + "?immutable=1"
 }
 
-// walAtRest reports whether the file is a WAL-mode database with no sidecar.
+// walAtRest reports whether the file is a WAL-mode database with no
+// uncheckpointed WAL frames (absent or 0-byte `-wal` sidecar).
 //
 // Read from the header rather than by asking sqlite3: the answer decides how
 // the query is run, and a round trip that has to fail first cannot be used by
@@ -48,7 +51,7 @@ func walAtRest(db string) bool {
 	if db == "" {
 		return false
 	}
-	if _, err := os.Stat(db + "-wal"); err == nil {
+	if fi, err := os.Stat(db + "-wal"); err == nil && (fi.IsDir() || fi.Size() > 0) {
 		return false
 	}
 	f, err := os.Open(db)

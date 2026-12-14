@@ -1,9 +1,12 @@
 package index
 
 import (
+	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -344,5 +347,127 @@ func TestSQLiteStorePathAndSidecarEdges(t *testing.T) {
 	}
 	if got := ReadSQLiteWatermark(dirDB); got != (SQLiteWatermark{}) {
 		t.Fatalf("ReadSQLiteWatermark(dir sidecars) = %+v, want zero", got)
+	}
+}
+
+func TestSHMMTimeOnlyBumpDoesNotInvalidateSameFileOrLoopEnsure(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 CLI not available")
+	}
+	tmp := hermeticDBEnv(t)
+
+	// 1. Unit check: -shm-only mtime change with identical Size/MTime/WAL/SHMSize keeps sameFile true.
+	probeDB := filepath.Join(tmp, "probe.sqlite")
+	writeDummyFile(t, probeDB, []byte("sqlite-main"))
+	writeDummyFile(t, probeDB+"-wal", []byte("wal-data"))
+	writeDummyFile(t, probeDB+"-shm", make([]byte, 32768))
+	fi1, err := os.Lstat(probeDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs1 := walkFileStateIn(nil, probeDB, fi1, nil)
+	later := time.Now().Add(5 * time.Second)
+	if chErr := os.Chtimes(probeDB+"-shm", later, later); chErr != nil {
+		t.Fatal(chErr)
+	}
+	fs2 := walkFileStateIn(nil, probeDB, fi1, nil)
+	if fs2.SHMMTime == fs1.SHMMTime {
+		t.Fatalf("expected SHMMTime to advance, still %d", fs2.SHMMTime)
+	}
+	if !sameFile(fs1, fs2) {
+		t.Fatal("sameFile returned false on -shm-only mtime bump with identical WAL/SHMSize")
+	}
+
+	// 2. End-to-end consecutive Ensure passes on a WAL-mode Hermes DB with 0-byte -wal and -shm.
+	t.Setenv("DEJA_STORES", "hermes")
+	hermesDB := filepath.Join(sources.HermesHome(), "state.db")
+	execIndexSQLite(t, hermesDB, `
+PRAGMA journal_mode=WAL;
+CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, cwd TEXT, model_config TEXT);
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+INSERT INTO sessions VALUES ('h-wal-1','cli',NULL,'/Users/alex/work/wal-proj','{}');
+INSERT INTO messages (session_id,role,content,timestamp) VALUES ('h-wal-1','user','wal stability needle',1785000000.0);
+PRAGMA wal_checkpoint(TRUNCATE);
+`)
+	// Leave resting 0-byte -wal and 32 KiB -shm as Cursor/Hermes do.
+	writeDummyFile(t, hermesDB+"-wal", nil)
+	writeDummyFile(t, hermesDB+"-shm", make([]byte, 32768))
+	past := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	if chErr := os.Chtimes(hermesDB+"-shm", past, past); chErr != nil {
+		t.Fatal(chErr)
+	}
+
+	idxDir := filepath.Join(tmp, "index.db")
+	if err = Ensure(idxDir, "", true, nil); err != nil {
+		t.Fatalf("initial Ensure: %v", err)
+	}
+	shmAfter1, err := os.Stat(hermesDB + "-shm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shmAfter1.ModTime().Equal(past) {
+		t.Fatalf("0-byte -wal rebuild mutated -shm mtime: got %v want %v", shmAfter1.ModTime(), past)
+	}
+	m1, err := readManifest(idxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Consecutive Ensure passes must be completely quiet (no replacePass, no dead records, same generation).
+	for pass := 2; pass <= 3; pass++ {
+		var log bytes.Buffer
+		if err = Ensure(idxDir, "", false, &log); err != nil {
+			t.Fatalf("Ensure pass %d: %v", pass, err)
+		}
+		if strings.Contains(log.String(), replacementPassMarker) {
+			t.Fatalf("Ensure pass %d triggered spurious replacePass:\n%s", pass, log.String())
+		}
+		mNext, mErr := readManifest(idxDir)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		if len(mNext.DeadRecords) != len(m1.DeadRecords) || mNext.RecordsSize != m1.RecordsSize {
+			t.Fatalf("Ensure pass %d grew dead/records: dead=%d->%d size=%d->%d",
+				pass, len(m1.DeadRecords), len(mNext.DeadRecords), m1.RecordsSize, mNext.RecordsSize)
+		}
+	}
+
+	// 3. Active non-empty -wal: hold a WAL write open or write uncheckpointed frames so walAtRest is false.
+	// Even when sqlite3 -readonly bumps -shm mtime during pass 4, pass 5 must stay quiet.
+	execIndexSQLite(t, hermesDB, `
+PRAGMA wal_autocheckpoint=0;
+INSERT INTO messages (session_id,role,content,timestamp) VALUES ('h-wal-1','assistant','second wal frame',1785000005.0);
+`)
+	// Ensure a real non-empty -wal + -shm exist (checkpoint off can still close cleanly on exit, so also check via sqlite3 -wal creation).
+	if fi, statErr := os.Stat(hermesDB + "-wal"); statErr != nil || fi.Size() == 0 {
+		// Simulate an external writer bumping -shm mtime on an uncheckpointed non-empty -wal without modifying DB content.
+		writeDummyFile(t, hermesDB+"-shm", make([]byte, 32768))
+	}
+	if err = Ensure(idxDir, "", false, nil); err != nil {
+		t.Fatalf("Ensure pass 4 (new WAL message): %v", err)
+	}
+	m4, err := readManifest(idxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Bump -shm mtime only (simulating sqlite3 -readonly touching -shm): pass 5 must NOT trigger replacePass.
+	bumpSHM := time.Now().Add(10 * time.Second)
+	if chErr := os.Chtimes(hermesDB+"-shm", bumpSHM, bumpSHM); chErr != nil {
+		t.Fatal(chErr)
+	}
+	var log5 bytes.Buffer
+	if err = Ensure(idxDir, "", false, &log5); err != nil {
+		t.Fatalf("Ensure pass 5: %v", err)
+	}
+	if strings.Contains(log5.String(), replacementPassMarker) {
+		t.Fatalf("Ensure pass 5 triggered replacePass after -shm mtime bump:\n%s", log5.String())
+	}
+	m5, err := readManifest(idxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m5.RecordsSize != m4.RecordsSize || len(m5.DeadRecords) != len(m4.DeadRecords) {
+		t.Fatalf("Ensure pass 5 mutated records after -shm mtime bump: size=%d->%d dead=%d->%d",
+			m4.RecordsSize, m5.RecordsSize, len(m4.DeadRecords), len(m5.DeadRecords))
 	}
 }

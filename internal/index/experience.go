@@ -29,13 +29,14 @@ import (
 
 const (
 	experienceSidecarFile    = "experience.gob"
-	experienceSidecarVersion = 7
+	experienceSidecarVersion = 8
 	experienceWhyMaxRunes    = 140
 	experienceCardMaxBytes   = 220
 	maxExpSessionMessages    = 1600
 	expHeadMessages          = 200
 	expTailMessages          = 1400
 	maxExpTechScanBytes      = 4096
+	maxExpSessionConcepts    = 48
 )
 
 // ExperienceKind distinguishes abandoned approaches, settled decisions, and recurring domain concepts.
@@ -146,27 +147,27 @@ func ProjectExperienceMode(dir string, projects []string, persist bool) ([]Exper
 }
 
 // ExperienceHookStamp returns a cheap stat-based cache stamp covering the
-// manifest, sessions table, records log, experience sidecar, and tombstones.
+// sessions table, experience sidecar, and tombstones.
 // Returns "" when manifest.gob is absent.
 func ExperienceHookStamp(dir string) string {
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	mExists, mSize, mMod := statSidecar(filepath.Join(dir, "manifest.gob"))
+	mExists, _, _ := statSidecar(filepath.Join(dir, "manifest.gob"))
 	if !mExists {
 		return ""
 	}
-	sExists, sSize, sMod := statSidecar(filepath.Join(dir, "sessions.gob"))
-	rExists, rSize, rMod := statSidecar(filepath.Join(dir, "records.bin"))
+	sExists, sSize, sMod := statSidecar(filepath.Join(dir, "sessions.bin"))
+	if !sExists {
+		sExists, sSize, sMod = statSidecar(filepath.Join(dir, "sessions.gob"))
+	}
 	scExists, scSize, scMod := statSidecar(filepath.Join(dir, experienceSidecarFile))
 	gtExists, gtSize, gtMod := statSidecar(tombstonePath())
 	mtExists, mtSize, mtMod := statSidecar(tombstoneMirrorPath(dir))
 	return fmt.Sprintf(
-		"v%d|m:%d@%d|s:%t:%d@%d|r:%t:%d@%d|sc:%t:%d@%d|gt:%t:%d@%d|mt:%t:%d@%d",
+		"v%d|s:%t:%d@%d|sc:%t:%d@%d|gt:%t:%d@%d|mt:%t:%d@%d",
 		experienceSidecarVersion,
-		mSize, mMod,
 		sExists, sSize, sMod,
-		rExists, rSize, rMod,
 		scExists, scSize, scMod,
 		gtExists, gtSize, gtMod,
 		mtExists, mtSize, mtMod,
@@ -653,7 +654,8 @@ func statSidecar(path string) (exists bool, size, modNano int64) {
 }
 
 func sessionIgnoredOrDeja(pol policy.Policy, excluded map[string]bool, meta SessionMeta) bool {
-	return meta.Harness == "deja" || metaIgnoredOrExcluded(pol, excluded, meta)
+	proj := strings.TrimSpace(meta.Project)
+	return proj == "" || proj == "-" || meta.Harness == "deja" || metaIgnoredOrExcluded(pol, excluded, meta)
 }
 
 func sessionCacheMatchesStamp(c experienceSessionCache, meta SessionMeta) bool {
@@ -770,26 +772,56 @@ func readExperienceSidecarState(sidecarPath, recordsPath string, m Manifest, rec
 	if disk.Generation != m.Generation || recSize < disk.RecordsSize {
 		return disk, false, false
 	}
-	if disk.RecordsSize > 0 && !experienceLogPrefixIs(recordsPath, disk.RecordsSize, disk.LogFP) {
+	fpOK := disk.RecordsSize == 0 || experienceLogPrefixIs(recordsPath, disk.RecordsSize, disk.LogFP)
+	if !fpOK && len(m.DeadRecords) == 0 {
 		return disk, false, false
 	}
 	diskReusable = true
-	diskFresh = m.RecordsSize == disk.RecordsSize && recSize == disk.RecordsSize
+	diskFresh = fpOK && m.RecordsSize == disk.RecordsSize && recSize == disk.RecordsSize
 	return disk, diskReusable, diskFresh
 }
 
+func experienceTailSessionKeys(recordsPath string, m Manifest, start, end int64) map[string]bool {
+	if start <= 0 || end <= start {
+		return nil
+	}
+	tbl := tablesFromManifest(m)
+	f, openErr := openRecordFile(recordsPath, tbl)
+	if openErr != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	byKey := map[string][]int64{}
+	if _, scanErr := scanRecordOffsets(f, tbl, start, end, byKey); scanErr != nil &&
+		!errors.Is(scanErr, io.EOF) &&
+		!errors.Is(scanErr, io.ErrUnexpectedEOF) &&
+		!errors.Is(scanErr, errShortRecord) {
+		return nil
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(byKey))
+	for k := range byKey {
+		out[k] = true
+	}
+	return out
+}
+
 // countDirtyExperienceSessions returns how many sessions matching projects lack a valid cached entry.
-func countDirtyExperienceSessions(m Manifest, projects []string, pol policy.Policy, excluded map[string]bool, reusableDisk, reusableMem map[string]experienceSessionCache) int {
+func countDirtyExperienceSessions(m Manifest, projects []string, pol policy.Policy, excluded map[string]bool, reusableDisk, reusableMem map[string]experienceSessionCache, tailKeys map[string]bool) int {
 	n := 0
 	for k, meta := range m.Sessions {
 		if sessionIgnoredOrDeja(pol, excluded, meta) {
 			continue
 		}
-		if prev, ok := reusableDisk[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
-			continue
-		}
-		if prev, ok := reusableMem[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
-			continue
+		if !tailKeys[k] {
+			if prev, ok := reusableDisk[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
+				continue
+			}
+			if prev, ok := reusableMem[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
+				continue
+			}
 		}
 		if len(projects) == 0 || projectMatchesAny(meta.Project, meta.Path, projects) {
 			n++
@@ -855,11 +887,15 @@ func loadOrUpdateExperienceCacheMode(dir string, m Manifest, projects []string, 
 	capped := false
 	if maxDirty > 0 && persist {
 		var reusableDiskPre map[string]experienceSessionCache
+		var tailPre map[string]bool
 		if diskReusable {
 			reusableDiskPre = disk.Sessions
+			if !diskFresh && disk.RecordsSize > 0 && recSize > disk.RecordsSize {
+				tailPre = experienceTailSessionKeys(recordsPath, m, disk.RecordsSize, recSize)
+			}
 		}
 		reusableMemPre := reusableMemoSessions(dir, m, scExists, scSize, scMod)
-		if countDirtyExperienceSessions(m, projects, pol, excluded, reusableDiskPre, reusableMemPre) > maxDirty {
+		if countDirtyExperienceSessions(m, projects, pol, excluded, reusableDiskPre, reusableMemPre, tailPre) > maxDirty {
 			// Skip sidecar locking and persistence so cold foreground hooks never block on full-store remine.
 			persist = false
 			capped = true
@@ -912,8 +948,12 @@ func loadOrUpdateExperienceCacheMode(dir string, m Manifest, projects []string, 
 	}
 
 	var reusableDisk map[string]experienceSessionCache
+	var tailKeys map[string]bool
 	if diskReusable {
 		reusableDisk = disk.Sessions
+		if !diskFresh && disk.RecordsSize > 0 && recSize > disk.RecordsSize {
+			tailKeys = experienceTailSessionKeys(recordsPath, m, disk.RecordsSize, recSize)
+		}
 	}
 	var reusableMem map[string]experienceSessionCache
 	if !persist {
@@ -927,13 +967,15 @@ func loadOrUpdateExperienceCacheMode(dir string, m Manifest, projects []string, 
 			nextSessions[k] = experienceSessionCache{Skipped: true}
 			continue
 		}
-		if prev, ok := reusableDisk[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
-			nextSessions[k] = prev
-			continue
-		}
-		if prev, ok := reusableMem[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
-			nextSessions[k] = prev
-			continue
+		if !tailKeys[k] {
+			if prev, ok := reusableDisk[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
+				nextSessions[k] = prev
+				continue
+			}
+			if prev, ok := reusableMem[k]; ok && !prev.Skipped && sessionCacheMatchesStamp(prev, meta) {
+				nextSessions[k] = prev
+				continue
+			}
 		}
 		if len(projects) == 0 || projectMatchesAny(meta.Project, meta.Path, projects) {
 			dirty[k] = true
@@ -1036,6 +1078,11 @@ func writeExperienceSidecarLocked(dir string, m Manifest, sessions map[string]ex
 	if m.SearchOnly || sessions == nil {
 		return
 	}
+	for k := range sessions {
+		if _, ok := m.Sessions[k]; !ok {
+			delete(sessions, k)
+		}
+	}
 	recordsPath := filepath.Join(dir, "records.bin")
 	recSize := m.RecordsSize
 	if fi, err := os.Stat(recordsPath); err == nil {
@@ -1124,26 +1171,25 @@ func windowExpOffsets(offs []int64) []int64 { return windowExpSlice(offs) }
 func windowExpMessages(ms []model.Message) []model.Message { return windowExpSlice(ms) }
 
 func extractSessionExperience(meta SessionMeta, s model.Session) experienceSessionCache {
+	proj := strings.TrimSpace(meta.Project)
+	if proj == "" || proj == "-" {
+		return experienceSessionCache{
+			UpdatedNano: meta.Updated.UnixNano(),
+			StartedNano: meta.Started.UnixNano(),
+			Ord:         meta.Ord,
+			Words:       meta.Words,
+			Path:        meta.Path,
+			Project:     meta.Project,
+			SessionID:   meta.ID,
+			Skipped:     true,
+		}
+	}
 	touched := cleanProjectFiles(meta.Project, meta.Touched, 4)
 	ms := windowExpMessages(s.Messages)
 	ctx := newExpSessionCtx(ms)
 	abandoned, adopted := extractSessionAbandonedAndAdopted(meta.Project, touched, ms, ctx)
 	settled := extractSessionSettled(meta.Project, meta.GaveUp, touched, abandoned, ctx)
-	concepts := extractSessionConcepts(touched, ctx)
-	if len(abandoned) > 0 && len(concepts) > 0 {
-		abandonedSubs := make(map[string]bool, len(abandoned))
-		for _, ab := range abandoned {
-			abandonedSubs[ab.Subject] = true
-		}
-		kept := concepts[:0]
-		for _, con := range concepts {
-			if !con.Definitional && abandonedSubs[con.Subject] {
-				continue
-			}
-			kept = append(kept, con)
-		}
-		concepts = kept
-	}
+	concepts := extractSessionConcepts(touched, ctx, abandoned)
 
 	return experienceSessionCache{
 		UpdatedNano: meta.Updated.UnixNano(),
@@ -2299,8 +2345,16 @@ func canImproveConceptWhy(cur rawConceptExp, gloss string, asciiOnly, definition
 	return true
 }
 
-func extractSessionConcepts(touched []string, ctx *expSessionCtx) []rawConceptExp {
+func extractSessionConcepts(touched []string, ctx *expSessionCtx, abandoned []rawAbandonedExp) []rawConceptExp {
+	var abandonedSubs map[string]bool
+	if len(abandoned) > 0 {
+		abandonedSubs = make(map[string]bool, len(abandoned))
+		for _, ab := range abandoned {
+			abandonedSubs[ab.Subject] = true
+		}
+	}
 	bySub := map[string]rawConceptExp{}
+	mentions := map[string]int{}
 	var lastRawGloss, lastCleanWhy string
 	cleanGloss := func(gloss string) string {
 		if gloss == lastRawGloss {
@@ -2316,6 +2370,10 @@ func extractSessionConcepts(touched []string, ctx *expSessionCtx) []rawConceptEx
 		if sub == "" || !isValidConceptToken(disp, definitional || hasQuoteDelimiters(rawTok)) {
 			return
 		}
+		if !definitional && abandonedSubs[sub] {
+			return
+		}
+		mentions[sub]++
 		cur := bySub[sub]
 		var why string
 		if canImproveConceptWhy(cur, gloss, asciiOnly, definitional) {
@@ -2365,6 +2423,21 @@ func extractSessionConcepts(touched []string, ctx *expSessionCtx) []rawConceptEx
 	out := make([]rawConceptExp, 0, len(bySub))
 	for _, c := range bySub {
 		out = append(out, c)
+	}
+	if len(out) > maxExpSessionConcepts {
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Definitional != out[j].Definitional {
+				return out[i].Definitional
+			}
+			if mi, mj := mentions[out[i].Subject], mentions[out[j].Subject]; mi != mj {
+				return mi > mj
+			}
+			if li, lj := len(out[i].Why), len(out[j].Why); li != lj {
+				return li > lj
+			}
+			return out[i].Subject < out[j].Subject
+		})
+		out = out[:maxExpSessionConcepts]
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Subject < out[j].Subject })
 	return out

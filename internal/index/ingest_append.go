@@ -282,11 +282,9 @@ func refreshAppendedSidecars(dir string, m Manifest, appended []model.Session, r
 		grew[s.Key()] = true
 	}
 	updateReceipts(dir, dir, m, grew)
-	expDirty := maps.Clone(grew)
-	for k := range rowMoved {
-		expDirty[k] = true
-	}
-	refreshExperienceSidecarLocked(dir, m, expDirty)
+	// Do not decode and rewrite experience.gob synchronously under the global
+	// index lock on every incremental append pass; ProjectExperienceBounded
+	// lazily merges dirty sessions from the record log tail on demand.
 	// The two command tables are mined from every record the index holds, which
 	// is a scan of records.bin — 2.9s of an 8.6s pass on a 191 MB store. Nothing
 	// this pass added can change them unless it added a command or the output of

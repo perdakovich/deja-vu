@@ -218,9 +218,23 @@ func ParseCursorDBDelta(db string, t time.Time, cursor string) ([]model.Session,
 	return ss, nextCursor, err
 }
 
+func cursorDeltaNewer(expr string, t time.Time) string {
+	return fmt.Sprintf(
+		"(typeof(%[1]s) in ('integer','real') and ("+
+			"(%[1]s < %[5]d and %[1]s > %[2]d) or "+
+			"(%[1]s >= %[5]d and %[1]s < %[6]d and %[1]s > %[3]d) or "+
+			"(%[1]s >= %[6]d and %[1]s < %[7]d and %[1]s > %[4]d) or "+
+			"(%[1]s >= %[7]d and %[1]s > %[8]d)))",
+		expr, t.Unix(), t.UnixMilli(), t.UnixMicro(),
+		epochMilliCutoff, epochMicroCutoff, epochNanoCutoff, t.UnixNano())
+}
+
 func parseCursorDBDelta(db string, t time.Time, cursor string) ([]model.Session, string, error) {
 	prev, nextCursor, canDelta := prepareSQLiteDelta(db, cursor, cursorDBTables)
 	if !canDelta || t.IsZero() {
+		if canDelta && nextCursor == cursor && prev.Tables["cursorDiskKV"].MaxRowID == 0 {
+			return nil, nextCursor, nil
+		}
 		ss, err := parseCursorDBRaw(db, t)
 		return ss, nextCursor, err
 	}
@@ -239,7 +253,7 @@ func parseCursorDBDelta(db string, t time.Time, cursor string) ([]model.Session,
 		`select json_object('key',cast(key as text),'cid',json_extract(value,'$.composerId')) `+
 			`from cursorDiskKV where key >= 'composerData:' and key < 'composerData;' and value is not null `+
 			`and (rowid > %d or %s)`,
-		prevMax, newerThanEpoch("json_extract(value,'$.lastUpdatedAt')", t))
+		prevMax, cursorDeltaNewer("json_extract(value,'$.lastUpdatedAt')", t))
 	deltaComposers, err := cursorQuery(db, deltaComposersQ)
 	if err != nil {
 		return nil, "", err

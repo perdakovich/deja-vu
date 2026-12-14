@@ -167,6 +167,8 @@ func TestExperienceCacheWarmedByRebuildAndCarriedByReplacePass(t *testing.T) {
 	}
 
 	// Modify an earlier line so the next incremental pass takes replacePass (+ scrubSwapped).
+	// Appending replacePass carries experience.gob without rewriting it synchronously under the lock;
+	// ProjectExperience lazily mines only the dirty session and refreshes the sidecar stamp.
 	env.put("projwarm", "sess-a", hjson(map[string]any{
 		"type":      "user",
 		"sessionId": "sess-a",
@@ -185,16 +187,16 @@ func TestExperienceCacheWarmedByRebuildAndCarriedByReplacePass(t *testing.T) {
 		t.Fatalf("expected %s to survive replacePass: %v", experienceSidecarFile, statErr)
 	}
 
-	var diskAfter experienceSidecar
-	if err = readGob(sidecarPath, &diskAfter); err != nil {
-		t.Fatalf("read post-replacePass %s: %v", experienceSidecarFile, err)
+	var diskBeforeLazy experienceSidecar
+	if err = readGob(sidecarPath, &diskBeforeLazy); err != nil {
+		t.Fatalf("read carried post-replacePass %s: %v", experienceSidecarFile, err)
 	}
 	m, err := readManifest(dir)
 	if err != nil {
 		t.Fatalf("readManifest: %v", err)
 	}
-	if diskAfter.RecordsSize != m.RecordsSize || (m.RecordsSize > 0 && !experienceLogPrefixIs(filepath.Join(dir, "records.bin"), diskAfter.RecordsSize, diskAfter.LogFP)) {
-		t.Fatalf("sidecar stamp stale after replacePass+scrub: sidecarSize=%d manifestSize=%d", diskAfter.RecordsSize, m.RecordsSize)
+	if diskBeforeLazy.RecordsSize == m.RecordsSize {
+		t.Fatalf("expected appending replacePass to defer experience.gob rewrite instead of rewriting synchronously under lock")
 	}
 
 	scansBeforeReplace := experienceRecordScans.Load()
@@ -202,8 +204,22 @@ func TestExperienceCacheWarmedByRebuildAndCarriedByReplacePass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProjectExperience: %v", err)
 	}
-	if delta := experienceRecordScans.Load() - scansBeforeReplace; delta != 0 {
-		t.Fatalf("expected 0 records.bin scans after replacePass sidecar refresh, got %d", delta)
+	if delta := experienceRecordScans.Load() - scansBeforeReplace; delta != 1 {
+		t.Fatalf("expected 1 lazy dirty scan after replacePass, got %d", delta)
+	}
+	var diskAfter experienceSidecar
+	if err = readGob(sidecarPath, &diskAfter); err != nil {
+		t.Fatalf("read post-lazy %s: %v", experienceSidecarFile, err)
+	}
+	if diskAfter.RecordsSize != m.RecordsSize || (m.RecordsSize > 0 && !experienceLogPrefixIs(filepath.Join(dir, "records.bin"), diskAfter.RecordsSize, diskAfter.LogFP)) {
+		t.Fatalf("sidecar stamp stale after lazy ProjectExperience refresh: sidecarSize=%d manifestSize=%d", diskAfter.RecordsSize, m.RecordsSize)
+	}
+	scansWarmAfterReplace := experienceRecordScans.Load()
+	if _, wErr := ProjectExperience(dir, []string{"projwarm"}); wErr != nil {
+		t.Fatalf("warm ProjectExperience after replacePass: %v", wErr)
+	}
+	if delta := experienceRecordScans.Load() - scansWarmAfterReplace; delta != 0 {
+		t.Fatalf("expected 0 records.bin scans on repeat after lazy refresh, got %d", delta)
 	}
 	var gotKue bool
 	for _, it := range items {
@@ -219,6 +235,7 @@ func TestExperienceCacheWarmedByRebuildAndCarriedByReplacePass(t *testing.T) {
 	}
 
 	// Grow existing transcript (appendPrepared path) and add new experience item.
+	// appendPrepared also defers sidecar rewrites; ProjectExperience merges lazily.
 	env.add("projwarm", "sess-a", hjson(map[string]any{
 		"type":      "assistant",
 		"sessionId": "sess-a",
@@ -233,8 +250,15 @@ func TestExperienceCacheWarmedByRebuildAndCarriedByReplacePass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProjectExperience after append pass: %v", err)
 	}
-	if delta := experienceRecordScans.Load() - scansBeforeAppend; delta != 0 {
-		t.Fatalf("expected 0 records.bin scans after appendPrepared sidecar refresh, got %d", delta)
+	if delta := experienceRecordScans.Load() - scansBeforeAppend; delta != 1 {
+		t.Fatalf("expected 1 lazy dirty scan after appendPrepared, got %d", delta)
+	}
+	scansWarmAfterAppend := experienceRecordScans.Load()
+	if _, wErr := ProjectExperience(dir, []string{"projwarm"}); wErr != nil {
+		t.Fatalf("warm ProjectExperience after append pass: %v", wErr)
+	}
+	if delta := experienceRecordScans.Load() - scansWarmAfterAppend; delta != 0 {
+		t.Fatalf("expected 0 records.bin scans on warm repeat after append pass, got %d", delta)
 	}
 	var gotMoment bool
 	for _, it := range itemsAppended {
@@ -938,5 +962,212 @@ func TestFindHeadTailByIdentityBoundsMarathonAndKeepsShortWhole(t *testing.T) {
 		if strings.Contains(msg.Text, "MIDDLE_MARATHON_NOISE_350") {
 			t.Fatalf("unexpected middle marathon noise at bounded message %d: %q", i, msg.Text)
 		}
+	}
+}
+
+func TestExperienceSkipsEmptyAndDashProjectAndCapsConcepts(t *testing.T) {
+	t.Setenv("DEJA_POLICY_FILE", filepath.Join(t.TempDir(), "policy.json"))
+	t0 := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+
+	// 1. Project == "" and Project == "-" (e.g. gemini-web / ai-mode) are skipped completely.
+	for _, proj := range []string{"", "-", "  -  "} {
+		s := model.Session{
+			Harness: "gemini-web",
+			ID:      "web-skip-" + strings.TrimSpace(proj),
+			Project: proj,
+			Started: t0,
+			Updated: t0.Add(time.Minute),
+			Messages: []model.Message{
+				{Role: "assistant", Text: "Abandoned `web_noise_pkg` and `custom_domain_term` is the core web concept.", Time: t0},
+			},
+		}
+		meta := SessionMeta{ID: s.ID, Harness: s.Harness, Project: s.Project, Started: s.Started, Updated: s.Updated}
+		got := extractSessionExperience(meta, s)
+		if !got.Skipped || len(got.Concepts) != 0 || len(got.Abandoned) != 0 || len(got.Settled) != 0 {
+			t.Fatalf("extractSessionExperience(Project=%q) = %+v, want Skipped=true with empty slices", proj, got)
+		}
+	}
+
+	// 2. Per-session concept cap bounds massive swarm sessions to maxExpSessionConcepts (48)
+	// while preserving explicit definitional concepts and high-frequency concepts.
+	var msgs []model.Message
+	msgs = append(msgs, model.Message{
+		Role: "assistant",
+		Text: "`priority_def_term` is the primary routing coordinator for multi-tenant shards.",
+		Time: t0,
+	})
+	for i := range 90 {
+		msgs = append(msgs, model.Message{
+			Role: "assistant",
+			Text: fmt.Sprintf("Discussing swarm_concept_%03d inside distributed orchestration worker pipeline step %d.", i, i),
+			Time: t0.Add(time.Duration(i+1) * time.Second),
+		})
+	}
+	// Repeat one non-definitional concept 5 times so frequency ranking retains it inside the top 48.
+	for r := range 5 {
+		msgs = append(msgs, model.Message{
+			Role: "assistant",
+			Text: fmt.Sprintf("Repeated mention %d of `hot_freq_concept` during shard rebalance analysis.", r),
+			Time: t0.Add(time.Duration(100+r) * time.Second),
+		})
+	}
+	swarmSess := model.Session{
+		Harness:  "claude",
+		ID:       "swarm-cap-1",
+		Project:  "swarm-proj",
+		Path:     "/Users/alex/swarm-proj/s.jsonl",
+		Started:  t0,
+		Updated:  t0.Add(5 * time.Minute),
+		Messages: msgs,
+	}
+	swarmMeta := SessionMeta{ID: swarmSess.ID, Harness: swarmSess.Harness, Project: swarmSess.Project, Path: swarmSess.Path, Started: swarmSess.Started, Updated: swarmSess.Updated}
+	cached := extractSessionExperience(swarmMeta, swarmSess)
+	if len(cached.Concepts) != maxExpSessionConcepts {
+		t.Fatalf("len(Concepts) = %d, want capped at %d", len(cached.Concepts), maxExpSessionConcepts)
+	}
+	var keptDef, keptHot bool
+	for _, c := range cached.Concepts {
+		if c.Subject == "priority_def_term" && c.Definitional {
+			keptDef = true
+		}
+		if c.Subject == "hot_freq_concept" {
+			keptHot = true
+		}
+	}
+	if !keptDef || !keptHot {
+		t.Fatalf("concept cap dropped high-signal items: keptDef=%v keptHot=%v", keptDef, keptHot)
+	}
+
+	// 3. End-to-end ProjectExperience skips Project="-" sessions without scanning records.bin for them
+	// and prunes stale sessions absent from m.Sessions.
+	dir := t.TempDir()
+	dashSess := model.Session{
+		Harness: "gemini-web",
+		ID:      "web-dash-1",
+		Project: "-",
+		Path:    "/Users/alex/gemini/web.json",
+		Started: t0,
+		Updated: t0.Add(time.Minute),
+		Messages: []model.Message{
+			{Role: "assistant", Text: "Abandoned `should_not_mine_dash` because it is web chat noise.", Time: t0},
+		},
+	}
+	codeSess := model.Session{
+		Harness: "claude",
+		ID:      "code-keep-1",
+		Project: "real-code",
+		Path:    "/Users/alex/real-code/s1.jsonl",
+		Started: t0,
+		Updated: t0.Add(2 * time.Minute),
+		Messages: []model.Message{
+			{Role: "assistant", Text: "Abandoned `old_code_pkg` in favor of stdlib.", Time: t0},
+		},
+	}
+	writeTestStore(t, dir, dashSess, codeSess)
+	items, err := ProjectExperience(dir, nil)
+	if err != nil {
+		t.Fatalf("ProjectExperience: %v", err)
+	}
+	for _, it := range items {
+		if it.Subject == "should_not_mine_dash" {
+			t.Fatalf("Project=\"-\" session leaked into ProjectExperience: %+v", it)
+		}
+	}
+	var disk experienceSidecar
+	if err = readGob(filepath.Join(dir, experienceSidecarFile), &disk); err != nil {
+		t.Fatalf("read experience.gob: %v", err)
+	}
+	if !disk.Sessions[dashSess.Key()].Skipped || len(disk.Sessions[dashSess.Key()].Abandoned) != 0 {
+		t.Fatalf("expected Project=\"-\" session stored as Skipped=true with empty data, got %+v", disk.Sessions[dashSess.Key()])
+	}
+
+	// Inject a stale session absent from m.Sessions and verify writeExperienceSidecarLocked prunes it.
+	m, err := readManifest(dir)
+	if err != nil {
+		t.Fatalf("readManifest: %v", err)
+	}
+	disk.Sessions["claude:stale-deleted"] = experienceSessionCache{Project: "ghost"}
+	writeExperienceSidecarLocked(dir, m, disk.Sessions, true)
+	var pruned experienceSidecar
+	if err = readGob(filepath.Join(dir, experienceSidecarFile), &pruned); err != nil {
+		t.Fatalf("read pruned experience.gob: %v", err)
+	}
+	if _, stillThere := pruned.Sessions["claude:stale-deleted"]; stillThere {
+		t.Fatalf("stale session absent from m.Sessions survived writeExperienceSidecarLocked")
+	}
+}
+
+func TestExperienceHookStampTracksSessionsBinAndTombstonesNotRecordsBin(t *testing.T) {
+	t.Setenv("DEJA_POLICY_FILE", filepath.Join(t.TempDir(), "policy.json"))
+	home := t.TempDir()
+	setHome(t, home)
+	dir := filepath.Join(home, "index.db")
+	t0 := time.Date(2026, 11, 5, 11, 0, 0, 0, time.UTC)
+
+	s := model.Session{
+		Harness: "claude",
+		ID:      "stamp-sess-1",
+		Project: "stamp-proj",
+		Path:    "/Users/alex/stamp-proj/s1.jsonl",
+		Started: t0,
+		Updated: t0.Add(time.Minute),
+		Messages: []model.Message{
+			{Role: "assistant", Text: "Abandoned `legacy_stamp_lib` because of races.", Time: t0},
+		},
+	}
+	writeTestStore(t, dir, s)
+	if _, err := ProjectExperience(dir, []string{"stamp-proj"}); err != nil {
+		t.Fatalf("ProjectExperience: %v", err)
+	}
+
+	// Verify sessions.bin exists (not dead sessions.gob) and stamp reflects it.
+	if _, err := os.Stat(filepath.Join(dir, "sessions.bin")); err != nil {
+		t.Fatalf("expected sessions.bin: %v", err)
+	}
+	stamp1 := ExperienceHookStamp(dir)
+	if stamp1 == "" || !strings.Contains(stamp1, "|s:true:") {
+		t.Fatalf("ExperienceHookStamp = %q, want non-empty with s:true from sessions.bin", stamp1)
+	}
+
+	// Mutating records.bin or manifest.gob mtime alone must NOT invalidate ExperienceHookStamp.
+	later := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(filepath.Join(dir, "records.bin"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "manifest.gob"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if stamp2 := ExperienceHookStamp(dir); stamp2 != stamp1 {
+		t.Fatalf("ExperienceHookStamp invalidated on records.bin/manifest.gob touch: before=%q after=%q", stamp1, stamp2)
+	}
+
+	// Mutating sessions.bin MUST invalidate ExperienceHookStamp.
+	later2 := later.Add(5 * time.Second)
+	if err := os.Chtimes(filepath.Join(dir, "sessions.bin"), later2, later2); err != nil {
+		t.Fatal(err)
+	}
+	stamp3 := ExperienceHookStamp(dir)
+	if stamp3 == stamp1 {
+		t.Fatalf("ExperienceHookStamp did not change after sessions.bin update: %q", stamp3)
+	}
+
+	// Mutating experience.gob MUST invalidate ExperienceHookStamp.
+	later3 := later2.Add(5 * time.Second)
+	if err := os.Chtimes(filepath.Join(dir, experienceSidecarFile), later3, later3); err != nil {
+		t.Fatal(err)
+	}
+	stamp4 := ExperienceHookStamp(dir)
+	if stamp4 == stamp3 {
+		t.Fatalf("ExperienceHookStamp did not change after experience.gob update: %q", stamp4)
+	}
+
+	// Writing a tombstone (deja forget) MUST invalidate ExperienceHookStamp.
+	tbPath := tombstoneMirrorPath(dir)
+	if err := os.WriteFile(tbPath, []byte(`{"sessions":{"claude:stamp-sess-1":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamp5 := ExperienceHookStamp(dir)
+	if stamp5 == stamp4 {
+		t.Fatalf("ExperienceHookStamp did not change after tombstone update: %q", stamp5)
 	}
 }

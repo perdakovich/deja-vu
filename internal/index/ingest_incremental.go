@@ -557,11 +557,18 @@ func appendPass(dir, harness, scope string, old Manifest, files, changed map[str
 // derived file and not the same thing as having none.
 func carrySidecars(dir, tmp string) {
 	for _, name := range []string{fixesFile, fixRawFile, commandsFile, sessionFactsFile, commandFailsFile, cooccurFile, cooccurBinFile, experienceSidecarFile} {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+		src := filepath.Join(dir, name)
+		dst := filepath.Join(tmp, name)
+		if name == experienceSidecarFile {
+			if os.Link(src, dst) == nil {
+				continue
+			}
+		}
+		b, err := os.ReadFile(src)
 		if err != nil {
 			continue
 		}
-		_ = writeIndexFile(filepath.Join(tmp, name), b)
+		_ = writeIndexFile(dst, b)
 	}
 }
 
@@ -754,6 +761,17 @@ func readSettled(p string, f FileState, parse func() ([]model.Session, error)) (
 	for try := 0; ; try++ {
 		ss, err = parse()
 		if err != nil || readAsWalked(p, f) {
+			if err == nil && isSQLiteStorePath(p) {
+				// Re-stat SQLite sidecars after sqlite3 exits so manifest.gob
+				// records post-read -shm size/mtime rather than the pre-read
+				// values that sqlite3 -readonly itself just bumped. Only adopt
+				// post-read -shm when -wal did not move during the read so a
+				// concurrent writer's new WAL frames are never masked.
+				wm := readSQLiteSidecars(p)
+				if wm.WALSize == f.WALSize && wm.WALMTime == f.WALMTime {
+					f.SHMSize, f.SHMMTime = wm.SHMSize, wm.SHMMTime
+				}
+			}
 			return ss, f, try > 0, err
 		}
 		fi, serr := os.Lstat(p)

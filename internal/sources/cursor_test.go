@@ -1183,3 +1183,31 @@ insert into cursorDiskKV values
 		})
 	}
 }
+
+func TestParseCursorDBDeltaSkipsBoundaryAndStringTimestampReemission(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 CLI not available")
+	}
+	db := filepath.Join(t.TempDir(), "globalStorage", "state.vscdb")
+	execSQLite(t, db, `create table cursorDiskKV (key text primary key, value text);
+insert into cursorDiskKV values
+ ('composerData:c-num', '{"composerId":"c-num","name":"Numeric","createdAt":1780000000000,"lastUpdatedAt":1780000005000}'),
+ ('bubbleId:c-num:b1', '{"type":1,"text":"hello num","timestamp":1780000005000,"workspaceProjectDir":"/Users/alex/work/p"}'),
+ ('composerData:c-str', '{"composerId":"c-str","name":"StringTS","createdAt":1780000000000,"lastUpdatedAt":"2026-01-01T00:00:00Z"}'),
+ ('bubbleId:c-str:b1', '{"type":1,"text":"hello str","timestamp":1780000001000,"workspaceProjectDir":"/Users/alex/work/p"}');`)
+
+	cur := CaptureCursorDBCursor(db)
+	if cur == "" {
+		t.Fatal("CaptureCursorDBCursor empty")
+	}
+	wm := time.UnixMilli(1780000005000)
+
+	ResetSQLiteDecodedRows()
+	ss, nextCur, err := ParseCursorDBDelta(db, wm, cur)
+	if err != nil {
+		t.Fatalf("ParseCursorDBDelta: %v", err)
+	}
+	if len(ss) != 0 || SQLiteDecodedRows() != 0 || nextCur != cur {
+		t.Fatalf("cursor boundary delta re-emitted %d sessions (decoded=%d, curSame=%v), want 0", len(ss), SQLiteDecodedRows(), nextCur == cur)
+	}
+}

@@ -149,6 +149,9 @@ func ParseHermesDBDelta(db string, t time.Time, cursor string) ([]model.Session,
 	specs := hermesCursorSpecs(db)
 	prev, nextCursor, canDelta := prepareSQLiteDelta(db, cursor, specs)
 	if !canDelta || t.IsZero() {
+		if canDelta && nextCursor == cursor && prev.Tables["messages"].MaxRowID == 0 {
+			return nil, nextCursor, nil
+		}
 		ss, err := ParseHermesDBSince(db, t)
 		if err != nil {
 			return nil, "", err
@@ -156,9 +159,16 @@ func ParseHermesDBDelta(db string, t time.Time, cursor string) ([]model.Session,
 		return ss, nextCursor, nil
 	}
 	prevMsgMax := prev.Tables["messages"].MaxRowID
+	// Delta mode already catches every newly inserted row (even within the
+	// same second or backdated) via rowid > prevMsgMax, so the timestamp arm
+	// only needs to catch strictly-newer in-place updates without re-emitting
+	// boundary sessions at t.
+	tsCutoff := float64(t.UnixNano())/1e9 + 1e-6
+	rfc := sqlEscape(t.UTC().Format(time.RFC3339Nano))
 	set := fmt.Sprintf(
-		"select session_id from messages where rowid > %d union select session_id from messages where timestamp > %d",
-		prevMsgMax, t.Add(-time.Second).Unix())
+		"select session_id from messages where rowid > %d "+
+			"union select session_id from messages where (typeof(timestamp) in ('integer','real') and timestamp > %.6f) or (typeof(timestamp) = 'text' and timestamp > '%s')",
+		prevMsgMax, tsCutoff, rfc)
 	if st, ok := prev.Tables["sessions"]; ok {
 		set += fmt.Sprintf(" union select id from sessions where rowid > %d", st.MaxRowID)
 	}

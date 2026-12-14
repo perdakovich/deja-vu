@@ -25,7 +25,7 @@ func sameFile(a, b FileState) bool {
 		a.MetadataSize == b.MetadataSize && a.MetadataMTime == b.MetadataMTime &&
 		a.CWDSize == b.CWDSize && a.CWDMTime == b.CWDMTime &&
 		a.WALSize == b.WALSize && a.WALMTime == b.WALMTime &&
-		a.SHMSize == b.SHMSize && a.SHMMTime == b.SHMMTime
+		a.SHMSize == b.SHMSize
 }
 
 // kindForPath returns the registry FileKind whose Match accepts p.

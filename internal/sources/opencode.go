@@ -264,6 +264,9 @@ func parseOpencodeSchemaDBDelta(harness, db string, t time.Time, cursor string) 
 	}
 	prev, nextCursor, canDelta := prepareSQLiteDelta(db, cursor, specs)
 	if !canDelta || t.IsZero() {
+		if canDelta && nextCursor == cursor && opencodeAllTablesEmpty(prev) {
+			return nil, nextCursor, nil
+		}
 		var ss []model.Session
 		var err error
 		if t.IsZero() {
@@ -276,7 +279,9 @@ func parseOpencodeSchemaDBDelta(harness, db string, t time.Time, cursor string) 
 		}
 		return ss, nextCursor, nil
 	}
-	t = t.Add(-opencodeSinceSlack)
+	// Delta mode already catches every newly inserted row via rowid > prevMax
+	// on every table, so the timestamp arm uses strict > t without the 5s since
+	// slack to avoid re-emitting boundary sessions when nothing advanced.
 	schema := opencodeSchemaOf(db)
 	var ss []model.Session
 	var err error
@@ -311,11 +316,31 @@ func parseOpencodeSchemaDBDelta(harness, db string, t time.Time, cursor string) 
 	return ss, nextCursor, nil
 }
 
+func opencodeAllTablesEmpty(st dbCursorState) bool {
+	if len(st.Tables) == 0 {
+		return false
+	}
+	for _, tbl := range st.Tables {
+		if tbl.MaxRowID != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func opencodeDeltaNewer(expr string, t time.Time, rfc string) string {
+	num := cursorDeltaNewer(expr, t)
+	if rfc == "" {
+		return num
+	}
+	return fmt.Sprintf("(%s or (typeof(%s) = 'text' and %s > '%s'))", num, expr, expr, rfc)
+}
+
 func opencodeDeltaTouchedSet(table string, prevMax int64, t time.Time, touched string) string {
 	rfc := sqlEscape(t.UTC().Format(time.RFC3339Nano))
 	return fmt.Sprintf(
-		"select id from %s where rowid > %d union select id from %s where %s or time_updated > '%s' union %s",
-		table, prevMax, table, newerThanEpoch("time_updated", t), rfc, touched)
+		"select id from %s where rowid > %d union select id from %s where %s union %s",
+		table, prevMax, table, opencodeDeltaNewer("time_updated", t, rfc), touched)
 }
 
 func opencodeV1DeltaTouched(schema opencodeSchema, prev dbCursorState, t time.Time) string {
@@ -329,19 +354,19 @@ func opencodeV1DeltaTouched(schema opencodeSchema, prev dbCursorState, t time.Ti
 				"union select session_id from part where rowid > %d "+
 				"union select session_id from part where session_id in (%s) and (%s)",
 			msgMax,
-			cand, newerThanEpoch("time_created", t), newerThanEpoch("time_updated", t),
+			cand, opencodeDeltaNewer("time_created", t, ""), opencodeDeltaNewer("time_updated", t, ""),
 			partMax,
-			cand, newerThanEpoch("time_updated", t))
+			cand, opencodeDeltaNewer("time_updated", t, ""))
 	}
 	rfc := sqlEscape(t.UTC().Format(time.RFC3339Nano))
 	return fmt.Sprintf(
 		"select session_id from message where rowid > %d "+
 			"union select m.session_id from part p join message m on m.id=p.message_id where p.rowid > %d "+
 			"union select m2.session_id from message m2 join part p2 on p2.message_id=m2.id "+
-			"where m2.session_id in (%s) and (%s or m2.time_created > '%s' or %s or json_extract(p2.data,'$.time.start') > '%s')",
+			"where m2.session_id in (%s) and (%s or %s)",
 		msgMax, partMax, cand,
-		newerThanEpoch("m2.time_created", t), rfc,
-		newerThanEpoch("json_extract(p2.data,'$.time.start')", t), rfc)
+		opencodeDeltaNewer("m2.time_created", t, rfc),
+		opencodeDeltaNewer("json_extract(p2.data,'$.time.start')", t, rfc))
 }
 
 func opencodeSessionPartDelta(schema opencodeSchema, prev dbCursorState, cand, rfc string, t time.Time) string {
@@ -349,13 +374,13 @@ func opencodeSessionPartDelta(schema opencodeSchema, prev dbCursorState, cand, r
 		return ""
 	}
 	spMax := prev.Tables["session_part"].MaxRowID
-	spNewer := newerThanEpoch("sp.time_created", t)
+	spNewer := opencodeDeltaNewer("sp.time_created", t, rfc)
 	if schema.sessionPartStamped {
-		spNewer += " or " + newerThanEpoch("sp.time_updated", t)
+		spNewer += " or " + opencodeDeltaNewer("sp.time_updated", t, rfc)
 	}
 	if rfc != "" {
 		spAt := "coalesce(json_extract(sp.data,'$.time.start'),json_extract(sp.data,'$.time.created'))"
-		spNewer += fmt.Sprintf(" or sp.time_created > '%s' or %s or %s > '%s'", rfc, newerThanEpoch(spAt, t), spAt, rfc)
+		spNewer += " or " + opencodeDeltaNewer(spAt, t, rfc)
 	}
 	if schema.sessionPartSessionID {
 		return fmt.Sprintf(
@@ -376,7 +401,7 @@ func opencodeV2DeltaTouched(schema opencodeSchema, prev dbCursorState, t time.Ti
 		base := fmt.Sprintf(
 			"select session_id from session_message where rowid > %d "+
 				"union select session_id from session_message where session_id in (%s) and (%s or %s)",
-			smMax, cand, newerThanEpoch("time_created", t), newerThanEpoch("time_updated", t))
+			smMax, cand, opencodeDeltaNewer("time_created", t, ""), opencodeDeltaNewer("time_updated", t, ""))
 		return base + opencodeSessionPartDelta(schema, prev, cand, "", t)
 	}
 	rfc := sqlEscape(t.UTC().Format(time.RFC3339Nano))
@@ -384,12 +409,12 @@ func opencodeV2DeltaTouched(schema opencodeSchema, prev dbCursorState, t time.Ti
 	base := fmt.Sprintf(
 		"select session_id from session_message where rowid > %d "+
 			"union select session_id from session_message where session_id in (%s) and ("+
-			"%s or time_created > '%s' or %s or json_extract(data,'$.time.created') > '%s' "+
-			"or (json_type(data,'$.content')='array' and exists (select 1 from json_each(data,'$.content') j where %s or %s > '%s')))",
+			"%s or %s "+
+			"or (json_type(data,'$.content')='array' and exists (select 1 from json_each(data,'$.content') j where %s)))",
 		smMax, cand,
-		newerThanEpoch("time_created", t), rfc,
-		newerThanEpoch("json_extract(data,'$.time.created')", t), rfc,
-		newerThanEpoch(partAt, t), partAt, rfc)
+		opencodeDeltaNewer("time_created", t, rfc),
+		opencodeDeltaNewer("json_extract(data,'$.time.created')", t, rfc),
+		opencodeDeltaNewer(partAt, t, rfc))
 	return base + opencodeSessionPartDelta(schema, prev, cand, rfc, t)
 }
 

@@ -1263,3 +1263,41 @@ func TestHermesPGReadsInInsertionOrder(t *testing.T) {
 		t.Errorf("query = %q, want insertion order", sql)
 	}
 }
+
+func TestParseHermesDBDeltaSkipsBoundaryReemission(t *testing.T) {
+	db := writeHermesStore(t, hermes017Schema, `
+		INSERT INTO messages (session_id,role,content,timestamp) VALUES
+		 ('h-int','user','exact whole second',1785000000.0),
+		 ('h-frac','user','exact fractional second',1785000000.5);`)
+	all, err := ParseHermesDB(db)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ParseHermesDB: len=%d err=%v", len(all), err)
+	}
+	var maxUpdated time.Time
+	for _, s := range all {
+		if s.Updated.After(maxUpdated) {
+			maxUpdated = s.Updated
+		}
+	}
+	cur := CaptureHermesDBCursor(db)
+	if cur == "" {
+		t.Fatal("CaptureHermesDBCursor returned empty")
+	}
+
+	// Exact boundary watermark with unchanged cursor must emit 0 sessions.
+	ResetSQLiteDecodedRows()
+	ss, nextCur, err := ParseHermesDBDelta(db, maxUpdated, cur)
+	if err != nil {
+		t.Fatalf("ParseHermesDBDelta boundary: %v", err)
+	}
+	if len(ss) != 0 || SQLiteDecodedRows() != 0 || nextCur != cur {
+		t.Fatalf("boundary delta re-emitted %d sessions (decoded=%d, curSame=%v), want 0", len(ss), SQLiteDecodedRows(), nextCur == cur)
+	}
+
+	// A new row inserted at the exact same timestamp is still caught via rowid > prevMsgMax.
+	execSQLite(t, db, `INSERT INTO messages (session_id,role,content,timestamp) VALUES ('h-same-sec','user','same timestamp insert',1785000000.5);`)
+	ss, nextCur, err = ParseHermesDBDelta(db, maxUpdated, cur)
+	if err != nil || len(ss) != 1 || ss[0].ID != "h-same-sec" || nextCur == cur {
+		t.Fatalf("same-timestamp insert delta = (%+v, sameCur=%v, err=%v), want only h-same-sec", ss, nextCur == cur, err)
+	}
+}
