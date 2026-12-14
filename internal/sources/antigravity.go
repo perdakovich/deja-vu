@@ -23,18 +23,27 @@ import (
 )
 
 var (
-	antigravityRequestTagRE = regexp.MustCompile(`[ \t]*\n?\s*</?USER_REQUEST>\s*`)
+	antigravityRequestTagRE = regexp.MustCompile(`[ \t]*\n?\s*(</?USER_REQUEST>)\s*`)
 	// "Comments on artifact URI: file:///…/implementation_plan.md" and the
 	// sentence under it, which is the IDE recording what the person clicked.
 	antigravityArtifactCommentRE = regexp.MustCompile(`(?m)^Comments on artifact URI:.*$|^The user has (?:approved|rejected) this document\.$`)
 	// Middle-truncation marker Antigravity writes into compact transcript.jsonl
 	// steps when the full payload only lives in sibling transcript_full.jsonl.
 	antigravityTruncatedMarkerRE = regexp.MustCompile(`<truncated \d+ bytes>`)
+	// Role preamble T3 Code emits in delegated child sessions when a role is set.
+	antigravityT3SubagentRoleRE = regexp.MustCompile(`(?i)^act as the [a-z0-9 _-]+ sub-?agent for this task\.$`)
 )
 
-var antigravityUserBlockREs = []*regexp.Regexp{
-	regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`),
-	regexp.MustCompile(`(?s)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`),
+var antigravityMetadataBlockTags = []string{
+	"ADDITIONAL_METADATA",
+	"USER_SETTINGS_CHANGE",
+}
+
+var antigravityT3WrapperTags = []string{
+	"t3_code_instructions",
+	"runtime_info",
+	"pull_request_linking",
+	"workspace_folders",
 }
 
 func canonicalAntigravityPath(p string) (string, os.FileInfo) {
@@ -258,14 +267,18 @@ func AntigravitySidecarFiles() []string {
 }
 
 // AntigravitySubagentFile reports whether p is a spawned sub-agent's
-// transcript, recorded under another conversation's .system_generated/subagents
-// directory (#5765).
+// transcript, either recorded under another conversation's
+// .system_generated/subagents directory (#5765) or opened by a T3 Code agent
+// delegation / agent-to-agent dispatch.
 func AntigravitySubagentFile(p string) bool {
 	if filepath.Base(p) != "transcript.jsonl" {
 		return false
 	}
 	parent, _, _ := antigravitySubagentInfo(p)
-	return parent != ""
+	if parent != "" {
+		return true
+	}
+	return antigravityFileHasT3DelegatedLead(p)
 }
 
 // AntigravityTranscripts lists every Antigravity transcript.jsonl, leaving out
@@ -482,21 +495,37 @@ func ParseAntigravityNewest(path string) ([]model.Session, error) {
 		return nil, nil
 	}
 	s := model.Session{Harness: "antigravity", ID: id, Path: path}
+	if parent, agent, _ := antigravitySubagentInfo(path); parent != "" {
+		s.Kind = model.KindSubagent
+		s.Parent = parent
+		s.Agent = agent
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	fullLog := newAntigravityFullLog(path)
+	defer fullLog.Close()
+	seenFirstUser := false
 	err = scanJSONLReader("antigravity", f, func(m map[string]any) {
 		if len(s.Messages) > 0 {
 			return
 		}
 		switch str(m["source"]) {
 		case "USER_EXPLICIT":
+			fullLog.hydrate(m)
 			if text := strings.TrimSpace(cleanAntigravityUserContent(str(m["content"]))); text != "" {
+				if !seenFirstUser {
+					seenFirstUser = true
+					if s.Kind == "" && isAntigravityT3DelegatedPrompt(text) {
+						s.Kind = model.KindSubagent
+					}
+				}
 				s.Messages = append(s.Messages, model.Message{Role: "user", Text: text})
 			}
 		case "MODEL":
+			fullLog.hydrate(m)
 			calls, _ := antigravityToolCalls(m["tool_calls"], time.Time{})
 			if len(calls) > 0 {
 				s.Messages = append(s.Messages, calls[0])
@@ -509,6 +538,7 @@ func ParseAntigravityNewest(path string) ([]model.Session, error) {
 			}
 		case "SYSTEM":
 			if str(m["type"]) == "CHECKPOINT" {
+				fullLog.hydrate(m)
 				if text := antigravityCheckpointSummary(str(m["content"])); text != "" {
 					s.Messages = append(s.Messages, model.Message{Role: RoleSummary, Text: capParsedMessage(text)})
 				}
@@ -542,7 +572,7 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 	s := model.Session{Harness: "antigravity", ID: id, Project: antigravityProject(id), Path: path}
 	parent, agent, subWorkspace := antigravitySubagentInfo(path)
 	if parent != "" {
-		s.Kind = "subagent"
+		s.Kind = model.KindSubagent
 		s.Parent = parent
 		s.Agent = agent
 	}
@@ -553,10 +583,15 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 	// that ran it says it did (#4528).
 	pendingWrites := map[string]string{}
 	cwd := ""
+	seenFirstUser := false
 	fullLog := newAntigravityFullLog(path)
 	defer fullLog.Close()
 	if offset > 0 {
-		cwd = seedAntigravityBeforeWithFull(path, offset, fromCalls, pendingWrites, &s.Started, fullLog)
+		var firstUser string
+		cwd, firstUser, seenFirstUser = seedAntigravityBeforeWithFull(path, offset, fromCalls, pendingWrites, &s.Started, fullLog)
+		if seenFirstUser && s.Kind == "" && isAntigravityT3DelegatedPrompt(firstUser) {
+			s.Kind = model.KindSubagent
+		}
 	}
 	// The commands the latest planner row asked for, where they sit, waiting
 	// for the step that says how each ended. A step carries no call id, so
@@ -632,6 +667,12 @@ func parseAntigravityWithOffset(path string, offset int64, scan func(func(map[st
 		text, _ := m["content"].(string)
 		if role == "user" {
 			text = cleanAntigravityUserContent(text)
+			if strings.TrimSpace(text) != "" && !seenFirstUser {
+				seenFirstUser = true
+				if s.Kind == "" && isAntigravityT3DelegatedPrompt(text) {
+					s.Kind = model.KindSubagent
+				}
+			}
 		}
 		if strings.TrimSpace(text) == "" && len(calls) == 0 {
 			return
@@ -1131,34 +1172,27 @@ func (l *antigravityFullLog) hydrate(m map[string]any) {
 // from the latest PLANNER_RESPONSE before offset so tool execution steps at the
 // start of an appended tail deduplicate against their planner row's calls.
 func seedAntigravityBefore(path string, offset int64, fromCalls map[model.Message]int, pendingWrites map[string]string, started *time.Time) string {
-	return seedAntigravityBeforeWithFull(path, offset, fromCalls, pendingWrites, started, nil)
+	cwd, _, _ := seedAntigravityBeforeWithFull(path, offset, fromCalls, pendingWrites, started, nil)
+	return cwd
 }
 
-func seedAntigravityBeforeWithFull(path string, offset int64, fromCalls map[model.Message]int, pendingWrites map[string]string, started *time.Time, fullLog *antigravityFullLog) string {
+func seedAntigravityBeforeWithFull(path string, offset int64, fromCalls map[model.Message]int, pendingWrites map[string]string, started *time.Time, fullLog *antigravityFullLog) (string, string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", "", false
 	}
 	defer func() { _ = f.Close() }()
-	// Read the first line with an unbounded line reader for the session start
-	// timestamp fallback when offset is beyond the window.
-	r := jsonlReader()
-	r.Reset(f)
-	l, _ := readJSONLine(r)
-	r.Reset(nil)
-	jsonlReaders.Put(r)
-	first, ok := l.m, l.ok
-	if !l.long {
-		first, ok, _ = decodeJSONObjectLine(l.raw)
-	}
-	if ok {
-		if t, terr := time.Parse(time.RFC3339Nano, str(first["created_at"])); terr == nil {
-			*started = t
-		}
+	// Inspect the head before offset for the session start timestamp fallback and
+	// the session's first non-empty user turn so incremental tail appends keep
+	// T3 KindSubagent classification stable and never promote a human thread
+	// that receives an agent-sent message in a later tail.
+	firstStarted, firstUser, seenFirstUser := antigravityFirstUserBefore(f, path, offset, false)
+	if !firstStarted.IsZero() {
+		*started = firstStarted
 	}
 	buf := readAlignedWindowFrom(f, offset)
 	if len(buf) == 0 {
-		return ""
+		return "", firstUser, seenFirstUser
 	}
 	cwd := ""
 	lines := bytes.Split(buf, []byte("\n"))
@@ -1170,7 +1204,7 @@ func seedAntigravityBeforeWithFull(path string, offset int64, fromCalls map[mode
 		}
 	}
 	if lastPlanner < 0 {
-		return ""
+		return "", firstUser, seenFirstUser
 	}
 	for _, raw := range lines[lastPlanner:] {
 		raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))
@@ -1205,7 +1239,132 @@ func seedAntigravityBeforeWithFull(path string, offset int64, fromCalls map[mode
 		}
 		antigravityTakeCalls(calls, fromCalls)
 	}
-	return cwd
+	return cwd, firstUser, seenFirstUser
+}
+
+type antigravityT3SubagentCacheEntry struct {
+	modNano int64
+	size    int64
+	isSub   bool
+}
+
+var antigravityT3SubagentCache sync.Map
+
+func antigravityFileHasT3DelegatedLead(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	cacheable := flag.Lookup("test.v") == nil
+	if cacheable {
+		if v, ok := antigravityT3SubagentCache.Load(path); ok {
+			if e, eOK := v.(antigravityT3SubagentCacheEntry); eOK && e.modNano == fi.ModTime().UnixNano() && e.size == fi.Size() {
+				return e.isSub
+			}
+		}
+	}
+	f, openErr := os.Open(path)
+	if openErr != nil {
+		return false
+	}
+	_, firstUser, hasUser := antigravityFirstUserBefore(f, path, 0, true)
+	_ = f.Close()
+	isSub := hasUser && isAntigravityT3DelegatedPrompt(firstUser)
+	if cacheable {
+		antigravityT3SubagentCache.Store(path, antigravityT3SubagentCacheEntry{
+			modNano: fi.ModTime().UnixNano(),
+			size:    fi.Size(),
+			isSub:   isSub,
+		})
+	}
+	return isSub
+}
+
+func antigravityFirstUserBefore(f *os.File, transcriptPath string, maxOffset int64, stopOnModel bool) (time.Time, string, bool) {
+	var rawRead int64
+	r := jsonlReader()
+	r.Reset(antigravityCountReader{r: f, n: &rawRead})
+	defer func() {
+		r.Reset(nil)
+		jsonlReaders.Put(r)
+	}()
+
+	var headFull *antigravityFullLog
+	defer func() {
+		if headFull != nil {
+			headFull.Close()
+		}
+	}()
+
+	var started time.Time
+	checkedFirstLine := false
+	for {
+		lineStart := rawRead - int64(r.Buffered())
+		if maxOffset > 0 && lineStart >= maxOffset {
+			return started, "", false
+		}
+		l, readErr := readJSONLine(r)
+		if !l.long && len(l.raw) == 0 && readErr != nil {
+			return started, "", false
+		}
+		isFirstLine := !checkedFirstLine
+		checkedFirstLine = true
+		if !isFirstLine && !stopOnModel && !l.long && !bytes.Contains(l.raw, []byte("USER_EXPLICIT")) {
+			if readErr != nil {
+				return started, "", false
+			}
+			continue
+		}
+		rec, recOK, _ := l.m, l.ok, l.empty
+		if !l.long {
+			rec, recOK, _ = decodeJSONObjectLine(l.raw)
+		}
+		if recOK {
+			if isFirstLine {
+				if ts, tsErr := time.Parse(time.RFC3339Nano, str(rec["created_at"])); tsErr == nil {
+					started = ts
+				}
+			}
+			src := str(rec["source"])
+			if src == "USER_EXPLICIT" {
+				if len(antigravityHydrateFields(rec)) > 0 {
+					if headFull == nil {
+						headFull = newAntigravityFullLog(transcriptPath)
+					}
+					headFull.hydrate(rec)
+				}
+				if cleaned := cleanAntigravityUserContent(str(rec["content"])); cleaned != "" {
+					return started, cleaned, true
+				}
+			} else if stopOnModel && src == "MODEL" {
+				return started, "", false
+			}
+		}
+		if readErr != nil {
+			return started, "", false
+		}
+	}
+}
+
+// isAntigravityT3DelegatedPrompt reports whether the cleaned body of a
+// session's very first non-empty user turn carries a T3 Code agent-to-agent or
+// delegated child task preamble rather than a human prompt.
+func isAntigravityT3DelegatedPrompt(cleaned string) bool {
+	trimmed := strings.TrimSpace(cleaned)
+	if trimmed == "" {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(trimmed, "\n")
+	firstLine = strings.TrimSpace(firstLine)
+	low := strings.ToLower(firstLine)
+	if strings.HasPrefix(low, "[t3 code:") &&
+		(strings.HasSuffix(low, "]") || strings.Contains(low, "sent this message, not the user.]")) {
+		return true
+	}
+	if strings.HasPrefix(low, "delegated task node:") || strings.HasPrefix(low, "[delegated task node:") {
+		return true
+	}
+	return antigravityT3SubagentRoleRE.MatchString(firstLine)
 }
 
 func antigravityDropDeniedCall(msgs []model.Message, running []int, asked int) ([]model.Message, []int, int) {
@@ -1268,8 +1427,10 @@ func antigravitySessionID(path string) string {
 
 func cleanAntigravityUserContent(text string) string {
 	// The IDE's own blocks can sit inside the request tag as well as beside it.
-	for _, re := range antigravityUserBlockREs {
-		text = re.ReplaceAllString(text, "")
+	// Match innermost closed pairs and skip inline backticked spans so an
+	// unclosed tag or inline documentation mention never swallows user prose.
+	for _, tag := range antigravityMetadataBlockTags {
+		text = stripInnermostAntigravityBlocks(text, tag)
 	}
 	// The comment the IDE writes when a document is approved or rejected: it
 	// stands above an empty <USER_REQUEST>, and taking the tag off only when it
@@ -1277,8 +1438,251 @@ func cleanAntigravityUserContent(text string) string {
 	text = antigravityArtifactCommentRE.ReplaceAllString(text, "")
 	// The tags come off wherever they stand and whatever is around them stays:
 	// a person can write above the tag, and a turn can carry two of them.
-	text = antigravityRequestTagRE.ReplaceAllString(text, "\n")
-	return strings.TrimSpace(text)
+	text = stripOuterAntigravityRequestTags(text)
+	return cleanAntigravityT3Envelope(strings.TrimSpace(text))
+}
+
+func isInlineBacktickedSpan(s string, start, end int) bool {
+	return start > 0 && end < len(s) && s[start-1] == '`' && s[end] == '`'
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func stripInnermostAntigravityBlocks(text, tag string) string {
+	openTag := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	if !strings.Contains(text, closeTag) {
+		return text
+	}
+	searchFrom := 0
+	for searchFrom < len(text) {
+		relClose := strings.Index(text[searchFrom:], closeTag)
+		if relClose < 0 {
+			break
+		}
+		closeIdx := searchFrom + relClose
+		closeEnd := closeIdx + len(closeTag)
+		openIdx := strings.LastIndex(text[:closeIdx], openTag)
+		if openIdx < 0 || isInlineBacktickedSpan(text, openIdx, closeEnd) {
+			searchFrom = closeEnd
+			continue
+		}
+		text = text[:openIdx] + text[closeEnd:]
+		searchFrom = openIdx
+	}
+	return text
+}
+
+func stripOuterAntigravityRequestTags(text string) string {
+	if !strings.Contains(text, "USER_REQUEST>") {
+		return text
+	}
+	matches := antigravityRequestTagRE.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	cursor := 0
+	for _, m := range matches {
+		if isInlineBacktickedSpan(text, m[2], m[3]) {
+			continue
+		}
+		b.WriteString(text[cursor:m[0]])
+		b.WriteByte('\n')
+		cursor = m[1]
+	}
+	if cursor == 0 {
+		return text
+	}
+	b.WriteString(text[cursor:])
+	return b.String()
+}
+
+func matchXMLOpenTagAt(s string, pos int, tag string) (int, bool) {
+	if pos < 0 || len(s)-pos < len(tag)+2 || s[pos] != '<' || !strings.EqualFold(s[pos+1:pos+1+len(tag)], tag) {
+		return 0, false
+	}
+	afterName := pos + 1 + len(tag)
+	if s[afterName] == '>' {
+		return afterName + 1, true
+	}
+	if !isASCIISpace(s[afterName]) {
+		return 0, false
+	}
+	for j := afterName + 1; j < len(s); j++ {
+		if s[j] == '<' {
+			return 0, false
+		}
+		if s[j] == '>' {
+			return j + 1, true
+		}
+	}
+	return 0, false
+}
+
+func matchXMLCloseTagAt(s string, pos int, tag string) (int, bool) {
+	if pos < 0 || len(s)-pos < len(tag)+3 || s[pos] != '<' || s[pos+1] != '/' || !strings.EqualFold(s[pos+2:pos+2+len(tag)], tag) {
+		return 0, false
+	}
+	j := pos + 2 + len(tag)
+	for j < len(s) && isASCIISpace(s[j]) {
+		j++
+	}
+	if j < len(s) && s[j] == '>' {
+		return j + 1, true
+	}
+	return 0, false
+}
+
+func findFirstUnbacktickedXMLCloseTag(s, tag string) (int, int, bool) {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '<')
+		if rel < 0 {
+			return 0, 0, false
+		}
+		pos := i + rel
+		if cEnd, ok := matchXMLCloseTagAt(s, pos, tag); ok && !isInlineBacktickedSpan(s, pos, cEnd) {
+			return pos, cEnd, true
+		}
+		i = pos + 1
+	}
+	return 0, 0, false
+}
+
+func findLastUnbacktickedXMLOpenTag(s, tag string) (int, int, bool) {
+	bestStart, bestEnd, found := 0, 0, false
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '<')
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if oEnd, ok := matchXMLOpenTagAt(s, pos, tag); ok && !isInlineBacktickedSpan(s, pos, oEnd) {
+			bestStart, bestEnd, found = pos, oEnd, true
+			i = oEnd
+			continue
+		}
+		i = pos + 1
+	}
+	return bestStart, bestEnd, found
+}
+
+func containsUnbacktickedXMLOpenTag(s, tag string) bool {
+	_, _, ok := findLastUnbacktickedXMLOpenTag(s, tag)
+	return ok
+}
+
+func containsUnbacktickedXMLCloseTag(s, tag string) bool {
+	_, _, ok := findFirstUnbacktickedXMLCloseTag(s, tag)
+	return ok
+}
+
+func matchTrailingXMLCloseTag(s, tag string) (int, bool) {
+	if len(s) < len(tag)+3 || s[len(s)-1] != '>' {
+		return 0, false
+	}
+	pos := strings.LastIndexByte(s, '<')
+	if pos < 0 {
+		return 0, false
+	}
+	if cEnd, ok := matchXMLCloseTagAt(s, pos, tag); ok && cEnd == len(s) {
+		return pos, true
+	}
+	return 0, false
+}
+
+func peelLeadingAntigravityT3Block(s string) (string, bool) {
+	for _, tag := range antigravityT3WrapperTags {
+		openEnd, openOK := matchXMLOpenTagAt(s, 0, tag)
+		if !openOK {
+			continue
+		}
+		relCloseStart, relCloseEnd, closeOK := findFirstUnbacktickedXMLCloseTag(s[openEnd:], tag)
+		if !closeOK {
+			continue
+		}
+		inner := s[openEnd : openEnd+relCloseStart]
+		if containsUnbacktickedXMLOpenTag(inner, tag) {
+			continue
+		}
+		rest := s[openEnd+relCloseEnd:]
+		j := 0
+		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			j++
+		}
+		if j < len(rest) && rest[j] != '\n' && rest[j] != '\r' && rest[j] != '<' {
+			continue
+		}
+		return strings.TrimSpace(rest), true
+	}
+	return s, false
+}
+
+func peelTrailingAntigravityT3Block(s string) (string, bool) {
+	for _, tag := range antigravityT3WrapperTags {
+		closeStart, closeOK := matchTrailingXMLCloseTag(s, tag)
+		if !closeOK {
+			continue
+		}
+		openStart, openEnd, openOK := findLastUnbacktickedXMLOpenTag(s[:closeStart], tag)
+		if !openOK {
+			continue
+		}
+		if containsUnbacktickedXMLCloseTag(s[openEnd:closeStart], tag) {
+			continue
+		}
+		if openStart > 0 && s[openStart-1] != '>' {
+			k := openStart - 1
+			for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+				k--
+			}
+			if k >= 0 && s[k] != '\n' && s[k] != '\r' {
+				continue
+			}
+		}
+		return strings.TrimSpace(s[:openStart]), true
+	}
+	return s, false
+}
+
+// cleanAntigravityT3Envelope peels closed outer T3 Code harness blocks
+// (<t3_code_instructions>, <runtime_info>, <pull_request_linking>,
+// <workspace_folders>) from the outer turn boundaries and unwraps the outer
+// <user_request>...</user_request> envelope while preserving unclosed tags and
+// inner prose mentioning those tags.
+func cleanAntigravityT3Envelope(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	peeled := false
+	for s != "" {
+		next, ok := peelLeadingAntigravityT3Block(s)
+		if !ok {
+			break
+		}
+		s = next
+		peeled = true
+	}
+	for s != "" {
+		next, ok := peelTrailingAntigravityT3Block(s)
+		if !ok {
+			break
+		}
+		s = next
+		peeled = true
+	}
+	if openEnd, openOK := matchXMLOpenTagAt(s, 0, "user_request"); openOK {
+		if closeStart, closeOK := matchTrailingXMLCloseTag(s, "user_request"); closeOK && closeStart >= openEnd {
+			inner := s[openEnd:closeStart]
+			if peeled || (!containsUnbacktickedXMLCloseTag(inner, "user_request") && !containsUnbacktickedXMLOpenTag(inner, "user_request")) {
+				s = strings.TrimSpace(inner)
+			}
+		}
+	}
+	return s
 }
 
 // antigravityStep turns one MODEL step into the records it actually is.
