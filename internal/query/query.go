@@ -169,6 +169,10 @@ type Options struct {
 	// with All: true can slice their display page first and call
 	// search.RenderSnippets on only the hits they actually show.
 	DeferSnippets bool `json:"-"`
+	// Topic narrows a search to sessions belonging to a cross-repo topic slug
+	// (e.g. inline topic:deja), discovered via wiki/topics/<slug>.md cards or
+	// slug matching when no card exists.
+	Topic string `json:"-"`
 }
 
 // Clock returns Now when set, the timestamp in DEJA_NOW when valid (RFC3339,

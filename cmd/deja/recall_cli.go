@@ -227,13 +227,14 @@ func runRecallIO(dir, cwd string, args []string, stdout, _ io.Writer) error {
 			checkCWD = ""
 		}
 	}
+	allProjects := search.IsGlobalProject(project) || (strings.TrimSpace(project) == "" && ops.AllProjects)
 	var blameHead string
 	if offset == 0 {
 		ps, _ := resolveQueryScope(QueryScopeInput{
 			IndexDir:           dir,
 			CWD:                checkCWD,
 			Project:            briefProject,
-			AllProjects:        ops.AllProjects || search.IsGlobalProject(project),
+			AllProjects:        allProjects,
 			IncludeLiveLineage: true,
 			Activation:         policy.ActivationMCP,
 		})

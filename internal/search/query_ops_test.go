@@ -1,6 +1,7 @@
 package search
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -78,18 +79,21 @@ func TestParseQueryOpsProtectsLiteralsCodeAndURLs(t *testing.T) {
 		name string
 		in   string
 	}{
-		{name: "double_quoted_op", in: `"role:command" "since:7d" "proj:*"`},
-		{name: "single_quoted_op", in: `'role:edit' 'session:abc'`},
-		{name: "urls", in: `http://127.0.0.1:8090/v1 https://example.com/a file:///tmp/x session://foo`},
+		{name: "double_quoted_op", in: `"role:command" "since:7d" "proj:*" "topic:foo"`},
+		{name: "single_quoted_op", in: `'role:edit' 'session:abc' 'topic:bar'`},
+		{name: "backtick_topic_op", in: "`topic:deja` `topic:deja-vu`"},
+		{name: "urls", in: `http://127.0.0.1:8090/v1 https://example.com/a file:///tmp/x session://foo topic://deja`},
 		{name: "host_port", in: `127.0.0.1:8090 localhost:8788 [::1]:8788`},
-		{name: "cpp_rust_double_colon", in: `std::role::foo role::command session::id proj::bar`},
+		{name: "cpp_rust_double_colon", in: `std::role::foo role::command session::id proj::bar topic::deja`},
 		{name: "go_struct_tags_backtick", in: "`json:\"role:command\"` `yaml:\"since:7d\"`"},
 		{name: "go_struct_tags_bare", in: `json:"role:command" db:"session:abc"`},
 		{name: "windows_paths", in: `C:\Users\dev\role:test D:/work/project`},
 		{name: "unknown_role_in_rbac", in: `role:admin role:owner`},
 		{name: "invalid_since_text", in: `since:yesterday after:nil since:-5d since:0d`},
-		{name: "empty_values", in: `role: since: proj: re: session: harness:`},
-		{name: "qualified_identifiers", in: `cfg.role:command pkg/proj:foo`},
+		{name: "empty_values", in: `role: since: proj: re: session: harness: topic:`},
+		{name: "invalid_topic_tokens", in: `topic:-bad topic:_bad topic:a/b topic:foo.bar topic:foo:bar`},
+		{name: "oversized_topic_token", in: "topic:" + strings.Repeat("a", 65)},
+		{name: "qualified_identifiers", in: `cfg.role:command pkg/proj:foo cfg.topic:deja`},
 		{name: "unclosed_quote_value", in: `re:"unclosed`},
 	}
 
@@ -167,5 +171,112 @@ func TestParseQueryOpsPreservesMultibyteUTF8Runes(t *testing.T) {
 			t.Errorf("ParseQueryOps(%q) = {Query:%q Role:%q AllProjects:%v}, want {Query:%q Role:%q AllProjects:%v}",
 				tc.raw, got.Query, got.Role, got.AllProjects, tc.wantQ, tc.wantRole, tc.wantAll)
 		}
+	}
+}
+
+func TestParseQueryOpsTopicOperatorAndCrossRepoWidening(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantTopic   string
+		wantQuery   string
+		wantProj    string
+		wantAllProj bool
+	}{
+		{
+			name:        "bare_topic",
+			raw:         "topic:deja",
+			wantTopic:   "deja",
+			wantQuery:   "",
+			wantAllProj: true,
+		},
+		{
+			name:        "topic_hyphenated_with_query",
+			raw:         "topic:deja-vu strongLexical rerank",
+			wantTopic:   "deja-vu",
+			wantQuery:   "strongLexical rerank",
+			wantAllProj: true,
+		},
+		{
+			name:        "topic_god_thread_and_uppercase",
+			raw:         "TOPIC:Browser tab focus",
+			wantTopic:   "browser",
+			wantQuery:   "tab focus",
+			wantAllProj: true,
+		},
+		{
+			name:        "topic_underscore_and_max_64_chars",
+			raw:         "topic:god_thread " + "extra",
+			wantTopic:   "god_thread",
+			wantQuery:   "extra",
+			wantAllProj: true,
+		},
+		{
+			name:        "topic_max_length_64",
+			raw:         "topic:" + strings.Repeat("x", 64),
+			wantTopic:   strings.Repeat("x", 64),
+			wantQuery:   "",
+			wantAllProj: true,
+		},
+		{
+			name:        "explicit_proj_after_topic_honored",
+			raw:         "topic:deja proj:beanp strongLexical",
+			wantTopic:   "deja",
+			wantQuery:   "strongLexical",
+			wantProj:    "beanp",
+			wantAllProj: false,
+		},
+		{
+			name:        "explicit_proj_before_topic_honored",
+			raw:         "project:beanp topic:deja strongLexical",
+			wantTopic:   "deja",
+			wantQuery:   "strongLexical",
+			wantProj:    "beanp",
+			wantAllProj: false,
+		},
+		{
+			name:        "explicit_proj_star_with_topic",
+			raw:         "proj:* topic:god-thread",
+			wantTopic:   "god-thread",
+			wantQuery:   "",
+			wantProj:    "",
+			wantAllProj: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := ParseQueryOps(tc.raw, now)
+			if !ops.HasOps {
+				t.Fatalf("ParseQueryOps(%q): expected HasOps=true", tc.raw)
+			}
+			if ops.Topic != tc.wantTopic {
+				t.Errorf("Topic = %q, want %q", ops.Topic, tc.wantTopic)
+			}
+			if ops.Query != tc.wantQuery {
+				t.Errorf("Query = %q, want %q", ops.Query, tc.wantQuery)
+			}
+			if ops.Project != tc.wantProj {
+				t.Errorf("Project = %q, want %q", ops.Project, tc.wantProj)
+			}
+			if ops.AllProjects != tc.wantAllProj {
+				t.Errorf("AllProjects = %v, want %v", ops.AllProjects, tc.wantAllProj)
+			}
+		})
+	}
+
+	// ApplyToOptions copies Topic and respects explicit Topic/Project flags.
+	ops := ParseQueryOps("topic:deja rerank", now)
+	var o Options
+	ops.ApplyToOptions(&o)
+	if o.Topic != "deja" || o.Query != "rerank" {
+		t.Fatalf("ApplyToOptions = %+v, want Topic=deja Query=rerank", o)
+	}
+	oExplicit := Options{Topic: "browser", Project: "beanp"}
+	ops.ApplyToOptions(&oExplicit)
+	if oExplicit.Topic != "browser" || oExplicit.Project != "beanp" {
+		t.Fatalf("ApplyToOptions clobbered explicit fields: %+v", oExplicit)
 	}
 }

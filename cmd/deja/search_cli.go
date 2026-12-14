@@ -12,6 +12,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/nfcfold"
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/search"
@@ -111,6 +112,14 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 		filtered = append(filtered, a)
 	}
 	o, explicitGlobal, err := parseSearchWithAccess(filtered)
+	bareTopic := false
+	if err != nil && o.Topic != "" && o.Query == "" && err.Error() == "query required" {
+		err = nil
+		bareTopic = true
+		if o.Project == "" {
+			explicitGlobal = true
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -128,6 +137,13 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	if gateProject != "" {
 		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
 			return err
+		}
+	}
+	var topicSpec topicScopeSpec
+	if o.Topic != "" {
+		topicSpec = resolveTopicScope(howCwd(), o.Topic, policy.Load(), policy.ActivationSearch, cliClientName())
+		if bareTopic {
+			o.Query = nfcfold.Compose(topicSpec.QueryFallback)
 		}
 	}
 	sinceRaw := sinceRawArg(filtered)
@@ -183,57 +199,102 @@ func searchWithOptions(dir string, args []string, sourceInstance string, bare bo
 	if !o.JSON {
 		maybeFirstIndexGreeting(dir)
 	}
-	// The page is all a capped search shows, so retrieval may rank a large
-	// match from the postings first and read only what can reach it (#5467).
-	if !o.All {
-		pageLimit := o.Limit
-		if pageLimit <= 0 {
-			pageLimit = search.DefaultLimit
-		}
-		o.Window = o.Offset + pageLimit
-		if pool := rerankCandidateLimit(dir, o); pool > o.Window {
-			o.Window = pool
-		}
-		o.Activation = policy.ActivationSearch
-	}
-	result, err := index.SearchWithRecoveryDetailed(dir, o, progress)
-	if err != nil {
-		return fmt.Errorf("search: %w", err)
-	}
-	o.Unread = result.Unread
-	// Before ranking, not after: the cap is applied while ranking, so a rule
-	// that runs later still lets denied sessions occupy the result slots and
-	// the allowed ones never reach the page (#1060).
-	ss, policyHidden := policyFilterSessionsCounted(policy.ActivationSearch, search.WithoutIgnored(result.Sessions))
-	policyHidden += app.UnreadWithheld(result.Unread)
-	o.PolicyWithheld = policyHidden
-	o.Tier = result.Tier
-	switch app.ApplySearchLadder(&o, searchLadderInput(result)) {
-	case app.RungExact:
-	case app.RungNeighbour:
-		if !o.JSON {
-			printNeighbour(os.Stderr, result.Variants)
-		}
-	case app.RungStemmed:
-		if !o.JSON {
-			printStemmed(os.Stderr, result.Variants)
-		}
-	case app.RungFuzzy:
-		if !o.JSON {
-			printFuzzy(os.Stderr, result.Variants)
-		}
-	}
-	// The relevance and error tiers hand back a ranked window, not the
-	// whole match: date order over them is the newest of that window, and
-	// tierWindow says the match ran past it.
-	// --all reads newest first unless --sort relevance says otherwise; --json
-	// keeps the ranked order a script may rely on unless --sort date asks.
 	dated := o.Sort == search.SortDate || o.All && !o.JSON && o.Sort == ""
-	hits, tierWindow, windowRead, err := searchTierHits(dir, &o, result, ss, dated)
-	if err != nil {
-		return err
+	var hits []search.Hit
+	var tierWindow bool
+	var windowRead int
+	var policyHidden int
+	var demoted int
+	if bareTopic {
+		pageWindow := 0
+		if !o.All {
+			pageLimit := o.Limit
+			if pageLimit <= 0 {
+				pageLimit = search.DefaultLimit
+			}
+			pageWindow = o.Offset + pageLimit
+		}
+		_, o, hits, policyHidden, err = rankBareTopicRecall(dir, o, topicSpec, o.ExcludeSessions, policy.ActivationSearch, cliClientName(), pageWindow, progress)
+		if err != nil {
+			return fmt.Errorf("search: %w", err)
+		}
+		o.PolicyWithheld = policyHidden
+		attachLifecycles(dir, hits)
+		demoted = demoteRejected(hits)
+		o.Total, o.TotalEstimated, o.Capped = len(hits), false, false
+		if dated {
+			search.ByDate(hits)
+		}
+		var pageCapped bool
+		hits, pageCapped = sliceSearchPage(hits, o)
+		if pageCapped || len(hits) < o.Total {
+			o.Capped = true
+		}
+		attachMoved(hits)
+	} else {
+		// The page is all a capped search shows, so retrieval may rank a large
+		// match from the postings first and read only what can reach it (#5467).
+		if !o.All {
+			pageLimit := o.Limit
+			if pageLimit <= 0 {
+				pageLimit = search.DefaultLimit
+			}
+			o.Window = o.Offset + pageLimit
+			if pool := rerankCandidateLimit(dir, o); pool > o.Window {
+				o.Window = pool
+			}
+			if o.Topic != "" {
+				o.Window = max(o.Window*8, 200)
+			}
+			o.Activation = policy.ActivationSearch
+		}
+		var result index.SearchResult
+		result, err = index.SearchWithRecoveryDetailed(dir, o, progress)
+		if err != nil {
+			return fmt.Errorf("search: %w", err)
+		}
+		o.Unread = result.Unread
+		// Before ranking, not after: the cap is applied while ranking, so a rule
+		// that runs later still lets denied sessions occupy the result slots and
+		// the allowed ones never reach the page (#1060).
+		var ss []model.Session
+		ss, policyHidden = policyFilterSessionsCounted(policy.ActivationSearch, search.WithoutIgnored(result.Sessions))
+		policyHidden += app.UnreadWithheld(result.Unread)
+		o.PolicyWithheld = policyHidden
+		o.Tier = result.Tier
+		switch app.ApplySearchLadder(&o, searchLadderInput(result)) {
+		case app.RungExact:
+		case app.RungNeighbour:
+			if !o.JSON {
+				printNeighbour(os.Stderr, result.Variants)
+			}
+		case app.RungStemmed:
+			if !o.JSON {
+				printStemmed(os.Stderr, result.Variants)
+			}
+		case app.RungFuzzy:
+			if !o.JSON {
+				printFuzzy(os.Stderr, result.Variants)
+			}
+		}
+		// The relevance and error tiers hand back a ranked window, not the
+		// whole match: date order over them is the newest of that window, and
+		// tierWindow says the match ran past it.
+		// --all reads newest first unless --sort relevance says otherwise; --json
+		// keeps the ranked order a script may rely on unless --sort date asks.
+		hits, tierWindow, windowRead, err = searchTierHits(dir, &o, result, ss, dated)
+		if err != nil {
+			return err
+		}
+		hits, demoted = searchAfterRankDated(dir, hits, &o, dated)
 	}
-	hits, demoted := searchAfterRankDated(dir, hits, &o, dated)
+	if o.Topic != "" && !o.JSON {
+		if topicSpec.CardName != "" {
+			fmt.Fprintf(os.Stderr, "deja: [topic:%s] cross-repo scope (%s)\n", o.Topic, topicSpec.CardName)
+		} else {
+			fmt.Fprintf(os.Stderr, "deja: [topic:%s] cross-repo scope\n", o.Topic)
+		}
+	}
 	mistyped := false
 	if !o.JSON {
 		mistyped = printSearchNotices(dir, o, hits, demoted, policyHidden, sinceRaw, harnessRaw, hinted)
@@ -394,6 +455,10 @@ func searchAfterRankDated(dir string, hits []search.Hit, o *search.Options, date
 		hits = search.ViewAsOf(hits, o.Query, o.Clock())
 		search.LiftNotesAboveTheirSource(hits)
 	}
+	if o.Topic != "" {
+		hits, _ = applyTopicScopeToSearch(dir, howCwd(), *o, hits, policy.ActivationSearch, cliClientName())
+		o.Total, o.TotalEstimated, o.Capped = len(hits), false, false
+	}
 	// Policy scoping, reranking and the semantic tier all run after the cap, so
 	// the pre-cap count can no longer describe what is being returned. When
 	// nothing was capped the honest total is simply what survived; when it was,
@@ -454,6 +519,9 @@ func searchTierHits(dir string, o *search.Options, result index.SearchResult, ss
 		}
 		if pool := rerankCandidateLimit(dir, *o); pool > rankOpt.Limit && (rankOpt.Limit > 0 || (result.Tier != search.TierError && result.Tier != search.TierRelevance)) {
 			rankOpt.Limit = pool
+		}
+		if o.Topic != "" && rankOpt.Limit > 0 {
+			rankOpt.Limit = max(rankOpt.Limit*8, 200)
 		}
 	}
 	switch result.Tier {

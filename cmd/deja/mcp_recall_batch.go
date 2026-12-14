@@ -96,7 +96,7 @@ func callRecallBatchInFor(dir, cwd, surface, activation string, queries []string
 		if ops.HasOps {
 			effQ = ops.Query
 		}
-		if ops.HasOps && strings.TrimSpace(effQ) == "" && ops.Session == "" {
+		if ops.HasOps && strings.TrimSpace(effQ) == "" && ops.Session == "" && ops.Topic == "" {
 			if isCLI {
 				return "", errors.New("query required")
 			}
@@ -234,15 +234,19 @@ type batchUsageRecord struct {
 func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offset, secBudget int, seen map[string]int, twins map[string][]string) (string, batchUsageRecord) {
 	var b strings.Builder
 	label := clampEcho(sub.raw)
+	topicTag := ""
+	if sub.ops.Topic != "" {
+		topicTag = " [topic:" + sub.ops.Topic + "]"
+	}
 
 	if sub.directText != "" {
 		key := sub.harness + ":" + sub.sessionID
 		if prevQ, dup := seen[key]; dup {
-			fmt.Fprintf(&b, "### Q%d: %q (session %s already shown under Q%d)\n", qNum, label, recallListingLine(sub.sessionID), prevQ)
+			fmt.Fprintf(&b, "### Q%d: %q%s (session %s already shown under Q%d)\n", qNum, label, topicTag, recallListingLine(sub.sessionID), prevQ)
 			return strings.TrimRight(b.String(), "\n"), batchUsageRecord{text: b.String()}
 		}
 		seen[key] = qNum
-		fmt.Fprintf(&b, "### Q%d: %q (1 session)\n", qNum, label)
+		fmt.Fprintf(&b, "### Q%d: %q%s (1 session)\n", qNum, label, topicTag)
 		room := secBudget - b.Len()
 		if room > 40 {
 			b.WriteString(fitContextDigest(sub.directText, sub.ops.Session, sub.sessionID, room))
@@ -259,14 +263,14 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 	hits := sub.ranked.hits
 	if offset > 0 {
 		if offset >= len(hits) {
-			fmt.Fprintf(&b, "### Q%d: %q (no more matches at offset=%d; %d total)\n", qNum, label, offset, sub.total)
+			fmt.Fprintf(&b, "### Q%d: %q%s (no more matches at offset=%d; %d total)\n", qNum, label, topicTag, offset, sub.total)
 			out := strings.TrimRight(b.String(), "\n")
 			return out, batchUsageRecord{text: out}
 		}
 		hits = hits[offset:]
 	}
 	if len(hits) == 0 {
-		fmt.Fprintf(&b, "### Q%d: %q (0 matches)\n", qNum, label)
+		fmt.Fprintf(&b, "### Q%d: %q%s (0 matches)\n", qNum, label, topicTag)
 		out := strings.TrimRight(b.String(), "\n")
 		return out, batchUsageRecord{text: out}
 	}
@@ -288,7 +292,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 		}
 	}
 	if len(fresh) == 0 {
-		fmt.Fprintf(&b, "### Q%d: %q (%d matched — all already shown above: %s)\n", qNum, label, sub.total, strings.Join(dupIDs, ", "))
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched — all already shown above: %s)\n", qNum, label, topicTag, sub.total, strings.Join(dupIDs, ", "))
 		out := strings.TrimRight(b.String(), "\n")
 		return out, batchUsageRecord{text: out}
 	}
@@ -296,9 +300,14 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 	search.RenderSnippets(fresh, sub.ranked.o, -1)
 	decorateRecallHits(dir, fresh)
 	if dupCount > 0 {
-		fmt.Fprintf(&b, "### Q%d: %q (%d matched, %d deduped)\n", qNum, label, sub.total, dupCount)
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched, %d deduped)\n", qNum, label, topicTag, sub.total, dupCount)
 	} else {
-		fmt.Fprintf(&b, "### Q%d: %q (%d matched)\n", qNum, label, sub.total)
+		fmt.Fprintf(&b, "### Q%d: %q%s (%d matched)\n", qNum, label, topicTag, sub.total)
+	}
+
+	tocQ := sub.effectiveQ
+	if strings.TrimSpace(tocQ) == "" && sub.ops.Topic != "" {
+		tocQ = "topic:" + sub.ops.Topic
 	}
 
 	served := 0
@@ -313,7 +322,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 			writeRecallHitMeta(&hb, h, twins)
 			snipCap := max(80, min(260, roomLeft-hb.Len()-90))
 			writeRecallHitSnippets(&hb, h.Snippets, snipCap, true)
-			if toc := recallHitTurnTOC(dir, sub.effectiveQ, h, sub.ranked.o); toc != "" && b.Len()+hb.Len()+len(toc) <= secBudget {
+			if toc := recallHitTurnTOC(dir, tocQ, h, sub.ranked.o); toc != "" && b.Len()+hb.Len()+len(toc) <= secBudget {
 				hb.WriteString(toc)
 			}
 		} else {

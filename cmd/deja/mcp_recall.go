@@ -536,8 +536,12 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 		}
 		return emptyRecallAnswerPolicy(dir, ops.Session, 0), 0, 0, nil, nil, nil
 	}
-	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" {
+	if ops.HasOps && strings.TrimSpace(effectiveQ) == "" && ops.Topic == "" {
 		return "", 0, 0, nil, nil, argErrorf("query required")
+	}
+	displayQ := effectiveQ
+	if strings.TrimSpace(displayQ) == "" && ops.Topic != "" {
+		displayQ = "topic:" + ops.Topic
 	}
 	// An id resolves as an id here too. `recall` is the tool an agent reaches
 	// for first and the block it reads prints a session id beside every
@@ -563,7 +567,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	}
 	var fixHead string
 	var fixCount int
-	if offset == 0 && !ops.Regex && ops.Role == "" {
+	if offset == 0 && !ops.Regex && ops.Role == "" && ops.Topic == "" && strings.TrimSpace(effectiveQ) != "" {
 		fixHead, fixCount = recallErrorFixesBlockFor(dir, effectiveQ, effectiveProject, clientName)
 	}
 	result, o, hits, policyHidden, cov := r.result, r.o, r.hits, r.policyHidden, r.cov
@@ -571,6 +575,16 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	if len(hits) == 0 {
 		if fixHead != "" {
 			return strings.TrimSpace(fixHead), fixCount, 0, nil, nil, nil
+		}
+		if ops.Topic != "" {
+			missQ := displayQ
+			if strings.TrimSpace(effectiveQ) != "" {
+				missQ = topicRecallHeaderPrefix(ops.Topic) + effectiveQ
+			}
+			if cov.Stale && cov.Sessions > 0 && policyHidden == 0 {
+				return fmt.Sprintf("No prior deja sessions matched %q — %s.", clampEcho(missQ), coverageLine(cov)), 0, 0, nil, nil, nil
+			}
+			return emptyRecallAnswerPolicy(dir, missQ, policyHidden), 0, 0, nil, nil, nil
 		}
 		return recallMissAnswerFor(dir, effectiveQ, clientName, budget, cov, policyHidden)
 	}
@@ -591,7 +605,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 			if result.Tier == search.TierRelevance {
 				what = "sessions ranked by wording"
 			}
-			return fmt.Sprintf("No more %s for %q: %s total, offset %d.", what, clampEcho(effectiveQ), app.AboutCount(total, about), offset), 0, 0, nil, nil, nil
+			return fmt.Sprintf("%sNo more %s for %q: %s total, offset %d.", topicRecallHeaderPrefix(ops.Topic), what, clampEcho(displayQ), app.AboutCount(total, about), offset), 0, 0, nil, nil, nil
 		}
 		hits = hits[offset:]
 	}
@@ -604,7 +618,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 		pageBudget = budget
 		fixHead = ""
 	}
-	out, served, raw, ids, projects := recallPage(dir, effectiveQ, pageBudget, offset, limit, total, demoted, about, result, o, hits, twins, cov, r.added)
+	out, served, raw, ids, projects := recallPage(dir, displayQ, pageBudget, offset, limit, total, demoted, about, result, o, hits, twins, cov, r.added)
 	if fixHead != "" {
 		out = fixHead + out
 	}
@@ -744,19 +758,34 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 			effectiveProject = ops.Project
 		}
 	}
-	worn := usage.WornSessionsForQuery(dir, effectiveQ)
+	var topicSpec topicScopeSpec
+	bareTopic := false
+	if ops.Topic != "" {
+		topicSpec = resolveTopicScope(cwd, ops.Topic, policy.Load(), activation, clientName)
+		bareTopic = strings.TrimSpace(effectiveQ) == ""
+	}
+	searchQ := effectiveQ
+	if bareTopic {
+		searchQ = topicSpec.QueryFallback
+	}
+	searchWindow := window
+	if ops.Topic != "" && !bareTopic && searchWindow > 0 {
+		searchWindow = max(searchWindow*8, 200)
+	}
+	worn := usage.WornSessionsForQuery(dir, searchQ)
 	o := search.Options{
-		Query:         nfcfold.Compose(effectiveQ),
+		Query:         nfcfold.Compose(searchQ),
 		Harness:       effectiveHarness,
 		Role:          ops.Role,
 		Since:         ops.Since,
 		Regex:         ops.Regex,
 		Session:       ops.Session,
+		Topic:         ops.Topic,
 		All:           true,
 		DeferSnippets: true,
 		RecallWorn:    worn,
 		RecallUtility: scopedRecallUtility(dir, worn, time.Now()),
-		Window:        window,
+		Window:        searchWindow,
 		Activation:    activation,
 		LoneWord:      true,
 	}
@@ -847,6 +876,16 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		scope = poolScope.Projects
 		o.PoolScope = scope
 	}
+	if bareTopic {
+		result, o2, hits, policyHidden, rankErr := rankBareTopicRecall(dir, o, topicSpec, live, activation, clientName, window, mcpProgress())
+		if rankErr != nil {
+			return rankedRecall{}, rankErr
+		}
+		if len(pathScope) > 0 {
+			hits = inProjectHits(hits, pathScope)
+		}
+		return rankedRecall{result: result, o: o2, hits: hits, policyHidden: policyHidden, unread: 0, about: false, cov: cov}, nil
+	}
 	result, o2, hits, policyHidden, err := recallRankWithLiveForClient(dir, effectiveQ, o, live, true, clientName)
 	if err != nil {
 		return rankedRecall{}, err
@@ -926,6 +965,10 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		var clientHidden int
 		hits, clientHidden = filterHitsForClient(hits, clientName)
 		policyHidden += clientHidden
+	}
+	if ops.Topic != "" {
+		hits = filterHitsByTopicWithMeta(dir, hits, topicSpec)
+		unread, about = 0, false
 	}
 	hits = diversifyUncoveredTerms(hits, quoteLoosenedQuery(effectiveQ, result.Tier), result.TermIDF, added)
 	return rankedRecall{result: result, o: o, hits: hits, policyHidden: policyHidden, unread: unread, about: about, cov: cov, added: added}, nil
@@ -1019,7 +1062,8 @@ func recallPage(dir, q string, budget, offset, limit, total, demoted int, about 
 	// the token budget: the header promised fifteen while nine arrived, and the
 	// follow-up line was trimmed off the end (#1308).
 	var hb strings.Builder
-	headerRoom := b.Len() + recallHeaderReserve(q, result.Tier, offset, limit, total)
+	topicPrefix := topicRecallHeaderPrefix(o.Topic)
+	headerRoom := b.Len() + len(topicPrefix) + recallHeaderReserve(q, result.Tier, offset, limit, total)
 	if about {
 		headerRoom += len("about ")
 	}
@@ -1041,7 +1085,7 @@ func recallPage(dir, q string, budget, offset, limit, total, demoted int, about 
 	// From what was served, not from the limit: the loop also stops on the
 	// token budget, and then this said "2 more" while five were left — the
 	// agent asks for offset=served and the arithmetic has to hold.
-	b.WriteString(recallCountLineAbout(q, result.Tier, offset, served, total, strictShown, namesTheAsked, about))
+	b.WriteString(topicPrefix + recallCountLineAbout(q, result.Tier, offset, served, total, strictShown, namesTheAsked, about))
 	b.WriteString(hb.String())
 	// From what was served, not from the limit: the loop also stops on the
 	// token budget, and then this said "2 more" while five were left — the

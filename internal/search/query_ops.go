@@ -22,6 +22,7 @@ type QueryOps struct {
 	Project     string
 	AllProjects bool
 	Harness     string
+	Topic       string
 	HasOps      bool
 }
 
@@ -55,10 +56,12 @@ const maxInlineDurationDays = int(math.MaxInt64 / (24 * int64(time.Hour)))
 //   - session:<id-prefix>
 //   - proj:<name|*> / project:<name|*>
 //   - harness:<name>
+//   - topic:<slug>
 func ParseQueryOps(raw string, now time.Time) QueryOps {
 	var ops QueryOps
 	var plain []string
 	var regexes []string
+	explicitProjectOp := false
 
 	tokens := splitQueryOpTokens(raw)
 	for _, tok := range tokens {
@@ -118,6 +121,7 @@ func ParseQueryOps(raw string, now time.Time) QueryOps {
 				ops.AllProjects = false
 				ops.Project = val
 			}
+			explicitProjectOp = true
 			ops.HasOps = true
 		case "harness":
 			if !isValidInlineHarnessToken(val) {
@@ -126,9 +130,19 @@ func ParseQueryOps(raw string, now time.Time) QueryOps {
 			}
 			ops.Harness = strings.ToLower(val)
 			ops.HasOps = true
+		case "topic":
+			if !isValidInlineTopicToken(val) {
+				plain = append(plain, tok.raw)
+				continue
+			}
+			ops.Topic = strings.ToLower(val)
+			ops.HasOps = true
 		default:
 			plain = append(plain, tok.raw)
 		}
+	}
+	if ops.Topic != "" && !explicitProjectOp {
+		ops.AllProjects = true
 	}
 
 	if ops.Regex {
@@ -180,6 +194,9 @@ func (ops QueryOps) ApplyToOptions(o *Options) {
 	}
 	if o.Harness == "" && ops.Harness != "" {
 		o.Harness = ops.Harness
+	}
+	if o.Topic == "" && ops.Topic != "" {
+		o.Topic = ops.Topic
 	}
 	if o.Project == "" && len(o.Projects) == 0 && !ops.AllProjects && ops.Project != "" {
 		o.Project = ops.Project
@@ -394,6 +411,24 @@ func isValidInlineHarnessToken(val string) bool {
 		return false
 	}
 	for i := range len(val) {
+		c := val[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidInlineTopicToken(val string) bool {
+	if val == "" || len(val) > 64 {
+		return false
+	}
+	c0 := val[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(val); i++ {
 		c := val[i]
 		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 		if !ok {
