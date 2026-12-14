@@ -47,8 +47,17 @@ type handoverArgs struct {
 	goal        string
 	spineFile   bool
 	herdr       bool
+	t3          bool
 	launcher    string
 	fresh       bool
+	mode        string
+	t3Project   string
+	t3Worktree  string
+	t3Branch    string
+	t3Provider  string
+	t3Model     string
+	t3Title     string
+	jsonOut     bool
 }
 
 func parseHandoffArgs(dir string, args []string) (handoverArgs, error) {
@@ -79,7 +88,10 @@ func parseHandoffArgs(dir string, args []string) (handoverArgs, error) {
 
 func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 	out := handoverArgs{target: "antigravity"}
-	args = splitKnownValueFlags(args, "--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher")
+	args = splitKnownValueFlags(args,
+		"--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher",
+		"--mode", "--t3-project", "--worktree", "--branch", "--provider", "--model", "--title",
+	)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--to", "--project", "--harness", "--exec":
@@ -140,27 +152,91 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 		case "--spine-file":
 			out.spineFile = true
 		case "--herdr":
-			if out.launcher == "terminal" {
-				return handoverArgs{}, errors.New("transmute: --herdr conflicts with --launcher terminal")
+			if out.launcher == "terminal" || out.launcher == "t3" || out.t3 {
+				return handoverArgs{}, fmt.Errorf("transmute: --herdr conflicts with --launcher %s", out.launcher)
 			}
 			out.herdr = true
 			out.launcher = "herdr"
 			out.doExec = true
+		case "--t3":
+			if out.herdr || out.launcher == "herdr" || out.launcher == "terminal" {
+				return handoverArgs{}, fmt.Errorf("transmute: --t3 conflicts with --launcher %s", out.launcher)
+			}
+			out.t3 = true
+			out.launcher = "t3"
+			out.doExec = true
+			if !out.targetSet {
+				out.target = "t3"
+			}
 		case "--launcher":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, errors.New("transmute: --launcher takes auto, herdr, or terminal")
+				return handoverArgs{}, errors.New("transmute: --launcher takes auto, herdr, terminal, or t3")
 			}
 			mode := strings.ToLower(strings.TrimSpace(args[i+1]))
 			switch mode {
-			case "auto", "herdr", "terminal":
+			case "auto", "herdr", "terminal", "t3":
 			default:
-				return handoverArgs{}, fmt.Errorf("transmute: --launcher takes auto, herdr, or terminal, not %q", args[i+1])
+				return handoverArgs{}, fmt.Errorf("transmute: --launcher takes auto, herdr, terminal, or t3, not %q", args[i+1])
 			}
-			if out.herdr && mode == "terminal" {
-				return handoverArgs{}, errors.New("transmute: --herdr conflicts with --launcher terminal")
+			if out.herdr && mode != "herdr" {
+				return handoverArgs{}, fmt.Errorf("transmute: --herdr conflicts with --launcher %s", mode)
+			}
+			if out.t3 && mode != "t3" {
+				return handoverArgs{}, fmt.Errorf("transmute: --t3 conflicts with --launcher %s", mode)
 			}
 			out.launcher = mode
+			if mode == "t3" && !out.targetSet {
+				out.target = "t3"
+			}
 			i++
+		case "--mode":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --mode takes auto, research, or code")
+			}
+			normMode, merr := serve.NormalizeTransmuteMode(args[i+1])
+			if merr != nil {
+				return handoverArgs{}, fmt.Errorf("transmute: %w", merr)
+			}
+			out.mode = normMode
+			i++
+		case "--t3-project":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --t3-project needs a project id, name, or path")
+			}
+			out.t3Project = strings.TrimSpace(args[i+1])
+			i++
+		case "--worktree":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --worktree needs a branch, tag, or commit ref")
+			}
+			out.t3Worktree = strings.TrimSpace(args[i+1])
+			i++
+		case "--branch":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --branch needs a branch name")
+			}
+			out.t3Branch = strings.TrimSpace(args[i+1])
+			i++
+		case "--provider":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --provider needs a provider instance id")
+			}
+			out.t3Provider = strings.TrimSpace(args[i+1])
+			i++
+		case "--model":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --model needs a model slug")
+			}
+			out.t3Model = strings.TrimSpace(args[i+1])
+			i++
+		case "--title":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return handoverArgs{}, errors.New("transmute: --title needs title text")
+			}
+			out.t3Title = strings.TrimSpace(args[i+1])
+			i++
+		case "--json":
+			out.jsonOut = true
 		case "--fresh":
 			out.fresh = true
 		default:
@@ -267,11 +343,26 @@ func consumeHandoverSelector(out *handoverArgs, cmdName, verb string, splitHarne
 func finalizeHandoverTarget(out *handoverArgs, cmdName, verb string, splitHarnesses bool) error {
 	if out.target != "" {
 		norm := strings.ToLower(strings.TrimSpace(out.target))
-		if canon, ok := handoffAlias[norm]; ok {
+		if splitHarnesses && (norm == "t3" || norm == "t3-code" || norm == "t3code") {
+			out.target = "t3"
+			if out.launcher == "" || out.launcher == "auto" {
+				out.launcher = "t3"
+			}
+		} else if canon, ok := handoffAlias[norm]; ok {
 			out.target = canon
 		} else if splitHarnesses {
 			out.target = norm
 		}
+	}
+	if splitHarnesses && out.launcher == "t3" && !out.targetSet {
+		out.target = "t3"
+	}
+	if splitHarnesses && out.target == "t3" {
+		if out.launcher != "" && out.launcher != "auto" && out.launcher != "t3" {
+			return fmt.Errorf("%s: --to t3 conflicts with --launcher %s", cmdName, out.launcher)
+		}
+		out.pasteOnly = false
+		return nil
 	}
 	out.pasteOnly = out.target == "" || handoffPasteOnly[out.target]
 	if !out.pasteOnly {

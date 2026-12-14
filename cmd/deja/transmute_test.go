@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -503,5 +504,145 @@ func TestTransmuteV2CLISliceMergeSpineFileAndHerdrLauncher(t *testing.T) {
 	var hoBuf bytes.Buffer
 	if herr := runHandoff(dir, []string{"v2branchA", "--at-turn", "1"}, &hoBuf); herr == nil || !strings.Contains(herr.Error(), "unknown flag") {
 		t.Errorf("runHandoff should reject --at-turn as unknown flag, got %v", herr)
+	}
+}
+
+type fakeT3Launcher struct {
+	specs []serve.LaunchSpec
+	resp  serve.OpenResponse
+}
+
+func (f *fakeT3Launcher) Launch(_ context.Context, spec serve.LaunchSpec) (serve.OpenResponse, error) {
+	f.specs = append(f.specs, spec)
+	out := f.resp
+	out.OK = true
+	out.Action = "transmuted"
+	out.Target = "t3"
+	out.Harness = spec.Harness
+	out.ID = spec.ID
+	out.ShortID = spec.ShortID
+	out.SpinePath = spec.SpinePath
+	return out, nil
+}
+
+func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
+	tmp := hermeticEnv(t)
+	now := time.Now().Add(-5 * time.Minute).UTC()
+
+	aiRoot := filepath.Join(tmp, "gorge", "ai-mode")
+	if err := os.MkdirAll(aiRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_AIMODE_ROOT", aiRoot)
+	t.Setenv("DEJA_TRANSMUTE_DIR", filepath.Join(tmp, "state", "transmute"))
+
+	crvPath := filepath.Join(aiRoot, "aabbccddeeff0011-void-musl.crv")
+	crvBody := "---yaml\n" +
+		"id: \"ai-mode:aabbccddeeff0011\"\n" +
+		"chat_id: \"aabbccddeeff0011\"\n" +
+		"title: \"Void Linux musl systemd\"\n" +
+		"canonical_url: \"https://www.google.com/?udm=50&mstk=" + strings.Repeat("ABCDEF1234", 24) + "&q=void\"\n" +
+		"created_at: \"" + now.Format(time.RFC3339) + "\"\n" +
+		"---\n" +
+		"{#turn-1 date=\"" + now.Format(time.RFC3339) + "\"}\n" +
+		"::: turn\n" +
+		"::: user\n" +
+		"Does systemd 259 support musl?\n" +
+		":::\n" +
+		"::: model\n" +
+		"Yes, upstream systemd 259 added experimental `-Dlibc=musl`.\n\n" +
+		"Do you want to test it in a VM or build a container image?\n" +
+		":::\n" +
+		"::: sources\n" +
+		"- [systemd musl issue #37779](https://github.com/systemd/systemd/issues/37779) `(github.com)` — richfelker commented\n" +
+		"- [Void Handbook musl](https://docs.voidlinux.org/installation/musl.html) `(docs.voidlinux.org)` — handbook\n" +
+		":::\n" +
+		":::\n"
+	if err := os.WriteFile(crvPath, []byte(crvBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	// 1. Dry-run `--to t3` prints Research-Mode seed without spawning T3.
+	dryOut, err := captureRun(t, "transmute", "ai-mode:aabbccddeeff0011", "--to", "t3")
+	if err != nil {
+		t.Fatalf("deja transmute --to t3 failed: %v", err)
+	}
+	for _, want := range []string{
+		"[deja-transmute: v2 op=handoff src=ai-mode:aabbccddeeff0011 to=t3]",
+		"in T3 Code.",
+		"## Key Sources",
+		"https://github.com/systemd/systemd/issues/37779",
+		"## Open Questions & Decisions",
+		"Synthesize the current research state in 3-5 crisp bullets",
+	} {
+		if !strings.Contains(dryOut, want) {
+			t.Errorf("dry-run --to t3 output missing %q:\n%s", want, dryOut)
+		}
+	}
+	if strings.Contains(dryOut, "mstk=ABCDEF1234") {
+		t.Errorf("dry-run --to t3 should omit long AI-mode mstk URL from inline seed:\n%s", dryOut)
+	}
+
+	// 2. `--t3` launches via DesktopLauncher with launcher="t3", stdin seed, and JSON receipt.
+	fake := &fakeT3Launcher{
+		resp: serve.OpenResponse{
+			ThreadID:     "thr-t3-01",
+			ProjectID:    "proj-huuh",
+			ProjectTitle: "huuh",
+			T3Link:       "t3-thread://v2/env-1/thr-t3-01",
+			Label:        "started in T3 (huuh)",
+		},
+	}
+	origLauncher := transmuteDesktopLauncher
+	transmuteDesktopLauncher = func() serve.Launcher { return fake }
+	t.Cleanup(func() { transmuteDesktopLauncher = origLauncher })
+
+	jsonOut, err := captureRun(t, "transmute", "aabbccddeeff0011", "--t3",
+		"--t3-project", "huuh",
+		"--worktree", "main",
+		"--branch", "exp/void",
+		"--provider", "agy-acp",
+		"--model", "gemini-4-neon",
+		"--title", "void-musl-research",
+		"--goal", "Compare Void musl vs Alpine",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("deja transmute --t3 --json failed: %v", err)
+	}
+	if len(fake.specs) != 1 {
+		t.Fatalf("expected 1 T3 launch spec, got %d", len(fake.specs))
+	}
+	sp := fake.specs[0]
+	if sp.Launcher != "t3" || sp.T3Project != "huuh" || sp.T3Worktree != "main" || sp.T3Branch != "exp/void" ||
+		sp.T3Provider != "agy-acp" || sp.T3Model != "gemini-4-neon" || sp.Title != "void-musl-research" || !sp.ExplicitTitle {
+		t.Fatalf("unexpected LaunchSpec: %+v", sp)
+	}
+	if !strings.Contains(sp.Seed, "Goal: Compare Void musl vs Alpine") || sp.SpinePath == "" {
+		t.Fatalf("expected goal & spinePath in T3 LaunchSpec, got spine=%q seed=\n%s", sp.SpinePath, sp.Seed)
+	}
+	var gotResp serve.OpenResponse
+	if err := json.Unmarshal([]byte(jsonOut), &gotResp); err != nil {
+		t.Fatalf("unmarshal --json output %q: %v", jsonOut, err)
+	}
+	if gotResp.ThreadID != "thr-t3-01" || gotResp.T3Link != "t3-thread://v2/env-1/thr-t3-01" {
+		t.Fatalf("unexpected JSON response: %+v", gotResp)
+	}
+
+	// 3. Conflicting flags (`--t3` + `--herdr`, invalid `--mode`) fail cleanly.
+	for _, bad := range [][]string{
+		{"aabbccddeeff0011", "--t3", "--herdr"},
+		{"aabbccddeeff0011", "--t3", "--launcher", "terminal"},
+		{"aabbccddeeff0011", "--mode", "bogus"},
+	} {
+		var buf bytes.Buffer
+		if rerr := runTransmute(dir, bad, &buf); rerr == nil {
+			t.Errorf("runTransmute(%v) succeeded, want error", bad)
+		}
 	}
 }

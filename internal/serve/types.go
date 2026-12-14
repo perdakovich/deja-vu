@@ -30,23 +30,30 @@ type OpenItem struct {
 
 // OpenRequest is the wire payload for POST /api/open.
 type OpenRequest struct {
-	Harness  string     `json:"harness"`            // optional if id unique; if set, must match safeIDPattern
-	ID       string     `json:"id"`                 // required unless target=="bucket"|"bucket-lf"|"transmute" with non-empty ids/items
-	IDs      []string   `json:"ids,omitempty"`      // optional multi-session basket ("<id>" or "<harness>:<id>")
-	Items    []OpenItem `json:"items,omitempty"`    // optional multi-session basket ({harness, id, at_turn} items from web UI)
-	Target   string     `json:"target"`             // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
-	To       string     `json:"to,omitempty"`       // optional target agent for target=="transmute" (defaults to "antigravity")
-	AtTurn   int        `json:"at_turn,omitempty"`  // optional 1-based turn cutoff for target=="transmute"
-	Goal     string     `json:"goal,omitempty"`     // optional next-task directive for target=="transmute"
-	Launcher string     `json:"launcher,omitempty"` // optional "auto" (default), "herdr", or "terminal"
-	Fresh    bool       `json:"fresh,omitempty"`    // allow same-harness whole-session fresh handoff when true
+	Harness    string     `json:"harness"`               // optional if id unique; if set, must match safeIDPattern
+	ID         string     `json:"id"`                    // required unless target=="bucket"|"bucket-lf"|"transmute" with non-empty ids/items
+	IDs        []string   `json:"ids,omitempty"`         // optional multi-session basket ("<id>" or "<harness>:<id>")
+	Items      []OpenItem `json:"items,omitempty"`       // optional multi-session basket ({harness, id, at_turn} items from web UI)
+	Target     string     `json:"target"`                // ""|"auto" (default), "terminal", "browser", "agy-web", "transmute", "bucket", "bucket-lf"
+	To         string     `json:"to,omitempty"`          // optional target agent for target=="transmute" (defaults to "antigravity", or "t3" when launcher=="t3")
+	AtTurn     int        `json:"at_turn,omitempty"`     // optional 1-based turn cutoff for target=="transmute"
+	Goal       string     `json:"goal,omitempty"`        // optional next-task directive for target=="transmute"
+	Launcher   string     `json:"launcher,omitempty"`    // optional "auto" (default), "herdr", "terminal", or "t3"
+	Fresh      bool       `json:"fresh,omitempty"`       // allow same-harness whole-session fresh handoff when true
+	Mode       string     `json:"mode,omitempty"`        // optional ""|"auto" (default), "research", or "code"
+	T3Project  string     `json:"t3_project,omitempty"`  // optional T3 project id, title, or workspace path for launcher=="t3"
+	T3Worktree string     `json:"t3_worktree,omitempty"` // optional git ref for `t3 thread start --worktree`
+	T3Branch   string     `json:"t3_branch,omitempty"`   // optional branch name for `t3 thread start --branch`
+	T3Provider string     `json:"t3_provider,omitempty"` // optional provider instance id for `t3 thread start --provider`
+	T3Model    string     `json:"t3_model,omitempty"`    // optional model slug for `t3 thread start --model`
+	T3Title    string     `json:"t3_title,omitempty"`    // optional explicit thread title for `t3 thread start --title`
 }
 
 // OpenResponse is the wire payload returned by POST /api/open.
 type OpenResponse struct {
 	OK              bool   `json:"ok"`
 	Action          string `json:"action"` // "spawned" | "focused" | "opened" | "transmuted" | "bucketed"
-	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "herdr" | "bucket" | "bucket-lf"
+	Target          string `json:"target"` // "terminal" | "browser" | "agy-web" | "transmute" | "herdr" | "t3" | "bucket" | "bucket-lf"
 	Label           string `json:"label"`
 	Harness         string `json:"harness"`
 	ID              string `json:"id"`
@@ -54,6 +61,10 @@ type OpenResponse struct {
 	PaneID          string `json:"pane_id,omitempty"`
 	TabID           string `json:"tab_id,omitempty"`
 	WorkspaceID     string `json:"workspace_id,omitempty"`
+	ThreadID        string `json:"thread_id,omitempty"`
+	ProjectID       string `json:"project_id,omitempty"`
+	ProjectTitle    string `json:"project_title,omitempty"`
+	T3Link          string `json:"t3_link,omitempty"`
 	SpinePath       string `json:"spine_path,omitempty"`
 	WebURL          string `json:"web_url,omitempty"`
 	Container       string `json:"container,omitempty"`
@@ -72,12 +83,21 @@ type LaunchSpec struct {
 	ID                string
 	ShortID           string
 	Target            string   // resolved: "terminal" | "browser" | "agy-web" | "transmute" | "bucket"
-	Launcher          string   // ""|"auto" (default), "herdr", or "terminal"
+	Launcher          string   // ""|"auto" (default), "herdr", "terminal", or "t3"
 	WorkDir           string   // validated existing absolute dir (or "")
+	Project           string   // optional session project label for T3 project matching
 	Argv              []string // raw argv without shell interpolation (for terminal / st)
 	AgentKind         string   // Herdr agent.start kind ("agy", "claude", "codex", etc.)
 	AgentArgs         []string // Herdr agent.start args without leading executable name
-	Title             string   // terminal window title (st fallback only; omitted on Herdr tab.create)
+	Seed              string   // continuation seed delivered via stdin for launcher=="t3"
+	Title             string   // terminal window title or T3 initial thread title
+	ExplicitTitle     bool     // true when caller explicitly set --title / t3_title
+	T3Project         string   // optional explicit T3 project id, title, or workspace path
+	T3Worktree        string   // optional `t3 thread start --worktree` ref
+	T3Branch          string   // optional `t3 thread start --branch` name
+	T3Provider        string   // optional `t3 thread start --provider`
+	T3Model           string   // optional `t3 thread start --model`
+	T3Options         []string // optional repeatable `t3 thread start --option k=v`
 	SpinePath         string   // optional 0600 lossless spine file path for target=="transmute"
 	WebURL            string   // validated http/https URL
 	Container         string   // optional Firefox cookieStoreId
@@ -86,6 +106,23 @@ type LaunchSpec struct {
 	URIList           string   // CRLF-delimited file:// URIs for X11/Wayland text/uri-list clipboard
 	Count             int      // number of staged/pointed files for target=="bucket"
 	SkipHostClipboard bool     // true for non-loopback DEJA_SERVE_TOKEN HTTP requests
+}
+
+// T3Project describes one registered project in T3 Code's local state.
+type T3Project struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	WorkspaceRoot string `json:"workspace_root"`
+	IsUmbrella    bool   `json:"is_umbrella,omitempty"`
+	IsScratch     bool   `json:"is_scratch,omitempty"`
+}
+
+// T3ProjectsResponse is the wire payload for GET /api/t3/projects.
+type T3ProjectsResponse struct {
+	Available        bool        `json:"available"`
+	EnvironmentID    string      `json:"environment_id,omitempty"`
+	DefaultProjectID string      `json:"default_project_id,omitempty"`
+	Projects         []T3Project `json:"projects"`
 }
 
 // Launcher executes a server-resolved LaunchSpec on the local desktop.

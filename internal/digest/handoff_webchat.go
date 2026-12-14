@@ -62,6 +62,107 @@ func sanitizeSessionForHandoff(s model.Session) model.Session {
 	return out
 }
 
+// WebChatSource represents one external reference parsed from a web-chat
+// trailing Sources block (such as Carve `.crv` `::: sources` emitted by Gorge).
+type WebChatSource struct {
+	Title  string
+	URL    string
+	Domain string
+}
+
+var webChatMarkdownLinkRE = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^\s)]+)\)`)
+
+// StripWebChatArtifacts removes Deep Research thinking blocks, Google streaming
+// wire framing, and trailing Sources link dumps from web-chat assistant text.
+func StripWebChatArtifacts(text string) string {
+	return stripWebChatArtifacts(text)
+}
+
+// ExtractWebChatSources extracts structured external references from a trailing
+// Sources block in web-chat assistant text before those lines are stripped.
+func ExtractWebChatSources(text string) []WebChatSource {
+	lines := strings.Split(text, "\n")
+	startIdx := -1
+	linkLines := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		if sourcesHeadingRE.MatchString(trimmed) {
+			if linkLines > 0 {
+				startIdx = i + 1
+			}
+			break
+		}
+		if trimmed == "---" || trimmed == "***" {
+			continue
+		}
+		if strings.Contains(trimmed, "http://") || strings.Contains(trimmed, "https://") {
+			linkLines++
+			continue
+		}
+		break
+	}
+	if startIdx < 0 || startIdx >= len(lines) {
+		return nil
+	}
+	seen := make(map[string]bool, linkLines)
+	out := make([]WebChatSource, 0, linkLines)
+	for _, line := range lines[startIdx:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == "---" || trimmed == "***" {
+			continue
+		}
+		if m := webChatMarkdownLinkRE.FindStringSubmatch(trimmed); len(m) == 3 {
+			rawURL := strings.TrimSpace(m[2])
+			if rawURL == "" || seen[rawURL] {
+				continue
+			}
+			seen[rawURL] = true
+			title := strings.TrimSpace(m[1])
+			out = append(out, WebChatSource{
+				Title:  title,
+				URL:    rawURL,
+				Domain: extractSourceDomain(rawURL),
+			})
+			continue
+		}
+		for tok := range strings.FieldsSeq(trimmed) {
+			tok = strings.Trim(tok, "<>()[]\"'`,;.")
+			if strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://") {
+				if !seen[tok] {
+					seen[tok] = true
+					out = append(out, WebChatSource{
+						URL:    tok,
+						Domain: extractSourceDomain(tok),
+					})
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func extractSourceDomain(rawURL string) string {
+	rest := rawURL
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.IndexByte(rest, ':'); i >= 0 {
+		rest = rest[:i]
+	}
+	rest = strings.ToLower(strings.TrimSpace(rest))
+	return strings.TrimPrefix(rest, "www.")
+}
+
 // stripWebChatArtifacts removes Deep Research thinking blocks, Google streaming
 // wire framing, and trailing Sources link dumps from assistant text.
 func stripWebChatArtifacts(text string) string {

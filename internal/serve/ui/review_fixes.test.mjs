@@ -1561,3 +1561,137 @@ test('Post-Review Fixes: capped SpineTurn @T305, duplicate prompt alias, L2 User
   assert.ok(turn298);
   assert.ok(turn298.querySelector('.turn-fork-btn').textContent.includes('@T150'));
 });
+
+test('Drive in T3: /api/t3/projects hydration, .crv umbrella default, reader project override, turn fork, and basket synthesize', async () => {
+  const openBodies = [];
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/meta')) {
+      return { ok: true, status: 200, json: async () => ({ harness_colors: {}, topics_available: [] }) };
+    }
+    if (url.startsWith('/api/t3/projects')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          environment_id: 'env-t3-1',
+          default_project_id: 'proj-huuh',
+          projects: [
+            { id: 'proj-huuh', title: 'huuh', workspace_root: '/home/dev', is_umbrella: true },
+            { id: 'proj-deja', title: 'deja-vu', workspace_root: '/home/dev/Projects/deja-vu' },
+            { id: 'proj-scratch', title: 'No project', workspace_root: '/home/dev/.t3/scratch', is_scratch: true },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 2,
+          facets: {},
+          episodes: [
+            {
+              id: 'crv01',
+              short_id: 'crv01',
+              harness: 'ai-mode',
+              project: '',
+              title: 'Void Linux musl research',
+              can_transmute: true,
+              can_fork: true,
+              source_kind: 'crv',
+              snippets: [],
+            },
+            {
+              id: 'code01',
+              short_id: 'code01',
+              harness: 'claude',
+              project: '/home/dev/Projects/deja-vu',
+              title: 'Fix transmute T3 launcher',
+              can_transmute: true,
+              can_fork: true,
+              snippets: [],
+            },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      const id = new URL('http://localhost' + url).searchParams.get('id');
+      const isCrv = id === 'crv01';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id,
+          short_id: id,
+          harness: isCrv ? 'ai-mode' : 'claude',
+          project: isCrv ? '' : '/home/dev/Projects/deja-vu',
+          title: isCrv ? 'Void Linux musl research' : 'Fix transmute T3 launcher',
+          can_transmute: true,
+          can_fork: true,
+          messages: [
+            { turn_index: 0, spine_turn: 1, role: 'user', text: 'First turn prompt', is_work: false, is_match: false, highlights: [] },
+            { turn_index: 1, role: 'assistant', text: 'First turn reply', is_work: false, is_match: false, highlights: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          action: 'transmuted',
+          target: 't3',
+          label: 'started in T3 (huuh)',
+          thread_id: 'thr-123',
+          t3_link: 't3-thread://v2/env-t3-1/thr-123',
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await h.flush();
+  const cards = h.byId.get('episodes-stream').children;
+  assert.equal(cards.length, 2);
+
+  // 1. Episode card has T3 ↗ button and auto-selects huuh umbrella for .crv ai-mode.
+  const crvT3Btn = cards[0].querySelector('.row-act-t3');
+  assert.ok(crvT3Btn, 'expected .row-act-t3 on .crv episode card');
+  crvT3Btn.click();
+  await h.flush();
+  assert.equal(openBodies.length, 1);
+  assert.equal(openBodies[0].launcher, 't3');
+  assert.equal(openBodies[0].t3_project, 'proj-huuh');
+
+  // 2. Opening coding session in Reader pre-selects deja-vu project and enables T3 @T1 fork.
+  cards[1].click();
+  await h.flush();
+  const projSel = h.byId.get('reader-t3-project');
+  const readerT3Btn = h.byId.get('reader-t3-btn');
+  assert.equal(projSel.hidden, false);
+  assert.equal(readerT3Btn.hidden, false);
+  assert.equal(projSel.value, 'proj-deja');
+
+  // Override project to scratch and click T3 ↗ in Reader.
+  projSel.value = 'proj-scratch';
+  readerT3Btn.click();
+  await h.flush();
+  assert.equal(openBodies[1].launcher, 't3');
+  assert.equal(openBodies[1].t3_project, 'proj-scratch');
+
+  // 3. Per-turn T3 @T1 ↗ button sends at_turn: 1 + launcher: 't3'.
+  const turn0 = h.byId.get('reader-turn-0');
+  const t3ForkBtn = turn0.querySelector('.turn-fork-t3-btn');
+  assert.ok(t3ForkBtn, 'expected .turn-fork-t3-btn on turn 0');
+  t3ForkBtn.click();
+  await h.flush();
+  assert.equal(openBodies[2].launcher, 't3');
+  assert.equal(openBodies[2].at_turn, 1);
+  assert.equal(openBodies[2].t3_project, 'proj-scratch');
+});

@@ -121,6 +121,7 @@
         <div id="basket-bar" class="basket-bar" hidden>
           <span id="basket-summary" class="basket-summary"></span>
           <div class="basket-actions">
+            <button type="button" id="basket-synth-t3-btn" class="ctrl-btn ctrl-accent" title="Synthesize pinned sessions in T3 Code" hidden>Synthesize -> T3 ↗</button>
             <button type="button" id="basket-synth-btn" class="ctrl-btn" title="Synthesize pinned sessions in agy">Synthesize ↗</button>
             <button type="button" id="basket-point-btn" class="ctrl-btn ctrl-accent">Point 0</button>
             <button type="button" id="basket-clear-btn" class="filter-clear-btn">Clear</button>
@@ -191,6 +192,7 @@
       <div id="graph-synth-bar" class="basket-bar graph-synth-bar" hidden>
         <span id="graph-synth-summary" class="basket-summary"></span>
         <div class="basket-actions">
+          <button type="button" id="graph-synth-t3-btn" class="ctrl-btn ctrl-accent" title="Synthesize selected nodes into T3 Code" hidden>Synthesize -> T3 ↗</button>
           <button type="button" id="graph-synth-btn" class="ctrl-btn ctrl-accent" title="Synthesize selected nodes into agy">Synthesize ↗</button>
           <button type="button" id="graph-synth-clear" class="filter-clear-btn">Clear</button>
         </div>
@@ -246,6 +248,8 @@
             <button type="button" id="reader-fold-work" class="ctrl-btn is-active" aria-pressed="true" title="Toggle tool steps (t)">Fold tools</button>
             <span id="reader-open-status" class="open-status-slot" aria-live="polite"></span>
             <button type="button" id="reader-open-btn" class="ctrl-btn ctrl-accent" title="Open session (o)" hidden>Open ↗</button>
+            <select id="reader-t3-project" class="ctrl-select" title="Target T3 project" aria-label="Target T3 project" hidden></select>
+            <button type="button" id="reader-t3-btn" class="ctrl-btn ctrl-accent" title="Continue in T3 Code" hidden>T3 ↗</button>
             <button type="button" id="reader-transmute-btn" class="ctrl-btn" title="Fork in agy" hidden>agy ↗</button>
             <button type="button" id="reader-zoom-l2-btn" class="ctrl-btn" title="Drill into L2 Turn DAG">Turns ↘</button>
             <button type="button" id="reader-point-btn" class="ctrl-btn" title="Copy file pointer" hidden>Point</button>

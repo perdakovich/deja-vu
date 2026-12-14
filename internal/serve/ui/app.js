@@ -70,6 +70,12 @@
       topics_available: [],
       topics_rail: [],
     },
+    t3: {
+      available: false,
+      environment_id: '',
+      default_project_id: '',
+      projects: [],
+    },
     topicsData: null,
     topicsCacheKey: '',
     topicsLRU: new Map(),
@@ -1935,9 +1941,11 @@
     const bar = document.getElementById('basket-bar');
     const summaryEl = document.getElementById('basket-summary');
     const pointBtn = document.getElementById('basket-point-btn');
+    const basketSynthT3Btn = document.getElementById('basket-synth-t3-btn');
     const basketSynthBtn = document.getElementById('basket-synth-btn');
     const graphBar = document.getElementById('graph-synth-bar');
     const graphSummaryEl = document.getElementById('graph-synth-summary');
+    const graphSynthT3Btn = document.getElementById('graph-synth-t3-btn');
     const graphSynthBtn = document.getElementById('graph-synth-btn');
 
     const count = state.pinnedBasket.size;
@@ -1962,6 +1970,8 @@
       .map((it) => `[${it.harness || 'agent'}] ${it.title || it.id}${it.at_turn > 0 ? ` @T${it.at_turn}` : ''}`)
       .join('\n');
     const synthLabel = count >= 2 ? `Synthesize ${fmtNum(count)} -> agy ↗` : 'Fork -> agy ↗';
+    const synthT3Label = count >= 2 ? `Synthesize ${fmtNum(count)} -> T3 ↗` : 'Drive -> T3 ↗';
+    const t3Ready = Boolean(state.t3 && state.t3.available);
 
     if (bar) {
       bar.hidden = false;
@@ -1974,6 +1984,12 @@
         delete pointBtn.dataset.pendingCopy;
         pointBtn.textContent = `Point ${fmtNum(count)}`;
       }
+      if (basketSynthT3Btn) {
+        basketSynthT3Btn.hidden = !t3Ready;
+        if (!basketSynthT3Btn.dataset.state) {
+          basketSynthT3Btn.textContent = synthT3Label;
+        }
+      }
       if (basketSynthBtn && !basketSynthBtn.dataset.state) {
         basketSynthBtn.textContent = synthLabel;
       }
@@ -1983,6 +1999,12 @@
       if (graphSummaryEl) {
         graphSummaryEl.textContent = summaryText;
         graphSummaryEl.title = fullTitle;
+      }
+      if (graphSynthT3Btn) {
+        graphSynthT3Btn.hidden = !t3Ready;
+        if (!graphSynthT3Btn.dataset.state) {
+          graphSynthT3Btn.textContent = synthT3Label;
+        }
       }
       if (graphSynthBtn && !graphSynthBtn.dataset.state) {
         graphSynthBtn.textContent = synthLabel;
@@ -2148,8 +2170,56 @@
     }
   }
 
-  async function triggerSynthesizeBasket(btn) {
+  function defaultT3ProjectForSession(sess) {
+    const t3 = state.t3 || {};
+    const projects = Array.isArray(t3.projects) ? t3.projects : [];
+    if (!projects.length) return '';
+    const rawProj = String((sess && sess.project) || '').trim();
+    if (rawProj) {
+      const base = rawProj.split(/[\\/]/).filter(Boolean).pop() || rawProj;
+      const lower = base.toLowerCase();
+      const matched = projects.find(
+        (p) => !p.is_umbrella && !p.is_scratch && String(p.title || '').trim().toLowerCase() === lower
+      );
+      if (matched && matched.id) return matched.id;
+    }
+    if (t3.default_project_id) return t3.default_project_id;
+    return projects[0].id || '';
+  }
+
+  function populateReaderT3Projects(sess) {
+    const sel = document.getElementById('reader-t3-project');
+    const t3Btn = document.getElementById('reader-t3-btn');
+    const canDriveT3 = Boolean(state.t3 && state.t3.available && sess && canTransmuteSession(sess));
+    if (t3Btn) {
+      delete t3Btn.dataset.state;
+      t3Btn.disabled = false;
+      t3Btn.removeAttribute('aria-busy');
+      t3Btn.hidden = !canDriveT3;
+    }
+    if (!sel) return;
+    const projects = Array.isArray(state.t3 && state.t3.projects) ? state.t3.projects : [];
+    if (!canDriveT3 || !projects.length) {
+      sel.hidden = true;
+      return;
+    }
+    clear(sel);
+    projects.forEach((p) => {
+      const label = p.title || p.id;
+      const opt = el('option', { value: p.id }, label);
+      sel.appendChild(opt);
+    });
+    const preferred = defaultT3ProjectForSession(sess);
+    if (preferred) {
+      sel.value = preferred;
+    }
+    sel.hidden = false;
+  }
+
+  async function triggerSynthesizeBasket(btn, extraOpts) {
     if (!state.pinnedBasket.size) return;
+    const opts = extraOpts || {};
+    const launcher = String(opts.launcher || '');
     const items = Array.from(state.pinnedBasket.values()).map((it) => {
       const entry = {
         harness: String(it.harness || ''),
@@ -2160,7 +2230,7 @@
       }
       return entry;
     });
-    const lockKey = `synth:${items.map((x) => `${x.harness}:${x.id}:${x.at_turn || 0}`).join(',')}`;
+    const lockKey = `synth:${launcher || 'agy'}:${items.map((x) => `${x.harness}:${x.id}:${x.at_turn || 0}`).join(',')}`;
     if (inFlightOpenKeys.has(lockKey)) return;
     inFlightOpenKeys.add(lockKey);
 
@@ -2170,6 +2240,12 @@
       btn.dataset.state = 'busy';
     }
     const reqBody = { target: 'transmute', items };
+    if (launcher) {
+      reqBody.launcher = launcher;
+    }
+    if (opts.t3Project) {
+      reqBody.t3_project = String(opts.t3Project);
+    }
     if (items.length === 1 && !items[0].at_turn) {
       reqBody.fresh = true;
     }
@@ -2207,8 +2283,16 @@
           if (btn.dataset.state === 'opened') delete btn.dataset.state;
         }, 1800);
       }
-      const label = (payload && payload.label) || `synthesized ${fmtNum(items.length)} in agy`;
-      showStatus(label, 'ok');
+      const fallbackLabel = launcher === 't3'
+        ? `synthesized ${fmtNum(items.length)} in T3`
+        : `synthesized ${fmtNum(items.length)} in agy`;
+      const label = (payload && payload.label) || fallbackLabel;
+      const t3Link = payload && payload.t3_link ? String(payload.t3_link) : '';
+      if (t3Link) {
+        copyText(t3Link, null, `${label} · link copied`, { alwaysToast: true, tone: 'ok' });
+      } else {
+        showStatus(label, 'ok');
+      }
     } catch (err) {
       const errMsg = (err && err.message) || 'network error';
       if (btn) {
@@ -2232,10 +2316,11 @@
     if (!item || !item.id) return;
     const opts = extraOpts || {};
     const resolvedTarget = target || 'auto';
+    const launcher = String(opts.launcher || '');
     const harness = String(item.harness || '');
     const id = String(item.id || '');
     const atTurn = Number(opts.atTurn || item.at_turn || 0);
-    const lockKey = `${harness}:${id}:${resolvedTarget}:${atTurn}`;
+    const lockKey = `${harness}:${id}:${resolvedTarget}:${launcher}:${atTurn}`;
     if (inFlightOpenKeys.has(lockKey)) return;
     inFlightOpenKeys.add(lockKey);
 
@@ -2251,8 +2336,22 @@
     }
 
     const reqBody = { harness, id, target: resolvedTarget };
-    if (atTurn > 0 && resolvedTarget === 'transmute') {
-      reqBody.at_turn = atTurn;
+    if (resolvedTarget === 'transmute') {
+      if (atTurn > 0) {
+        reqBody.at_turn = atTurn;
+      }
+      if (launcher) {
+        reqBody.launcher = launcher;
+      }
+      if (opts.t3Project) {
+        reqBody.t3_project = String(opts.t3Project);
+      }
+      if (opts.goal) {
+        reqBody.goal = String(opts.goal);
+      }
+      if (opts.mode) {
+        reqBody.mode = String(opts.mode);
+      }
     }
 
     try {
@@ -2299,7 +2398,9 @@
       const label =
         (payload && payload.label) ||
         (resolvedTarget === 'transmute'
-          ? 'forked in agy'
+          ? launcher === 't3'
+            ? 'started in T3'
+            : 'forked in agy'
           : resolvedTarget === 'agy-web' || item.open_kind === 'browser'
           ? 'opened in Firefox'
           : 'opened in st');
@@ -2309,8 +2410,18 @@
           if (btn.dataset.state === 'opened') delete btn.dataset.state;
         }, 1800);
       }
-      const toastMsg = payload && payload.action === 'focused' && payload.pane_id ? `${label} · ${payload.pane_id}` : label;
-      showStatus(toastMsg, 'ok');
+      const t3Link = payload && payload.t3_link ? String(payload.t3_link) : '';
+      const toastMsg =
+        payload && payload.action === 'focused' && payload.pane_id
+          ? `${label} · ${payload.pane_id}`
+          : t3Link
+          ? `${label} · link copied`
+          : label;
+      if (t3Link) {
+        copyText(t3Link, null, toastMsg, { alwaysToast: true, tone: 'ok' });
+      } else {
+        showStatus(toastMsg, 'ok');
+      }
       if (state.reader.open && state.reader.id === id) {
         showReaderOpenStatus(toastMsg, 'ok');
       }
@@ -2703,6 +2814,27 @@
       renderFacets();
     } catch (_err) {
       // Non-fatal: search response still drives episodes & facets.
+    }
+  }
+
+  async function loadT3Projects() {
+    try {
+      const data = await fetchJSON('/api/t3/projects');
+      state.t3 = {
+        available: Boolean(data && data.available),
+        environment_id: String((data && data.environment_id) || ''),
+        default_project_id: String((data && data.default_project_id) || ''),
+        projects: Array.isArray(data && data.projects) ? data.projects : [],
+      };
+      renderBasketBar();
+      if (state.episodes && state.episodes.length) {
+        renderEpisodes();
+      }
+      if (state.reader.open && state.reader.session) {
+        populateReaderT3Projects(state.reader.session);
+      }
+    } catch (_err) {
+      // Non-fatal: T3 controls stay hidden when T3 Code is unavailable.
     }
   }
 
@@ -3924,6 +4056,25 @@
               },
             },
             'Open ↗'
+          )
+        : null,
+      canTransmute && state.t3 && state.t3.available
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-t3',
+              title: 'Drive in T3 Code',
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                triggerOpenSession(ep, 'transmute', ev.currentTarget, {
+                  launcher: 't3',
+                  t3Project: defaultT3ProjectForSession(ep),
+                });
+              },
+            },
+            'T3 ↗'
           )
         : null,
       canTransmute
@@ -5186,6 +5337,30 @@
     );
 
     const spineTurn = Number(spineTurnNum || 0);
+    const turnForkT3Btn =
+      spineTurn > 0 && canForkSessionAtTurn(sess) && state.t3 && state.t3.available
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'turn-fork-btn turn-fork-t3-btn',
+              title: `Continue in T3 Code from Turn ${spineTurn}`,
+              'aria-label': `Continue in T3 from turn T${spineTurn}`,
+              onClick: (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const sel = document.getElementById('reader-t3-project');
+                const t3Project = (sel && sel.value) || defaultT3ProjectForSession(sess);
+                triggerOpenSession(sess, 'transmute', ev.currentTarget, {
+                  atTurn: spineTurn,
+                  launcher: 't3',
+                  t3Project,
+                });
+              },
+            },
+            `T3 @T${spineTurn} ↗`
+          )
+        : null;
     const turnForkBtn =
       spineTurn > 0 && canForkSessionAtTurn(sess)
         ? el(
@@ -5224,6 +5399,7 @@
         el(
           'div',
           { className: 'turn-head-right' },
+          turnForkT3Btn,
           turnForkBtn,
           turnCopyBtn,
           msg.time ? el('time', { className: 'turn-time', title: msg.time }, fmtTime(msg.time)) : null
@@ -6422,6 +6598,7 @@
       transmuteBtn.removeAttribute('aria-busy');
       transmuteBtn.hidden = !canTransmuteSession(sess);
     }
+    populateReaderT3Projects(sess);
     if (pointBtn) {
       delete pointBtn.dataset.state;
       delete pointBtn.dataset.pendingCopy;
@@ -9217,6 +9394,8 @@
     const nextBtn = document.getElementById('reader-next-match');
     const foldBtn = document.getElementById('reader-fold-work');
     const openBtn = document.getElementById('reader-open-btn');
+    const readerT3Btn = document.getElementById('reader-t3-btn');
+    const readerT3Project = document.getElementById('reader-t3-project');
     const transmuteBtn = document.getElementById('reader-transmute-btn');
     const readerZoomL2Btn = document.getElementById('reader-zoom-l2-btn');
     const pointBtn = document.getElementById('reader-point-btn');
@@ -9224,9 +9403,11 @@
     const webBtn = document.getElementById('reader-web-link');
     const copyResumeBtn = document.getElementById('reader-copy-resume');
     const copyIdBtn = document.getElementById('reader-copy-id');
+    const basketSynthT3Btn = document.getElementById('basket-synth-t3-btn');
     const basketSynthBtn = document.getElementById('basket-synth-btn');
     const basketPointBtn = document.getElementById('basket-point-btn');
     const basketClearBtn = document.getElementById('basket-clear-btn');
+    const graphSynthT3Btn = document.getElementById('graph-synth-t3-btn');
     const graphSynthBtn = document.getElementById('graph-synth-btn');
     const graphSynthClearBtn = document.getElementById('graph-synth-clear');
 
@@ -9238,6 +9419,15 @@
       openBtn.addEventListener('click', () => {
         const s = state.reader.session;
         if (s && isOpenable(s)) triggerOpenSession(s, 'auto', openBtn);
+      });
+    }
+    if (readerT3Btn) {
+      readerT3Btn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && canTransmuteSession(s)) {
+          const t3Project = (readerT3Project && readerT3Project.value) || defaultT3ProjectForSession(s);
+          triggerOpenSession(s, 'transmute', readerT3Btn, { launcher: 't3', t3Project });
+        }
       });
     }
     if (transmuteBtn) {
@@ -9289,6 +9479,14 @@
     document.querySelectorAll('#reader-lens-bar .lens-tab').forEach((tab) => {
       tab.addEventListener('click', () => setReaderLens(tab.dataset.lens || 'turns'));
     });
+    if (basketSynthT3Btn) {
+      basketSynthT3Btn.addEventListener('click', () =>
+        triggerSynthesizeBasket(basketSynthT3Btn, {
+          launcher: 't3',
+          t3Project: (readerT3Project && readerT3Project.value) || '',
+        })
+      );
+    }
     if (basketSynthBtn) {
       basketSynthBtn.addEventListener('click', () => triggerSynthesizeBasket(basketSynthBtn));
     }
@@ -9297,6 +9495,14 @@
     }
     if (basketClearBtn) {
       basketClearBtn.addEventListener('click', clearEpisodeBasket);
+    }
+    if (graphSynthT3Btn) {
+      graphSynthT3Btn.addEventListener('click', () =>
+        triggerSynthesizeBasket(graphSynthT3Btn, {
+          launcher: 't3',
+          t3Project: (readerT3Project && readerT3Project.value) || '',
+        })
+      );
     }
     if (graphSynthBtn) {
       graphSynthBtn.addEventListener('click', () => triggerSynthesizeBasket(graphSynthBtn));
@@ -9641,6 +9847,7 @@
     const initial = hydrateFromURL();
     bindEvents();
     loadMeta();
+    loadT3Projects();
     runSearch(true);
     if (state.view === 'topics') loadTopics();
     if (state.view === 'graph') loadGraph();

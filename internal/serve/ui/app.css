@@ -463,6 +463,34 @@ code {
   color: var(--ok);
 }
 
+.ctrl-select {
+  height: var(--control-h);
+  max-width: 132px;
+  padding: 0 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ctrl-select:focus-visible {
+  outline: 1px solid var(--ph);
+  border-color: var(--ph-line);
+}
+
+.row-act-t3 {
+  border-color: var(--ph-line);
+  color: var(--hi);
+}
+
+.turn-fork-t3-btn {
+  border-color: var(--ph-line);
+  color: var(--hi);
+}
+
 .ctrl-btn[data-state="busy"],
 .row-act[data-state="busy"] {
   opacity: 0.72;

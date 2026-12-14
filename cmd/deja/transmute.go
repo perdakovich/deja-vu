@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -99,8 +100,10 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	}
 
 	canonTarget := serve.NormalizeTransmuteTarget(p.target)
-	useDesktopLauncher := p.doExec && (p.herdr || p.launcher == "herdr" || p.launcher == "terminal")
+	useT3Launcher := p.doExec && (p.t3 || p.launcher == "t3" || canonTarget == "t3")
+	useDesktopLauncher := p.doExec && (useT3Launcher || p.herdr || p.launcher == "herdr" || p.launcher == "terminal")
 	if useDesktopLauncher &&
+		!useT3Launcher &&
 		p.atTurn <= 0 &&
 		len(p.merges) == 0 &&
 		strings.TrimSpace(p.goal) == "" &&
@@ -140,6 +143,7 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		Goal:         p.goal,
 		MergeSources: mergeSources,
 		Fresh:        p.fresh,
+		Mode:         p.mode,
 	}
 	if p.spineFile || p.doExec {
 		spinePath, serr := serve.WriteTransmuteSpineFile(s, opts)
@@ -170,6 +174,8 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		}
 		if p.pasteOnly {
 			fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", selArg))
+		} else if canonTarget == "t3" {
+			fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s --t3\n", prefixArg(selArg))
 		} else {
 			argv, _ := handoffCommand(p.target, "")
 			head := make([]string, 0, len(argv))
@@ -185,7 +191,11 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	}
 
 	workDir := ""
+	sessionProject := ""
 	for _, sess := range allSessions {
+		if sessionProject == "" && strings.TrimSpace(sess.Project) != "" {
+			sessionProject = strings.TrimSpace(sess.Project)
+		}
 		if wd := transmuteWorkDir(sess); wd != "" {
 			workDir = wd
 			break
@@ -193,6 +203,69 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	}
 
 	if useDesktopLauncher {
+		if useT3Launcher {
+			title := strings.TrimSpace(p.t3Title)
+			explicitTitle := title != ""
+			if title == "" {
+				if len(allSessions) > 1 {
+					if g := strings.TrimSpace(p.goal); g != "" {
+						title = g
+					} else {
+						title = fmt.Sprintf("synth: %d sessions", len(allSessions))
+					}
+				} else if t := strings.TrimSpace(s.Title); t != "" {
+					title = t
+				} else {
+					title = fmt.Sprintf("%s %s", s.Harness, digest.Short(s.ID))
+				}
+			}
+			resp, lerr := transmuteDesktopLauncher().Launch(context.Background(), serve.LaunchSpec{
+				Harness:       s.Harness,
+				ID:            s.ID,
+				ShortID:       digest.Short(s.ID),
+				Target:        "transmute",
+				Launcher:      "t3",
+				WorkDir:       workDir,
+				Project:       sessionProject,
+				Seed:          seed,
+				Title:         title,
+				ExplicitTitle: explicitTitle,
+				T3Project:     p.t3Project,
+				T3Worktree:    p.t3Worktree,
+				T3Branch:      p.t3Branch,
+				T3Provider:    p.t3Provider,
+				T3Model:       p.t3Model,
+				SpinePath:     opts.SpinePath,
+				Count:         len(allSessions),
+			})
+			if lerr != nil {
+				return fmt.Errorf("transmute: %w", lerr)
+			}
+			if p.jsonOut {
+				enc := json.NewEncoder(stdout)
+				enc.SetEscapeHTML(false)
+				return enc.Encode(resp)
+			}
+			if resp.T3Link != "" {
+				fmt.Fprintf(stdout, "%s\n", resp.T3Link)
+			} else if resp.ThreadID != "" {
+				fmt.Fprintf(stdout, "%s\n", resp.ThreadID)
+			}
+			projNote := ""
+			if resp.ProjectTitle != "" {
+				projNote = " in " + resp.ProjectTitle
+			}
+			if resp.ThreadID != "" {
+				fmt.Fprintf(os.Stderr, "deja: started T3 thread %s%s\n", resp.ThreadID, projNote)
+			} else {
+				fmt.Fprintf(os.Stderr, "deja: %s\n", resp.Label)
+			}
+			if resp.SpinePath != "" {
+				fmt.Fprintf(os.Stderr, "deja: spine %s\n", resp.SpinePath)
+			}
+			return nil
+		}
+
 		mode := p.launcher
 		if mode == "" && p.herdr {
 			mode = "herdr"
@@ -225,6 +298,11 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		})
 		if lerr != nil {
 			return fmt.Errorf("transmute: %w", lerr)
+		}
+		if p.jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetEscapeHTML(false)
+			return enc.Encode(resp)
 		}
 		if resp.Target == "herdr" && resp.PaneID != "" {
 			fmt.Fprintf(os.Stderr, "deja: spawned Herdr pane %s\n", resp.PaneID)

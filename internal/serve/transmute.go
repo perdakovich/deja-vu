@@ -71,12 +71,16 @@ type TransmuteOptions struct {
 	MergeSources   []TransmuteSource // optional 1+ additional sessions for A + B -> C synthesis
 	MergeSessions  []model.Session   // convenience shorthand when TranscriptPath/WebURL/AtTurn not needed
 	Fresh          bool              // allow explicit same-harness fresh continuation
+	Mode           string            // optional ""|"auto" (default), "research", or "code"
 	Activation     string            // optional policy activation (defaults to policy.ActivationSearch)
 }
 
 var transmuteTargetAliases = map[string]string{
-	"":    "antigravity",
-	"agy": "antigravity",
+	"":        "antigravity",
+	"agy":     "antigravity",
+	"t3":      "t3",
+	"t3-code": "t3",
+	"t3code":  "t3",
 }
 
 type transmuteTargetSpec struct {
@@ -380,6 +384,7 @@ type resolvedTransmuteSource struct {
 	webURL          string
 	spine           *inspect.SpineView
 	state           *inspect.StateView
+	webSources      []digest.WebChatSource
 	shortSel        string
 	provItem        string
 	compactProvItem string
@@ -550,6 +555,8 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			}
 		}
 
+		sliced, webSources := sanitizeWebChatSessionForTransmute(sliced)
+
 		spine := inspect.BuildSpine(sliced)
 		if spine == nil {
 			spine = &inspect.SpineView{}
@@ -571,6 +578,7 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			webURL:          webURL,
 			spine:           spine,
 			state:           state,
+			webSources:      webSources,
 			shortSel:        shortSel,
 			provItem:        formatProvenanceSourceOpts(s.Harness, s.ID, item.AtTurn, false),
 			compactProvItem: formatProvenanceSourceOpts(s.Harness, s.ID, item.AtTurn, true),
@@ -1308,6 +1316,17 @@ func WriteTransmuteSpineFile(primary model.Session, opts TransmuteOptions) (stri
 		}
 	}
 
+	if webRefs := collectDedupedWebSources(sources, 24); len(webRefs) > 0 {
+		doc.WriteString("\n## Key Sources\n\n")
+		for _, ref := range webRefs {
+			if ref.Title != "" {
+				fmt.Fprintf(&doc, "- [%s](%s)\n", ref.Title, ref.URL)
+			} else {
+				fmt.Fprintf(&doc, "- %s\n", ref.URL)
+			}
+		}
+	}
+
 	for _, src := range sources {
 		if src.state == nil || len(src.state.Compactions) == 0 {
 			continue
@@ -1602,17 +1621,23 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 
 	budget := opts.Budget
 	if budget <= 0 {
-		if pointerMode {
+		switch {
+		case target == "t3":
+			budget = DefaultTransmuteT3Budget
+		case pointerMode:
 			budget = DefaultTransmutePointerBudget
-		} else {
+		default:
 			budget = DefaultTransmuteBudget
 		}
 	}
 	tailTurns := opts.TailTurns
 	if tailTurns <= 0 {
-		if pointerMode {
+		switch {
+		case target == "t3":
+			tailTurns = 3
+		case pointerMode:
 			tailTurns = 2
-		} else {
+		default:
 			tailTurns = DefaultTransmuteTailTurns
 		}
 	}
@@ -1621,6 +1646,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	if len(sources) == 0 || isTransmuteSessionBlocked(pol, opts.Activation, s, opts.TranscriptPath, dirCache) {
 		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
 	}
+	researchMode := isResearchTransmute(opts.Mode, sources)
 	sharedTurns, lcaSpec, compactLCASpec := computeTransmuteLCA(sources)
 	provHdr := buildProvenanceHeaderOpts(sources, target, lcaSpec, false)
 	maxFullProvLen := maxTransmuteHeaderBytes - 16
@@ -1654,9 +1680,17 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	dateStr := sessionDateRFC3339(primary.sliced)
 	cleanGoal := cleanSingleLine(opts.Goal)
 
+	targetLabel := cleanSingleLine(target)
+	if target == "t3" {
+		targetLabel = "T3 Code"
+	}
 	if len(sources) == 1 {
-		fmt.Fprintf(&hdr, "You are continuing a %s session (%s, updated %s) in %s.\n",
-			cleanSingleLine(harness), cleanSingleLine(baseShortSel), dateStr, cleanSingleLine(target))
+		sessionKind := "session"
+		if researchMode {
+			sessionKind = "research thread"
+		}
+		fmt.Fprintf(&hdr, "You are continuing a %s %s (%s, updated %s) in %s.\n",
+			cleanSingleLine(harness), sessionKind, cleanSingleLine(baseShortSel), dateStr, targetLabel)
 		if spineFilePath != "" {
 			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
 		}
@@ -1672,7 +1706,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		if proj := cleanSingleLine(primary.raw.Project); proj != "" && !strings.EqualFold(proj, harness) {
 			fmt.Fprintf(&hdr, "Project: %s\n", clipRunes(proj, 100))
 		}
-		if IsSafeHTTPURL(primary.webURL) {
+		if isCompactHeaderWebURL(primary.webURL) {
 			if safeURL := clipUTF8Bytes(cleanHeaderPath(primary.webURL), 512); safeURL != "" {
 				fmt.Fprintf(&hdr, "Source URL: %s\n", safeURL)
 			}
@@ -1737,6 +1771,24 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 
 	footer := "\nConfirm you have this context in 1-2 lines and wait for my next message.\n"
 	switch {
+	case target == "t3" && researchMode && strings.TrimSpace(opts.Goal) != "":
+		if pointerMode {
+			footer = fmt.Sprintf("\nRead @%s if earlier turns or media matter, then proceed directly with Goal above.\n", spineFilePath)
+		} else {
+			footer = "\nProceed directly with Goal above.\n"
+		}
+	case target == "t3" && researchMode && unansweredLast:
+		if pointerMode {
+			footer = fmt.Sprintf("\nRead @%s if earlier turns matter, then answer the unanswered user prompt above.\n", spineFilePath)
+		} else {
+			footer = "\nAnswer the unanswered user prompt above.\n"
+		}
+	case target == "t3" && researchMode:
+		if pointerMode {
+			footer = fmt.Sprintf("\nSynthesize the current research state in 3-5 crisp bullets, highlight the key open decisions, and propose the highest-leverage next step (read @%s if earlier turns or media matter).\n", spineFilePath)
+		} else {
+			footer = "\nSynthesize the current research state in 3-5 crisp bullets, highlight the key open decisions, and propose the highest-leverage next step.\n"
+		}
 	case pointerMode && unansweredLast:
 		footer = fmt.Sprintf("\nRead @%s if earlier turns matter, then continue from the unanswered user prompt above.\n", spineFilePath)
 	case pointerMode && strings.TrimSpace(opts.Goal) != "":
@@ -1745,86 +1797,99 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		footer = fmt.Sprintf("\nRead @%s first when earlier turns matter; confirm context in 1-2 lines and wait.\n", spineFilePath)
 	case unansweredLast:
 		footer = "\nContinue from the unanswered user prompt above.\n"
+	case strings.TrimSpace(opts.Goal) != "" && target == "t3":
+		footer = "\nProceed directly with Goal above.\n"
 	}
 
 	frameOverhead := hdr.Len() + len("\n"+transmuteQuoteOpen+"\n\n"+transmuteQuoteClose) + len(footer) + 8
 	innerBudget := max(0, budget-frameOverhead)
 
 	var inner strings.Builder
-	if contested := computeContestedFiles(sources); len(contested) > 0 && innerBudget >= 120 {
-		var cb strings.Builder
-		cb.WriteString("## Contested Files\n")
-		for idx, cf := range contested {
-			if idx >= 4 {
-				break
+	if researchMode && len(sources) == 1 {
+		writeResearchSingleSessionInner(&inner, primary, innerBudget, tailTurns, pointerMode)
+	} else {
+		if contested := computeContestedFiles(sources); len(contested) > 0 && innerBudget >= 120 {
+			var cb strings.Builder
+			cb.WriteString("## Contested Files\n")
+			for idx, cf := range contested {
+				if idx >= 4 {
+					break
+				}
+				fmt.Fprintf(&cb, "- %s (%s)\n", clipRunes(cf.displayPath, 70), strings.Join(cf.sources, ", "))
 			}
-			fmt.Fprintf(&cb, "- %s (%s)\n", clipRunes(cf.displayPath, 70), strings.Join(cf.sources, ", "))
+			cb.WriteByte('\n')
+			if inner.Len()+cb.Len() <= innerBudget/2 {
+				inner.WriteString(cb.String())
+			}
+		} else if len(sources) == 1 && len(primary.sliced.Touched) > 0 && innerBudget >= 120 {
+			files := make([]string, 0, min(6, len(primary.sliced.Touched)))
+			for _, p := range primary.sliced.Touched {
+				cp := clipRunes(cleanSingleLine(p), 80)
+				if cp != "" {
+					files = append(files, cp)
+				}
+				if len(files) == 6 {
+					break
+				}
+			}
+			if len(files) > 0 {
+				line := "Touched files: " + strings.Join(files, ", ")
+				if len(primary.sliced.Touched) > len(files) {
+					line += fmt.Sprintf(" (+%d more)", len(primary.sliced.Touched)-len(files))
+				}
+				safeTouched := clipUTF8Bytes(neutralizeTransmuteText(line), min(220, innerBudget/4))
+				if safeTouched != "" && inner.Len()+len(safeTouched)+2 <= innerBudget {
+					inner.WriteString(safeTouched)
+					inner.WriteString("\n\n")
+				}
+			}
 		}
-		cb.WriteByte('\n')
-		if inner.Len()+cb.Len() <= innerBudget/2 {
-			inner.WriteString(cb.String())
-		}
-	} else if len(sources) == 1 && len(primary.sliced.Touched) > 0 && innerBudget >= 120 {
-		files := make([]string, 0, min(6, len(primary.sliced.Touched)))
-		for _, p := range primary.sliced.Touched {
-			cp := clipRunes(cleanSingleLine(p), 80)
-			if cp != "" {
-				files = append(files, cp)
-			}
-			if len(files) == 6 {
-				break
-			}
-		}
-		if len(files) > 0 {
-			line := "Touched files: " + strings.Join(files, ", ")
-			if len(primary.sliced.Touched) > len(files) {
-				line += fmt.Sprintf(" (+%d more)", len(primary.sliced.Touched)-len(files))
-			}
-			safeTouched := clipUTF8Bytes(neutralizeTransmuteText(line), min(220, innerBudget/4))
-			if safeTouched != "" && inner.Len()+len(safeTouched)+2 <= innerBudget {
-				inner.WriteString(safeTouched)
+
+		if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
+			driftLine := "Working-tree drift on disk since turn (re-read before editing): " + strings.Join(drifted, ", ")
+			safeDrift := clipUTF8Bytes(neutralizeTransmuteText(driftLine), min(200, (innerBudget-inner.Len())/4))
+			if safeDrift != "" && inner.Len()+len(safeDrift)+2 <= innerBudget {
+				inner.WriteString(safeDrift)
 				inner.WriteString("\n\n")
 			}
 		}
-	}
 
-	if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
-		driftLine := "Working-tree drift on disk since turn (re-read before editing): " + strings.Join(drifted, ", ")
-		safeDrift := clipUTF8Bytes(neutralizeTransmuteText(driftLine), min(200, (innerBudget-inner.Len())/4))
-		if safeDrift != "" && inner.Len()+len(safeDrift)+2 <= innerBudget {
-			inner.WriteString(safeDrift)
-			inner.WriteString("\n\n")
-		}
-	}
-
-	maxLedger := 3
-	if pointerMode {
-		maxLedger = 2
-	}
-	if deadEnds := extractDeadEndLedger(pol, dirCache, sources, maxLedger); len(deadEnds) > 0 && innerBudget-inner.Len() >= 180 {
-		ledgerCap := min(320, (innerBudget-inner.Len())/4)
+		maxLedger := 3
 		if pointerMode {
-			ledgerCap = min(200, (innerBudget-inner.Len())/4)
+			maxLedger = 2
 		}
-		var lb strings.Builder
-		lb.WriteString("## Dead Ends\n")
-		for _, de := range deadEnds {
-			if lb.Len()+len(de)+2 > ledgerCap {
-				break
+		if deadEnds := extractDeadEndLedger(pol, dirCache, sources, maxLedger); len(deadEnds) > 0 && innerBudget-inner.Len() >= 180 {
+			ledgerCap := min(320, (innerBudget-inner.Len())/4)
+			if pointerMode {
+				ledgerCap = min(200, (innerBudget-inner.Len())/4)
 			}
-			lb.WriteString(de)
-			lb.WriteByte('\n')
+			var lb strings.Builder
+			lb.WriteString("## Dead Ends\n")
+			for _, de := range deadEnds {
+				if lb.Len()+len(de)+2 > ledgerCap {
+					break
+				}
+				lb.WriteString(de)
+				lb.WriteByte('\n')
+			}
+			if lb.Len() > len("## Dead Ends\n") && inner.Len()+lb.Len()+1 <= innerBudget {
+				inner.WriteString(lb.String())
+				inner.WriteByte('\n')
+			}
 		}
-		if lb.Len() > len("## Dead Ends\n") && inner.Len()+lb.Len()+1 <= innerBudget {
-			inner.WriteString(lb.String())
-			inner.WriteByte('\n')
-		}
-	}
 
-	if len(sources) == 1 {
-		writeSingleSessionInner(&inner, pol, dirCache, primary, innerBudget, tailTurns, pointerMode)
-	} else {
-		writeMergedSessionsInner(&inner, sources, sharedTurns, innerBudget, tailTurns)
+		if len(sources) == 1 {
+			writeSingleSessionInner(&inner, pol, dirCache, primary, innerBudget, tailTurns, pointerMode)
+		} else {
+			writeMergedSessionsInner(&inner, sources, sharedTurns, innerBudget, tailTurns)
+			if webRefs := collectDedupedWebSources(sources, 6); len(webRefs) > 0 {
+				if rem := innerBudget - inner.Len(); rem >= 120 {
+					if sb := formatKeySourcesMarkdown(webRefs, min(500, rem)); sb != "" && inner.Len()+len(sb) <= innerBudget {
+						inner.WriteString(sb)
+					}
+				}
+			}
+		}
 	}
 
 	var out strings.Builder
@@ -2247,14 +2312,35 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 
 	launcherMode := strings.ToLower(strings.TrimSpace(req.Launcher))
 	switch launcherMode {
-	case "", "auto", "herdr", "terminal":
+	case "", "auto", "herdr", "terminal", "t3":
 	default:
 		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("invalid launcher %q", req.Launcher)
 	}
 
-	canonTarget, shortBin, _, ok := TransmuteTargetArgv(req.To, "seed")
-	if !ok {
-		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("unsupported transmute target %q", req.To)
+	normMode, modeErr := NormalizeTransmuteMode(req.Mode)
+	if modeErr != nil {
+		return OpenResponse{}, http.StatusBadRequest, modeErr
+	}
+
+	rawTo := strings.TrimSpace(req.To)
+	if launcherMode == "t3" && rawTo == "" {
+		rawTo = "t3"
+	}
+	canonTarget := NormalizeTransmuteTarget(rawTo)
+	shortBin := "t3"
+	if canonTarget == "t3" {
+		if launcherMode == "" || launcherMode == "auto" {
+			launcherMode = "t3"
+		}
+		if launcherMode != "t3" {
+			return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("transmute target %q requires launcher t3, not %q", canonTarget, launcherMode)
+		}
+	} else {
+		var ok bool
+		canonTarget, shortBin, _, ok = TransmuteTargetArgv(rawTo, "seed")
+		if !ok {
+			return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("unsupported transmute target %q", req.To)
+		}
 	}
 
 	if len(req.IDs)+len(req.Items) > maxBucketIDs {
@@ -2358,7 +2444,8 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		}
 	}
 
-	if len(sources) == 1 &&
+	if launcherMode != "t3" &&
+		len(sources) == 1 &&
 		sources[0].atTurn <= 0 &&
 		strings.TrimSpace(req.Goal) == "" &&
 		!req.Fresh &&
@@ -2431,6 +2518,7 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		Goal:           req.Goal,
 		MergeSources:   mergeSources,
 		Fresh:          req.Fresh,
+		Mode:           normMode,
 	}
 	spinePath, spineErr := WriteTransmuteSpineFile(primary.full, opts)
 	if spineErr == nil && spinePath != "" {
@@ -2438,11 +2526,20 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	}
 
 	seed := BuildTransmuteSeed(primary.full, opts)
-	_, _, argv, _ := TransmuteTargetArgv(canonTarget, seed)
-	agentKind, agentArgs, _ := TransmuteHerdrAgent(canonTarget, seed)
+	var argv []string
+	var agentKind string
+	var agentArgs []string
+	if launcherMode != "t3" {
+		_, _, argv, _ = TransmuteTargetArgv(canonTarget, seed)
+		agentKind, agentArgs, _ = TransmuteHerdrAgent(canonTarget, seed)
+	}
 
 	workDir := ""
+	sessionProject := ""
 	for _, src := range sources {
+		if sessionProject == "" && strings.TrimSpace(src.full.Project) != "" {
+			sessionProject = strings.TrimSpace(src.full.Project)
+		}
 		if src.info.WorkDir != "" {
 			workDir = src.info.WorkDir
 			break
@@ -2458,28 +2555,52 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	}
 
 	title := fmt.Sprintf("deja: %s %s -> %s", primary.ent.meta.Harness, digest.Short(primary.ent.meta.ID), shortBin)
-	if len(sources) > 1 {
+	explicitTitle := false
+	if launcherMode == "t3" {
+		if t := strings.TrimSpace(req.T3Title); t != "" {
+			title = t
+			explicitTitle = true
+		} else if len(sources) > 1 {
+			if g := cleanSingleLine(req.Goal); g != "" {
+				title = clipRunes(g, 80)
+			} else {
+				title = fmt.Sprintf("synth: %d sessions", len(sources))
+			}
+		} else if t := cleanSingleLine(primary.full.Title); t != "" {
+			title = clipRunes(t, 80)
+		} else {
+			title = fmt.Sprintf("%s %s", primary.ent.meta.Harness, digest.Short(primary.ent.meta.ID))
+		}
+	} else if len(sources) > 1 {
 		title = fmt.Sprintf("deja: merge %d sessions -> %s", len(sources), shortBin)
 	} else if primary.atTurn > 0 {
 		title = fmt.Sprintf("deja: %s %s@T%d -> %s", primary.ent.meta.Harness, digest.Short(primary.ent.meta.ID), primary.atTurn, shortBin)
 	}
 
 	spec := LaunchSpec{
-		Harness:     primary.ent.meta.Harness,
-		ID:          primary.ent.meta.ID,
-		ShortID:     primary.ent.shortID,
-		Target:      "transmute",
-		Launcher:    launcherMode,
-		WorkDir:     workDir,
-		Argv:        argv,
-		AgentKind:   agentKind,
-		AgentArgs:   agentArgs,
-		Title:       title,
-		SpinePath:   spinePath,
-		WebURL:      primary.info.WebURL,
-		PointerPath: primary.pointerPath,
-		URI:         primary.uri,
-		Count:       len(sources),
+		Harness:       primary.ent.meta.Harness,
+		ID:            primary.ent.meta.ID,
+		ShortID:       primary.ent.shortID,
+		Target:        "transmute",
+		Launcher:      launcherMode,
+		WorkDir:       workDir,
+		Project:       sessionProject,
+		Argv:          argv,
+		AgentKind:     agentKind,
+		AgentArgs:     agentArgs,
+		Seed:          seed,
+		Title:         title,
+		ExplicitTitle: explicitTitle,
+		T3Project:     strings.TrimSpace(req.T3Project),
+		T3Worktree:    strings.TrimSpace(req.T3Worktree),
+		T3Branch:      strings.TrimSpace(req.T3Branch),
+		T3Provider:    strings.TrimSpace(req.T3Provider),
+		T3Model:       strings.TrimSpace(req.T3Model),
+		SpinePath:     spinePath,
+		WebURL:        primary.info.WebURL,
+		PointerPath:   primary.pointerPath,
+		URI:           primary.uri,
+		Count:         len(sources),
 	}
 
 	launcher := e.cfg.Launcher
@@ -2492,7 +2613,7 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 	}
 	resp.OK = true
 	resp.Action = "transmuted"
-	if resp.Target != "herdr" {
+	if resp.Target != "herdr" && resp.Target != "t3" {
 		resp.Target = "transmute"
 	}
 	if resp.Label == "" || resp.Label == "opened in st" {

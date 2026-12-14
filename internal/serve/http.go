@@ -345,6 +345,8 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			IncludeSpawned: parseQueryBool(q.Get("include_spawned")),
 		}
 		writeJSONRequest(w, r, http.StatusOK, e.Topics(req), isHead)
+	case "/api/t3/projects":
+		writeJSONRequest(w, r, http.StatusOK, ListT3Projects(), isHead)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found", isHead)
 	}

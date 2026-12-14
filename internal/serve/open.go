@@ -895,6 +895,7 @@ type DesktopLauncher struct {
 	gbSocket    func() string
 	herdrSocket func() string
 	copyBucket  func(goos, uriList, pointerPath string, env []string) bool
+	runT3       func(ctx context.Context, bin string, args []string, stdin string, env []string) ([]byte, []byte, error)
 	goos        string
 }
 
@@ -1026,6 +1027,9 @@ func (l *DesktopLauncher) Launch(ctx context.Context, spec LaunchSpec) (OpenResp
 		return l.launchTerminal(spec)
 	case "transmute":
 		launcherMode := strings.ToLower(strings.TrimSpace(spec.Launcher))
+		if launcherMode == "t3" {
+			return l.launchT3(ctx, spec)
+		}
 		if launcherMode != "terminal" && spec.AgentKind != "" && l.herdrSocket != nil {
 			if sock := l.herdrSocket(); sock != "" {
 				resp, err := l.spawnViaHerdr(ctx, sock, spec)

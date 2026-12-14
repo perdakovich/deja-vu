@@ -239,7 +239,9 @@ var (
 	transmuteFlags = []string{
 		"--to", "--project", "--harness", "--exec",
 		"--at-turn", "--merge", "--goal", "--spine-file",
-		"--herdr", "--launcher", "--fresh",
+		"--herdr", "--t3", "--launcher", "--fresh",
+		"--mode", "--t3-project", "--worktree", "--branch",
+		"--provider", "--model", "--title", "--json",
 	}
 	statusFlags = []string{"--json", "--harness"}
 	trailFlags  = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}
