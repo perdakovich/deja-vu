@@ -4198,6 +4198,26 @@ func TestInstallAntigravityPluginRulesAndPreservesUserEdits(t *testing.T) {
 		t.Fatalf("installed rules/AGENTS.md mismatch:\ngot:\n%s\nwant:\n%s", got, antigravityPluginRules)
 	}
 
+	// If an older install placed a plugin-bundled deja-history skill, reinstalling
+	// the plugin must keep it synced with skillBody so it never drifts behind ~/.agents/skills.
+	pluginSkillPath := filepath.Join(dir, "skills", "deja-history", "SKILL.md")
+	if mkErr := os.MkdirAll(filepath.Dir(pluginSkillPath), 0o755); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if werr := os.WriteFile(pluginSkillPath, []byte("---\nname: deja-history\n---\nold stale skill\n"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	if _, err := installAntigravityPlugin("/usr/local/bin/deja", false); err != nil {
+		t.Fatal(err)
+	}
+	gotSkill, sErr := os.ReadFile(pluginSkillPath)
+	if sErr != nil {
+		t.Fatal(sErr)
+	}
+	if string(gotSkill) != skillFile(skillBody) {
+		t.Fatalf("plugin-bundled SKILL.md was not upgraded on reinstall")
+	}
+
 	for i, old := range retiredAntigravityPluginRules {
 		if err := os.WriteFile(rulesPath, []byte(old), 0o644); err != nil {
 			t.Fatal(err)
