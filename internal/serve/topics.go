@@ -9,6 +9,9 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/sources"
 )
 
 type parsedTopic struct {
@@ -92,34 +95,137 @@ func isIgnoredTopicFile(name string) bool {
 		low == "index.md"
 }
 
+func isDisabledTopicsDirEntry(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "off", "none", "0", "false":
+		return true
+	}
+	return false
+}
+
+func isDuplicateFileInfo(seen []os.FileInfo, cand os.FileInfo) bool {
+	for _, prev := range seen {
+		if os.SameFile(prev, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitTopicsDirs(raw string) []string {
+	if isDisabledTopicsDirEntry(raw) {
+		return nil
+	}
+	parts := filepath.SplitList(raw)
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts)*2)
+	var seenInfos []os.FileInfo
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if isDisabledTopicsDirEntry(part) {
+			continue
+		}
+		clean := filepath.Clean(part)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		canon := clean
+		if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+			canon = filepath.Clean(resolved)
+		}
+		if seen[canon] {
+			continue
+		}
+		if fi, statErr := os.Stat(clean); statErr == nil && fi.IsDir() {
+			if isDuplicateFileInfo(seenInfos, fi) {
+				continue
+			}
+			seenInfos = append(seenInfos, fi)
+		}
+		seen[clean] = true
+		seen[canon] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+func topicDirAllowedForServe(pol policy.Policy, d string, dirCache map[string]string) bool {
+	root := sources.RepoRoot(d)
+	proj := ""
+	if root != "" {
+		proj = sources.RepoMemoryProject(root)
+	}
+	if pol.IgnoredCached(d, "", proj, dirCache) {
+		return false
+	}
+	if root != "" {
+		if pol.IgnoredCached(root, "", proj, dirCache) || !pol.Allows(policy.ActivationSearch, proj) {
+			return false
+		}
+	}
+	if realDir, evalErr := filepath.EvalSymlinks(d); evalErr == nil && realDir != "" && realDir != d {
+		realRoot := sources.RepoRoot(realDir)
+		realProj := ""
+		if realRoot != "" {
+			realProj = sources.RepoMemoryProject(realRoot)
+		}
+		if pol.IgnoredCached(realDir, "", realProj, dirCache) {
+			return false
+		}
+		if realRoot != "" && realRoot != root {
+			if pol.IgnoredCached(realRoot, "", realProj, dirCache) || !pol.Allows(policy.ActivationSearch, realProj) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func loadTopics(dir string) []parsedTopic {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	dirs := splitTopicsDirs(dir)
+	if len(dirs) == 0 {
 		return nil
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	pol := policy.Load()
+	dirCache := make(map[string]string, len(dirs)*2)
+	var topics []parsedTopic
+	seenSlugs := make(map[string]bool)
+	anyReadable := false
+	for _, d := range dirs {
+		if !topicDirAllowedForServe(pol, d, dirCache) {
+			continue
+		}
+		entries, readDirErr := os.ReadDir(d)
+		if readDirErr != nil {
+			continue
+		}
+		anyReadable = true
+		for _, de := range entries {
+			name := de.Name()
+			if de.IsDir() || isIgnoredTopicFile(name) {
+				continue
+			}
+			fi, infoErr := de.Info()
+			if infoErr != nil {
+				continue
+			}
+			b, readFileErr := os.ReadFile(filepath.Join(d, name))
+			if readFileErr != nil {
+				continue
+			}
+			pt := parseTopicMarkdown(strings.TrimSuffix(name, filepath.Ext(name)), string(b), fi.ModTime())
+			if pt.slug == "" || seenSlugs[pt.slug] {
+				continue
+			}
+			seenSlugs[pt.slug] = true
+			topics = append(topics, pt)
+		}
+	}
+	if !anyReadable {
 		return nil
 	}
-	topics := make([]parsedTopic, 0, len(entries))
-	for _, de := range entries {
-		name := de.Name()
-		if de.IsDir() || isIgnoredTopicFile(name) {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		fi, err := de.Info()
-		if err != nil {
-			continue
-		}
-		b, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
-		t := parseTopicMarkdown(strings.TrimSuffix(name, filepath.Ext(name)), string(b), fi.ModTime())
-		if t.slug != "" {
-			topics = append(topics, t)
-		}
+	if topics == nil {
+		return []parsedTopic{}
 	}
 	slices.SortFunc(topics, func(a, b parsedTopic) int {
 		return strings.Compare(a.slug, b.slug)

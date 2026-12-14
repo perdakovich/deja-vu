@@ -639,3 +639,246 @@ Updated: ` + cardUpdated + `
 		t.Fatalf("non-git dir must produce empty staleness tag, got %q", tag)
 	}
 }
+
+func TestWikiTopicCardMultiDirSiblingDiscoveryAndPolicyGates(t *testing.T) {
+	tmp := hermeticEnv(t)
+	dir := filepath.Join(tmp, "index.db")
+	t.Setenv("DEJA_INDEX_DIR", dir)
+
+	sep := string(os.PathListSeparator)
+	promptRun := func(sessID, cwd, text string) string {
+		t.Helper()
+		payload := fmt.Sprintf(`{"prompt":%q,"session_id":%q,"cwd":%q}`, text, sessID, cwd)
+		var out strings.Builder
+		if err := runHookPrompt(dir, strings.NewReader(payload), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	makeRepoFile := func(baseDir, repoName, rel, body string) (string, string) {
+		t.Helper()
+		repoRoot := filepath.Join(baseDir, repoName)
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return repoRoot, full
+	}
+
+	// (a) filepath.SplitList multi-dir DEJA_TOPIC_CARDS_DIR & DEJA_TOPICS_DIR (first dir wins on duplicate slug).
+	dir1 := filepath.Join(tmp, "split-dir-1")
+	dir2 := filepath.Join(tmp, "split-dir-2")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apinetDir1 := `# TOPIC: apinet
+
+Topic: apinet
+Board: #apinet
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Primary Dir1 Apinet Rule**: Validate upstream mTLS in ` + "`cmd/relay/main.go`" + `.
+`
+	apinetDir2 := `# TOPIC: apinet
+
+Topic: apinet
+Board: #apinet-old
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Shadowed Dir2 Apinet Rule**: Obsolete fallback rule in ` + "`cmd/relay/main.go`" + `.
+`
+	phasmaDir2 := `# TOPIC: phasma
+
+Topic: phasma
+Board: #phasma
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **MultiDir Phasma Rule**: Never mutate GeoHub in ` + "`smartsub/sub.py`" + `.
+`
+	if err := os.WriteFile(filepath.Join(dir1, "apinet.md"), []byte(apinetDir1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "apinet.md"), []byte(apinetDir2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	phasmaCardFile := filepath.Join(dir2, "phasma.md")
+	if err := os.WriteFile(phasmaCardFile, []byte(phasmaDir2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	envRepos := filepath.Join(tmp, "env-repos")
+	apinetEnvRoot, apinetEnvFile := makeRepoFile(envRepos, "apinet-core", "cmd/relay/main.go", "package main\n")
+	phasmaEnvRoot, phasmaEnvFile := makeRepoFile(envRepos, "phasma-core", "smartsub/sub.py", "def run():\n    return 0\n")
+
+	multiEnv := dir1 + sep + "  " + dir2 + "  " + sep + "off"
+	t.Setenv(envTopicCardsDir, multiEnv)
+
+	outEnvApinet := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-mdir-1","cwd":%q}`, apinetEnvFile, apinetEnvRoot))
+	if !strings.Contains(outEnvApinet, "Primary Dir1 Apinet Rule") || strings.Contains(outEnvApinet, "Shadowed Dir2 Apinet Rule") {
+		t.Fatalf("expected dir1 to win duplicate apinet.md in DEJA_TOPIC_CARDS_DIR, got:\n%s", outEnvApinet)
+	}
+	outEnvPhasma := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-mdir-2","cwd":%q}`, phasmaEnvFile, phasmaEnvRoot))
+	if !strings.Contains(outEnvPhasma, "in wiki/topics/phasma.md [Board: #phasma]: [C3] MultiDir Phasma Rule") {
+		t.Fatalf("expected phasma.md from second DEJA_TOPIC_CARDS_DIR entry, got:\n%s", outEnvPhasma)
+	}
+	if promptPhasma := promptRun("sess-mdir-p1", phasmaEnvRoot, "топик phasma"); !strings.Contains(promptPhasma, "topic wiki/topics/phasma.md [Board: #phasma]: [C3] MultiDir Phasma Rule") {
+		t.Fatalf("expected prompt hook to resolve phasma.md from second DEJA_TOPIC_CARDS_DIR entry, got:\n%s", promptPhasma)
+	}
+	// Self-match guard when reading a card inside the second configured DEJA_TOPIC_CARDS_DIR directory.
+	if selfOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-mdir-self","cwd":%q}`, phasmaCardFile, phasmaEnvRoot)); selfOut != "" {
+		t.Fatalf("expected self-match guard on DEJA_TOPIC_CARDS_DIR card read, got:\n%s", selfOut)
+	}
+
+	// Verify DEJA_TOPICS_DIR also supports filepath.SplitList when DEJA_TOPIC_CARDS_DIR is unset.
+	if err := os.Unsetenv(envTopicCardsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envTopicsDir, multiEnv)
+	outTopicsEnvPhasma := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-mdir-3","cwd":%q}`, phasmaEnvFile, phasmaEnvRoot))
+	if !strings.Contains(outTopicsEnvPhasma, "MultiDir Phasma Rule") {
+		t.Fatalf("expected DEJA_TOPICS_DIR multi-dir fallback to resolve phasma.md, got:\n%s", outTopicsEnvPhasma)
+	}
+	if err := os.Unsetenv(envTopicsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b) Sibling-repo filepath.Dir(activeRepoRoot)/*/wiki/topics cross-repo resolution without env vars or ~/Projects.
+	forgeOrg := filepath.Join(tmp, "custom-src", "forge-host", "team")
+	sibApinetCore, sibRelayFile := makeRepoFile(forgeOrg, "apinet-core", "cmd/relay/main.go", "package main\n")
+	sibApinetOps, sibCardFile := makeRepoFile(forgeOrg, "apinet-ops", "wiki/topics/apinet.md", `# TOPIC: apinet
+
+Topic: apinet
+Board: #apinet
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Sibling Apinet Ops Guard**: Keep `+"`cmd/relay/main.go`"+` zero-downtime during reload.
+`)
+	_ = sibApinetOps
+	sibBillingRoot, sibBillingFile := makeRepoFile(forgeOrg, "billing-service", "cmd/server/main.go", "package main\n")
+
+	sibFileOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-sib-1","cwd":%q}`, sibRelayFile, sibApinetCore))
+	if !strings.Contains(sibFileOut, "in wiki/topics/apinet.md [Board: #apinet]: [C3] Sibling Apinet Ops Guard") {
+		t.Fatalf("expected apinet-core file touch to discover sibling apinet-ops/wiki/topics/apinet.md, got:\n%s", sibFileOut)
+	}
+	sibPromptOut := promptRun("sess-sib-p1", sibApinetCore, "топик apinet")
+	if !strings.Contains(sibPromptOut, "topic wiki/topics/apinet.md [Board: #apinet]: [C3] Sibling Apinet Ops Guard") {
+		t.Fatalf("expected apinet-core prompt hook to discover sibling apinet-ops/wiki/topics/apinet.md, got:\n%s", sibPromptOut)
+	}
+	// Cross-repo self-match guard: reading apinet-ops/wiki/topics/apinet.md from cwd=apinet-core stays silent.
+	if sibSelf := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-sib-self","cwd":%q}`, sibCardFile, sibApinetCore)); sibSelf != "" {
+		t.Fatalf("expected cross-repo self-match guard on sibling wiki/topics/apinet.md, got:\n%s", sibSelf)
+	}
+	// Unrelated sibling repo must not leak apinet.md.
+	if leakOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-sib-leak","cwd":%q}`, sibBillingFile, sibBillingRoot)); strings.Contains(leakOut, "wiki/topics/") {
+		t.Fatalf("unrelated sibling repo leaked apinet.md:\n%s", leakOut)
+	}
+
+	// In-repo <activeRepoRoot>/wiki/topics takes precedence over sibling dirs while still falling back for unmigrated/sibling cards.
+	localTopics := filepath.Join(sibApinetCore, "wiki", "topics")
+	if err := os.MkdirAll(localTopics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localRelayCard := `# TOPIC: relay
+
+Topic: relay
+Board: #apinet-local
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **In-Repo Relay Queue Law**: Bound queue capacity in ` + "`cmd/relay/queue.go`" + `.
+`
+	if err := os.WriteFile(filepath.Join(localTopics, "relay.md"), []byte(localRelayCard), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localQueueFile := filepath.Join(sibApinetCore, "cmd", "relay", "queue.go")
+	if err := os.WriteFile(localQueueFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inRepoOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-sib-inrepo","cwd":%q}`, localQueueFile, sibApinetCore))
+	if !strings.Contains(inRepoOut, "in wiki/topics/relay.md [Board: #apinet-local]: [C3] In-Repo Relay Queue Law") {
+		t.Fatalf("expected in-repo wiki/topics/relay.md to take precedence, got:\n%s", inRepoOut)
+	}
+	fallbackPromptOut := promptRun("sess-sib-fb-prompt", sibApinetCore, "топик apinet")
+	if !strings.Contains(fallbackPromptOut, "topic wiki/topics/apinet.md [Board: #apinet]: [C3] Sibling Apinet Ops Guard") {
+		t.Fatalf("expected prompt hook to fall back to sibling apinet-ops even when in-repo wiki/topics exists, got:\n%s", fallbackPromptOut)
+	}
+
+	// (c) Policy gate blocking an ignored sibling repo's topics dir (and symlinked ignored vault).
+	sibPhasmaCore, sibPhasmaFile := makeRepoFile(forgeOrg, "phasma-core", "cmd/node/main.go", "package main\n")
+	_, _ = makeRepoFile(forgeOrg, "phasma-ops", "wiki/topics/phasma.md", `# TOPIC: phasma
+
+Topic: phasma
+Board: #phasma
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Private Phasma Sibling Rule**: Rotate donor keys atomically in `+"`cmd/node/main.go`"+`.
+`)
+	allowedBefore := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-pol-before","cwd":%q}`, sibPhasmaFile, sibPhasmaCore))
+	if !strings.Contains(allowedBefore, "Private Phasma Sibling Rule") {
+		t.Fatalf("expected phasma-ops sibling card before policy ignore, got:\n%s", allowedBefore)
+	}
+
+	// Same-named card in an earlier alphabetical sibling (apinet-core/wiki/topics/relay.md)
+	// that does NOT match zeta-core must not poison seenCards and shadow zeta-ops/wiki/topics/relay.md.
+	sibZetaCore, sibZetaRelayFile := makeRepoFile(forgeOrg, "zeta-core", "cmd/relay/queue.go", "package main\n")
+	_, _ = makeRepoFile(forgeOrg, "zeta-ops", "wiki/topics/relay.md", `# TOPIC: relay
+
+Topic: relay
+Board: #zeta-relay
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Zeta Relay Law**: Preserve relay ordering in `+"`cmd/relay/queue.go`"+`.
+
+## 4. Connections & Canonical Pointers (C4)
+- [queue.go](file://`+filepath.ToSlash(sibZetaRelayFile)+`)
+`)
+	relayCrossOut := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-seen-cards-relay","cwd":%q}`, sibZetaRelayFile, sibZetaCore))
+	if !strings.Contains(relayCrossOut, "Zeta Relay Law") {
+		t.Fatalf("earlier non-matching sibling relay.md poisoned seenCards for zeta-core:\n%s", relayCrossOut)
+	}
+
+	policyPath := filepath.Join(tmp, "policy.json")
+	if err := os.WriteFile(policyPath, []byte(`{"ignore":["*phasma-ops*","*secret-vault*"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", policyPath)
+
+	if blockedFile := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-pol-after-file","cwd":%q}`, sibPhasmaFile, sibPhasmaCore)); strings.Contains(blockedFile, "wiki/topics/") {
+		t.Fatalf("policy ignore failed to block ignored sibling repo phasma-ops on file touch:\n%s", blockedFile)
+	}
+	if blockedPrompt := promptRun("sess-pol-after-prompt", sibPhasmaCore, "топик phasma"); strings.Contains(blockedPrompt, "wiki/topics/") {
+		t.Fatalf("policy ignore failed to block ignored sibling repo phasma-ops on prompt hook:\n%s", blockedPrompt)
+	}
+
+	// Symlinked sibling topics dir pointing into an ignored vault must also be blocked.
+	vaultTopics := filepath.Join(tmp, "secret-vault", "topics")
+	if err := os.MkdirAll(vaultTopics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultTopics, "korol.md"), []byte("# TOPIC: korol\nTopic: korol\nBoard: #infra\n\n## 3. Constraints (C3)\n1. **Vault Secret Rule**: Must stay blocked.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sibKorolCore, sibKorolFile := makeRepoFile(forgeOrg, "korol-core", "cmd/agent/main.go", "package main\n")
+	sibKorolOps := filepath.Join(forgeOrg, "korol-ops")
+	if err := os.MkdirAll(filepath.Join(sibKorolOps, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sibKorolOps, "wiki"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if symlinkErr := os.Symlink(vaultTopics, filepath.Join(sibKorolOps, "wiki", "topics")); symlinkErr == nil {
+		if blockedSymFile := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-pol-sym-file","cwd":%q}`, sibKorolFile, sibKorolCore)); strings.Contains(blockedSymFile, "wiki/topics/") {
+			t.Fatalf("symlink ignore gate failed to block symlinked vault topics on file touch:\n%s", blockedSymFile)
+		}
+		if blockedSymPrompt := promptRun("sess-pol-sym-prompt", sibKorolCore, "топик korol"); strings.Contains(blockedSymPrompt, "wiki/topics/") {
+			t.Fatalf("symlink ignore gate failed to block symlinked vault topics on prompt hook:\n%s", blockedSymPrompt)
+		}
+	}
+}

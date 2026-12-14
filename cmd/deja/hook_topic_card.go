@@ -46,34 +46,216 @@ func stripTopicFactSuffix(tail string) string {
 	return tail[:len(wikiTopicLabelPrefix)+cut]
 }
 
-// resolveSharedTopicCardsDir locates the fallback shared 5C wiki/topics
-// directory for repositories without a local wiki/topics/ folder.
-func resolveSharedTopicCardsDir() string {
-	if env, ok := os.LookupEnv(envTopicCardsDir); ok {
-		if isDisabledDirSetting(env) {
-			return ""
+func hasSameFileInfo(seen []os.FileInfo, cand os.FileInfo) bool {
+	for _, prev := range seen {
+		if os.SameFile(prev, cand) {
+			return true
 		}
-		return existingDir(strings.TrimSpace(env))
+	}
+	return false
+}
+
+type topicDirCollector struct {
+	dirs      []string
+	seen      map[string]bool
+	seenInfos []os.FileInfo
+}
+
+func newTopicDirCollector() *topicDirCollector {
+	return &topicDirCollector{
+		seen: make(map[string]bool, 8),
+	}
+}
+
+func (c *topicDirCollector) exclude(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	clean := filepath.Clean(p)
+	c.seen[clean] = true
+	if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+		c.seen[filepath.Clean(resolved)] = true
+	}
+	if fi, statErr := os.Stat(clean); statErr == nil && fi.IsDir() {
+		c.seenInfos = append(c.seenInfos, fi)
+	}
+}
+
+func (c *topicDirCollector) addExisting(p string) {
+	dir := existingDir(strings.TrimSpace(p))
+	if dir == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	if c.seen[clean] {
+		return
+	}
+	canon := clean
+	if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+		canon = filepath.Clean(resolved)
+	}
+	if c.seen[canon] {
+		return
+	}
+	fi, statErr := os.Stat(clean)
+	if statErr != nil || !fi.IsDir() {
+		return
+	}
+	if hasSameFileInfo(c.seenInfos, fi) {
+		return
+	}
+	c.seen[clean] = true
+	c.seen[canon] = true
+	c.seenInfos = append(c.seenInfos, fi)
+	c.dirs = append(c.dirs, clean)
+}
+
+func addSiblingWikiTopicsDirs(col *topicDirCollector, parentDir string, preferBeanp bool) {
+	if strings.TrimSpace(parentDir) == "" {
+		return
+	}
+	if preferBeanp {
+		col.addExisting(filepath.Join(parentDir, "beanp", "wiki", "topics"))
+	}
+	entries, readErr := os.ReadDir(parentDir)
+	if readErr != nil {
+		return
+	}
+	for _, wantRealDir := range []bool{true, false} {
+		for i, de := range entries {
+			if i >= 128 {
+				break
+			}
+			name := de.Name()
+			if strings.HasPrefix(name, ".") || de.IsDir() != wantRealDir {
+				continue
+			}
+			if !wantRealDir && de.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			col.addExisting(filepath.Join(parentDir, name, "wiki", "topics"))
+		}
+	}
+}
+
+func addGoSrcHostSiblingWikiTopicsDirs(col *topicDirCollector, srcDir string) {
+	hostEntries, hostErr := os.ReadDir(srcDir)
+	if hostErr != nil {
+		return
+	}
+	var orgDirs []string
+	for i, hostDE := range hostEntries {
+		if i >= 32 {
+			break
+		}
+		hostName := hostDE.Name()
+		if strings.HasPrefix(hostName, ".") || !strings.Contains(hostName, ".") {
+			continue
+		}
+		hostPath := filepath.Join(srcDir, hostName)
+		orgEntries, orgErr := os.ReadDir(hostPath)
+		if orgErr != nil {
+			continue
+		}
+		for j, orgDE := range orgEntries {
+			if j >= 32 {
+				break
+			}
+			orgName := orgDE.Name()
+			if strings.HasPrefix(orgName, ".") {
+				continue
+			}
+			orgDirs = append(orgDirs, filepath.Join(hostPath, orgName))
+		}
+	}
+	for _, orgDir := range orgDirs {
+		col.addExisting(filepath.Join(orgDir, "beanp", "wiki", "topics"))
+	}
+	for _, orgDir := range orgDirs {
+		addSiblingWikiTopicsDirs(col, orgDir, false)
+	}
+}
+
+func splitExistingTopicCardsDirs(raw string) []string {
+	if isDisabledDirSetting(raw) {
+		return nil
+	}
+	col := newTopicDirCollector()
+	for _, part := range filepath.SplitList(raw) {
+		trimmed := strings.TrimSpace(part)
+		if isDisabledDirSetting(trimmed) {
+			continue
+		}
+		col.addExisting(trimmed)
+	}
+	return col.dirs
+}
+
+// resolveSharedTopicCardsDirs locates fallback shared and sibling 5C
+// wiki/topics directories in priority order, deduplicated by canonical path
+// and inode identity.
+func resolveSharedTopicCardsDirs(activeRepoRoot string) []string {
+	if env, ok := os.LookupEnv(envTopicCardsDir); ok {
+		return splitExistingTopicCardsDirs(env)
 	}
 	if env, ok := os.LookupEnv(envTopicsDir); ok {
-		if isDisabledDirSetting(env) {
-			return ""
-		}
-		return existingDir(strings.TrimSpace(env))
+		return splitExistingTopicCardsDirs(env)
 	}
+	col := newTopicDirCollector()
 	home := strings.TrimSpace(sources.Home())
-	if home == "" {
+	cleanHome := ""
+	if home != "" {
+		cleanHome = filepath.Clean(home)
+	}
+	cleanTmp := filepath.Clean(os.TempDir())
+	if trimmedRoot := strings.TrimSpace(activeRepoRoot); trimmedRoot != "" {
+		cleanRoot := filepath.Clean(trimmedRoot)
+		col.exclude(filepath.Join(cleanRoot, "wiki", "topics"))
+		parent := filepath.Clean(filepath.Dir(cleanRoot))
+		skipBroadParent := parent == "" || parent == "." || parent == cleanRoot ||
+			parent == string(filepath.Separator) || parent == filepath.Dir(parent) ||
+			parent == cleanTmp || (cleanHome != "" && (parent == cleanHome || parent == filepath.Dir(cleanHome)))
+		if !skipBroadParent {
+			addSiblingWikiTopicsDirs(col, parent, false)
+		}
+	}
+	if home != "" {
+		addSiblingWikiTopicsDirs(col, filepath.Join(home, "Projects"), true)
+		addGoSrcHostSiblingWikiTopicsDirs(col, filepath.Join(home, "src"))
+	}
+	return col.dirs
+}
+
+// resolveSharedTopicCardsDir locates the highest-priority fallback shared 5C
+// wiki/topics directory for repositories without a local wiki/topics/ folder.
+func resolveSharedTopicCardsDir() string {
+	dirs := resolveSharedTopicCardsDirs("")
+	if len(dirs) == 0 {
 		return ""
 	}
-	for _, cand := range []string{
-		filepath.Join(home, "Projects", "beanp", "wiki", "topics"),
-		filepath.Join(home, "src", "phorge.lan", "source", "beanp", "wiki", "topics"),
-	} {
-		if dir := existingDir(cand); dir != "" {
-			return dir
-		}
+	return dirs[0]
+}
+
+func isFileInsideDir(absFile, dir string) bool {
+	if absFile == "" || dir == "" {
+		return false
 	}
-	return ""
+	checkRel := func(f, d string) bool {
+		r, relErr := filepath.Rel(d, f)
+		return relErr == nil && r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
+	}
+	cleanFile := filepath.Clean(absFile)
+	cleanDir := filepath.Clean(dir)
+	if checkRel(cleanFile, cleanDir) {
+		return true
+	}
+	realFile, fErr := filepath.EvalSymlinks(cleanFile)
+	realDir, dErr := filepath.EvalSymlinks(cleanDir)
+	if fErr == nil && dErr == nil && realFile != "" && realDir != "" {
+		return checkRel(filepath.Clean(realFile), filepath.Clean(realDir))
+	}
+	return false
 }
 
 // wikiTopicDecisionForFile resolves <repo>/wiki/topics/<slug>.md for path and
@@ -92,8 +274,18 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 		if fileRoot := sources.RepoRoot(filepath.Dir(filepath.Clean(path))); fileRoot != "" {
 			root = fileRoot
 		}
+	} else if cwd != "" {
+		candAbs := filepath.Clean(filepath.Join(cwd, path))
+		if fi, statErr := os.Stat(candAbs); statErr == nil && !fi.IsDir() {
+			if fileRoot := sources.RepoRoot(filepath.Dir(candAbs)); fileRoot != "" {
+				root = fileRoot
+				path = candAbs
+			}
+		}
 	}
-	if root == "" || !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(root)) {
+	clientName := activeClientForPolicy()
+	dirCache := make(map[string]string, 16)
+	if root == "" || pol.IgnoredCached(root, "", sources.RepoMemoryProject(root), dirCache) || !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, root) {
 		return "", false
 	}
 	gitProbe := probe
@@ -111,24 +303,35 @@ func wikiTopicDecisionForFile(cwd, path string, allSymbols []string, pol policy.
 	if rel == "" || strings.HasPrefix(rel, "wiki/topics/") || strings.HasPrefix(rel, ".deja/") || strings.HasPrefix(rel, ".git/") {
 		return "", false
 	}
-	topicsDir := filepath.Join(root, "wiki", "topics")
-	inRepo := false
-	if st, statErr := os.Stat(topicsDir); statErr == nil && st.IsDir() {
-		inRepo = true
-	} else {
-		topicsDir = resolveSharedTopicCardsDir()
-		if topicsDir == "" {
-			return "", false
-		}
-		if topicsRoot := sources.RepoRoot(topicsDir); topicsRoot != "" && !pol.Allows(policy.ActivationAuto, sources.RepoMemoryProject(topicsRoot)) {
-			return "", false
-		}
+	absFilePath := path
+	if !filepath.IsAbs(absFilePath) {
+		absFilePath = filepath.Join(root, filepath.FromSlash(rel))
 	}
+	absFilePath = filepath.Clean(absFilePath)
+
 	var cardName, rawCard string
-	if inRepo {
-		cardName, rawCard = resolveWikiTopicCard(root, topicsDir, rel)
-	} else {
-		cardName, rawCard = resolveCrossRepoWikiTopicCard(root, topicsDir, rel)
+	inRepoTopicsDir := filepath.Join(root, "wiki", "topics")
+	if existingDir(inRepoTopicsDir) != "" && wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, inRepoTopicsDir, dirCache) {
+		if isFileInsideDir(absFilePath, inRepoTopicsDir) {
+			return "", false
+		}
+		cardName, rawCard = resolveWikiTopicCard(root, inRepoTopicsDir, rel)
+	}
+	if cardName == "" || rawCard == "" {
+		sharedDirs := resolveSharedTopicCardsDirs(root)
+		allowedShared := make([]string, 0, len(sharedDirs))
+		for _, candDir := range sharedDirs {
+			if isFileInsideDir(absFilePath, candDir) {
+				return "", false
+			}
+			if !wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, candDir, dirCache) {
+				continue
+			}
+			allowedShared = append(allowedShared, candDir)
+		}
+		if len(allowedShared) > 0 {
+			cardName, rawCard = resolveCrossRepoWikiTopicCardFromDirs(root, allowedShared, rel)
+		}
 	}
 	if cardName == "" || rawCard == "" {
 		return "", false
@@ -649,31 +852,62 @@ func extractPromptTopicTokens(asked string) ([]promptTopicToken, bool) {
 	return out, anyCue
 }
 
-func resolvePromptTopicsDir(cwd string, pol policy.Policy, clientName string) (topicsDir, cwdRoot string, inRepo bool) {
+type resolvedTopicsDir struct {
+	dir        string
+	topicsRoot string
+	inRepo     bool
+}
+
+func resolvePromptTopicsDirs(cwd string, pol policy.Policy, clientName string) ([]resolvedTopicsDir, string) {
+	var cwdRoot string
+	dirCache := make(map[string]string, 16)
 	if strings.TrimSpace(cwd) != "" {
 		cwdRoot = sources.RepoRoot(cwd)
-		if cwdRoot != "" && !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, cwdRoot) {
-			return "", cwdRoot, false
-		}
 		if cwdRoot != "" {
-			cand := filepath.Join(cwdRoot, "wiki", "topics")
-			if st, err := os.Stat(cand); err == nil && st.IsDir() {
-				return cand, cwdRoot, true
+			cwdProj := sources.RepoMemoryProject(cwdRoot)
+			if pol.IgnoredCached(cwdRoot, "", cwdProj, dirCache) || !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, cwdRoot) {
+				return nil, cwdRoot
 			}
+		} else if pol.IgnoredCached(cwd, "", "", dirCache) {
+			return nil, ""
 		}
 	}
-	fallback := resolveSharedTopicCardsDir()
-	if fallback == "" {
-		return "", cwdRoot, false
+	var out []resolvedTopicsDir
+	if cwdRoot != "" {
+		inRepoCand := filepath.Join(cwdRoot, "wiki", "topics")
+		if existingDir(inRepoCand) != "" && wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, inRepoCand, dirCache) {
+			out = append(out, resolvedTopicsDir{
+				dir:        inRepoCand,
+				topicsRoot: cwdRoot,
+				inRepo:     true,
+			})
+		}
 	}
-	if topicsRoot := sources.RepoRoot(fallback); topicsRoot != "" && !wikiTopicRepoAllowed(pol, policy.ActivationAuto, clientName, topicsRoot) {
-		return "", cwdRoot, false
+	for _, shared := range resolveSharedTopicCardsDirs(cwdRoot) {
+		if !wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, shared, dirCache) {
+			continue
+		}
+		out = append(out, resolvedTopicsDir{
+			dir:        shared,
+			topicsRoot: sources.RepoRoot(shared),
+			inRepo:     false,
+		})
 	}
-	return fallback, cwdRoot, false
+	return out, cwdRoot
 }
 
 func wikiTopicRepoAllowed(pol policy.Policy, activation, clientName, root string) bool {
+	return wikiTopicRepoAllowedCached(pol, activation, clientName, root, nil)
+}
+
+func wikiTopicRepoAllowedCached(pol policy.Policy, activation, clientName, root string, dirCache map[string]string) bool {
+	if strings.TrimSpace(root) == "" {
+		return true
+	}
 	proj := sources.RepoMemoryProject(root)
+	if pol.IgnoredCached(root, "", proj, dirCache) {
+		return false
+	}
 	if !pol.Allows(activation, proj) {
 		return false
 	}
@@ -684,6 +918,66 @@ func wikiTopicRepoAllowed(pol policy.Policy, activation, clientName, root string
 		}
 	}
 	return true
+}
+
+func wikiTopicDirAllowed(pol policy.Policy, activation, clientName, topicsDir string, dirCache map[string]string) bool {
+	if strings.TrimSpace(topicsDir) == "" {
+		return false
+	}
+	topicsRoot := sources.RepoRoot(topicsDir)
+	proj := ""
+	if topicsRoot != "" {
+		proj = sources.RepoMemoryProject(topicsRoot)
+	}
+	if pol.IgnoredCached(topicsDir, "", proj, dirCache) {
+		return false
+	}
+	if topicsRoot != "" {
+		if !wikiTopicRepoAllowedCached(pol, activation, clientName, topicsRoot, dirCache) {
+			return false
+		}
+	}
+	realRoot := ""
+	if realDir, evalErr := filepath.EvalSymlinks(topicsDir); evalErr == nil && realDir != "" && realDir != topicsDir {
+		realRoot = sources.RepoRoot(realDir)
+		realProj := ""
+		if realRoot != "" {
+			realProj = sources.RepoMemoryProject(realRoot)
+		}
+		if pol.IgnoredCached(realDir, "", realProj, dirCache) {
+			return false
+		}
+		if realRoot != "" && realRoot != topicsRoot {
+			if !wikiTopicRepoAllowedCached(pol, activation, clientName, realRoot, dirCache) {
+				return false
+			}
+		}
+	}
+	if topicsRoot == "" && realRoot == "" {
+		if !pol.Allows(activation, "") || !clientAllowsProjectStrict(pol, clientName, "") {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalWikiTopicCardSlug(fileSlug, rawCard string) string {
+	slug := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(fileSlug)), "_", "-")
+	for line := range strings.SplitSeq(rawCard, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "## ") {
+			break
+		}
+		k, v, ok := strings.Cut(trim, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "topic") {
+			continue
+		}
+		val := strings.ToLower(strings.Trim(strings.TrimSpace(v), "`\"'"))
+		if val != "" && !strings.ContainsAny(val, "<>/\\ ") {
+			return strings.ReplaceAll(val, "_", "-")
+		}
+	}
+	return slug
 }
 
 func parseWikiTopicSlugsAndAliases(fileSlug, rawCard string) (primary []string, aliases []string) {
@@ -822,32 +1116,49 @@ func scorePromptTopicKey(toks []promptTopicToken, key string, baseScore int) (sc
 	return 0, 0
 }
 
-func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(string) bool) (string, string, bool) {
-	if strings.TrimSpace(asked) == "" {
-		return "", "", false
+type promptTopicMatch struct {
+	cardName   string
+	fileSlug   string
+	rawCard    string
+	topicsRoot string
+	inRepo     bool
+	dirOrder   int
+	score      int
+	pos        int
+	keyLen     int
+}
+
+func promptTopicStalenessTag(cwd, cwdRoot string, m promptTopicMatch) string {
+	checkRoot := func(probe, mainRoot string) string {
+		if mainRoot == "" {
+			return ""
+		}
+		gitRoot, _ := resolveCoordGitWorktree(probe)
+		if gitRoot == "" {
+			gitRoot = mainRoot
+		}
+		return wikiTopicStalenessTag(gitRoot, mainRoot, m.rawCard, "")
 	}
-	toks, anyCue := extractPromptTopicTokens(asked)
-	if len(toks) == 0 {
-		return "", "", false
+	if m.inRepo {
+		return checkRoot(cwd, cwdRoot)
 	}
-	clientName := activeClientForPolicy()
-	topicsDir, cwdRoot, inRepo := resolvePromptTopicsDir(cwd, pol, clientName)
-	if topicsDir == "" {
-		return "", "", false
+	if cwdRoot != "" && topicCardMatchesRepoRoot(m.rawCard, m.fileSlug, cwdRoot) {
+		if tag := checkRoot(cwd, cwdRoot); tag != "" {
+			return tag
+		}
 	}
-	entries, err := os.ReadDir(topicsDir)
-	if err != nil {
-		return "", "", false
+	if m.topicsRoot != "" && m.topicsRoot != cwdRoot && topicCardMatchesRepoRoot(m.rawCard, m.fileSlug, m.topicsRoot) {
+		return checkRoot(m.topicsRoot, m.topicsRoot)
 	}
-	type topicMatch struct {
-		cardName string
-		rawCard  string
-		score    int
-		pos      int
-		keyLen   int
+	return ""
+}
+
+func collectPromptTopicMatchesInDir(td resolvedTopicsDir, dirOrder int, cwdRoot, lowAsked string, toks []promptTopicToken, anyCue bool, seenCards map[string]bool) []promptTopicMatch {
+	entries, readDirErr := os.ReadDir(td.dir)
+	if readDirErr != nil {
+		return nil
 	}
-	lowAsked := strings.ToLower(asked)
-	var matches []topicMatch
+	var out []promptTopicMatch
 	for i, de := range entries {
 		if i >= 64 || de.IsDir() {
 			continue
@@ -858,16 +1169,28 @@ func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(
 			lowName == "readme.md" || lowName == "index.md" {
 			continue
 		}
-		if strings.Contains(lowAsked, "wiki/topics/"+lowName) {
+		fullCardPath := filepath.Join(td.dir, name)
+		if strings.Contains(lowAsked, "wiki/topics/"+lowName) || strings.Contains(lowAsked, strings.ToLower(filepath.ToSlash(fullCardPath))) {
 			continue
 		}
-		rawCard, err := readBoundedTopicFile(filepath.Join(topicsDir, name))
-		if err != nil || rawCard == "" {
+		rawCard, readFileErr := readBoundedTopicFile(fullCardPath)
+		if readFileErr != nil || rawCard == "" {
 			continue
 		}
 		fileSlug := strings.TrimSuffix(name, filepath.Ext(name))
-		if !inRepo && cwdRoot != "" && !anyCue && !topicCardMatchesRepoRoot(rawCard, fileSlug, cwdRoot) {
+		canonSlug := canonicalWikiTopicCardSlug(fileSlug, rawCard)
+		repoMatch := td.inRepo || cwdRoot == "" || topicCardMatchesRepoRoot(rawCard, fileSlug, cwdRoot)
+		if !repoMatch && !anyCue {
 			continue
+		}
+		if repoMatch {
+			if seenCards["repo:"+lowName] || seenCards["repo-slug:"+canonSlug] {
+				continue
+			}
+		} else {
+			if seenCards[lowName] || seenCards["slug:"+canonSlug] {
+				continue
+			}
 		}
 		primary, aliases := parseWikiTopicSlugsAndAliases(fileSlug, rawCard)
 		bestScore, bestPos, bestKeyLen := 0, len(toks), 0
@@ -884,16 +1207,48 @@ func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(
 		if bestScore == 0 {
 			continue
 		}
-		if !inRepo && cwdRoot == "" && bestScore < 300 && !strings.ContainsAny(fileSlug, "-_") && !anyCue {
+		if !td.inRepo && cwdRoot == "" && bestScore < 300 && !strings.ContainsAny(fileSlug, "-_") && !anyCue {
 			continue
 		}
-		matches = append(matches, topicMatch{
-			cardName: name,
-			rawCard:  rawCard,
-			score:    bestScore,
-			pos:      bestPos,
-			keyLen:   bestKeyLen,
+		seenCards[lowName] = true
+		seenCards["slug:"+canonSlug] = true
+		if repoMatch {
+			seenCards["repo:"+lowName] = true
+			seenCards["repo-slug:"+canonSlug] = true
+		}
+		out = append(out, promptTopicMatch{
+			cardName:   name,
+			fileSlug:   fileSlug,
+			rawCard:    rawCard,
+			topicsRoot: td.topicsRoot,
+			inRepo:     td.inRepo,
+			dirOrder:   dirOrder,
+			score:      bestScore,
+			pos:        bestPos,
+			keyLen:     bestKeyLen,
 		})
+	}
+	return out
+}
+
+func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(string) bool) (string, string, bool) {
+	if strings.TrimSpace(asked) == "" {
+		return "", "", false
+	}
+	toks, anyCue := extractPromptTopicTokens(asked)
+	if len(toks) == 0 {
+		return "", "", false
+	}
+	clientName := activeClientForPolicy()
+	candDirs, cwdRoot := resolvePromptTopicsDirs(cwd, pol, clientName)
+	if len(candDirs) == 0 {
+		return "", "", false
+	}
+	lowAsked := strings.ToLower(asked)
+	seenCards := make(map[string]bool)
+	var matches []promptTopicMatch
+	for dirOrder, td := range candDirs {
+		matches = append(matches, collectPromptTopicMatchesInDir(td, dirOrder, cwdRoot, lowAsked, toks, anyCue, seenCards)...)
 	}
 	if len(matches) == 0 {
 		return "", "", false
@@ -902,11 +1257,17 @@ func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(
 		if matches[i].score != matches[j].score {
 			return matches[i].score > matches[j].score
 		}
+		if matches[i].inRepo != matches[j].inRepo {
+			return matches[i].inRepo
+		}
 		if matches[i].pos != matches[j].pos {
 			return matches[i].pos < matches[j].pos
 		}
 		if matches[i].keyLen != matches[j].keyLen {
 			return matches[i].keyLen > matches[j].keyLen
+		}
+		if matches[i].dirOrder != matches[j].dirOrder {
+			return matches[i].dirOrder < matches[j].dirOrder
 		}
 		return matches[i].cardName < matches[j].cardName
 	})
@@ -927,14 +1288,8 @@ func wikiTopicDecisionForPrompt(cwd, asked string, pol policy.Policy, used func(
 		if used != nil && used(line) {
 			continue
 		}
-		if cwdRoot != "" {
-			gitRoot, _ := resolveCoordGitWorktree(cwd)
-			if gitRoot == "" {
-				gitRoot = cwdRoot
-			}
-			if stale := wikiTopicStalenessTag(gitRoot, cwdRoot, m.rawCard, ""); stale != "" {
-				line += stale
-			}
+		if stale := promptTopicStalenessTag(cwd, cwdRoot, m); stale != "" {
+			line += stale
 		}
 		return line, m.cardName, true
 	}
@@ -948,36 +1303,58 @@ var genericCrossRepoSlugs = map[string]bool{
 	"test": true, "tests": true, "tmp": true, "web": true, "work": true,
 }
 
-// resolveCrossRepoWikiTopicCard matches a shared 5C topic card to the current
-// repository root using C4 pointers, repo/project slug prefixes, and file-path
-// keywords, returning empty strings when no card belongs to this repository.
-func resolveCrossRepoWikiTopicCard(root, topicsDir, rel string) (string, string) {
-	entries, err := os.ReadDir(topicsDir)
-	if err != nil {
-		return "", ""
-	}
+// resolveCrossRepoWikiTopicCardFromDirs matches a shared 5C topic card across
+// candidate shared/sibling directories to the current repository root using C4
+// pointers, repo/project slug prefixes, and file-path keywords, deduplicating
+// duplicate card slugs by priority order and returning empty strings when no
+// card belongs to this repository.
+func resolveCrossRepoWikiTopicCardFromDirs(root string, topicsDirs []string, rel string) (string, string) {
 	bestScore := 0
+	bestDirIdx := len(topicsDirs)
 	var bestName, bestRaw string
-	for i, de := range entries {
-		if i >= 128 || de.IsDir() {
+	seenCards := make(map[string]bool)
+	for dirIdx, topicsDir := range topicsDirs {
+		entries, readDirErr := os.ReadDir(topicsDir)
+		if readDirErr != nil {
 			continue
 		}
-		name := de.Name()
-		lowName := strings.ToLower(name)
-		if !strings.HasSuffix(lowName, ".md") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") ||
-			lowName == "readme.md" || lowName == "index.md" {
-			continue
-		}
-		raw, readErr := readBoundedTopicFile(filepath.Join(topicsDir, name))
-		if readErr != nil || raw == "" {
-			continue
-		}
-		fileSlug := strings.TrimSuffix(name, filepath.Ext(name))
-		score := scoreCrossRepoTopicCard(raw, fileSlug, root, rel)
-		if score > bestScore || (score > 0 && score == bestScore && name < bestName) {
-			bestScore = score
-			bestName = name
-			bestRaw = raw
+		for i, de := range entries {
+			if i >= 128 || de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			lowName := strings.ToLower(name)
+			if !strings.HasSuffix(lowName, ".md") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") ||
+				lowName == "readme.md" || lowName == "index.md" {
+				continue
+			}
+			if seenCards[lowName] {
+				continue
+			}
+			raw, readFileErr := readBoundedTopicFile(filepath.Join(topicsDir, name))
+			if readFileErr != nil || raw == "" {
+				continue
+			}
+			fileSlug := strings.TrimSuffix(name, filepath.Ext(name))
+			canonSlug := canonicalWikiTopicCardSlug(fileSlug, raw)
+			if seenCards["slug:"+canonSlug] {
+				continue
+			}
+			score := scoreCrossRepoTopicCard(raw, fileSlug, root, rel)
+			if score <= 0 {
+				continue
+			}
+			seenCards[lowName] = true
+			seenCards["slug:"+canonSlug] = true
+			better := score > bestScore ||
+				(score == bestScore && dirIdx < bestDirIdx) ||
+				(score == bestScore && dirIdx == bestDirIdx && name < bestName)
+			if better {
+				bestScore = score
+				bestDirIdx = dirIdx
+				bestName = name
+				bestRaw = raw
+			}
 		}
 	}
 	return bestName, bestRaw

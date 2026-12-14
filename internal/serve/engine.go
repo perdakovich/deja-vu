@@ -1046,27 +1046,34 @@ func isPreservedFile(meta index.SessionMeta) bool {
 }
 
 func topicsDirStamp(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	dirs := splitTopicsDirs(dir)
+	if len(dirs) == 0 {
 		return ""
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
+	multi := len(dirs) > 1
 	var b strings.Builder
-	for _, de := range entries {
-		name := de.Name()
-		if de.IsDir() || isIgnoredTopicFile(name) {
+	for _, d := range dirs {
+		entries, readErr := os.ReadDir(d)
+		if readErr != nil {
 			continue
 		}
-		if fi, err := de.Info(); err == nil {
-			b.WriteString(name)
-			b.WriteByte(':')
-			b.WriteString(fi.ModTime().UTC().Format(time.RFC3339Nano))
-			b.WriteByte(':')
-			b.WriteString(strconv.FormatInt(fi.Size(), 10))
-			b.WriteByte(';')
+		for _, de := range entries {
+			name := de.Name()
+			if de.IsDir() || isIgnoredTopicFile(name) {
+				continue
+			}
+			if fi, infoErr := de.Info(); infoErr == nil {
+				if multi {
+					b.WriteString(d)
+					b.WriteByte('/')
+				}
+				b.WriteString(name)
+				b.WriteByte(':')
+				b.WriteString(fi.ModTime().UTC().Format(time.RFC3339Nano))
+				b.WriteByte(':')
+				b.WriteString(strconv.FormatInt(fi.Size(), 10))
+				b.WriteByte(';')
+			}
 		}
 	}
 	return b.String()

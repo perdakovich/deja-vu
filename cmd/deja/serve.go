@@ -123,18 +123,50 @@ func isDisabledDirSetting(v string) bool {
 	return false
 }
 
+func normalizeExplicitTopicsDirList(raw string) string {
+	if isDisabledDirSetting(raw) {
+		return ""
+	}
+	parts := filepath.SplitList(raw)
+	kept := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts)*2)
+	var seenInfos []os.FileInfo
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if isDisabledDirSetting(trimmed) {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if seen[trimmed] || seen[clean] {
+			continue
+		}
+		canon := clean
+		if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+			canon = filepath.Clean(resolved)
+		}
+		if seen[canon] {
+			continue
+		}
+		if fi, statErr := os.Stat(clean); statErr == nil && fi.IsDir() {
+			if hasSameFileInfo(seenInfos, fi) {
+				continue
+			}
+			seenInfos = append(seenInfos, fi)
+		}
+		seen[trimmed] = true
+		seen[clean] = true
+		seen[canon] = true
+		kept = append(kept, trimmed)
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
 func resolveTopicsDir(flagVal string, flagSet bool) string {
 	if flagSet {
-		if isDisabledDirSetting(flagVal) {
-			return ""
-		}
-		return strings.TrimSpace(flagVal)
+		return normalizeExplicitTopicsDirList(flagVal)
 	}
 	if env, ok := os.LookupEnv(envTopicsDir); ok {
-		if isDisabledDirSetting(env) {
-			return ""
-		}
-		return strings.TrimSpace(env)
+		return normalizeExplicitTopicsDirList(env)
 	}
 	home := strings.TrimSpace(os.Getenv("HOME"))
 	if home == "" {
@@ -143,7 +175,10 @@ func resolveTopicsDir(flagVal string, flagSet bool) string {
 	if home == "" {
 		return ""
 	}
-	return existingDir(filepath.Join(home, "Projects", "beanp", "wiki", "topics"))
+	col := newTopicDirCollector()
+	addSiblingWikiTopicsDirs(col, filepath.Join(home, "Projects"), true)
+	addGoSrcHostSiblingWikiTopicsDirs(col, filepath.Join(home, "src"))
+	return strings.Join(col.dirs, string(os.PathListSeparator))
 }
 
 func resolveFacetsConfig() string {

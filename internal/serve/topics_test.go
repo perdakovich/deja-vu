@@ -130,3 +130,194 @@ Unmapped legacy host topic without a Board header.
 		t.Fatal("expected topicMatchesQuery to match Board #foundry")
 	}
 }
+
+func TestMultiDirSplitLoadTopicsAndEngineStampReload(t *testing.T) {
+	tmp := t.TempDir()
+	dir1 := filepath.Join(tmp, "dir1-topics")
+	dir2 := filepath.Join(tmp, "dir2-topics")
+	idxDir := filepath.Join(tmp, "index.db")
+	for _, d := range []string{dir1, dir2, idxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, disabled := range []string{"", "   ", "off", "OFF", "none", "0", "false"} {
+		if got := splitTopicsDirs(disabled); len(got) != 0 {
+			t.Fatalf("splitTopicsDirs(%q) = %v, want empty", disabled, got)
+		}
+	}
+
+	sep := string(os.PathListSeparator)
+	rawParts := []string{" " + dir1 + " ", "", "off", filepath.Join(dir1, "."), dir2, dir1}
+	linkDir := filepath.Join(tmp, "dir1-link")
+	if symlinkErr := os.Symlink(dir1, linkDir); symlinkErr == nil {
+		rawParts = append(rawParts, linkDir)
+	}
+	gotDirs := splitTopicsDirs(strings.Join(rawParts, sep))
+	if len(gotDirs) != 2 || gotDirs[0] != filepath.Clean(dir1) || gotDirs[1] != filepath.Clean(dir2) {
+		t.Fatalf("splitTopicsDirs dedupe/order = %v, want [%s %s]", gotDirs, dir1, dir2)
+	}
+
+	apinetPrimary := `# TOPIC: apinet
+
+Topic: apinet
+Domain: infra
+Board: #apinet-primary
+Updated: 2026-12-10T10:00:00Z
+
+## 1. Context (C1)
+Primary override card from dir1.
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. Primary dir1 invariant wins.
+`
+	apinetFallback := `# TOPIC: apinet
+
+Topic: apinet
+Domain: infra
+Board: #apinet-fallback
+Updated: 2026-12-08T10:00:00Z
+
+## 1. Context (C1)
+Shadowed fallback card from dir2.
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. Shadowed dir2 invariant must not win.
+`
+	dejaCard := `# TOPIC: deja
+
+Topic: deja
+Domain: memory
+Board: #deja
+Updated: 2026-12-10T10:00:00Z
+
+## 1. Context (C1)
+Memory index and RCU catalog.
+`
+	phasmaCard := `# TOPIC: phasma
+
+Topic: phasma
+Domain: relay
+Board: #phasma
+Updated: 2026-12-10T10:00:00Z
+
+## 1. Context (C1)
+Relay subscription router.
+`
+	if err := os.WriteFile(filepath.Join(dir1, "apinet.md"), []byte(apinetPrimary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir1, "deja.md"), []byte(dejaCard), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "apinet.md"), []byte(apinetFallback), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "phasma.md"), []byte(phasmaCard), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	multiSpec := dir1 + sep + dir2
+	parsed := loadTopics(multiSpec)
+	if len(parsed) != 3 {
+		t.Fatalf("loadTopics(multiSpec) count = %d, want 3 (%+v)", len(parsed), parsed)
+	}
+	bySlug := make(map[string]parsedTopic, len(parsed))
+	for _, pt := range parsed {
+		bySlug[pt.slug] = pt
+	}
+	if bySlug["apinet"].board != "#apinet-primary" || !strings.Contains(bySlug["apinet"].c1Summary, "Primary override card") {
+		t.Fatalf("expected dir1 apinet card to win slug deduplication, got %+v", bySlug["apinet"])
+	}
+	if bySlug["deja"].board != "#deja" || bySlug["phasma"].board != "#phasma" {
+		t.Fatalf("unexpected merged topics: deja=%+v phasma=%+v", bySlug["deja"], bySlug["phasma"])
+	}
+
+	stamp1 := topicsDirStamp(multiSpec)
+	if stamp1 == "" || topicsDirStamp(multiSpec) != stamp1 {
+		t.Fatalf("expected non-empty deterministic multi-dir stamp, got %q", stamp1)
+	}
+
+	eng, err := NewEngine(Config{
+		IndexDir:  idxDir,
+		TopicsDir: multiSpec,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if got := strings.Join(eng.Meta().TopicsAvailable, ","); got != "apinet,deja,phasma" {
+		t.Fatalf("initial TopicsAvailable = %q, want apinet,deja,phasma", got)
+	}
+
+	// Adding a card in sibling dir2 must change topicsDirStamp and trigger RCU snapshot reload.
+	korolCard := `# TOPIC: korol
+
+Topic: korol
+Domain: infra
+Board: #infra
+Updated: 2026-12-11T10:00:00Z
+
+## 1. Context (C1)
+Workstation host configuration.
+`
+	if writeErr := os.WriteFile(filepath.Join(dir2, "korol.md"), []byte(korolCard), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	stamp2 := topicsDirStamp(multiSpec)
+	if stamp2 == stamp1 {
+		t.Fatalf("adding korol.md to dir2 did not change topicsDirStamp (%q)", stamp2)
+	}
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale after adding korol.md: %v", reloadErr)
+	}
+	if got := strings.Join(eng.Meta().TopicsAvailable, ","); got != "apinet,deja,korol,phasma" {
+		t.Fatalf("reloaded TopicsAvailable = %q, want apinet,deja,korol,phasma", got)
+	}
+
+	// Editing an existing card in sibling dir2 must also update topicsDirStamp and reload card metadata.
+	phasmaUpdated := strings.Replace(phasmaCard, "Board: #phasma", "Board: #phasma-v2", 1) + "\n- Extra invariant.\n"
+	phasmaPath := filepath.Join(dir2, "phasma.md")
+	if writeErr := os.WriteFile(phasmaPath, []byte(phasmaUpdated), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(phasmaPath, future, future)
+	if stamp3 := topicsDirStamp(multiSpec); stamp3 == stamp2 {
+		t.Fatalf("editing phasma.md in dir2 did not change topicsDirStamp (%q)", stamp3)
+	}
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale after editing phasma.md: %v", reloadErr)
+	}
+	sr := eng.Search(SearchRequest{Query: "+topic:phasma"})
+	if sr.Topic == nil || sr.Topic.Board != "#phasma-v2" {
+		t.Fatalf("expected reloaded phasma card with Board=#phasma-v2, got %+v", sr.Topic)
+	}
+
+	// Deleting a card in sibling dir2 must change topicsDirStamp and drop it on reload.
+	if rmErr := os.Remove(filepath.Join(dir2, "korol.md")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale after deleting korol.md: %v", reloadErr)
+	}
+	if got := strings.Join(eng.Meta().TopicsAvailable, ","); got != "apinet,deja,phasma" {
+		t.Fatalf("reloaded TopicsAvailable after delete = %q, want apinet,deja,phasma", got)
+	}
+
+	// Policy ignore gate: an ignored sibling topics dir must be skipped by loadTopics.
+	policyFile := filepath.Join(tmp, "policy.json")
+	if writeErr := os.WriteFile(policyFile, []byte(`{"ignore":["*ops*"]}`), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	t.Setenv("DEJA_POLICY_FILE", policyFile)
+	filtered := loadTopics(multiSpec)
+	for _, pt := range filtered {
+		if pt.slug == "phasma" {
+			t.Fatalf("loadTopics leaked card from policy-ignored dir2: %+v", pt)
+		}
+	}
+}

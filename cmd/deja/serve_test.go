@@ -187,6 +187,46 @@ func TestResolveTopicsDirAndFacetsConfig(t *testing.T) {
 	}
 }
 
+func TestResolveTopicsDirMultiDirAndSiblingDiscovery(t *testing.T) {
+	hermeticEnv(t)
+	home := os.Getenv("HOME")
+	if err := os.Unsetenv(envTopicsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	beanpTopics := filepath.Join(home, "Projects", "beanp", "wiki", "topics")
+	apinetTopics := filepath.Join(home, "Projects", "apinet-ops", "wiki", "topics")
+	phasmaTopics := filepath.Join(home, "Projects", "phasma-infra", "wiki", "topics")
+	hiddenTopics := filepath.Join(home, "Projects", ".deja-wt", "wiki", "topics")
+	for _, d := range []string{beanpTopics, apinetTopics, phasmaTopics, hiddenTopics} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlinked sibling under ~/Projects must be deduplicated via EvalSymlinks / os.SameFile.
+	_ = os.Symlink(filepath.Join(home, "Projects", "apinet-ops"), filepath.Join(home, "Projects", "apinet-link"))
+
+	sep := string(os.PathListSeparator)
+	wantAuto := strings.Join([]string{beanpTopics, apinetTopics, phasmaTopics}, sep)
+	if got := resolveTopicsDir("", false); got != wantAuto {
+		t.Fatalf("auto-discovered multi topics dir = %q, want %q", got, wantAuto)
+	}
+
+	// Explicit multi-dir env and --topics-dir flag preserve order, skip disabled/empty entries, and deduplicate.
+	rawExplicit := strings.Join([]string{" " + phasmaTopics + " ", "", "off", apinetTopics, phasmaTopics}, sep)
+	wantExplicit := phasmaTopics + sep + apinetTopics
+	t.Setenv(envTopicsDir, rawExplicit)
+	if got := resolveTopicsDir("", false); got != wantExplicit {
+		t.Fatalf("multi-dir DEJA_TOPICS_DIR = %q, want %q", got, wantExplicit)
+	}
+	if got := resolveTopicsDir(rawExplicit, true); got != wantExplicit {
+		t.Fatalf("multi-dir --topics-dir = %q, want %q", got, wantExplicit)
+	}
+	if got := resolveTopicsDir("off"+sep+"", true); got != "" {
+		t.Fatalf("disabled multi-dir --topics-dir = %q, want empty", got)
+	}
+}
+
 func TestServeResumeResolver(t *testing.T) {
 	hermeticEnv(t)
 	workDir := filepath.Join(t.TempDir(), "proj")
