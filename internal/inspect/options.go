@@ -16,6 +16,8 @@ type Options struct {
 	Role        string   `json:"role,omitempty"`
 	Tool        string   `json:"tool,omitempty"`
 	Fields      string   `json:"fields,omitempty"`
+	Full        bool     `json:"full,omitempty"`
+	MaxChars    int      `json:"maxChars,omitempty"`
 	Activation  string   `json:"activation,omitempty"`
 	ClientName  string   `json:"clientName,omitempty"`
 	filterTerms []string `json:"-"`

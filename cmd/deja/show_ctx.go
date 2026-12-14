@@ -363,7 +363,7 @@ func ctxArgsHaveInspectView(args []string) bool {
 			return true
 		}
 		switch a {
-		case "--offset", "--limit", "--filter", "-f", "--harness", "--project", "--role", "-r", "--tool", "--fields", "--cursor", "-c", "-n":
+		case "--offset", "--limit", "--max-chars", "--filter", "-f", "--harness", "--project", "--role", "-r", "--tool", "--fields", "--cursor", "-c", "-n":
 			i++
 		}
 	}

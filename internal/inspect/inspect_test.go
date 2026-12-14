@@ -1,12 +1,14 @@
 package inspect
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
@@ -999,5 +1001,179 @@ func TestInspectRunWithholdsSymlinkIgnoredParentDirAndLineageChildren(t *testing
 	}
 	if linResp.Lineage == nil || linResp.Lineage.TotalChildren != 0 || len(linResp.Lineage.Children) != 0 {
 		t.Fatalf("expected 0 visible children when child lives under symlink-ignored dir, got %+v", linResp.Lineage)
+	}
+}
+
+func TestExtractTurnsPreservesMidTurnAssistantProseAndDedupesConsecutive(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	archProse := "We partition the index into immutable generation segments so readers stay lock-free during background compactions."
+	closingNote := "Done. All race tests pass."
+	sess := model.Session{
+		ID:      "u6-midturn",
+		Harness: "claude",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Explain the segment design and verify tests", Time: now},
+			{Role: model.RoleAssistant, Text: "[Thinking]\ndrafting architecture explanation\n\n" + archProse, Time: now.Add(time.Second)},
+			{Role: model.RoleAssistant, Text: archProse, Time: now.Add(2 * time.Second)},
+			{Role: sources.RoleCommand, Text: "go test -race ./internal/inspect/...", Time: now.Add(3 * time.Second)},
+			{Role: sources.RoleToolOutput, Text: "ok internal/inspect 0.04s", Time: now.Add(4 * time.Second)},
+			{Role: model.RoleAssistant, Text: "<thinking>final check</thinking>" + closingNote, Time: now.Add(5 * time.Second)},
+			{Role: model.RoleUser, Text: "Single block follow-up", Time: now.Add(6 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Single reply unchanged.", Time: now.Add(7 * time.Second)},
+		},
+	}
+	wantCombined := archProse + "\n\n" + closingNote
+	target := TargetInfo{Raw: "claude:u6-midturn", Harness: "claude", ID: "u6-midturn"}
+
+	spResp := BuildSessionProjection(sess, target, Options{View: "spine"})
+	if spResp.Spine == nil || len(spResp.Spine.Turns) != 2 {
+		t.Fatalf("unexpected spine turns: %+v", spResp.Spine)
+	}
+	gotTurn1 := spResp.Spine.Turns[0]
+	if gotTurn1.AssistantAnswer != wantCombined {
+		t.Fatalf("spine turn 1 AssistantAnswer = %q, want %q", gotTurn1.AssistantAnswer, wantCombined)
+	}
+	if gotTurn1.AssistantSeq != 5 {
+		t.Errorf("spine turn 1 AssistantSeq = %d, want 5", gotTurn1.AssistantSeq)
+	}
+	if gotTurn1.ToolCallCount != 2 {
+		t.Errorf("spine turn 1 ToolCallCount = %d, want 2", gotTurn1.ToolCallCount)
+	}
+	if spResp.Spine.Turns[1].AssistantAnswer != "Single reply unchanged." || spResp.Spine.Turns[1].AssistantSeq != 7 {
+		t.Errorf("single-block turn changed: %+v", spResp.Spine.Turns[1])
+	}
+
+	stResp := BuildSessionProjection(sess, target, Options{View: "state"})
+	if stResp.State == nil || len(stResp.State.LiveTail) != 2 {
+		t.Fatalf("unexpected state LiveTail: %+v", stResp.State)
+	}
+	if stResp.State.LiveTail[0].AssistantAnswer != wantCombined {
+		t.Errorf("state LiveTail[0] lost mid-turn prose: got %q, want %q", stResp.State.LiveTail[0].AssistantAnswer, wantCombined)
+	}
+}
+
+func TestTimelineSummaryTruncationFullAndMaxChars(t *testing.T) {
+	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	longMsg := strings.Repeat("αβγδε12345", 65) // 650 multi-byte runes
+	if utf8.RuneCountInString(longMsg) != 650 {
+		t.Fatalf("fixture rune count = %d, want 650", utf8.RuneCountInString(longMsg))
+	}
+	sess := model.Session{
+		ID:      "u6-timeline-cliff",
+		Harness: "claude",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Show full trace", Time: now},
+			{Role: model.RoleAssistant, Text: longMsg, Time: now.Add(time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:u6-timeline-cliff", Harness: "claude", ID: "u6-timeline-cliff"}
+
+	// 1. Default (MaxChars == 0 && !Full) preserves exact 400-rune clip + ellipsis.
+	defResp := BuildSessionProjection(sess, target, Options{View: "timeline"})
+	if defResp.Timeline == nil || len(defResp.Timeline.Items) != 2 {
+		t.Fatalf("unexpected default timeline: %+v", defResp.Timeline)
+	}
+	defSummary := defResp.Timeline.Items[1].Summary
+	if utf8.RuneCountInString(defSummary) != 401 || !strings.HasSuffix(defSummary, "…") {
+		t.Errorf("default timeline summary runes = %d (want 401 with trailing ellipsis): %q", utf8.RuneCountInString(defSummary), defSummary)
+	}
+
+	// 2. MaxChars > 0 clips to MaxChars runes + ellipsis (both below and above 400).
+	for _, capRunes := range []int{120, 520} {
+		mcResp := BuildSessionProjection(sess, target, Options{View: "timeline", MaxChars: capRunes})
+		got := mcResp.Timeline.Items[1].Summary
+		if utf8.RuneCountInString(got) != capRunes+1 || !strings.HasSuffix(got, "…") {
+			t.Errorf("MaxChars=%d timeline summary runes = %d, want %d", capRunes, utf8.RuneCountInString(got), capRunes+1)
+		}
+	}
+
+	// 3. Full == true disables truncation completely.
+	fullResp := BuildSessionProjection(sess, target, Options{View: "timeline", Full: true})
+	fullSummary := fullResp.Timeline.Items[1].Summary
+	if fullSummary != longMsg {
+		t.Errorf("Full=true timeline summary runes = %d, want exact 650-rune message", utf8.RuneCountInString(fullSummary))
+	}
+}
+
+func TestStateAndCompactionsHonorCursorAndLimit(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	sess := model.Session{
+		ID:      "u6-paged",
+		Harness: "claude",
+		Messages: []model.Message{
+			{Role: model.RoleUser, Text: "Pre-compaction prompt", Time: now},
+			{Role: model.RoleAssistant, Text: "Pre-compaction answer", Time: now.Add(time.Second)},
+			{Role: sources.RoleSummary, Text: "Milestone 1", Time: now.Add(2 * time.Second)},
+			{Role: sources.RoleSummary, Text: "Milestone 2", Time: now.Add(3 * time.Second)},
+			{Role: sources.RoleSummary, Text: "Milestone 3", Time: now.Add(4 * time.Second)},
+			{Role: model.RoleUser, Text: "Live prompt 1", Time: now.Add(5 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Live answer 1", Time: now.Add(6 * time.Second)},
+			{Role: model.RoleUser, Text: "Live prompt 2", Time: now.Add(7 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Live answer 2", Time: now.Add(8 * time.Second)},
+			{Role: model.RoleUser, Text: "Live prompt 3", Time: now.Add(9 * time.Second)},
+			{Role: model.RoleAssistant, Text: "Live answer 3", Time: now.Add(10 * time.Second)},
+		},
+	}
+	target := TargetInfo{Raw: "claude:u6-paged", Harness: "claude", ID: "u6-paged"}
+
+	// Unpaged defaults preserve full slices and CompletenessComplete.
+	compFull := BuildSessionProjection(sess, target, Options{View: "compactions"})
+	if compFull.Completeness != CompletenessComplete || compFull.NextCursor != "" || len(compFull.Compactions.Compactions) != 3 {
+		t.Fatalf("unpaged compactions = %+v (list=%+v)", compFull, compFull.Compactions)
+	}
+	stateFull := BuildSessionProjection(sess, target, Options{View: "state"})
+	if stateFull.Completeness != CompletenessComplete || stateFull.NextCursor != "" || len(stateFull.State.LiveTail) != 3 || len(stateFull.State.Compactions) != 3 {
+		t.Fatalf("unpaged state = %+v (state=%+v)", stateFull, stateFull.State)
+	}
+
+	// Paged compactions: page 1 (Limit=2) -> truncated + offset=2; page 2 (Cursor=offset=2, Limit=2) -> complete.
+	compP1 := BuildSessionProjection(sess, target, Options{View: "compactions", Limit: 2})
+	if compP1.Completeness != CompletenessTruncated || compP1.NextCursor != "offset=2" {
+		t.Fatalf("compactions page 1 completeness=%q next=%q", compP1.Completeness, compP1.NextCursor)
+	}
+	if compP1.Compactions.TotalCount != 3 || len(compP1.Compactions.Compactions) != 2 || compP1.Compactions.Compactions[0].SummaryText != "Milestone 1" || compP1.Compactions.Compactions[1].SummaryText != "Milestone 2" {
+		t.Fatalf("unexpected compactions page 1: %+v", compP1.Compactions)
+	}
+	compP2 := BuildSessionProjection(sess, target, Options{View: "compactions", Cursor: compP1.NextCursor, Limit: 2})
+	if compP2.Completeness != CompletenessComplete || compP2.NextCursor != "" {
+		t.Fatalf("compactions page 2 completeness=%q next=%q", compP2.Completeness, compP2.NextCursor)
+	}
+	if compP2.Compactions.TotalCount != 3 || len(compP2.Compactions.Compactions) != 1 || compP2.Compactions.Compactions[0].SummaryText != "Milestone 3" {
+		t.Fatalf("unexpected compactions page 2: %+v", compP2.Compactions)
+	}
+
+	// Paged state (LiveTail): page 1 (Limit=2) -> truncated + offset=2; page 2 (Cursor="2", Limit=2) -> complete.
+	stP1 := BuildSessionProjection(sess, target, Options{View: "state", Limit: 2})
+	if stP1.Completeness != CompletenessTruncated || stP1.NextCursor != "offset=2" {
+		t.Fatalf("state page 1 completeness=%q next=%q", stP1.Completeness, stP1.NextCursor)
+	}
+	if len(stP1.State.LiveTail) != 2 || stP1.State.LiveTail[0].UserPrompt != "Live prompt 1" || stP1.State.LiveTail[1].UserPrompt != "Live prompt 2" {
+		t.Fatalf("unexpected state page 1 LiveTail: %+v", stP1.State.LiveTail)
+	}
+	stP2 := BuildSessionProjection(sess, target, Options{View: "state", Cursor: "2", Limit: 2})
+	if stP2.Completeness != CompletenessComplete || stP2.NextCursor != "" {
+		t.Fatalf("state page 2 completeness=%q next=%q", stP2.Completeness, stP2.NextCursor)
+	}
+	if len(stP2.State.LiveTail) != 1 || stP2.State.LiveTail[0].UserPrompt != "Live prompt 3" {
+		t.Fatalf("unexpected state page 2 LiveTail: %+v", stP2.State.LiveTail)
+	}
+	stBeyond := BuildSessionProjection(sess, target, Options{View: "state", Cursor: "offset=99", Limit: 2})
+	if stBeyond.Completeness != CompletenessComplete || stBeyond.NextCursor != "" || len(stBeyond.State.LiveTail) != 0 {
+		t.Fatalf("out-of-range state cursor = %+v (tail=%+v)", stBeyond, stBeyond.State.LiveTail)
+	}
+}
+
+func TestRunErrSessionNotFoundClassification(t *testing.T) {
+	tmp, _, _, _ := setupInspectTestEnv(t, "claude")
+	dir := filepath.Join(tmp, "index.db")
+
+	if _, missingErr := Run(dir, Options{Target: "does-not-exist", View: "session"}); !errors.Is(missingErr, ErrSessionNotFound) {
+		t.Fatalf("missing session err = %v, want errors.Is(_, ErrSessionNotFound)", missingErr)
+	}
+	if _, viewErr := Run(dir, Options{Target: "does-not-exist", View: "invalid-view"}); errors.Is(viewErr, ErrSessionNotFound) {
+		t.Fatalf("invalid view err = %v, must NOT match ErrSessionNotFound", viewErr)
+	}
+	if _, targetErr := Run(dir, Options{Target: "claude:", View: "session"}); errors.Is(targetErr, ErrSessionNotFound) {
+		t.Fatalf("invalid target err = %v, must NOT match ErrSessionNotFound", targetErr)
 	}
 }

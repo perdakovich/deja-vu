@@ -135,6 +135,13 @@ func daemonBypassedFor(command string, args []string) bool {
 			}
 		}
 	}
+	if command == "inspect" || command == "ctx" {
+		for _, a := range args {
+			if a == "--fresh" {
+				return true
+			}
+		}
+	}
 	return false
 }
 

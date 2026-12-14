@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
@@ -19,7 +21,15 @@ import (
 
 var inspectFlags = []string{
 	"--view", "--role", "--filter", "--tool", "--fields",
-	"--cursor", "--offset", "--limit", "--harness", "--project", "--json",
+	"--cursor", "--offset", "--limit", "--max-chars", "--full", "--fresh",
+	"--harness", "--project", "--json",
+}
+
+var inspectEnsureForCLIRead = func(dir string, fresh bool, stderr io.Writer) error {
+	if fresh {
+		defer index.AllowBuild()()
+	}
+	return index.Ensure(dir, "", false, stderr)
 }
 
 func runInspect(dir string, args []string, stdout io.Writer) error {
@@ -31,7 +41,7 @@ func runInspect(dir string, args []string, stdout io.Writer) error {
 	return runInspectIO(dir, howCwd(), args, stdout, os.Stderr)
 }
 
-func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
+func runInspectIO(dir, _ string, args []string, stdout, stderr io.Writer) error {
 	var target string
 	view := "session"
 	cursor := ""
@@ -42,71 +52,88 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	harness := ""
 	project := ""
 	limit := 0
+	maxChars := 0
+	full := false
+	fresh := false
 	asJSON := false
 
-	args = splitKnownValueFlags(args, "--view", "--role", "--filter", "--tool", "--fields", "--cursor", "--offset", "--limit", "--harness", "--project")
+	args = splitKnownValueFlags(args, "--view", "--role", "--filter", "--tool", "--fields", "--cursor", "--offset", "--limit", "--max-chars", "--harness", "--project")
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; a {
 		case "--json":
 			asJSON = true
+		case "--full":
+			full = true
+		case "--fresh":
+			fresh = true
 		case "--project":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --project needs value")
 			}
 			i++
 			project = args[i]
 		case "--view", "-v":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --view needs value")
 			}
 			i++
 			view = args[i]
 		case "--filter", "-f":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --filter needs value")
 			}
 			i++
 			filter = args[i]
 		case "--role", "-r":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --role needs value")
 			}
 			i++
 			role = args[i]
 		case "--tool":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --tool needs value")
 			}
 			i++
 			tool = args[i]
 		case "--fields":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --fields needs value")
 			}
 			i++
 			fields = args[i]
 		case "--cursor", "-c", "--offset":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: %s needs value", a)
 			}
 			i++
 			cursor = args[i]
 		case "--harness":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --harness needs value")
 			}
 			i++
 			harness = args[i]
 		case "--limit", "-n":
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return fmt.Errorf("inspect: --limit needs value")
 			}
 			i++
-			n, err := strconv.Atoi(args[i])
-			if err != nil || n < 1 {
+			n, parseErr := strconv.Atoi(args[i])
+			if parseErr != nil || n < 1 {
 				return fmt.Errorf("inspect: invalid --limit %q", args[i])
 			}
 			limit = n
+		case "--max-chars":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("inspect: --max-chars needs value")
+			}
+			i++
+			n, parseErr := strconv.Atoi(args[i])
+			if parseErr != nil || n < 1 {
+				return fmt.Errorf("inspect: invalid --max-chars %q", args[i])
+			}
+			maxChars = n
 		default:
 			if strings.HasPrefix(a, "-") {
 				return unknownFlag("inspect", a, inspectFlags)
@@ -122,18 +149,21 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	if strings.TrimSpace(target) == "" {
 		return usageError("inspect")
 	}
-	if err := checkHarness(&harness); err != nil {
-		return err
+	if inspect.CanonicalView(view) == "" {
+		return fmt.Errorf("unknown view %q: must be one of session, state, spine, compactions, timeline, lineage, resources, effects", view)
 	}
-	if err := checkRole(role); err != nil {
-		return err
+	if chkErr := checkHarness(&harness); chkErr != nil {
+		return chkErr
+	}
+	if chkErr := checkRole(role); chkErr != nil {
+		return chkErr
 	}
 	if gp := strings.TrimSpace(project); gp != "" {
 		if search.IsGlobalProject(gp) {
 			gp = "*"
 		}
-		if err := checkCLIAccess(dir, "read", gp); err != nil {
-			return err
+		if accErr := checkCLIAccess(dir, "read", gp); accErr != nil {
+			return accErr
 		}
 	}
 	if harness != "" && !strings.Contains(target, ":") && !strings.HasPrefix(target, "deja://") {
@@ -151,14 +181,13 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 		}
 	}
 
-	_ = ensureForCLIRead(dir)
 	runCursor := cursor
 	runLimit := effLimit
 	if inspect.CanonicalView(view) == "lineage" {
 		runCursor = ""
 		runLimit = 0
 	}
-	resp, err := inspect.Run(dir, inspect.Options{
+	opts := inspect.Options{
 		Target:     target,
 		View:       view,
 		Cursor:     runCursor,
@@ -167,10 +196,26 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 		Role:       role,
 		Tool:       tool,
 		Fields:     fields,
+		Full:       full,
+		MaxChars:   maxChars,
 		Activation: policy.ActivationInspect,
-	})
-	if err != nil {
-		return err
+	}
+	var (
+		resp   inspect.Response
+		runErr error
+	)
+	if fresh {
+		_ = inspectEnsureForCLIRead(dir, true, stderr)
+		resp, runErr = inspect.Run(dir, opts)
+	} else {
+		resp, runErr = inspect.Run(dir, opts)
+		if errors.Is(runErr, inspect.ErrSessionNotFound) {
+			_ = inspectEnsureForCLIRead(dir, false, stderr)
+			resp, runErr = inspect.Run(dir, opts)
+		}
+	}
+	if runErr != nil {
+		return runErr
 	}
 
 	// #6071: enforce AllowsClientProject on the resolved session's project even
@@ -182,8 +227,8 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 		if targetProj == "" {
 			targetProj = "*"
 		}
-		if err := checkCLIAccess(dir, "read", targetProj); err != nil {
-			return err
+		if accErr := checkCLIAccess(dir, "read", targetProj); accErr != nil {
+			return accErr
 		}
 		return fmt.Errorf("client not permitted to read project %q", resp.Target.Project)
 	}
@@ -204,9 +249,9 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	}
 
 	if asJSON {
-		b, err := json.MarshalIndent(resp, "", "  ")
-		if err != nil {
-			return err
+		b, marshalErr := json.MarshalIndent(resp, "", "  ")
+		if marshalErr != nil {
+			return marshalErr
 		}
 		out := string(b) + "\n"
 		fmt.Fprint(stdout, out)
@@ -215,14 +260,14 @@ func runInspectIO(dir, _ string, args []string, stdout, _ io.Writer) error {
 	}
 
 	var buf strings.Builder
-	formatInspectTextMode(&buf, resp, tty)
+	formatInspectTextMode(&buf, resp, tty, full, maxChars)
 	out := buf.String()
 	fmt.Fprint(stdout, out)
 	usage.RecordServedFromInto(dir, "inspect", out, "cli", 1, 0, ids, projects, policy.Load().Describe(policy.ActivationInspect))
 	return nil
 }
 
-func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
+func formatInspectTextMode(w io.Writer, resp inspect.Response, tty, full bool, maxChars int) {
 	fmt.Fprintf(w, "Target:       %s:%s\n", search.SafeLine(resp.Target.Harness), search.SafeLine(resp.Target.ID))
 	fmt.Fprintf(w, "View:         %s\n", search.SafeLine(resp.View))
 	fmt.Fprintf(w, "Completeness: %s\n", search.SafeLine(resp.Completeness))
@@ -236,7 +281,11 @@ func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
 	fmt.Fprintln(w)
 
 	maxTurnRunes := 0
-	if !tty {
+	if full {
+		maxTurnRunes = 0
+	} else if maxChars > 0 {
+		maxTurnRunes = maxChars
+	} else if !tty {
 		maxTurnRunes = 1200
 	}
 
@@ -300,6 +349,9 @@ func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
 				}
 				fmt.Fprintf(w, "=== Checkpoint #%d (seq:%d%s) ===\n%s\n\n", i+1, entry.Seq, timeStr, clipInspectBody(search.SafeText(entry.SummaryText), maxTurnRunes, resp.Target.ID, entry.Seq))
 			}
+			if resp.NextCursor != "" {
+				fmt.Fprintf(w, "Next cursor: %s\n", search.SafeLine(resp.NextCursor))
+			}
 		}
 	case "spine":
 		if sp := resp.Spine; sp != nil {
@@ -320,6 +372,9 @@ func formatInspectTextMode(w io.Writer, resp inspect.Response, tty bool) {
 			}
 			for _, t := range st.LiveTail {
 				printSpineTurn(w, "Live Turn", t, resp.Target.ID, maxTurnRunes)
+			}
+			if resp.NextCursor != "" {
+				fmt.Fprintf(w, "Next cursor: %s\n", search.SafeLine(resp.NextCursor))
 			}
 		}
 	case "lineage":

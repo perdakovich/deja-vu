@@ -38,6 +38,21 @@ var (
 	carveFirstPersonRE = regexp.MustCompile(`^(?:I(?:'m|'ve|'ll|'d|\s+(?:am|have|will|need|should|can|want|see))\b|My\b|Let(?:'s|\s+me)\b|The\s+user\b|Looking\b|Focusing\b|Considering\b|Shifting\b|Building\b|Checking\b|Evaluating\b|Exploring\b|Crafting\b|Refining\b|Translating\b|Aiming\b|Now\s+(?:I(?:'m|'ve|'ll|'d|\b)|let(?:'s|\s+me)\b|my\b|the\s+user\b|looking\b|focusing\b|considering\b|shifting\b|building\b|checking\b|evaluating\b|exploring\b|crafting\b|refining\b|translating\b|aiming\b))`)
 )
 
+// ErrSessionNotFound reports that no indexed session matched Options.Target.
+var ErrSessionNotFound = errors.New("session not found")
+
+type sessionNotFoundError struct {
+	target string
+}
+
+func (e sessionNotFoundError) Error() string {
+	return fmt.Sprintf("no session matching %q", e.target)
+}
+
+func (e sessionNotFoundError) Is(target error) bool {
+	return target == ErrSessionNotFound
+}
+
 // Run executes a read-only hierarchical inspection against any indexed session.
 func Run(indexDir string, options Options) (Response, error) {
 	view := canonicalView(options.View)
@@ -86,7 +101,7 @@ func Run(indexDir string, options Options) (Response, error) {
 			View:          view,
 			Completeness:  CompletenessUnknown,
 			Notice:        fmt.Sprintf("session %q not found", options.Target),
-		}, fmt.Errorf("no session matching %q", options.Target)
+		}, sessionNotFoundError{target: options.Target}
 	}
 
 	activation := options.Activation
@@ -270,14 +285,20 @@ func projectSession(indexDir string, s model.Session, target TargetInfo, view st
 			AvailableViews: views,
 		}
 	case "compactions":
-		resp.Compactions = buildCompactionsTerms(s, filterTermsFor(options))
+		cv, next, comp := buildCompactionsPaged(s, options)
+		resp.Compactions = cv
+		resp.NextCursor = next
+		resp.Completeness = comp
 	case "spine":
 		sp, next, comp := buildSpinePaged(s, options)
 		resp.Spine = sp
 		resp.NextCursor = next
 		resp.Completeness = comp
 	case "state":
-		resp.State = buildStateTerms(s, filterTermsFor(options), options.Role)
+		st, next, comp := buildStatePaged(s, options)
+		resp.State = st
+		resp.NextCursor = next
+		resp.Completeness = comp
 	case "timeline":
 		tl, next, comp := buildTimeline(s, options)
 		resp.Timeline = tl
@@ -499,6 +520,33 @@ func buildCompactionsTerms(s model.Session, terms []string) *CompactionsView {
 	}
 }
 
+func buildCompactionsPaged(s model.Session, options Options) (*CompactionsView, string, string) {
+	full := buildCompactionsTerms(s, filterTermsFor(options))
+	list := full.Compactions
+	startOff, hasCursor := parseCursor(options.Cursor)
+	if hasCursor && startOff > 0 {
+		if startOff >= len(list) {
+			list = nil
+		} else {
+			list = list[startOff:]
+		}
+	} else {
+		startOff = 0
+	}
+	next := ""
+	comp := CompletenessComplete
+	if options.Limit > 0 && len(list) > options.Limit {
+		next = fmt.Sprintf("offset=%d", startOff+options.Limit)
+		comp = CompletenessTruncated
+		list = list[:options.Limit]
+	}
+	return &CompactionsView{
+		SessionID:   s.ID,
+		TotalCount:  full.TotalCount,
+		Compactions: list,
+	}, next, comp
+}
+
 func extractTurns(s model.Session) []SpineTurn {
 	turns := extractTurnsByPromptRole(s, model.RoleUser)
 	if len(turns) > 0 {
@@ -546,7 +594,7 @@ func extractTurnsByPromptRole(s model.Session, promptRole string) []SpineTurn {
 			UserSeq:    i,
 		}
 		toolsBetween := 0
-		lastAssistant := ""
+		var assistantBlocks []string
 		lastAssistantSeq := 0
 		for j := i + 1; j < len(s.Messages); j++ {
 			mj := s.Messages[j]
@@ -555,14 +603,16 @@ func extractTurnsByPromptRole(s model.Session, promptRole string) []SpineTurn {
 			}
 			if mj.Role == model.RoleAssistant {
 				if cleaned := StripThinkingNoise(mj.Text); cleaned != "" {
-					lastAssistant = cleaned
+					if len(assistantBlocks) == 0 || assistantBlocks[len(assistantBlocks)-1] != cleaned {
+						assistantBlocks = append(assistantBlocks, cleaned)
+					}
 					lastAssistantSeq = j
 				}
 			} else if model.IsWorkRole(mj.Role) || mj.Role == model.RoleTool {
 				toolsBetween++
 			}
 		}
-		turn.AssistantAnswer = lastAssistant
+		turn.AssistantAnswer = strings.Join(assistantBlocks, "\n\n")
 		turn.AssistantSeq = lastAssistantSeq
 		turn.ToolCallCount = toolsBetween
 		turns = append(turns, turn)
@@ -666,8 +716,44 @@ func buildStateTerms(s model.Session, terms []string, role string) *StateView {
 	}
 }
 
+func buildStatePaged(s model.Session, options Options) (*StateView, string, string) {
+	full := buildStateTerms(s, filterTermsFor(options), options.Role)
+	liveTail := full.LiveTail
+	startOff, hasCursor := parseCursor(options.Cursor)
+	if hasCursor && startOff > 0 {
+		if startOff >= len(liveTail) {
+			liveTail = nil
+		} else {
+			liveTail = liveTail[startOff:]
+		}
+	} else {
+		startOff = 0
+	}
+	next := ""
+	comp := CompletenessComplete
+	if options.Limit > 0 && len(liveTail) > options.Limit {
+		next = fmt.Sprintf("offset=%d", startOff+options.Limit)
+		comp = CompletenessTruncated
+		liveTail = liveTail[:options.Limit]
+	}
+	out := *full
+	out.LiveTail = liveTail
+	return &out, next, comp
+}
+
+func timelineSummaryMaxRunes(options Options) int {
+	if options.Full {
+		return 0
+	}
+	if options.MaxChars > 0 {
+		return options.MaxChars
+	}
+	return 400
+}
+
 func buildTimeline(s model.Session, options Options) (*TimelineView, string, string) {
 	limit := clampLimit(options.Limit)
+	summaryMaxRunes := timelineSummaryMaxRunes(options)
 	terms := filterTermsFor(options)
 	roleLow := strings.ToLower(strings.TrimSpace(options.Role))
 	toolLow := strings.ToLower(strings.TrimSpace(options.Tool))
@@ -710,7 +796,7 @@ func buildTimeline(s model.Session, options Options) (*TimelineView, string, str
 			Time:    m.Time,
 			Role:    m.Role,
 			Tool:    inferredTool,
-			Summary: sanitize(displayText, 400),
+			Summary: sanitize(displayText, summaryMaxRunes),
 		})
 	}
 	return &TimelineView{Items: items, TotalCount: len(s.Messages)}, next, comp

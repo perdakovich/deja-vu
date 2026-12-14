@@ -216,10 +216,10 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "%ROLES%" -- "$cur") )
             elif [[ "$prev" == "--harness" ]]; then
                 COMPREPLY=( $(compgen -W "$harnesses" -- "$cur") )
-            elif [[ "$prev" == "--filter" || "$prev" == "--tool" || "$prev" == "--fields" || "$prev" == "--cursor" || "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--project" ]]; then
+            elif [[ "$prev" == "--filter" || "$prev" == "--tool" || "$prev" == "--fields" || "$prev" == "--cursor" || "$prev" == "--offset" || "$prev" == "--limit" || "$prev" == "--max-chars" || "$prev" == "--project" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--view --role --filter --tool --fields --cursor --offset --limit --harness --project --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--view --role --filter --tool --fields --cursor --offset --limit --max-chars --full --fresh --harness --project --json" -- "$cur") )
             fi
             ;;
         install)
@@ -617,7 +617,7 @@ _deja() {
       _arguments '--rebuild[force a full rebuild]' '-rebuild[force a full rebuild]' '--quiet[say nothing when it worked]' '-quiet[say nothing when it worked]' '--allow-partial[exit 0 after partial reads]' '-allow-partial[exit 0 after partial reads]'
       ;;
     inspect)
-      _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--json[print JSON]' '1:session target:'
+      _arguments '--view=[projection view]:view:(session state spine compactions timeline lineage resources effects)' '--role=[filter by role]:role:(%ROLES%)' '--filter=[substring filter]:text:' '--tool=[filter by tool]:tool:' '--fields=[resource fields]:fields:' '--cursor=[pagination cursor]:cursor:' '--offset=[pagination offset]:count:' '--limit=[maximum items]:count:' '--max-chars=[maximum chars per item]:count:' '--full[disable summary truncation]' '--fresh[refresh index before reading]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--json[print JSON]' '1:session target:'
       ;;
     install)
       _arguments '--no-guidance[skip guidance files]' '--no-index[skip indexing]' '--no-mcp[skip MCP server entry]' '--force[replace edited guidance files]' "1:target:($install_targets)"
@@ -887,6 +887,9 @@ complete -c deja -n '__fish_seen_subcommand_from inspect' -l fields -r -d 'Resou
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l cursor -r -d 'Pagination cursor'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l offset -r -d 'Pagination offset'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l limit -r -d 'Maximum items'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l max-chars -r -d 'Maximum chars per item'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l full -d 'Disable summary truncation'
+complete -c deja -n '__fish_seen_subcommand_from inspect' -l fresh -d 'Refresh index before reading'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l harness -r -a '%HARNESSES%' -d 'Filter by harness'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l project -r -d 'Filter by project'
 complete -c deja -n '__fish_seen_subcommand_from inspect' -l json -d 'Print JSON'
@@ -1111,8 +1114,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--view') { @('session', 'state', 'spine', 'compactions', 'timeline', 'lineage', 'resources', 'effects') }
                 elseif ($previous -eq '--role') { $roles }
                 elseif ($previous -eq '--harness') { $harnesses }
-                elseif ($previous -in @('--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--project')) { @() }
-                else { @('--view', '--role', '--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--harness', '--project', '--json') }
+                elseif ($previous -in @('--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--max-chars', '--project')) { @() }
+                else { @('--view', '--role', '--filter', '--tool', '--fields', '--cursor', '--offset', '--limit', '--max-chars', '--full', '--fresh', '--harness', '--project', '--json') }
             }
             'install' { $installTargets + @('--no-guidance', '--no-index', '--no-mcp', '--force') }
             'uninstall' { $installTargets + @('--no-guidance') }
