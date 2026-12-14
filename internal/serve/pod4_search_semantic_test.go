@@ -701,3 +701,99 @@ func TestPod4RoleSummaryScoringAndSnippetFallback(t *testing.T) {
 		t.Fatalf("expected RoleSummary fallback snippet with highlights when user/assistant lacked terms, got %#v", snips)
 	}
 }
+
+func TestBroadStrongLexicalFastPathSkipsBlockingEmbedAndWarmsAsync(t *testing.T) {
+	_, indexDir, claudeRoot := hermeticServeEnv(t)
+	curNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	// Seed 24 sessions matching "broadtok160" in title/user/assistant turns so
+	// strongLexical && substantiveLexCount >= 20 holds without exact identifier shortcut.
+	for i := range 24 {
+		sid := fmt.Sprintf("sess-broad-%02d", i)
+		writeJSONLLines(t, filepath.Join(claudeRoot, "-tmp-ai", sid+".jsonl"), []string{
+			mustJSON(t, map[string]any{
+				"type": "user", "sessionId": sid, "cwd": "/tmp/ai",
+				"timestamp": curNow.Add(-time.Duration(i+1) * time.Hour).Format(time.RFC3339),
+				"message":   map[string]any{"role": "user", "content": fmt.Sprintf("Investigate broadtok160 tuning pass %d", i)},
+			}),
+			mustJSON(t, map[string]any{
+				"type": "assistant", "sessionId": sid, "cwd": "/tmp/ai",
+				"timestamp": curNow.Add(-time.Duration(i+1)*time.Hour + time.Minute).Format(time.RFC3339),
+				"message":   map[string]any{"role": "assistant", "content": fmt.Sprintf("Confirmed broadtok160 latency improvement in pass %d.", i)},
+			}),
+		})
+	}
+	if err := index.Ensure(indexDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	const dim = 64
+	var delayEmbed atomic.Bool
+	var queryCalls atomic.Int64
+	warmDone := make(chan struct{}, 4)
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		isQuery := len(req.Input) == 1 && strings.HasPrefix(req.Input[0], "Query: ")
+		if isQuery {
+			queryCalls.Add(1)
+			if delayEmbed.Load() {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"embedding": makeBasisUnitVec(dim, (i%8)+1, int64(i+13))}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		if isQuery {
+			select {
+			case warmDone <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer embedSrv.Close()
+
+	if _, err := embed.EmbedIndex(indexDir, &embed.Client{
+		URL:           embedSrv.URL,
+		Model:         "omni-small-retrieval",
+		QueryPrefix:   "Query: ",
+		PassagePrefix: "Document: ",
+	}, nil); err != nil {
+		t.Fatalf("embed.EmbedIndex: %v", err)
+	}
+
+	t.Setenv("DEJA_EMBED_URL", embedSrv.URL)
+	t.Setenv("DEJA_EMBED_MODEL", "omni-small-retrieval")
+	t.Setenv("DEJA_SERVE_EMBED_TIMEOUT_MS", "")
+
+	eng, err := NewEngine(Config{IndexDir: indexDir, ReadOnly: true, Now: func() time.Time { return curNow }})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	delayEmbed.Store(true)
+	t0 := time.Now()
+	res := eng.Search(SearchRequest{Query: "broadtok160", Limit: 3})
+	elapsed := time.Since(t0)
+	if res.Total < 20 || len(res.Episodes) != 3 {
+		t.Fatalf("broad strong lexical search got total=%d len=%d, want >=20 and limit 3", res.Total, len(res.Episodes))
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("broad strong lexical search blocked on slow embedder for %v, want <200ms", elapsed)
+	}
+
+	// Verify background query-vector warm ran asynchronously and populated queryVecCache.
+	select {
+	case <-warmDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async query vector warm")
+	}
+	if queryCalls.Load() < 1 {
+		t.Fatalf("expected async warm to hit mock embedder, got %d calls", queryCalls.Load())
+	}
+}

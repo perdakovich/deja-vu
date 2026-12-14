@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"math"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -313,8 +314,10 @@ func (e *Engine) SearchContext(ctx context.Context, req SearchRequest) SearchRes
 	}
 
 	strongLexical := hasExactHit || (substantiveLexCount >= 5 && topLexScore >= 22.0)
-	cacheOnly := hasExactHit || (len(effPQ.Terms) == 1 && len(effPQ.Phrases) == 0 && isCodeSymbolQuery(effPQ.Terms[0], effPQ.FreeText) && substantiveLexCount > 0)
-	semHits := e.lookupSemanticHitsContext(ctx, snap, effPQ, visibleEligibleByKey, strongLexical, cacheOnly)
+	explicitEmbedTimeout := strings.TrimSpace(os.Getenv("DEJA_SERVE_EMBED_TIMEOUT_MS")) != ""
+	broadStrongLexical := strongLexical && substantiveLexCount >= 20 && !explicitEmbedTimeout
+	cacheOnly := hasExactHit || broadStrongLexical || (len(effPQ.Terms) == 1 && len(effPQ.Phrases) == 0 && isCodeSymbolQuery(effPQ.Terms[0], effPQ.FreeText) && substantiveLexCount > 0)
+	semHits := e.lookupSemanticHitsContext(ctx, snap, effPQ, visibleEligibleByKey, strongLexical, cacheOnly, broadStrongLexical)
 	if ctx.Err() != nil {
 		return canceledResponse()
 	}

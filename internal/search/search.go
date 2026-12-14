@@ -643,6 +643,13 @@ func pickSnippets(doc *bm25Document, snipCands []snipCand) {
 	}
 }
 
+// RenderSnippets formats up to n hits' deferred snippet passages (or all hits
+// when n < 0). Callers that set Options.DeferSnippets call it once they have
+// sliced the final page they will display.
+func RenderSnippets(hits []Hit, o Options, n int) {
+	renderSnippets(hits, o, n)
+}
+
 // renderSnippets quotes the hits that survived the cap, and only those.
 //
 // Choosing the passages is part of scoring — a session is ranked partly on how
@@ -783,7 +790,9 @@ func runDetailedKeepingWithCorpus(ss []model.Session, o Options, keep, postRank 
 	if o.Unread != nil && o.Unread.Estimated {
 		r.Estimated, r.Capped = true, true
 	}
-	renderSnippets(r.Hits, o, -1)
+	if !o.DeferSnippets {
+		renderSnippets(r.Hits, o, -1)
+	}
 	return r, nil
 }
 

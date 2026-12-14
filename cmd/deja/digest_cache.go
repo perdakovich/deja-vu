@@ -852,7 +852,7 @@ func warmupLooksDead(dir string, now time.Time, stamp int64) bool {
 }
 
 const (
-	warmupCooldown = 90 * time.Second
+	warmupCooldown = 3 * time.Minute
 	warmupDoneFile = "warmup.done"
 )
 

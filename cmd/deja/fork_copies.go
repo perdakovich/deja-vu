@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -277,25 +280,33 @@ var copyOf = search.CopyOf
 // copyMessageShapes preserves every field used by CopyOf, including zero-time eligibility.
 func copyMessageShapes(ss []model.Session) []int {
 	shapes := make([]int, len(ss))
-	classes := map[string]int{}
-	var key []byte
+	classes := make(map[[sha256.Size]byte]int, len(ss))
+	h := sha256.New()
+	var scratch [8]byte
+	var sum [sha256.Size]byte
 	for i, s := range ss {
-		key = key[:0]
+		h.Reset()
 		for _, m := range s.Messages {
-			key = strconv.AppendQuote(key, m.Role)
-			key = append(key, ':')
-			key = strconv.AppendInt(key, m.Time.UnixNano(), 10)
-			key = append(key, ':')
-			key = strconv.AppendBool(key, m.Time.IsZero())
-			key = append(key, ':')
-			key = strconv.AppendQuote(key, m.Text)
-			key = append(key, '\n')
+			binary.LittleEndian.PutUint64(scratch[:], uint64(len(m.Role)))
+			_, _ = h.Write(scratch[:])
+			_, _ = io.WriteString(h, m.Role)
+			binary.LittleEndian.PutUint64(scratch[:], uint64(m.Time.UnixNano())) //nolint:gosec // bit-exact encoding of int64 timestamp
+			_, _ = h.Write(scratch[:])
+			if m.Time.IsZero() {
+				scratch[0] = 1
+			} else {
+				scratch[0] = 0
+			}
+			_, _ = h.Write(scratch[:1])
+			binary.LittleEndian.PutUint64(scratch[:], uint64(len(m.Text)))
+			_, _ = h.Write(scratch[:])
+			_, _ = io.WriteString(h, m.Text)
 		}
-		shape := string(key)
-		if _, ok := classes[shape]; !ok {
-			classes[shape] = len(classes) + 1
+		h.Sum(sum[:0])
+		if _, ok := classes[sum]; !ok {
+			classes[sum] = len(classes) + 1
 		}
-		shapes[i] = classes[shape]
+		shapes[i] = classes[sum]
 	}
 	return shapes
 }

@@ -460,9 +460,16 @@ func twinSessionsForClient(dir, clientName string) map[string][]string {
 	if err != nil {
 		return nil
 	}
+	rawTwins := index.TwinSessions(metas)
+	if len(rawTwins) == 0 {
+		return nil
+	}
 	pol := policy.Load()
-	visible := make([]index.SessionMeta, 0, len(metas))
+	visible := make([]index.SessionMeta, 0, len(rawTwins))
 	for _, m := range metas {
+		if _, hasTwin := rawTwins[m.Key()]; !hasTwin {
+			continue
+		}
 		if metaVisible(pol, policy.ActivationMCP, m, clientName) {
 			visible = append(visible, m)
 		}
@@ -591,6 +598,7 @@ func recallTextResultInFor(dir, cwd, q, harness, project, clientName string, lim
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
+	search.RenderSnippets(hits, o, -1)
 	pageBudget := budget - len(fixHead)
 	if pageBudget < 200 {
 		pageBudget = budget
@@ -745,6 +753,7 @@ func rankRecallInWithActivationFor(dir, cwd, q, harness, project, clientName, ac
 		Regex:         ops.Regex,
 		Session:       ops.Session,
 		All:           true,
+		DeferSnippets: true,
 		RecallWorn:    worn,
 		RecallUtility: scopedRecallUtility(dir, worn, time.Now()),
 		Window:        window,

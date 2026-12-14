@@ -165,6 +165,10 @@ type Options struct {
 	// machine-generated markers (such as `[deja-transmute:`) set it so a zero
 	// hit returns in sub-millisecond time without unpacking the fuzzy token index.
 	ExactOnly bool `json:"-"`
+	// DeferSnippets skips final snippet formatting in RunDetailed so callers
+	// with All: true can slice their display page first and call
+	// search.RenderSnippets on only the hits they actually show.
+	DeferSnippets bool `json:"-"`
 }
 
 // Clock returns Now when set, the timestamp in DEJA_NOW when valid (RFC3339,

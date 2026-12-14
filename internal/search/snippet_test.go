@@ -417,3 +417,50 @@ func TestSomeoneNamingTheTagKeepsTheirSentence(t *testing.T) {
 		t.Errorf("a sentence about the tag was cut:\n%s", got)
 	}
 }
+
+func TestDeferSnippetsAndRenderSnippets(t *testing.T) {
+	ss := quotableCorpus(earlierAttemptWindow + 25)
+	eagerOpts := Options{Query: "billing exporter retry", All: true}
+	eager, err := RunDetailed(ss, eagerOpts)
+	if err != nil {
+		t.Fatalf("RunDetailed eager: %v", err)
+	}
+	deferredOpts := eagerOpts
+	deferredOpts.DeferSnippets = true
+	deferred, err := RunDetailed(ss, deferredOpts)
+	if err != nil {
+		t.Fatalf("RunDetailed deferred: %v", err)
+	}
+	if len(deferred.Hits) != len(eager.Hits) || len(deferred.Hits) <= earlierAttemptWindow+10 {
+		t.Fatalf("hit counts mismatch: deferred=%d eager=%d", len(deferred.Hits), len(eager.Hits))
+	}
+	// Hits past earlierAttemptWindow must stay unrendered when DeferSnippets is true.
+	tail := deferred.Hits[earlierAttemptWindow:]
+	for i, h := range tail {
+		if len(h.Snippets) != 0 {
+			t.Fatalf("deferred tail hit %d unexpectedly had %d snippets", i, len(h.Snippets))
+		}
+		if len(h.snipTexts) == 0 {
+			t.Fatalf("deferred tail hit %d lost its pending snipTexts", i)
+		}
+	}
+	// RenderSnippets(tail, opts, 3) populates only the first 3 hits identically to eager RunDetailed.
+	RenderSnippets(tail, deferredOpts, 3)
+	for i := range 3 {
+		want := eager.Hits[earlierAttemptWindow+i].Snippets
+		got := tail[i].Snippets
+		if len(got) != len(want) || len(got) == 0 {
+			t.Fatalf("tail[%d] snippets = %v, want %v", i, got, want)
+		}
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("tail[%d].Snippets[%d] = %q, want %q", i, j, got[j], want[j])
+			}
+		}
+	}
+	for i := 3; i < len(tail); i++ {
+		if len(tail[i].Snippets) != 0 {
+			t.Fatalf("tail[%d] beyond n=3 was unexpectedly rendered: %v", i, tail[i].Snippets)
+		}
+	}
+}

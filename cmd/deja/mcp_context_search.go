@@ -232,6 +232,7 @@ func contextSearchItemsFor(dir, query, clientName string) ([]contextItem, []sear
 	if len(hits) > contextSearchMaxItems {
 		hits = hits[:contextSearchMaxItems]
 	}
+	search.RenderSnippets(hits, r.o, -1)
 	// The reply that followed a matched question, as recall serves it.
 	attachAnswers(dir, hits)
 	items := make([]contextItem, 0, len(hits))

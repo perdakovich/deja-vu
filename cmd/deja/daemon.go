@@ -30,6 +30,91 @@ const (
 	daemonIdleCacheTrimDelay     = 8 * time.Second
 )
 
+var (
+	daemonEmbedInterval     = 30 * time.Minute
+	daemonEmbedInitialDelay = 2 * time.Minute
+)
+
+func resolveDaemonEmbedInterval() (time.Duration, bool) {
+	if embedOff() || embed.Off() {
+		return 0, false
+	}
+	if raw := strings.TrimSpace(os.Getenv("DEJA_DAEMON_EMBED")); raw != "" && isDisabledListenerSetting(raw) {
+		return 0, false
+	}
+	if raw := strings.TrimSpace(os.Getenv("DEJA_DAEMON_EMBED_INTERVAL")); raw != "" {
+		if isDisabledListenerSetting(raw) {
+			return 0, false
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return 0, false
+		}
+		return d, true
+	}
+	if daemonEmbedInterval <= 0 {
+		return 0, false
+	}
+	return daemonEmbedInterval, true
+}
+
+func runDaemonEmbedPass(ctx context.Context, dir string, eng *serve.Engine, daemonClosed *atomic.Bool, activeOps *atomic.Int64) {
+	if ctx.Err() != nil || daemonClosed.Load() || activeOps.Load() > 0 || (eng != nil && eng.IsReloading()) || index.Manual() || index.IsReadOnly(dir) {
+		return
+	}
+	if dek, err := vault.CheckUnlocked(dir); err != nil {
+		return
+	} else if len(dek) > 0 {
+		clear(dek)
+	}
+	client, err := embed.NewContext(ctx)
+	if err != nil {
+		return
+	}
+	keep, _, err := embedPolicyKeep(dir)
+	if err != nil {
+		return
+	}
+	if err = embed.EmbedIndexOnly(dir, client, keep); err != nil {
+		return
+	}
+	if eng != nil && !daemonClosed.Load() {
+		_ = eng.TriggerReloadIfStaleAsync()
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+func startDaemonEmbedWorker(ctx context.Context, wg *sync.WaitGroup, dir string, eng *serve.Engine, daemonClosed *atomic.Bool, activeOps *atomic.Int64, interval, initialDelay time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	if initialDelay < 0 {
+		initialDelay = 0
+	}
+	wg.Go(func() {
+		initTimer := time.NewTimer(initialDelay)
+		defer initTimer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-initTimer.C:
+		}
+		runDaemonEmbedPass(ctx, dir, eng, daemonClosed, activeOps)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runDaemonEmbedPass(ctx, dir, eng, daemonClosed, activeOps)
+			}
+		}
+	})
+}
+
 func trimDaemonIdleCaches(dir string, eng *serve.Engine) {
 	if eng != nil {
 		eng.TrimIdleCaches()
@@ -455,6 +540,18 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 			}
 		}, mcpProgress())
 		defer stopFresh()
+	}
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	var bgWG sync.WaitGroup
+	defer func() {
+		daemonCancel()
+		bgWG.Wait()
+	}()
+	if !opts.readOnly {
+		if interval, ok := resolveDaemonEmbedInterval(); ok {
+			startDaemonEmbedWorker(daemonCtx, &bgWG, dir, eng, &daemonClosed, &activeOps, interval, daemonEmbedInitialDelay)
+		}
 	}
 
 	var bound daemonBoundAddrs

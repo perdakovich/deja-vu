@@ -293,6 +293,7 @@ func renderBatchSection(dir string, qNum int, sub batchSubQuery, perLimit, offse
 		return out, batchUsageRecord{text: out}
 	}
 
+	search.RenderSnippets(fresh, sub.ranked.o, -1)
 	decorateRecallHits(dir, fresh)
 	if dupCount > 0 {
 		fmt.Fprintf(&b, "### Q%d: %q (%d matched, %d deduped)\n", qNum, label, sub.total, dupCount)

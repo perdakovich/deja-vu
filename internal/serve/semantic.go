@@ -1037,17 +1037,23 @@ func (e *Engine) fetchQueryVector(h *sidecarHandle, pq ParsedQuery) ([]float32, 
 }
 
 func (e *Engine) fetchQueryVectorResolved(h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly bool) ([]float32, bool) {
-	return e.fetchQueryVectorResolvedContext(context.Background(), h, settings, normQuery, cacheKey, strongLexical, cacheOnly)
+	return e.fetchQueryVectorResolvedContext(context.Background(), h, settings, normQuery, cacheKey, strongLexical, cacheOnly, false)
 }
 
-func (e *Engine) fetchQueryVectorResolvedContext(ctx context.Context, h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly bool) ([]float32, bool) {
+func (e *Engine) fetchQueryVectorResolvedContext(ctx context.Context, h *sidecarHandle, settings embedSettings, normQuery, cacheKey string, strongLexical, cacheOnly, warmOnMiss bool) ([]float32, bool) {
 	if cached, hit := e.getQueryVecCache(cacheKey); hit && len(cached) == h.dim {
 		return cached, true
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
 	}
-	if cacheOnly || e.isBreakerOpen(settings.url) {
+	if cacheOnly {
+		if warmOnMiss && !e.isBreakerOpen(settings.url) {
+			e.maybeWarmQueryVectorAsync(h.dim, settings, normQuery, cacheKey)
+		}
+		return nil, false
+	}
+	if e.isBreakerOpen(settings.url) {
 		return nil, false
 	}
 
@@ -1259,7 +1265,7 @@ func cosineAsymUINT8Row(q []float32, qSum, qNormSq float64, codes []uint8, minVa
 	return dot / math.Sqrt(prod)
 }
 
-func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly bool) map[string]semanticHit {
+func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSnapshot, pq ParsedQuery, eligibleByKey map[string]*catalogEntry, strongLexical, cacheOnly, warmOnMiss bool) map[string]semanticHit {
 	if snap == nil || snap.vec == nil || snap.vec.count == 0 || !isMultiCharSemanticQuery(pq) {
 		return nil
 	}
@@ -1276,6 +1282,7 @@ func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSna
 	}
 	if utf8.RuneCountInString(normQuery) < 3 {
 		cacheOnly = true
+		warmOnMiss = false
 	}
 	vecCacheKey := settings.url + "\x00" + settings.model + "\x00" + settings.queryPrefix + "\x00" + normQuery
 	cosineCacheKey := snap.vec.stamp + "\x00" + vecCacheKey
@@ -1283,7 +1290,7 @@ func (e *Engine) lookupSemanticHitsContext(ctx context.Context, snap *catalogSna
 		return materializeSemanticHits(cachedEntry, eligibleByKey)
 	}
 
-	qVec, ok := e.fetchQueryVectorResolvedContext(ctx, snap.vec, settings, normQuery, vecCacheKey, strongLexical, cacheOnly)
+	qVec, ok := e.fetchQueryVectorResolvedContext(ctx, snap.vec, settings, normQuery, vecCacheKey, strongLexical, cacheOnly, warmOnMiss)
 	if !ok {
 		return nil
 	}

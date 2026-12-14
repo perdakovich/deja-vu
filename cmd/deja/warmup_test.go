@@ -1488,9 +1488,20 @@ func TestWarmupCompletedCooldownSuppressesImmediateRespawn(t *testing.T) {
 		t.Fatalf("requestWarmup immediately after completed cmdIndex spawned=%d, want 0", spawned)
 	}
 
-	// Once warmup.done expires past the 90s cooldown, a warmup request respawns.
+	// Still suppressed inside the 3m cooldown window (even past the old 90s limit).
 	_ = os.Remove(filepath.Join(dir, "warmup.sentinel"))
-	expired := strconv.FormatInt(time.Now().Add(-120*time.Second).UnixNano(), 10) + "\n"
+	withinCooldown := strconv.FormatInt(time.Now().Add(-120*time.Second).UnixNano(), 10) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "warmup.done"), []byte(withinCooldown), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requestWarmup(dir)
+	if spawned != 0 {
+		t.Fatalf("requestWarmup inside 3m cooldown spawned=%d, want 0", spawned)
+	}
+
+	// Once warmup.done expires past the 3m cooldown, a warmup request respawns.
+	_ = os.Remove(filepath.Join(dir, "warmup.sentinel"))
+	expired := strconv.FormatInt(time.Now().Add(-(warmupCooldown+30*time.Second)).UnixNano(), 10) + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "warmup.done"), []byte(expired), 0o600); err != nil {
 		t.Fatal(err)
 	}
