@@ -52,9 +52,7 @@ var (
 var builtInTopicAliases = map[string][]string{
 	"raypeat":     {"ray peat", "рей пит", "рей питу", "рей пита", "рэй пит", "haidut", "raypeat.ru", "bioenergetic", "prometabolic", "cyproheptadine"},
 	"browser":     {"gb", "gb-desktop", "camoufox", "marionette", "gorge.sock", "webextension"},
-	"apinet":      {"apinet.cloud", "apinet-tg", "paperclip", "new-api"},
 	"ltg-desktop": {"psi_tab_unloader", "psi-tab-unloader", "tab governor", "ltg"},
-	"phasma":      {"austria", "unlock_austria"},
 	"gorge":       {"gorge_app", "gorge.db"},
 }
 

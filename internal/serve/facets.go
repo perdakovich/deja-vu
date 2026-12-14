@@ -21,7 +21,7 @@ import (
 )
 
 // FacetRules holds optional Booru tag alias and implication mappings loaded from
-// facets.json. Keys may be qualified ("host:192.168.1.133") or bare ("py").
+// facets.json. Keys may be qualified ("host:192.0.2.10") or bare ("py").
 type FacetRules struct {
 	Aliases map[string]string   `json:"aliases,omitempty"`
 	Implies map[string][]string `json:"implies,omitempty"`
@@ -1046,7 +1046,7 @@ func cleanHostToken(raw string, rules FacetRules) string {
 		return ""
 	}
 	// Check explicit aliases before filtering numeric IPs so users can map
-	// "host:192.168.1.133" -> "host:jenkem" cleanly.
+	// "host:192.0.2.10" -> "host:prod-01" cleanly.
 	if len(rules.Aliases) > 0 {
 		if _, resolved := rules.resolveAlias("host", s); resolved != s {
 			s = resolved

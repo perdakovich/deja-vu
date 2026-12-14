@@ -45,8 +45,8 @@ func TestParseCarveFrontmatterAndResolveWebSession(t *testing.T) {
 	tmp := t.TempDir()
 	ledgerPath := filepath.Join(tmp, "gemini.google.com.json")
 	ledger := map[string]gorgeLedgerEntry{
-		"002dde103f4dc54a": {Account: "a01086329553@gmail.com", CookieStoreID: "firefox-container-10"},
-		"otherchat1234567": {Account: "deniska008007@gmail.com", CookieStoreID: "firefox-default"},
+		"002dde103f4dc54a": {Account: "alice@example.com", CookieStoreID: "firefox-container-10"},
+		"otherchat1234567": {Account: "bob@example.com", CookieStoreID: "firefox-default"},
 	}
 	rawLedger, err := json.Marshal(ledger)
 	if err != nil {
@@ -59,7 +59,7 @@ func TestParseCarveFrontmatterAndResolveWebSession(t *testing.T) {
 
 	// 1. Real ---yaml frontmatter with canonical_url and account -> resolves container from ledger.
 	gemCRV := filepath.Join(tmp, "gem.crv")
-	if err := os.WriteFile(gemCRV, []byte("---yaml\nid: \"gemini:002dde103f4dc54a\"\nchat_id: \"002dde103f4dc54a\"\ncanonical_url: \"https://gemini.google.com/app/002dde103f4dc54a\"\naccount: \"a01086329553@gmail.com\"\nprogress:\n  status: \"complete\"\n---\nbody\n"), 0o600); err != nil {
+	if err := os.WriteFile(gemCRV, []byte("---yaml\nid: \"gemini:002dde103f4dc54a\"\nchat_id: \"002dde103f4dc54a\"\ncanonical_url: \"https://gemini.google.com/app/002dde103f4dc54a\"\naccount: \"alice@example.com\"\nprogress:\n  status: \"complete\"\n---\nbody\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	u, c := ResolveWebSession("gemini-web", "002dde103f4dc54a", gemCRV)
@@ -70,7 +70,7 @@ func TestParseCarveFrontmatterAndResolveWebSession(t *testing.T) {
 	// 2. ai-mode with %20 URL and account-based ledger match (chat_id not in ledger).
 	aiCRV := filepath.Join(tmp, "aimode.crv")
 	aiURL := "https://www.google.com/?udm=50&mstk=tok123&q=hello%20world&aep=146"
-	if err := os.WriteFile(aiCRV, []byte("---yaml\nid: \"ai-mode:002c4ee901eeb9a6\"\ncanonical_url: '"+aiURL+"'\naccount: \"deniska008007@gmail.com\"\n---\n"), 0o600); err != nil {
+	if err := os.WriteFile(aiCRV, []byte("---yaml\nid: \"ai-mode:002c4ee901eeb9a6\"\ncanonical_url: '"+aiURL+"'\naccount: \"bob@example.com\"\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	u, c = ResolveWebSession("ai-mode", "ai-mode:002c4ee901eeb9a6", aiCRV)
