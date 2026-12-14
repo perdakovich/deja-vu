@@ -1210,6 +1210,8 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 			return "Saved. " + rememberSavedNote(dir), nil
 		}
 		return fmt.Sprintf("Remembered under %s.", projectForEcho(a.Project)), nil
+	case "promote":
+		return callMCPPromoteFor(dir, raw, clientName)
 	default:
 		return "", argErrorf("unknown tool %q", name)
 	}

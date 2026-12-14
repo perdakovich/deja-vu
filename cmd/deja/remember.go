@@ -95,12 +95,14 @@ func runRemember(dir string, args []string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("remember: text required — deja remember \"the note\"")
 	}
+	cwd, cwdErr := os.Getwd()
 	if strings.TrimSpace(project) == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return err
+		if cwdErr != nil {
+			return cwdErr
 		}
 		project = sources.ClaudeProjectName(cwd)
+	} else if !search.IsGlobalProject(strings.TrimSpace(project)) {
+		project = normalizeProjectName(project, cwd)
 	}
 	now := time.Now()
 	if err := checkCLIAccess(dir, "write", project); err != nil {

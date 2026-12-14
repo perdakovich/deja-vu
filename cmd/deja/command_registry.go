@@ -798,6 +798,15 @@ type mcpRememberArgs struct {
 	Tags    []string `json:"tags"`
 }
 
+type mcpPromoteArgs struct {
+	Session string   `json:"session"`
+	State   string   `json:"state"`
+	Note    string   `json:"note"`
+	Text    string   `json:"text"`
+	Tags    []string `json:"tags"`
+	Repo    bool     `json:"repo"`
+}
+
 type mcpHandoffArgs struct {
 	Session string `json:"session"`
 	Harness string `json:"harness"`
@@ -918,6 +927,14 @@ var mcpModeSpecs = []mcpModeSpec{
 		AcceptsProject: true,
 		IsWrite:        true,
 		ArgsType:       reflect.TypeFor[mcpRememberArgs](),
+	},
+	{
+		Mode:     "promote",
+		Target:   "promote",
+		Summary:  "mark session id (state: accepted|rejected|superseded|stale).",
+		QField:   "session",
+		IsWrite:  true,
+		ArgsType: reflect.TypeFor[mcpPromoteArgs](),
 	},
 	{
 		Mode:           "handoff",
