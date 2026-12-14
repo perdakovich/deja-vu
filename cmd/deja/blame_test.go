@@ -2478,3 +2478,85 @@ func TestBlameLineUsesEditTurnInMultiTurnSession(t *testing.T) {
 		t.Errorf("JSON session.asked = %+v, want opening prompt", got.Session)
 	}
 }
+
+func TestBlameResolvesSymlinkAndWorktreePaths(t *testing.T) {
+	tmp := hermeticEnv(t)
+	realRepo := filepath.Join(tmp, "src", "forge.example", "source", "beanp")
+	skillDir := filepath.Join(realRepo, "skills", "phorge")
+	if err := os.MkdirAll(filepath.Join(realRepo, ".git", "worktrees", "t3-wt1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realRepo, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(realFile, []byte("# phorge skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink checkout: Projects/beanp -> src/phorge.lan/source/beanp
+	symParent := filepath.Join(tmp, "Projects")
+	if err := os.MkdirAll(symParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symRepo := filepath.Join(symParent, "beanp")
+	if err := os.Symlink(realRepo, symRepo); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	symFile := filepath.Join(symRepo, "skills", "phorge", "SKILL.md")
+
+	// Linked git worktree: .t3/worktrees/beanp/t3-wt1 -> .git/worktrees/t3-wt1
+	wtRepo := filepath.Join(tmp, ".t3", "worktrees", "beanp", "t3-wt1")
+	wtSkillDir := filepath.Join(wtRepo, "skills", "phorge")
+	if err := os.MkdirAll(wtSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wtGitDir := filepath.Join(realRepo, ".git", "worktrees", "t3-wt1")
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtRepo, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wtFile := filepath.Join(wtSkillDir, "SKILL.md")
+	if err := os.WriteFile(wtFile, []byte("# phorge skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// History was recorded under realRepo path.
+	ts := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	claudeRoot := os.Getenv("DEJA_CLAUDE_ROOT")
+	writeClaudeFixture(t, filepath.Join(claudeRoot, "-source-beanp", "beanp-hist.jsonl"), "beanp-hist", []string{
+		`{"type":"user","sessionId":"beanp-hist","cwd":` + mustJSONString(t, realRepo) + `,"timestamp":"` + ts + `","message":{"role":"user","content":"update phorge SKILL.md with herald rules"}}`,
+		`{"type":"assistant","sessionId":"beanp-hist","cwd":` + mustJSONString(t, realRepo) + `,"timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":` + mustJSONString(t, realFile) + `,"old_string":"old","new_string":"new"}}]}}`,
+		`{"type":"assistant","sessionId":"beanp-hist","cwd":` + mustJSONString(t, realRepo) + `,"timestamp":"` + ts + `","message":{"role":"assistant","content":"Updated ` + filepath.ToSlash(realFile) + ` with the herald review gates."}}`,
+	})
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		path string
+	}{
+		{"symlink_path", symRepo, symFile},
+		{"worktree_path", wtRepo, wtFile},
+		{"worktree_relative", wtRepo, "skills/phorge/SKILL.md"},
+		{"cross_symlink_cwd", symRepo, realFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			if err := runBlameIO(dir, tc.cwd, []string{tc.path}, &out, &errBuf); err != nil {
+				t.Fatalf("runBlameIO(%s): %v (stderr=%s)", tc.path, err, errBuf.String())
+			}
+			if !strings.Contains(out.String(), "beanp-hist") {
+				t.Fatalf("expected beanp-hist in blame output for %s, got stdout=%q stderr=%q", tc.path, out.String(), errBuf.String())
+			}
+		})
+	}
+}

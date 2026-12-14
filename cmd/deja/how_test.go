@@ -1258,3 +1258,65 @@ func TestHowPrefersDirectWorkingInvocationsOverCompoundOrFailedOnes(t *testing.T
 		t.Fatalf("direct working invocation should rank first, got:\n%s", out)
 	}
 }
+
+func TestHowResolvesWorktreeCWDCannonicallyToMainRepo(t *testing.T) {
+	tmp := hermeticEnv(t)
+	mainRepo := filepath.Join(tmp, "src", "github.com", "org", "myrepo")
+	wtGitDir := filepath.Join(mainRepo, ".git", "worktrees", "t3-abc123")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkedWT := filepath.Join(tmp, ".t3", "worktrees", "myrepo", "t3-abc123")
+	if err := os.MkdirAll(linkedWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linkedWT, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	synthWT := filepath.Join(tmp, ".t3", "worktrees", "myrepo", "t3-synth99")
+	if err := os.MkdirAll(synthWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := time.Now().Add(-12 * time.Hour).UTC().Format(time.RFC3339)
+	claudeRoot := os.Getenv("DEJA_CLAUDE_ROOT")
+	writeClaudeFixture(t, filepath.Join(claudeRoot, "-org-myrepo", "repo-cmd.jsonl"), "repo-cmd", []string{
+		`{"type":"user","sessionId":"repo-cmd","cwd":` + mustJSONString(t, mainRepo) + `,"timestamp":"` + ts + `","message":{"role":"user","content":"run fast checks"}}`,
+		`{"type":"assistant","sessionId":"repo-cmd","cwd":` + mustJSONString(t, mainRepo) + `,"timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"just check-myrepo --fast"}}]}}`,
+	})
+	dir := index.DefaultDir()
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cwd  string
+	}{
+		{"linked_worktree", linkedWT},
+		{"synthetic_worktree", synthWT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := howScope(tc.cwd, "", false)
+			if name := howScopeName(scope); strings.Contains(name, "t3-") {
+				t.Fatalf("howScopeName(%s) leaked ephemeral worktree slug: %q (scope=%v)", tc.cwd, name, scope)
+			}
+			var out, errBuf bytes.Buffer
+			if err := runHowIO(dir, tc.cwd, []string{"check-myrepo"}, &out, &errBuf); err != nil {
+				t.Fatalf("runHowIO(%s): %v", tc.cwd, err)
+			}
+			if !strings.Contains(out.String(), "just check-myrepo --fast") {
+				t.Fatalf("how in %s missed main repo command:\n%s", tc.name, out.String())
+			}
+			if strings.Contains(out.String(), "whole machine") {
+				t.Fatalf("how in %s unexpectedly widened to whole machine instead of scoping to myrepo:\n%s", tc.name, out.String())
+			}
+		})
+	}
+}

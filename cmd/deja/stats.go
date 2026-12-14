@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,8 +16,10 @@ import (
 	"github.com/vshulcz/deja-vu/internal/embed"
 	"github.com/vshulcz/deja-vu/internal/harnesscolor"
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/jsonout"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	"github.com/vshulcz/deja-vu/internal/redact"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/stats"
@@ -42,11 +45,16 @@ const noIndexInstallHint = "to recall across sessions automatically: npx @vshulc
 
 // statsArgs is what `deja stats` was asked.
 type statsArgs struct {
-	jsonOut, impact, year, card, html, redaction, noIndex bool
-	cardPath, htmlPath                                    string
-	options                                               search.Options
-	sinceRaw, harnessRaw                                  string
+	jsonOut, impact, year, card, html, redaction, noIndex, spans bool
+	cardPath, htmlPath                                           string
+	options                                                      search.Options
+	sinceRaw, harnessRaw                                         string
 }
+
+// statsFullScanMaxBytes caps when default `deja stats` streams records.bin.
+// Larger stores read sessions.bin via AllMetaShared (<15ms) and only scan
+// records.bin when --spans, --role, or --html requires record payloads.
+var statsFullScanMaxBytes int64 = 8 << 20
 
 // parseStatsArgs reads the `deja stats` arguments.
 func parseStatsArgs(args []string) (statsArgs, error) {
@@ -59,6 +67,7 @@ func parseStatsArgs(args []string) (statsArgs, error) {
 	html := false
 	redaction := false
 	noIndex := false
+	spans := false
 	var options search.Options
 	// What the reader typed, before checkHarness rewrites an alias: naming a
 	// "deja" filter to someone who passed `--harness notes` names a flag they
@@ -93,6 +102,8 @@ func parseStatsArgs(args []string) (statsArgs, error) {
 			year = true
 		case args[i] == "--no-index":
 			noIndex = true
+		case args[i] == "--spans":
+			spans = true
 		case args[i] == "--card", strings.HasPrefix(args[i], "--card="):
 			if card {
 				return statsArgs{}, errors.New("stats: --card specified twice")
@@ -145,7 +156,7 @@ func parseStatsArgs(args []string) (statsArgs, error) {
 			return statsArgs{}, unknownFlag("stats", args[i], statsFlags)
 		}
 	}
-	return statsArgs{jsonOut: jsonOut, impact: impact, year: year, card: card, html: html, redaction: redaction, noIndex: noIndex,
+	return statsArgs{jsonOut: jsonOut, impact: impact, year: year, card: card, html: html, redaction: redaction, noIndex: noIndex, spans: spans,
 		cardPath: cardPath, htmlPath: htmlPath, options: options, sinceRaw: sinceRaw, harnessRaw: harnessRaw}, nil
 }
 
@@ -204,8 +215,11 @@ func checkStatsArgs(a *statsArgs) error {
 			return fmt.Errorf("stats: %s prints as text or --json, not as --card or --html", r.flag)
 		}
 	}
-	if a.noIndex && (impact || year || redaction) {
-		return errors.New("stats: --no-index cannot combine with --impact, --year, or --redaction")
+	if a.noIndex && (impact || year || redaction || a.spans) {
+		return errors.New("stats: --no-index cannot combine with --impact, --year, --redaction, or --spans")
+	}
+	if a.spans && (impact || year || redaction) {
+		return errors.New("stats: --spans cannot combine with --impact, --year, or --redaction")
 	}
 	return nil
 }
@@ -262,27 +276,54 @@ func runStats(dir string, args []string) error {
 	if redaction {
 		return printRedactionReport(dir, jsonOut)
 	}
-	// Role travels with the query rather than being applied only afterwards:
-	// the index withholds command, files and edit records from a caller that
-	// did not ask for them, so `deja stats --role command` filtered a set those
-	// records had already been dropped from and reported an empty store (#3592).
-	ss, err := index.SearchWithRecovery(dir, search.Options{All: true, Role: options.Role, StubToolOutput: options.Role == ""}, progress)
-	if err != nil {
-		// `mkdir …/idx.tmp: permission denied` names a path nobody chose and a
-		// syscall nobody can act on. index and search have worded this since
-		// #798; stats was the one screen still handing it back raw (#1004).
-		return ensureError(dir, err)
+	largeStore := recordsBinSize(dir) > statsFullScanMaxBytes
+	filtered := options.Harness != "" || options.Project != "" || options.Since > 0 || options.Role != ""
+	var report stats.Report
+	var ss []model.Session
+	var keep func(index.SessionMeta) bool
+	var sshTip string
+	if options.Role == "" && !html && largeStore {
+		var keptKeys map[string]bool
+		var metaErr error
+		report, keptKeys, metaErr = buildStatsReportFromMeta(dir, a)
+		if metaErr != nil {
+			return ensureError(dir, metaErr)
+		}
+		if filtered {
+			keep = func(m index.SessionMeta) bool { return keptKeys[m.Key()] }
+		}
+	} else {
+		// Role travels with the query rather than being applied only afterwards:
+		// the index withholds command, files and edit records from a caller that
+		// did not ask for them, so `deja stats --role command` filtered a set those
+		// records had already been dropped from and reported an empty store (#3592).
+		var searchErr error
+		ss, searchErr = index.SearchWithRecovery(dir, search.Options{All: true, Role: options.Role, StubToolOutput: options.Role == ""}, progress)
+		if searchErr != nil {
+			// `mkdir …/idx.tmp: permission denied` names a path nobody chose and a
+			// syscall nobody can act on. index and search have worded this since
+			// #798; stats was the one screen still handing it back raw (#1004).
+			return ensureError(dir, searchErr)
+		}
+		// stats is the one screen deja calls "wrapped for sharing", and it was
+		// naming projects the trust policy keeps off every other surface — the
+		// other machine's project, in an artifact meant to be shown to someone
+		// (#966). Browsing your own store is the search activation, as in `last`
+		// (#937).
+		// Counted over what the screen would have shown: the note says a rule hides
+		// *matching* sessions, and taken over the whole store `deja stats --project
+		// alpha` reported the ones hidden in beta (#2816, the class #2795 and #2814
+		// closed for how and friction).
+		report, ss = buildStatsReport(ss, a, true)
+		if filtered {
+			kept := map[string]bool{}
+			for _, s := range stats.Filter(ss, options) {
+				kept[s.Key()] = true
+			}
+			keep = func(m index.SessionMeta) bool { return kept[m.Key()] }
+		}
+		sshTip = sshSyncTip(dir, ss)
 	}
-	// stats is the one screen deja calls "wrapped for sharing", and it was
-	// naming projects the trust policy keeps off every other surface — the
-	// other machine's project, in an artifact meant to be shown to someone
-	// (#966). Browsing your own store is the search activation, as in `last`
-	// (#937).
-	// Counted over what the screen would have shown: the note says a rule hides
-	// *matching* sessions, and taken over the whole store `deja stats --project
-	// alpha` reported the ones hidden in beta (#2816, the class #2795 and #2814
-	// closed for how and friction).
-	report, ss := buildStatsReport(ss, a, true)
 	if report.TotalSessions == 0 {
 		// A filter emptied a store that has sessions in it. "run `deja index`"
 		// is then advice for a state deja is not in — indexing changes nothing
@@ -300,22 +341,13 @@ func runStats(dir string, args []string) error {
 		report.HiddenBySettings = hiddenByOwnSettings()
 	}
 	// Replaced spans are kept out of ordinary retrieval, so they are not in
-	// the sessions above and take a pass of their own.
-	// Under a filter, the spans of the sessions the report kept: `--project
-	// payments` printed the machine's 29 spans beside payments' 53 sessions.
-	var keep func(index.SessionMeta) bool
-	filtered := options.Harness != "" || options.Project != "" || options.Since > 0 || options.Role != ""
-	if filtered {
-		kept := map[string]bool{}
-		for _, s := range stats.Filter(ss, options) {
-			kept[s.Key()] = true
+	// the sessions above and take a pass of their own. On large stores skip
+	// the full records.bin span scan unless --spans was explicitly requested.
+	if a.spans || !largeStore {
+		if spans, files, err := index.SpanInventoryWhere(dir, keep); err == nil {
+			report.Spans, report.SpanFiles = spans, files
 		}
-		keep = func(m index.SessionMeta) bool { return kept[m.Key()] }
 	}
-	if spans, files, err := index.SpanInventoryWhere(dir, keep); err == nil {
-		report.Spans, report.SpanFiles = spans, files
-	}
-	sshTip := sshSyncTip(dir, ss)
 	report.Recall = usage.Totals(dir)
 	report.RecallMachineWide = filtered
 	report.WeekRecalls, report.WeekBytes, report.WeekInjected, _ = usage.Week(dir)
@@ -323,6 +355,288 @@ func runStats(dir string, args []string) error {
 		report.SidecarSize = fi.Size()
 	}
 	return writeStatsReport(dir, report, ss, a, sshTip)
+}
+
+func recordsBinSize(dir string) int64 {
+	if dir == "" {
+		dir = index.DefaultDir()
+	}
+	fi, err := os.Stat(filepath.Join(dir, "records.bin"))
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func buildStatsReportFromMeta(dir string, a statsArgs) (stats.Report, map[string]bool, error) {
+	metas, err := index.AllMetaShared(dir)
+	if err != nil {
+		return stats.Report{}, nil, err
+	}
+	pol := policy.Load()
+	clientName := activeClientForPolicy()
+	excluded := sources.ExcludedHarnesses()
+
+	var cut time.Time
+	if a.options.Since > 0 {
+		cut = time.Now().Add(-a.options.Since)
+	}
+	lowProj := strings.ToLower(a.options.Project)
+	matchesFilter := func(m index.SessionMeta) bool {
+		if a.options.Harness != "" && m.Harness != a.options.Harness {
+			return false
+		}
+		if lowProj != "" && !strings.Contains(strings.ToLower(m.Project), lowProj) {
+			return false
+		}
+		if !cut.IsZero() && m.Updated.Before(cut) {
+			return false
+		}
+		return true
+	}
+
+	filteredMetas := make([]index.SessionMeta, 0, len(metas))
+	keptKeys := make(map[string]bool, len(metas))
+	policyHidden := 0
+	for _, m := range metas {
+		if len(excluded) > 0 && excluded[strings.ToLower(strings.TrimSpace(m.Harness))] {
+			continue
+		}
+		if pol.Ignored(m.Path, m.Project) {
+			continue
+		}
+		if !pol.Allows(policy.ActivationSearch, m.Project) || !clientAllowsProjectStrict(pol, clientName, m.Project) {
+			if matchesFilter(m) {
+				policyHidden++
+			}
+			continue
+		}
+		if !matchesFilter(m) {
+			continue
+		}
+		filteredMetas = append(filteredMetas, m)
+		keptKeys[m.Key()] = true
+	}
+	if note := policyHiddenNote(policy.ActivationSearch, policyHidden); note != "" {
+		fmt.Fprintln(os.Stderr, note)
+	}
+
+	report := buildStatsFromMetas(filteredMetas, time.Now())
+	report.PolicyWithheld = policyHidden
+	report.EmptiedByPolicy = report.TotalSessions == 0 && policyHidden > 0
+	return report, keptKeys, nil
+}
+
+func metaStatsMessageCount(m index.SessionMeta) int {
+	if m.Counted > 0 {
+		return m.Counted
+	}
+	return 1
+}
+
+func buildStatsFromMetas(metas []index.SessionMeta, now time.Time) stats.Report {
+	loc := now.Location()
+	byHarness := make(map[string]*stats.HarnessStats)
+	byProject := make(map[string]int)
+	byDayInt := make(map[int]int)
+	askedCount := make(map[uint64]int)
+	missingPath := make(map[string]bool)
+
+	y0, mo0, _ := now.Date()
+	monthStart := time.Date(y0, mo0, 1, 0, 0, 0, 0, loc).AddDate(0, -11, 0)
+	months := make([]stats.MonthStats, 12)
+	monthIndexInt := make(map[int]int, 12)
+	for i := range months {
+		m := monthStart.AddDate(0, i, 0)
+		months[i] = stats.MonthStats{Month: m.Format("2006-01")}
+		monthIndexInt[m.Year()*100+int(m.Month())] = i
+	}
+
+	out := stats.Report{SchemaVersion: jsonout.Version}
+	var minT, maxT time.Time
+	consider := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if minT.IsZero() || t.Before(minT) {
+			minT = t
+		}
+		if maxT.IsZero() || t.After(maxT) {
+			maxT = t
+		}
+	}
+
+	for _, m := range metas {
+		out.TotalSessions++
+		msgCount := metaStatsMessageCount(m)
+		out.TotalMessages += msgCount
+
+		hs := byHarness[m.Harness]
+		if hs == nil {
+			hs = &stats.HarnessStats{Harness: m.Harness}
+			byHarness[m.Harness] = hs
+		}
+		hs.Sessions++
+		hs.Messages += msgCount
+
+		project := m.Project
+		if project == "" {
+			project = "-"
+		}
+		byProject[project]++
+
+		if msgCount > out.Longest.Messages {
+			title := ""
+			if m.Title != "" && !stats.Noise(m.Title) {
+				title = redact.SafeForDisplay(m.Title)
+			}
+			out.Longest = stats.SessionStat{
+				ID:       m.ID,
+				Harness:  m.Harness,
+				Project:  project,
+				Title:    title,
+				Messages: msgCount,
+			}
+		}
+
+		consider(m.Started)
+		consider(m.Updated)
+		stamp := m.Updated
+		if stamp.IsZero() {
+			stamp = m.Started
+		}
+		if !stamp.IsZero() {
+			y, mo, d := stamp.In(loc).Date()
+			ym := y*100 + int(mo)
+			byDayInt[ym*100+d] += msgCount
+			if idx, ok := monthIndexInt[ym]; ok {
+				months[idx].Messages += msgCount
+			}
+		}
+		if len(m.Asked) > 0 {
+			seenAsked := make(map[uint64]bool, len(m.Asked))
+			for _, h := range m.Asked {
+				if !seenAsked[h] {
+					seenAsked[h] = true
+					askedCount[h]++
+				}
+			}
+		}
+		if !m.IsImported() && m.Path != "" && isTranscriptFile(m.Path) &&
+			m.Harness != "opencode" && m.Harness != "kilocode" && m.Harness != "mimo" && m.Harness != "hermes" {
+			gone, checked := missingPath[m.Path]
+			if !checked {
+				_, statErr := os.Stat(m.Path)
+				gone = errors.Is(statErr, fs.ErrNotExist)
+				missingPath[m.Path] = gone
+			}
+			if gone {
+				out.PreservedSessions++
+			}
+		}
+	}
+
+	out.Harnesses = make([]stats.HarnessStats, 0, len(byHarness))
+	for _, hs := range byHarness {
+		out.Harnesses = append(out.Harnesses, *hs)
+	}
+	sort.Slice(out.Harnesses, func(i, j int) bool { return out.Harnesses[i].Harness < out.Harnesses[j].Harness })
+
+	out.TopProjects = make([]stats.ProjectStats, 0, len(byProject))
+	for project, count := range byProject {
+		out.TopProjects = append(out.TopProjects, stats.ProjectStats{Project: project, Sessions: count})
+	}
+	sort.Slice(out.TopProjects, func(i, j int) bool {
+		if out.TopProjects[i].Sessions == out.TopProjects[j].Sessions {
+			return out.TopProjects[i].Project < out.TopProjects[j].Project
+		}
+		return out.TopProjects[i].Sessions > out.TopProjects[j].Sessions
+	})
+	if len(out.TopProjects) > 5 {
+		out.TopProjects = out.TopProjects[:5]
+	}
+
+	byDay := make(map[string]int, len(byDayInt))
+	for ymd, count := range byDayInt {
+		day := fmt.Sprintf("%04d-%02d-%02d", ymd/10000, (ymd/100)%100, ymd%100)
+		byDay[day] = count
+		if count > out.BusiestDay.Messages || (count == out.BusiestDay.Messages && (out.BusiestDay.Date == "" || day < out.BusiestDay.Date)) {
+			out.BusiestDay = stats.DayStat{Date: day, Messages: count}
+		}
+	}
+
+	out.Monthly = months
+	out.Heatmap = buildMetaStatsHeatmap(byDay, now)
+	out.Sparkline = buildMetaStatsSparkline(months)
+	if !minT.IsZero() {
+		out.DateRange.Start = minT.In(loc).Format("2006-01-02")
+		out.DateRange.End = maxT.In(loc).Format("2006-01-02")
+	}
+	for _, c := range askedCount {
+		if c > 1 {
+			out.RepeatQuestions++
+		}
+	}
+	return out
+}
+
+func buildMetaStatsSparkline(months []stats.MonthStats) string {
+	blocks := []rune("▁▂▃▄▅▆▇█")
+	maxMessages := 0
+	for _, m := range months {
+		if m.Messages > maxMessages {
+			maxMessages = m.Messages
+		}
+	}
+	var b strings.Builder
+	for _, m := range months {
+		idx := 0
+		if maxMessages > 0 && m.Messages > 0 {
+			idx = ((m.Messages - 1) * (len(blocks) - 1) / maxMessages) + 1
+		}
+		b.WriteRune(blocks[idx])
+	}
+	return b.String()
+}
+
+func buildMetaStatsHeatmap(byDay map[string]int, now time.Time) stats.HeatmapStats {
+	end := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	start := end.AddDate(0, 0, -370)
+	for start.Weekday() != time.Sunday {
+		start = start.AddDate(0, 0, -1)
+	}
+	var hm stats.HeatmapStats
+	lastMonth := ""
+	for cur := start; !cur.After(end); {
+		var week [7]int
+		colDate := cur
+		for d := range 7 {
+			if cur.After(end) {
+				week[d] = -1
+			} else {
+				c := byDay[cur.Format("2006-01-02")]
+				week[d] = c
+				if c > hm.Max {
+					hm.Max = c
+				}
+			}
+			cur = cur.AddDate(0, 0, 1)
+		}
+		if mon := colDate.Format("Jan"); mon != lastMonth {
+			hm.Months = append(hm.Months, stats.HeatMonth{Col: len(hm.Weeks), Label: mon})
+			lastMonth = mon
+		}
+		hm.Weeks = append(hm.Weeks, week)
+	}
+	spaced := make([]stats.HeatMonth, 0, len(hm.Months))
+	for i, m := range hm.Months {
+		if i+1 < len(hm.Months) && hm.Months[i+1].Col-m.Col < 2 {
+			continue
+		}
+		spaced = append(spaced, m)
+	}
+	hm.Months = spaced
+	return hm
 }
 
 func buildStatsReport(ss []model.Session, a statsArgs, checkPreserved bool) (stats.Report, []model.Session) {

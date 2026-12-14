@@ -434,7 +434,7 @@ func toolHookLineSkipping(dir, cwd string, input toolHookInput, used func(string
 				if line := promotedCommandHookLine(dir, cwd, cmd, input.SessionID, used); line != "" {
 					return line
 				}
-				return commandExperienceLine(dir, cwd, cmd, input.SessionID, used)
+				return hookToolCommandExperienceLine(dir, cwd, cmd, input.SessionID, used)
 			}
 			return ""
 		}
@@ -503,7 +503,7 @@ func toolHookLineSkipping(dir, cwd string, input toolHookInput, used func(string
 		return fileLineForSkipping(dir, cwd, input, used)
 	default:
 		if hookengine.IsWebLookupTool(input.ToolName) {
-			return webLookupExperienceLine(dir, cwd, input, used)
+			return hookToolWebLookupExperienceLine(dir, cwd, input, used)
 		}
 		if isExternalMCPEditTool(input.ToolName) {
 			if strings.TrimSpace(input.ToolInput.FilePath) == "" {
@@ -567,7 +567,7 @@ func applyPatchLine(dir, cwd, patch, sessionID string, used func(string) bool, s
 				line += hallucinated
 			}
 		}
-		line = applyEditExperienceLine(dir, cwd, path, oldPatch, newPatch, sessionID, line, used)
+		line = hookToolApplyEditExperienceLine(dir, cwd, path, oldPatch, newPatch, sessionID, line, used)
 		if line != "" && (used == nil || !used(line)) {
 			return line
 		}
@@ -668,13 +668,13 @@ func fileLineForSkipping(dir, cwd string, input toolHookInput, used func(string)
 	}
 	if !isReadOnlyFileTool(input.ToolName) {
 		oldExp, newExp := toolEditOldNew(cwd, path, rawOldStr, newStr, input.ToolInput)
-		line = applyEditExperienceLine(dir, cwd, path, oldExp, newExp, input.SessionID, line, used)
+		line = hookToolApplyEditExperienceLine(dir, cwd, path, oldExp, newExp, input.SessionID, line, used)
 	} else {
 		if line != "" && used != nil && used(line) {
 			line = ""
 		}
 		if line == "" {
-			line = fileReadExperienceLine(dir, cwd, path, input.SessionID, used)
+			line = hookToolFileReadExperienceLine(dir, cwd, path, input.SessionID, used)
 		}
 	}
 	return line
@@ -799,7 +799,7 @@ func fileReadGuardLineSkipping(dir, cwd string, input toolHookInput, used func(s
 		_, fileSymbols := fileHookSymbols(cwd, path, "")
 		topicClause, _ := wikiTopicDecisionForFile(cwd, path, fileSymbols, pol, used)
 		if repoMemoryDecisionForFile(cwd, path, fileSymbols, pol) == "" && topicClause == "" {
-			return fileReadExperienceLine(dir, cwd, path, input.SessionID, used)
+			return hookToolFileReadExperienceLine(dir, cwd, path, input.SessionID, used)
 		}
 	}
 	line := fileLineForSkipping(dir, cwd, input, used)
@@ -807,7 +807,7 @@ func fileReadGuardLineSkipping(dir, cwd string, input toolHookInput, used func(s
 		return line
 	}
 	if fi, err := os.Stat(diskPath); err == nil && !fi.IsDir() {
-		return fileReadExperienceLine(dir, cwd, path, input.SessionID, used)
+		return hookToolFileReadExperienceLine(dir, cwd, path, input.SessionID, used)
 	}
 	return ""
 }
@@ -1234,7 +1234,7 @@ func commandHookLineSkipping(dir, cwd, cmd, self string, used func(string) bool)
 			}
 			skipped = true
 		}
-		if line, expSkipped := commandExperienceLookup(dir, cwd, cmd, self, used); line != "" {
+		if line, expSkipped := hookToolCommandExperienceLookup(dir, cwd, cmd, self, used); line != "" {
 			return line
 		} else if expSkipped {
 			skipped = true
@@ -2307,4 +2307,343 @@ func repoFileInCommitFiles(p string, files []string) bool {
 		}
 	}
 	return false
+}
+
+// toolExpGenericStopwords are ultra-generic single English/CLI words that must
+// never trigger standalone [experience] tool hints unless explicitly tied to a
+// specific matching file or multi-word subject.
+var toolExpGenericStopwords = map[string]bool{
+	"all": true, "git": true, "live": true, "timeout": true, "inspect": true,
+	"test": true, "tests": true, "run": true, "build": true, "check": true,
+	"status": true, "diff": true, "log": true, "logs": true, "main": true,
+	"init": true, "config": true, "cache": true, "index": true, "search": true,
+	"read": true, "write": true, "edit": true, "add": true, "set": true,
+	"get": true, "put": true, "del": true, "delete": true, "remove": true,
+	"bash": true, "zsh": true, "env": true, "sudo": true, "time": true,
+	"date": true, "true": true, "false": true, "new": true, "old": true,
+	"fix": true, "use": true, "used": true, "make": true, "clean": true,
+	"start": true, "stop": true, "open": true, "close": true, "save": true,
+	"load": true, "show": true, "list": true, "help": true, "info": true,
+	"warn": true, "error": true, "fail": true, "pass": true, "done": true,
+	"next": true, "last": true, "first": true, "default": true, "local": true,
+	"global": true, "file": true, "files": true, "path": true, "dir": true,
+	"line": true, "lines": true, "text": true, "data": true, "code": true,
+	"json": true, "yaml": true, "html": true, "http": true, "url": true,
+	"port": true, "host": true, "user": true, "name": true, "type": true,
+	"mode": true, "flag": true, "flags": true, "args": true, "arg": true,
+	"cmd": true, "command": true, "tool": true, "hook": true, "hooks": true,
+	"session": true, "sessions": true, "project": true, "repo": true,
+	"branch": true, "commit": true, "push": true, "pull": true, "merge": true,
+	"rebase": true, "clone": true, "fetch": true, "reset": true, "checkout": true,
+	"stash": true, "tag": true, "worktree": true, "update": true, "upgrade": true,
+	"install": true, "format": true, "fmt": true, "lint": true, "vet": true,
+	"bench": true, "stats": true, "sync": true, "watch": true, "serve": true,
+	"daemon": true, "server": true, "client": true, "worker": true, "agent": true,
+	"agents": true, "task": true, "tasks": true, "plan": true, "step": true,
+	"steps": true, "output": true, "input": true, "stdout": true, "stderr": true,
+	"stdin": true, "exit": true, "retry": true, "wait": true, "sleep": true,
+	"lock": true, "unlock": true, "temp": true, "tmp": true, "dev": true,
+	"prod": true, "stage": true, "debug": true, "trace": true, "verbose": true,
+	"quiet": true, "force": true, "dry": true, "auto": true, "manual": true,
+	"raw": true, "full": true, "fast": true, "slow": true, "real": true,
+	"mock": true, "fake": true, "stub": true, "only": true, "just": true,
+	"more": true, "less": true, "some": true, "any": true, "none": true,
+	"each": true, "every": true, "both": true, "same": true, "other": true,
+	"value": true, "values": true, "count": true, "total": true, "limit": true,
+	"offset": true, "size": true, "len": true, "length": true, "max": true,
+	"min": true, "top": true, "key": true, "keys": true, "map": true,
+	"slice": true, "array": true, "string": true, "bool": true, "int": true,
+	"null": true, "nil": true, "void": true, "empty": true, "zero": true,
+}
+
+func isGenericToolExperienceSubject(subject string) bool {
+	s := strings.ToLower(strings.TrimSpace(subject))
+	if s == "" {
+		return true
+	}
+	// Multi-word subjects or compound/namespaced identifiers (foo_bar, pkg/mod,
+	// std::sync::RwLock, a.b) carry specificity beyond a lone common word.
+	if strings.ContainsAny(s, " \t") {
+		return false
+	}
+	if strings.ContainsAny(s, "/:_.-") {
+		parts := strings.FieldsFunc(s, func(r rune) bool {
+			return r == '/' || r == ':' || r == '_' || r == '.' || r == '-'
+		})
+		if len(parts) >= 2 {
+			return false
+		}
+	}
+	pureASCII := true
+	for i := range len(s) {
+		if s[i] >= 128 {
+			pureASCII = false
+			break
+		}
+	}
+	if pureASCII && len(s) <= 2 {
+		return true
+	}
+	return toolExpGenericStopwords[s]
+}
+
+func toolExperienceMatchesFile(itemFiles []string, targetPath string) bool {
+	if len(itemFiles) == 0 || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	normTarget := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(filepath.Clean(strings.TrimSpace(targetPath)), "./")))
+	evalTarget := strings.ToLower(filepath.ToSlash(evalSymlinksWithMissingTail(targetPath)))
+	targetBase := filepath.Base(normTarget)
+	for _, raw := range itemFiles {
+		f := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(filepath.Clean(strings.TrimSpace(raw)), "./")))
+		if f == "" || isHubManifestPath(f) {
+			continue
+		}
+		if f == normTarget || f == evalTarget ||
+			strings.HasSuffix(normTarget, "/"+f) || strings.HasSuffix(f, "/"+normTarget) ||
+			strings.HasSuffix(evalTarget, "/"+f) || strings.HasSuffix(f, "/"+evalTarget) {
+			return true
+		}
+		fBase := filepath.Base(f)
+		if fBase != "" && fBase == targetBase && strings.ContainsRune(fBase, '.') && !strings.ContainsRune(f, '/') {
+			return true
+		}
+	}
+	return false
+}
+
+func filterToolExperienceItems(items []index.ExperienceItem, filePath, cmd string) []index.ExperienceItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]index.ExperienceItem, 0, len(items))
+	for _, it := range items {
+		if !isGenericToolExperienceSubject(it.Subject) {
+			out = append(out, it)
+			continue
+		}
+		if filePath != "" && toolExperienceMatchesFile(it.Files, filePath) {
+			out = append(out, it)
+			continue
+		}
+		if cmd != "" && commandTouchesRepoEntryFiles(cmd, it.Files) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func toolExperienceSessionToken(it index.ExperienceItem) string {
+	id := strings.TrimSpace(firstNonEmpty(it.SessionID, it.ShortID))
+	if id == "" {
+		return ""
+	}
+	return "exp-id:" + hookseenKey(id)
+}
+
+func claimToolExperienceCardStatus(dir, sessionID string, matches []index.ExperienceItem, used func(string) bool) (string, bool) {
+	if len(matches) == 0 {
+		return "", false
+	}
+	seen := alreadyInjected(dir, sessionID)
+	skipped := false
+	for _, it := range matches {
+		expTok := "exp:" + string(it.Kind) + ":" + it.Subject
+		expLowTok := "exp:" + string(it.Kind) + ":" + strings.ToLower(strings.TrimSpace(it.Subject))
+		expIDTok := toolExperienceSessionToken(it)
+		if seen[expTok] || seen[expLowTok] || (expIDTok != "" && seen[expIDTok]) {
+			skipped = true
+			continue
+		}
+		card := index.FormatExperienceCard(it)
+		if card == "" {
+			continue
+		}
+		if len(card) > experienceCardMaxCap {
+			card = clipExperienceCardPreserveProv(card, experienceCardMaxCap)
+		}
+		if card == "" {
+			continue
+		}
+		if used != nil && used(card) {
+			skipped = true
+			continue
+		}
+		if sessionID != "" {
+			ledger := hookengine.NewLedger(dir)
+			if !ledger.ClaimOnce(sessionID, expTok) {
+				skipped = true
+				continue
+			}
+			if expLowTok != expTok {
+				ledger.RecordIDs(sessionID, expLowTok)
+			}
+			if expIDTok != "" && !ledger.ClaimOnce(sessionID, expIDTok) {
+				skipped = true
+				continue
+			}
+		}
+		return card, skipped
+	}
+	return "", skipped
+}
+
+func hookToolCommandExperienceLine(dir, cwd, cmd, self string, used func(string) bool) string {
+	line, _ := hookToolCommandExperienceLookup(dir, cwd, cmd, self, used)
+	return line
+}
+
+func hookToolCommandExperienceLookup(dir, cwd, cmd, self string, used func(string) bool) (string, bool) {
+	if dir == "" || cwd == "" || !planIndexReady(dir) {
+		return "", false
+	}
+	cmdText := extractActionableCommandText(cmd)
+	if cmdText == "" {
+		return "", false
+	}
+	items := experienceItemsForCWD(dir, cwd, policy.Load(), true)
+	if len(items) == 0 {
+		return "", false
+	}
+	actionable := filterToolExperienceItems(experienceActionableItems(items), "", cmd)
+	if len(actionable) == 0 {
+		return "", false
+	}
+	matches := index.MatchExperience(actionable, index.ExperienceQuery{
+		Text:      cmdText,
+		ExcludeID: self,
+		Limit:     3,
+	})
+	return claimToolExperienceCardStatus(dir, self, matches, used)
+}
+
+func hookToolWebLookupExperienceLine(dir, cwd string, input toolHookInput, used func(string) bool) string {
+	if postToolEvent(input.HookEventName) || dir == "" || cwd == "" {
+		return ""
+	}
+	q := strings.TrimSpace(strings.Join([]string{
+		input.ToolInput.Query,
+		input.ToolInput.Q,
+		input.ToolInput.URL,
+		input.ToolInput.URI,
+	}, " "))
+	if q == "" {
+		return ""
+	}
+	items := filterToolExperienceItems(experienceItemsForCWD(dir, cwd, policy.Load(), true), "", "")
+	if len(items) == 0 {
+		return ""
+	}
+	matches := index.MatchExperience(items, index.ExperienceQuery{
+		Text:      q,
+		ExcludeID: input.SessionID,
+		Limit:     3,
+	})
+	card, _ := claimToolExperienceCardStatus(dir, input.SessionID, matches, used)
+	return card
+}
+
+func hookToolEditExperienceLine(dir, cwd, path, oldText, newText, selfID string, used func(string) bool) string {
+	if dir == "" || cwd == "" || strings.TrimSpace(newText) == "" || oldText == newText || !planIndexReady(dir) {
+		return ""
+	}
+	items := experienceItemsForCWD(dir, cwd, policy.Load(), true)
+	if len(items) == 0 {
+		return ""
+	}
+	abandoned := filterToolExperienceItems(filterAbandonedExperience(items), path, "")
+	if len(abandoned) == 0 {
+		return ""
+	}
+	matches := index.MatchExperience(abandoned, index.ExperienceQuery{
+		FilePath:  path,
+		AddedText: newText,
+		ExcludeID: selfID,
+		Limit:     4,
+	})
+	var filtered []index.ExperienceItem
+	for _, it := range matches {
+		if experienceSubjectInText(it.Subject, oldText) {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	card, _ := claimToolExperienceCardStatus(dir, selfID, filtered, used)
+	return card
+}
+
+func hookToolFileExperienceLineFor(dir, cwd, path, oldText, newText, sessionID string, settledOnly bool, used func(string) bool) string {
+	if dir == "" || cwd == "" || strings.TrimSpace(path) == "" || !planIndexReady(dir) {
+		return ""
+	}
+	slash := filepath.ToSlash(strings.TrimSpace(path))
+	if sources.IsAgentScratchPath(slash) || isHubManifestPath(slash) {
+		return ""
+	}
+	if !settledOnly {
+		diskPath := path
+		if !filepath.IsAbs(diskPath) {
+			diskPath = filepath.Join(cwd, diskPath)
+		}
+		fi, err := os.Stat(diskPath)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+			return ""
+		}
+	}
+	all := experienceItemsForCWD(dir, cwd, policy.Load(), true)
+	var items []index.ExperienceItem
+	if settledOnly {
+		items = filterSettledExperience(all)
+	} else {
+		items = experienceActionableItems(all)
+	}
+	items = filterToolExperienceItems(items, path, "")
+	if len(items) == 0 {
+		return ""
+	}
+	addedText := ""
+	limit := 3
+	if settledOnly && strings.TrimSpace(newText) != "" && oldText != newText {
+		addedText = newText
+		limit = 4
+	}
+	matches := index.MatchExperience(items, index.ExperienceQuery{
+		FilePath:       path,
+		AllowFileMatch: true,
+		AddedText:      addedText,
+		ExcludeID:      sessionID,
+		Limit:          limit,
+	})
+	if settledOnly && strings.TrimSpace(oldText) != "" {
+		filtered := matches[:0]
+		for _, it := range matches {
+			fileLinked := len(index.MatchExperience([]index.ExperienceItem{it}, index.ExperienceQuery{
+				FilePath:       path,
+				AllowFileMatch: true,
+				Limit:          1,
+			})) > 0
+			if !fileLinked && experienceSubjectInText(it.Subject, oldText) {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		matches = filtered
+	}
+	card, _ := claimToolExperienceCardStatus(dir, sessionID, matches, used)
+	return card
+}
+
+func hookToolFileReadExperienceLine(dir, cwd, path, sessionID string, used func(string) bool) string {
+	return hookToolFileExperienceLineFor(dir, cwd, path, "", "", sessionID, false, used)
+}
+
+func hookToolApplyEditExperienceLine(dir, cwd, path, oldText, newText, sessionID, line string, used func(string) bool) string {
+	if line != "" && used != nil && used(line) {
+		line = ""
+	}
+	expLine := hookToolEditExperienceLine(dir, cwd, path, oldText, newText, sessionID, used)
+	if expLine == "" {
+		expLine = hookToolFileExperienceLineFor(dir, cwd, path, oldText, newText, sessionID, true, used)
+	}
+	return appendExperienceToolLine(line, expLine)
 }

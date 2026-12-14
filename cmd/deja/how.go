@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -114,17 +116,12 @@ func runHowIO(dir, cwd string, args []string, stdout, stderr io.Writer) error {
 	checkCWD := cwd
 	if checkCWD != "" {
 		pol := policy.Load()
-		implicitScope, _ := resolveQueryScope(QueryScopeInput{CWD: checkCWD, Activation: policy.ActivationSearch})
+		implicitScope, _ := resolveHowQueryScope(checkCWD, "", false, policy.ActivationSearch)
 		if !clientAllowsProjectStrict(pol, activeClientForPolicy(), implicitScope.Name()) {
 			checkCWD = ""
 		}
 	}
-	resolvedScope, _ := resolveQueryScope(QueryScopeInput{
-		CWD:         checkCWD,
-		Project:     project,
-		AllProjects: allProjects,
-		Activation:  policy.ActivationSearch,
-	})
+	resolvedScope, _ := resolveHowQueryScope(checkCWD, project, allProjects, policy.ActivationSearch)
 	scope := resolvedScope.Projects
 	// Nothing here does not mean nothing anywhere: the scope is a default, and
 	// an agent told "no command on this machine mentions it" when one does
@@ -391,12 +388,108 @@ func howDirectMatch(cmd string, terms []string) bool {
 // of the working directory otherwise, and the whole machine when either
 // `--all-projects` or a directory belonging to no project says so.
 func howScope(cwd, project string, allProjects bool) []string {
-	scope, _ := resolveQueryScope(QueryScopeInput{
-		CWD:         cwd,
-		Project:     project,
-		AllProjects: allProjects,
-	})
+	scope, _ := resolveHowQueryScope(cwd, project, allProjects, "")
 	return scope.Projects
+}
+
+func isHowWorktreePath(cwd string) bool {
+	slash := strings.ToLower(filepath.ToSlash(strings.TrimSpace(cwd)))
+	if slash == "" {
+		return false
+	}
+	return strings.Contains(slash, "/.t3/worktrees/") ||
+		strings.Contains(slash, "/.deja-wt/") ||
+		strings.Contains(slash, "/antigravity-cli/worktrees/")
+}
+
+// canonicalHowCWD resolves a linked git worktree cwd (e.g. .t3/worktrees/<repo>/t3-*)
+// back to the main repository checkout root so project scoping finds the repo's
+// recorded commands instead of scoping to the ephemeral worktree name.
+func canonicalHowCWD(cwd string) string {
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" {
+		return ""
+	}
+	evalCWD := evalSymlinksWithMissingTail(trimmed)
+	wt, gitDir := resolveCoordGitWorktree(evalCWD)
+	if wt != "" {
+		if mainRoot := resolveCoordGitCommonRoot(wt, gitDir); mainRoot != "" && !strings.EqualFold(mainRoot, wt) {
+			return mainRoot
+		}
+	}
+	return trimmed
+}
+
+func resolveHowQueryScope(cwd, project string, allProjects bool, activation string) (QueryScope, error) {
+	trimmedCWD := strings.TrimSpace(cwd)
+	if allProjects || strings.TrimSpace(project) != "" || trimmedCWD == "" {
+		return resolveQueryScope(QueryScopeInput{
+			CWD:         trimmedCWD,
+			Project:     project,
+			AllProjects: allProjects,
+			Activation:  activation,
+		})
+	}
+	canonCWD := canonicalHowCWD(trimmedCWD)
+	scope, err := resolveQueryScope(QueryScopeInput{
+		CWD:        canonCWD,
+		Activation: activation,
+	})
+	if err != nil {
+		return scope, err
+	}
+	if scope.Global {
+		return scope, nil
+	}
+	evalCWD := evalSymlinksWithMissingTail(trimmedCWD)
+	appendBeforeWildcard := func(extra []string) {
+		if len(extra) == 0 {
+			return
+		}
+		hasStar := len(scope.Projects) > 0 && scope.Projects[len(scope.Projects)-1] == "*"
+		if hasStar {
+			scope.Projects = scope.Projects[:len(scope.Projects)-1]
+		}
+		for _, p := range extra {
+			p = strings.TrimSpace(p)
+			if p == "" || p == "*" || slices.Contains(scope.Projects, p) {
+				continue
+			}
+			scope.Projects = append(scope.Projects, p)
+		}
+		if hasStar || len(scope.Projects) > 0 {
+			if !slices.Contains(scope.Projects, "*") {
+				scope.Projects = append(scope.Projects, "*")
+			}
+		}
+	}
+	if evalCWD != "" && !strings.EqualFold(evalCWD, filepath.Clean(canonCWD)) {
+		appendBeforeWildcard(app.ProjectNamesForDir(evalCWD))
+	}
+	if !strings.EqualFold(canonCWD, trimmedCWD) {
+		appendBeforeWildcard(app.ProjectNamesForDir(trimmedCWD))
+	}
+	// Synthetic worktree paths (e.g. .t3/worktrees/<repo>/t3-* without a live
+	// git worktree link on disk): promote the canonical repo name to the front
+	// instead of letting the ephemeral worktree slug take scope[0].
+	if strings.EqualFold(canonCWD, trimmedCWD) && isHowWorktreePath(trimmedCWD) {
+		if canon := sources.CanonicalProjectForDir(trimmedCWD); canon != "" && canon != "*" {
+			filtered := make([]string, 0, len(scope.Projects)+1)
+			filtered = append(filtered, canon)
+			for _, p := range scope.Projects {
+				low := strings.ToLower(strings.TrimSpace(p))
+				if p == canon || isEphemeralWorktreeProjectAlias(low) {
+					continue
+				}
+				filtered = append(filtered, p)
+			}
+			if !slices.Contains(filtered, "*") {
+				filtered = append(filtered, "*")
+			}
+			scope.Projects = filtered
+		}
+	}
+	return scope, nil
 }
 
 // howCwd is the directory the answer is about. A caller with none — a daemon, a

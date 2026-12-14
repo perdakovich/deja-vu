@@ -278,10 +278,139 @@ func runBlameIO(dir, cwd string, args []string, stdout, stderr io.Writer) error 
 // the working directory, --project and --all-projects all leave it to the
 // rest of the options.
 func blameScope(cwd string, target search.BlameTarget, project string, allProjects bool) []string {
-	if allProjects || strings.TrimSpace(project) != "" || !app.TargetInsideCheckout(cwd, target.FullPath) {
+	if allProjects || strings.TrimSpace(project) != "" || !blameTargetInsideCheckout(cwd, target.FullPath) {
 		return nil
 	}
 	return howScope(cwd, "", false)
+}
+
+func blameTargetInsideCheckout(cwd, fullPath string) bool {
+	if strings.TrimSpace(cwd) == "" || strings.TrimSpace(fullPath) == "" {
+		return false
+	}
+	if app.TargetInsideCheckout(cwd, fullPath) {
+		return true
+	}
+	evalCWD := evalSymlinksWithMissingTail(cwd)
+	evalTarget := evalSymlinksWithMissingTail(fullPath)
+	if app.TargetInsideCheckout(evalCWD, evalTarget) {
+		return true
+	}
+	cwdKey := coordLogicalFileKey(evalCWD)
+	targetKey := coordLogicalFileKey(evalTarget)
+	return cwdKey.commonRoot != "" && targetKey.commonRoot != "" && strings.EqualFold(cwdKey.commonRoot, targetKey.commonRoot)
+}
+
+func blameTargetAliases(target search.BlameTarget) []search.BlameTarget {
+	out := []search.BlameTarget{target}
+	if strings.TrimSpace(target.FullPath) == "" {
+		return out
+	}
+	seen := map[string]bool{
+		strings.ToLower(filepath.ToSlash(filepath.Clean(target.FullPath))): true,
+	}
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		cp := target
+		cp.FullPath = clean
+		out = append(out, cp)
+	}
+
+	resolved := evalSymlinksWithMissingTail(target.FullPath)
+	addPath(resolved)
+
+	if logical := coordLogicalFileKey(resolved); logical.commonRoot != "" && logical.relPath != "" {
+		addPath(filepath.Join(logical.commonRoot, filepath.FromSlash(logical.relPath)))
+	}
+	if synth := blameSyntheticWorktreeFallback(resolved); synth != "" {
+		addPath(synth)
+	}
+	if synthOrig := blameSyntheticWorktreeFallback(target.FullPath); synthOrig != "" {
+		addPath(synthOrig)
+	}
+	return out
+}
+
+func blameSyntheticWorktreeFallback(fullPath string) string {
+	slash := filepath.ToSlash(filepath.Clean(strings.TrimSpace(fullPath)))
+	if slash == "" {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
+	// .t3/worktrees/<repo>/<wt>/<rel...> -> <repo>/<rel...>
+	for i := 0; i+3 < len(parts); i++ {
+		if parts[i] == ".t3" && parts[i+1] == "worktrees" && parts[i+2] != "" && parts[i+3] != "" {
+			repo := parts[i+2]
+			rel := strings.Join(parts[i+4:], "/")
+			if rel != "" {
+				return filepath.Join(repo, filepath.FromSlash(rel))
+			}
+		}
+	}
+	// .deja-wt/<wt>/<rel...> -> <canonRepo>/<rel...>
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == ".deja-wt" && parts[i+1] != "" {
+			rel := strings.Join(parts[i+2:], "/")
+			if rel == "" {
+				continue
+			}
+			canon := sources.CanonicalProjectForDir(filepath.Dir(fullPath))
+			if canon != "" && canon != "*" {
+				return filepath.Join(canon, filepath.FromSlash(rel))
+			}
+		}
+	}
+	return ""
+}
+
+func blameWithTargetAliases(ss []model.Session, aliases []search.BlameTarget, o search.BlameOptions) []search.BlameHit {
+	if len(aliases) <= 1 {
+		return search.Blame(ss, aliases[0], o)
+	}
+	bestByKey := make(map[string]search.BlameHit)
+	order := make([]string, 0)
+	for _, cand := range aliases {
+		for _, h := range search.Blame(ss, cand, o) {
+			k := h.Session.Key()
+			prev, ok := bestByKey[k]
+			if !ok {
+				bestByKey[k] = h
+				order = append(order, k)
+				continue
+			}
+			if h.Specificity > prev.Specificity || (h.Specificity == prev.Specificity && h.Score > prev.Score) {
+				bestByKey[k] = h
+			}
+		}
+	}
+	merged := make([]search.BlameHit, 0, len(order))
+	for _, k := range order {
+		merged = append(merged, bestByKey[k])
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		pi := merged[i].Specificity > 1.0
+		pj := merged[j].Specificity > 1.0
+		if pi != pj {
+			return pi
+		}
+		if pi && !merged[i].Session.Updated.Equal(merged[j].Session.Updated) {
+			return merged[i].Session.Updated.After(merged[j].Session.Updated)
+		}
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		return merged[i].Session.ID < merged[j].Session.ID
+	})
+	return merged
 }
 
 func findBlameHits(dir string, target search.BlameTarget, o search.BlameOptions, activation string, progress io.Writer) ([]search.BlameHit, int, int, error) {
@@ -324,7 +453,8 @@ func blameHitsForClient(dir string, target search.BlameTarget, o search.BlameOpt
 	if err != nil {
 		return nil, 0, 0, false, err
 	}
-	all := search.Blame(withFileTouchers(dir, result.Sessions, target), target, o)
+	aliases := blameTargetAliases(target)
+	all := blameWithTargetAliases(withFileTouchers(dir, result.Sessions, aliases[0], aliases), aliases, o)
 	visible := policyFilterBlameForClient(activation, clientName, all)
 	// Cap after the trust filter, not before: cutting first meant a withheld
 	// session ate one of the ten slots, so a reader could get eight hits with
@@ -374,7 +504,7 @@ func ignoredTouching(dir string, target search.BlameTarget) int {
 // actually changed pool.go was invisible while an older one that only
 // mentioned it in passing was the answer (#688). The manifest already knows
 // which files each session touched, so this costs one metadata read.
-func withFileTouchers(dir string, ss []model.Session, target search.BlameTarget) []model.Session {
+func withFileTouchers(dir string, ss []model.Session, target search.BlameTarget, aliases ...[]search.BlameTarget) []model.Session {
 	metas, err := index.AllMeta(dir)
 	if err != nil {
 		return ss
@@ -390,6 +520,38 @@ func withFileTouchers(dir string, ss []model.Session, target search.BlameTarget)
 		at[s.Key()] = i
 	}
 	base := strings.ToLower(filepath.Base(target.FullPath))
+	var pathSuffixes []string
+	var canonProj string
+	if target.FullPath != "" {
+		resolved := evalSymlinksWithMissingTail(target.FullPath)
+		canonProj = strings.ToLower(sources.CanonicalProjectForDir(filepath.Dir(resolved)))
+		if canonProj == "*" {
+			canonProj = ""
+		}
+		allTargets := []search.BlameTarget{target}
+		if len(aliases) > 0 && len(aliases[0]) > 0 {
+			allTargets = aliases[0]
+		}
+		seenSfx := map[string]bool{}
+		for _, cand := range allTargets {
+			if logical := coordLogicalFileKey(evalSymlinksWithMissingTail(cand.FullPath)); logical.relPath != "" {
+				s := strings.ToLower(filepath.ToSlash(logical.relPath))
+				if strings.ContainsRune(s, '/') && !seenSfx[s] {
+					seenSfx[s] = true
+					pathSuffixes = append(pathSuffixes, s)
+				}
+			}
+			slash := strings.ToLower(filepath.ToSlash(filepath.Clean(cand.FullPath)))
+			parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
+			if len(parts) >= 2 {
+				s := parts[len(parts)-2] + "/" + parts[len(parts)-1]
+				if !seenSfx[s] {
+					seenSfx[s] = true
+					pathSuffixes = append(pathSuffixes, s)
+				}
+			}
+		}
+	}
 	// Newest first, so the cap below keeps the sessions a "who last worked on
 	// this" question is actually about.
 	// Identity breaks ties, or which sessions survive the cap depends on Go's
@@ -398,24 +560,51 @@ func withFileTouchers(dir string, ss []model.Session, target search.BlameTarget)
 	// Pick the identities first and read them in one pass: per-identity reads
 	// stream the whole record log each time, so the cap alone did not bound
 	// the cost — 50 sessions meant 50 scans (#1069).
-	var want []index.Identity
+	// Prefer sessions touching the canonical/relative path or canonical project
+	// before falling back to bare-basename matches so common filenames (SKILL.md,
+	// main.go) do not get crowded out of blameToucherCap by unrelated repos.
+	var preferred, fallback []index.Identity
 	for _, meta := range metas {
-		// A file like main.go is touched by everything, and each addition is a
-		// record read. Ten hits are printed; this is far more than enough to
-		// rank them.
-		if len(want) >= blameToucherCap {
+		if len(preferred) >= blameToucherCap {
 			break
 		}
 		if !metaVisible(pol, "", meta) {
 			continue
 		}
+		matchedBase := false
+		matchedPath := false
 		for _, p := range meta.Touched {
-			if strings.ToLower(filepath.Base(filepath.FromSlash(p))) != base {
+			norm := strings.ToLower(filepath.ToSlash(filepath.FromSlash(p)))
+			if filepath.Base(norm) != base {
 				continue
 			}
-			want = append(want, index.Identity{Harness: meta.Harness, ID: meta.ID})
+			matchedBase = true
+			for _, sfx := range pathSuffixes {
+				if norm == sfx || strings.HasSuffix(norm, "/"+sfx) {
+					matchedPath = true
+					break
+				}
+			}
+			if matchedPath {
+				break
+			}
+		}
+		if !matchedBase {
+			continue
+		}
+		id := index.Identity{Harness: meta.Harness, ID: meta.ID}
+		if matchedPath || (canonProj != "" && strings.Contains(strings.ToLower(meta.Project), canonProj)) {
+			preferred = append(preferred, id)
+		} else if len(fallback) < blameToucherCap {
+			fallback = append(fallback, id)
+		}
+	}
+	want := preferred
+	for _, id := range fallback {
+		if len(want) >= blameToucherCap {
 			break
 		}
+		want = append(want, id)
 	}
 	full, err := index.FindManyByIdentityInRoles(dir, want, map[string]bool{
 		"*":                    true,

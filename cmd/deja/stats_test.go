@@ -1449,3 +1449,63 @@ func TestParseStatsArgsHTMLAndCardForms(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsMetaFastPathAndSpansFlag(t *testing.T) {
+	withStatsStores(t)
+	dir := os.Getenv("DEJA_INDEX_DIR")
+	claudeRoot := os.Getenv("DEJA_CLAUDE_ROOT")
+	at := "2026-07-04T10:00:00Z"
+	writeClaudeFixture(t, filepath.Join(claudeRoot, "-tmp-alpha", "span1.jsonl"), "span1", []string{
+		`{"type":"user","sessionId":"span1","cwd":"/tmp/alpha","timestamp":"` + at + `","message":{"role":"user","content":"adjust pool size"}}`,
+		`{"type":"assistant","sessionId":"span1","cwd":"/tmp/alpha","timestamp":"` + at + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/tmp/alpha/pool.go","old_string":"maxConns = 10","new_string":"maxConns = 25"}}]}}`,
+	})
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	prevThreshold := statsFullScanMaxBytes
+	statsFullScanMaxBytes = 1
+	t.Cleanup(func() { statsFullScanMaxBytes = prevThreshold })
+
+	// Default large-store stats uses AllMetaShared fast path and skips records.bin span scan.
+	jsonOut, err := captureStatsCall(t, dir, "--json")
+	if err != nil {
+		t.Fatalf("runStats --json (meta fast path): %v", err)
+	}
+	var rep stats.Report
+	if jerr := json.Unmarshal([]byte(jsonOut), &rep); jerr != nil {
+		t.Fatalf("invalid json: %v\n%s", jerr, jsonOut)
+	}
+	if rep.TotalSessions != 5 {
+		t.Fatalf("TotalSessions = %d, want 5", rep.TotalSessions)
+	}
+	if rep.DateRange.Start == "" || rep.DateRange.End == "" {
+		t.Fatalf("missing DateRange: %+v", rep.DateRange)
+	}
+	if len(rep.Harnesses) < 2 || len(rep.TopProjects) == 0 || len([]rune(rep.Sparkline)) != 12 {
+		t.Fatalf("incomplete meta-fast report: harnesses=%+v projects=%+v sparkline=%q", rep.Harnesses, rep.TopProjects, rep.Sparkline)
+	}
+	if rep.Spans != 0 {
+		t.Fatalf("large-store default stats should skip span scan, got Spans=%d", rep.Spans)
+	}
+
+	// Explicit --spans computes span inventory on large stores too.
+	spanJSON, err := captureStatsCall(t, dir, "--spans", "--json")
+	if err != nil {
+		t.Fatalf("runStats --spans --json: %v", err)
+	}
+	var spanRep stats.Report
+	if jerr := json.Unmarshal([]byte(spanJSON), &spanRep); jerr != nil {
+		t.Fatalf("invalid spans json: %v\n%s", jerr, spanJSON)
+	}
+	if spanRep.Spans != 1 || spanRep.SpanFiles != 1 {
+		t.Fatalf("expected 1 span across 1 file with --spans, got %d/%d", spanRep.Spans, spanRep.SpanFiles)
+	}
+
+	// Incompatible flag combinations with --spans are rejected.
+	for _, flag := range []string{"--impact", "--year", "--redaction", "--no-index"} {
+		if _, cerr := captureStatsCall(t, dir, "--spans", flag); cerr == nil {
+			t.Errorf("expected error for --spans %s, got nil", flag)
+		}
+	}
+}

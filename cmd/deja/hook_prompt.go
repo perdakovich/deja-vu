@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -337,13 +338,38 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	// The same block twice is wallpaper, and the reader stops looking. Judged
 	// on what would be shown, so a session whose other lines answer the next
 	// question still gets to answer it.
-	fp := blockFingerprint(body)
+	rawFP := blockFingerprint(body)
+	fp := rawFP
 	if latestSeen[fp] || latestSeen[digestSeenPrefix+fp] {
 		if input.SessionID != "" && len(freshAdvToks) > 0 {
 			seenTx.RecordIDs(input.SessionID, freshAdvToks...)
 		}
 		releaseSeenLock()
 		return emitNudgeOnly(stdout, plain, latestNudge)
+	}
+	isSubagent := isSubagentPromptSession(dir, input)
+	burstScope := promptBurstScopeKey(projectKey, input.ParentSessionID, isSubagent)
+	burstTok := "burst:" + rawFP
+	if !isSpawnedReader(input.SessionID) {
+		// Re-check project cooldown and short-window burst suppression under
+		// the ledger lock so concurrent subagents or sibling sessions starting
+		// within 1s do not all blast the same recall block.
+		if projectKey != "" && len(shown) > 0 && allSessionsSeen(shown, latestFile.RecentInProject(projectKey, injectionCooldown)) {
+			if input.SessionID != "" && len(freshAdvToks) > 0 {
+				seenTx.RecordIDs(input.SessionID, freshAdvToks...)
+			}
+			releaseSeenLock()
+			return emitNudgeOnly(stdout, plain, latestNudge)
+		}
+		if burstScope != "" && input.SessionID != "" &&
+			(latestFile.Asked(burstScope, burstTok, promptBurstWindow) ||
+				(isSubagent && latestFile.Asked(burstScope, askKey(terms), promptBurstWindow))) {
+			if len(freshAdvToks) > 0 {
+				seenTx.RecordIDs(input.SessionID, freshAdvToks...)
+			}
+			releaseSeenLock()
+			return emitNudgeOnly(stdout, plain, latestNudge)
+		}
 	}
 	if fullDigest {
 		fp = digestSeenPrefix + fp
@@ -379,6 +405,9 @@ func runHookPromptMode(dir string, stdin io.Reader, stdout io.Writer, plain bool
 	// Stamped, because the question is answered again once the window passes,
 	// where a block fingerprint holds for the life of the session.
 	seenTx.RecordForProject(input.SessionID, "", askKey(terms))
+	if !isSpawnedReader(input.SessionID) && burstScope != "" && input.SessionID != "" {
+		seenTx.RecordForProject(burstScope, "", burstTok, askKey(terms))
+	}
 	recordSeenSessionsFor(seenTx, input.SessionID, projectKey, shown)
 	showLine := confident && notesHaveReader() && dejaVuLineDue(dir, input.SessionID)
 	releaseSeenLock()
@@ -391,7 +420,7 @@ func classifyPromptAsk(seenFile seenLines, sid, asked string) (terms []string, h
 		return nil, false, false
 	}
 	terms = prompt.Terms(focusPromptForTaskRecall(asked))
-	hasSpec = promptHasDomainSpecificity(asked, terms)
+	hasSpec = promptHasDomainSpecificity(asked, terms) && promptHasConcreteSubject(asked, terms)
 	repeatAsked = !isSpawnedReader(sid) &&
 		promptTermsWorthAsking(terms) && hasSpec &&
 		seenFile.asked(sid, askKey(terms), repeatAskWindow)
@@ -999,12 +1028,14 @@ func selectPromptRankedCandidates(
 	if includeUnscopedNamed {
 		pickUnscopedNamedProjects(dir, cwd, pk, names, terms, self, skip, cut, promptStart, promptSoftBudget)
 	}
+	picked := search.OrderDistinctDateUpdates(pk.TrimWeakThirdSession(), terms, pk.IDFOf)
+	picked = filterCrossProjectPickedSessions(cwd, asked, names, terms, pk.IDFOf, topIDF, picked)
 	return promptRankSelection{
 		ranked:       ranked,
 		matched:      matched,
 		strong:       strong,
 		idfOf:        idfOf,
-		ss:           search.OrderDistinctDateUpdates(pk.TrimWeakThirdSession(), terms, pk.IDFOf),
+		ss:           picked,
 		confident:    pk.Confident(),
 		worthDigest:  pk.WorthDigest(),
 		extraMatches: pk.ExtraMatches(),
@@ -1467,7 +1498,8 @@ func pickUnscopedNamedProjects(dir, cwd string, pk *search.PromptPicker, names, 
 	}
 	var projTerms []string
 	for _, t := range terms {
-		if len(t) >= 4 && search.LatinWord(t) {
+		low := strings.ToLower(t)
+		if len(t) >= 4 && search.LatinWord(t) && !isConversationalMetaTerm(low) && !promptGenericEnglishWords[low] {
 			projTerms = append(projTerms, t)
 		}
 	}
@@ -1696,4 +1728,212 @@ func citationDate(s model.Session) string {
 		layout = "Jan 2 2006"
 	}
 	return ", " + s.Updated.Local().Format(layout)
+}
+
+// promptBurstWindow suppresses duplicate prompt blasts when multiple subagents
+// or sibling sessions start within 1 second (2s covers RFC3339 1s truncation).
+const promptBurstWindow = 2 * time.Second
+
+func promptBurstScopeKey(projectKey, parentSessionID string, isSubagent bool) string {
+	if isSubagent {
+		if pid := strings.TrimSpace(parentSessionID); pid != "" {
+			return "subagent-burst:" + hookseenKey(pid)
+		}
+		if pk := strings.TrimSpace(projectKey); pk != "" {
+			return "subagent-burst:" + hookseenKey(pk)
+		}
+		return "subagent-burst:global"
+	}
+	if pk := strings.TrimSpace(projectKey); pk != "" {
+		return "prompt-burst:" + hookseenKey(pk)
+	}
+	return ""
+}
+
+func allSessionsSeen(shown []model.Session, seen map[string]bool) bool {
+	if len(shown) == 0 || len(seen) == 0 {
+		return false
+	}
+	for _, s := range shown {
+		if s.ID == "" || !seen[s.ID] {
+			return false
+		}
+	}
+	return true
+}
+
+var rePromptCodeAnchor = regexp.MustCompile("(?:" +
+	"`[^`\\n]{2,120}`|" +
+	"(?:^|[\\s\"'(\\[])(?:--[a-zA-Z0-9][a-zA-Z0-9_-]*|#[0-9]{2,})|" +
+	"\\b[A-Za-z0-9_.-]+\\.(?:go|rs|ts|tsx|js|jsx|py|rb|java|kt|cs|cpp|c|h|hpp|sql|json|ya?ml|toml|sh|md|proto|env|lock|txt|cfg|ini|conf)\\b|" +
+	"\\b[a-z]+_[a-z0-9_]+\\b|" +
+	"\\b[a-z]{2,}[A-Z][A-Za-z0-9]*\\b|" +
+	"\\b[A-Za-z0-9_]+::[A-Za-z0-9_:]+\\b|" +
+	"\\bv?[0-9]{2,}\\b" +
+	")")
+
+var rePromptSlashPath = regexp.MustCompile(`[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+`)
+
+// promptGenericEnglishWords are ordinary planning, triage, and evaluation
+// words that can carry high IDF in a coding corpus yet never name a specific
+// technical subject on their own.
+var promptGenericEnglishWords = map[string]bool{
+	"opportunities": true, "opportunity": true,
+	"hanging": true, "fruit": true, "fruits": true,
+	"real": true, "really": true,
+	"metrics": true, "metric": true,
+	"percentages": true, "percentage": true, "percent": true,
+	"improvements": true, "improvement": true, "improve": true,
+	"check": true, "checks": true,
+	"first": true, "most": true, "low": true, "high": true,
+	"quick": true, "wins": true, "win": true, "impact": true, "value": true,
+	"priority": true, "priorities": true, "best": true, "better": true,
+	"ideas": true, "idea": true, "suggestions": true, "suggestion": true,
+	"recommendations": true, "recommendation": true,
+	"areas": true, "area": true, "results": true, "result": true,
+	"findings": true, "finding": true, "numbers": true, "number": true,
+	"summary": true, "overview": true, "details": true, "detail": true,
+	"items": true, "item": true, "list": true,
+	"issues": true, "issue": true, "problems": true, "problem": true,
+	"changes": true, "change": true, "options": true, "option": true,
+	"general": true, "overall": true, "actual": true, "actually": true,
+	"current": true, "currently": true, "existing": true,
+	"possible": true, "potential": true, "major": true, "minor": true,
+	"simple": true, "easy": true, "small": true, "large": true,
+	"good": true, "great": true, "nice": true, "useful": true,
+	"important": true, "relevant": true, "specific": true, "concrete": true,
+	"clear": true, "full": true, "whole": true, "entire": true, "complete": true,
+	"more": true, "less": true, "many": true, "much": true, "some": true,
+	"other": true, "different": true, "similar": true, "same": true,
+	"various": true, "several": true, "multiple": true, "extra": true,
+	"additional": true, "remaining": true, "left": true,
+	"next": true, "last": true, "latest": true, "recent": true, "previous": true,
+	"before": true, "after": true, "around": true, "about": true,
+	"based": true, "using": true, "used": true, "make": true, "made": true,
+	"give": true, "given": true, "take": true, "taken": true,
+	"keep": true, "kept": true, "find": true, "found": true,
+	"look": true, "looked": true, "see": true, "seen": true,
+	"tell": true, "told": true, "need": true, "needed": true,
+	"want": true, "wanted": true, "like": true,
+	"work": true, "works": true, "worked": true, "try": true, "tried": true,
+	"please": true, "thanks": true, "thank": true,
+	"sure": true, "okay": true, "fine": true, "right": true,
+	"true": true, "false": true, "yes": true, "yeah": true, "nope": true,
+	"maybe": true, "probably": true, "likely": true, "seems": true, "seem": true,
+}
+
+func promptHasCodeOrPathAnchor(asked string) bool {
+	if rePromptCodeAnchor.MatchString(asked) {
+		return true
+	}
+	for _, m := range rePromptSlashPath.FindAllString(asked, -1) {
+		parts := strings.Split(m, "/")
+		allGeneric := true
+		for _, p := range parts {
+			low := strings.ToLower(strings.TrimSpace(p))
+			if low == "" {
+				continue
+			}
+			if !promptGenericEnglishWords[low] && !isConversationalMetaTerm(low) {
+				allGeneric = false
+				break
+			}
+		}
+		if !allGeneric {
+			return true
+		}
+	}
+	return false
+}
+
+// promptHasConcreteSubject rejects prompts composed solely of generic English
+// evaluation/planning words without any domain term or code/path anchor.
+func promptHasConcreteSubject(asked string, terms []string) bool {
+	if promptHasCodeOrPathAnchor(asked) {
+		return true
+	}
+	for _, t := range terms {
+		for _, r := range t {
+			if r == '_' || r == '.' || r == '/' || r == '-' || (r >= '0' && r <= '9') {
+				return true
+			}
+		}
+		low := strings.ToLower(strings.TrimSpace(t))
+		if low != "" && !isConversationalMetaTerm(low) && !promptGenericEnglishWords[low] {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionMatchesCallerProject(project string, names []string, canonProj string) bool {
+	if project == "" {
+		return true
+	}
+	for _, n := range names {
+		if index.ProjectInScope(project, n) {
+			return true
+		}
+	}
+	if canonProj != "" {
+		if index.ProjectInScope(project, canonProj) || index.ProjectEndsWithSegment(project, canonProj) {
+			return true
+		}
+		if strings.EqualFold(model.BareProject(project), canonProj) {
+			return true
+		}
+	}
+	return false
+}
+
+func promptCrossProjectStrongMatch(asked string, terms []string, idfOf map[string]float64, topIDF float64, s model.Session) bool {
+	var concreteTerms []string
+	var highIDFTerms []string
+	idfFloor := max(search.IdentifierIDFFloor, 4.0)
+	if topIDF > 0 && topIDF < idfFloor {
+		idfFloor = topIDF
+	}
+	for _, t := range terms {
+		low := strings.ToLower(strings.TrimSpace(t))
+		if low == "" || isConversationalMetaTerm(low) || promptGenericEnglishWords[low] {
+			continue
+		}
+		if search.SymbolShaped(t) || strings.ContainsAny(t, "_./-:") {
+			concreteTerms = append(concreteTerms, t)
+		}
+		if search.HasIdentifierTerm([]string{t}) && idfOf[t] >= idfFloor {
+			highIDFTerms = append(highIDFTerms, t)
+		}
+	}
+	if len(concreteTerms) > 0 && search.SpeechCarriesAnyTerm(s, concreteTerms) {
+		return true
+	}
+	if promptHasCodeOrPathAnchor(asked) && len(highIDFTerms) > 0 && search.SpeechCarriesAnyTerm(s, highIDFTerms) {
+		return true
+	}
+	return len(highIDFTerms) > 0 && search.SpeechCarriesAnyTerm(s, highIDFTerms)
+}
+
+func filterCrossProjectPickedSessions(cwd, asked string, names, terms []string, idfOf map[string]float64, topIDF float64, picked []model.Session) []model.Session {
+	if len(picked) == 0 {
+		return picked
+	}
+	canonProj := sources.CanonicalProjectForDir(cwd)
+	if canonProj == "*" {
+		canonProj = ""
+	}
+	if len(names) == 0 && canonProj == "" {
+		return picked
+	}
+	kept := make([]model.Session, 0, len(picked))
+	for _, s := range picked {
+		if sessionMatchesCallerProject(s.Project, names, canonProj) {
+			kept = append(kept, s)
+			continue
+		}
+		if projectMatchesAnyTerm(s.Project, terms) || promptCrossProjectStrongMatch(asked, terms, idfOf, topIDF, s) {
+			kept = append(kept, s)
+		}
+	}
+	return kept
 }
