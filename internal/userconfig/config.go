@@ -27,9 +27,21 @@ const EmbedEveryEnvVar = "DEJA_EMBED_EVERY"
 
 // Config holds the user-owned settings read from ~/.config/deja/config.toml.
 type Config struct {
-	Embed EmbedConfig
-	Hooks HooksConfig
-	Index IndexConfig
+	Embed     EmbedConfig
+	Hooks     HooksConfig
+	Index     IndexConfig
+	Topics    TopicsConfig
+	Workspace WorkspaceConfig
+}
+
+// TopicsConfig controls 5C topic card discovery roots.
+type TopicsConfig struct {
+	Roots []string
+}
+
+// WorkspaceConfig controls multi-repo umbrella directory roots.
+type WorkspaceConfig struct {
+	UmbrellaRoots []string
 }
 
 // EmbedConfig controls embedding endpoint settings and periodic background embedding.
@@ -229,6 +241,17 @@ func (c Config) EnvBindings() []EnvBinding {
 			out = append(out, EnvBinding{Key: k, Value: strings.Join(items, ",")})
 		}
 	}
+	addPathList := func(k string, items []string) {
+		var clean []string
+		for _, item := range items {
+			if s := strings.TrimSpace(item); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) > 0 {
+			out = append(out, EnvBinding{Key: k, Value: strings.Join(clean, string(os.PathListSeparator))})
+		}
+	}
 
 	addStr(EmbedEveryEnvVar, c.Embed.Every)
 	addStr("DEJA_EMBED_URL", c.Embed.URL)
@@ -262,6 +285,9 @@ func (c Config) EnvBindings() []EnvBinding {
 	addList("DEJA_EXCLUDE_HARNESSES", c.Index.ExcludeHarnesses)
 	addList("DEJA_STORES", c.Index.Stores)
 	addBool("DEJA_SEARCH_ONLY", c.Index.SearchOnly)
+
+	addPathList("DEJA_TOPICS_DIR", c.Topics.Roots)
+	addPathList("DEJA_UMBRELLA_ROOTS", c.Workspace.UmbrellaRoots)
 
 	return out
 }
@@ -350,6 +376,20 @@ func populateConfig(path string, entries []tomlEntry) (Config, []string, error) 
 			continue
 		}
 		handled, err = applyIndexEntry(path, full, e.val, &cfg.Index)
+		if err != nil {
+			return Config{}, unknown, err
+		}
+		if handled {
+			continue
+		}
+		handled, err = applyTopicsEntry(path, full, e.val, &cfg.Topics)
+		if err != nil {
+			return Config{}, unknown, err
+		}
+		if handled {
+			continue
+		}
+		handled, err = applyWorkspaceEntry(path, full, e.val, &cfg.Workspace)
 		if err != nil {
 			return Config{}, unknown, err
 		}
@@ -498,6 +538,20 @@ func applyIndexEntry(path, full string, val tomlValue, cfg *IndexConfig) (bool, 
 	return true, nil
 }
 
+func applyTopicsEntry(path, full string, val tomlValue, cfg *TopicsConfig) (bool, error) {
+	if full == "topics.roots" {
+		return applyHomePathListField(path, full, val, &cfg.Roots)
+	}
+	return false, nil
+}
+
+func applyWorkspaceEntry(path, full string, val tomlValue, cfg *WorkspaceConfig) (bool, error) {
+	if full == "workspace.umbrella_roots" {
+		return applyHomePathListField(path, full, val, &cfg.UmbrellaRoots)
+	}
+	return false, nil
+}
+
 func applyBoolField(path, full string, val tomlValue, dst **bool) (bool, error) {
 	b, err := expectBool(path, full, val)
 	if err != nil {
@@ -522,6 +576,20 @@ func applyStringListField(path, full string, val tomlValue, dst *[]string) (bool
 		return true, err
 	}
 	*dst = items
+	return true, nil
+}
+
+func applyHomePathListField(path, full string, val tomlValue, dst *[]string) (bool, error) {
+	if val.kind != kindStringArray {
+		return true, fmt.Errorf("%s:%d: %s must be an array of strings", path, val.line, full)
+	}
+	var out []string
+	for _, item := range val.arr {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, expandHome(s))
+		}
+	}
+	*dst = out
 	return true, nil
 }
 

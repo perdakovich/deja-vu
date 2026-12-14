@@ -462,9 +462,14 @@ func daemonUntil(dir string, args []string, stdout io.Writer, stop <-chan struct
 
 	var sessions int
 	if serveLn != nil {
+		topicsDir := resolveTopicsDir(opts.topicsDir, opts.topicsDirSet)
+		if opts.topicsDirSet && topicsDir == "" {
+			topicsDir = "off"
+		}
 		eng, err = serve.NewEngine(serve.Config{
 			IndexDir:        dir,
-			TopicsDir:       resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
+			TopicsDir:       topicsDir,
+			TopicsDirPinned: opts.topicsDirSet,
 			FacetsConfig:    resolveFacetsConfig(),
 			ReadOnly:        opts.readOnly,
 			AllowBootLocked: true,

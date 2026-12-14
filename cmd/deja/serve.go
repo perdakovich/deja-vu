@@ -23,6 +23,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/serve"
+	"github.com/vshulcz/deja-vu/internal/userconfig"
 )
 
 const (
@@ -136,8 +137,9 @@ func normalizeExplicitTopicsDirList(raw string) string {
 		if isDisabledDirSetting(trimmed) {
 			continue
 		}
-		clean := filepath.Clean(trimmed)
-		if seen[trimmed] || seen[clean] {
+		expanded := expandTopicHomePath(trimmed)
+		clean := filepath.Clean(expanded)
+		if seen[expanded] || seen[clean] {
 			continue
 		}
 		canon := clean
@@ -153,10 +155,10 @@ func normalizeExplicitTopicsDirList(raw string) string {
 			}
 			seenInfos = append(seenInfos, fi)
 		}
-		seen[trimmed] = true
+		seen[expanded] = true
 		seen[clean] = true
 		seen[canon] = true
-		kept = append(kept, trimmed)
+		kept = append(kept, expanded)
 	}
 	return strings.Join(kept, string(os.PathListSeparator))
 }
@@ -168,16 +170,21 @@ func resolveTopicsDir(flagVal string, flagSet bool) string {
 	if env, ok := os.LookupEnv(envTopicsDir); ok {
 		return normalizeExplicitTopicsDirList(env)
 	}
+	if cfg := userconfig.Load(); len(cfg.Topics.Roots) > 0 {
+		return normalizeExplicitTopicsDirList(strings.Join(cfg.Topics.Roots, string(os.PathListSeparator)))
+	}
+	col := newTopicDirCollector()
+	for _, umbrella := range resolveConfiguredUmbrellaRoots() {
+		addSiblingWikiTopicsDirs(col, umbrella, false)
+	}
 	home := strings.TrimSpace(os.Getenv("HOME"))
 	if home == "" {
 		home = strings.TrimSpace(os.Getenv("USERPROFILE"))
 	}
-	if home == "" {
-		return ""
+	if home != "" {
+		addSiblingWikiTopicsDirs(col, filepath.Join(home, "Projects"), true)
+		addGoSrcHostSiblingWikiTopicsDirs(col, filepath.Join(home, "src"))
 	}
-	col := newTopicDirCollector()
-	addSiblingWikiTopicsDirs(col, filepath.Join(home, "Projects"), true)
-	addGoSrcHostSiblingWikiTopicsDirs(col, filepath.Join(home, "src"))
 	return strings.Join(col.dirs, string(os.PathListSeparator))
 }
 
@@ -514,10 +521,15 @@ func serveUntil(dir string, args []string, stdout io.Writer, stop <-chan struct{
 }
 
 func buildDefaultServeRuntime(dir string, opts serveOptions, token string) (serveRuntime, error) {
+	topicsDir := resolveTopicsDir(opts.topicsDir, opts.topicsDirSet)
+	if opts.topicsDirSet && topicsDir == "" {
+		topicsDir = "off"
+	}
 	eng, err := serve.NewEngine(serve.Config{
-		IndexDir:     dir,
-		TopicsDir:    resolveTopicsDir(opts.topicsDir, opts.topicsDirSet),
-		FacetsConfig: resolveFacetsConfig(),
+		IndexDir:        dir,
+		TopicsDir:       topicsDir,
+		TopicsDirPinned: opts.topicsDirSet,
+		FacetsConfig:    resolveFacetsConfig(),
 		ReadOnly:     opts.readOnly,
 		Token:        token,
 		Resume:       serveResumeResolver,

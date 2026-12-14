@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/index"
+	"github.com/vshulcz/deja-vu/internal/userconfig"
 )
 
 func TestTopicBoardParsingIntoTopicCardAndTopicSummary(t *testing.T) {
@@ -310,14 +311,173 @@ Workstation host configuration.
 
 	// Policy ignore gate: an ignored sibling topics dir must be skipped by loadTopics.
 	policyFile := filepath.Join(tmp, "policy.json")
-	if writeErr := os.WriteFile(policyFile, []byte(`{"ignore":["*ops*"]}`), 0o600); writeErr != nil {
+	if writeErr := os.WriteFile(policyFile, []byte(`{"ignore":["*dir2-topics*"]}`), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	t.Setenv("DEJA_POLICY_FILE", policyFile)
 	filtered := loadTopics(multiSpec)
+	sawDir1Deja := false
 	for _, pt := range filtered {
 		if pt.slug == "phasma" {
 			t.Fatalf("loadTopics leaked card from policy-ignored dir2: %+v", pt)
 		}
+		if pt.slug == "deja" {
+			sawDir1Deja = true
+		}
+	}
+	if !sawDir1Deja {
+		t.Fatalf("expected non-ignored dir1 deja card to remain visible, got %+v", filtered)
+	}
+}
+
+func TestEngineLiveReloadsTopicsRootsFromUserConfig(t *testing.T) {
+	tmp := t.TempDir()
+	dir1 := filepath.Join(tmp, "topics-1")
+	dir2 := filepath.Join(tmp, "topics-2")
+	idxDir := filepath.Join(tmp, "index.db")
+	for _, d := range []string{dir1, dir2, idxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCard := func(dir, name, board, body string) {
+		t.Helper()
+		src := "# TOPIC: " + strings.TrimSuffix(name, ".md") + "\n\nTopic: " + strings.TrimSuffix(name, ".md") + "\nBoard: " + board + "\nUpdated: 2026-12-10T10:00:00Z\n\n## 1. Context (C1)\n" + body + "\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCard(dir1, "deja.md", "#deja", "Memory engine from dir1.")
+	writeCard(dir1, "shared.md", "#shared-dir1", "Shared card from dir1.")
+	writeCard(dir2, "apinet.md", "#apinet", "Gateway from dir2.")
+	writeCard(dir2, "shared.md", "#shared-dir2", "Shared card from dir2.")
+
+	cfgPath := filepath.Join(tmp, "config.toml")
+	t.Setenv("DEJA_CONFIG_FILE", cfgPath)
+	t.Setenv("DEJA_TOPICS_DIR", "")
+	if err := os.Unsetenv("DEJA_TOPICS_DIR"); err != nil {
+		t.Fatal(err)
+	}
+
+	bumpMtime := time.Now().Add(2 * time.Second)
+	writeCfg := func(roots ...string) {
+		t.Helper()
+		quoted := make([]string, 0, len(roots))
+		for _, r := range roots {
+			quoted = append(quoted, `"`+filepath.ToSlash(r)+`"`)
+		}
+		body := "[topics]\nroots = [" + strings.Join(quoted, ", ") + "]\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bumpMtime = bumpMtime.Add(2 * time.Second)
+		_ = os.Chtimes(cfgPath, bumpMtime, bumpMtime)
+	}
+
+	// 1. Unpinned engine (empty TopicsDir) loads initial [topics] roots and live-reloads changes.
+	writeCfg(dir1)
+	eng, err := NewEngine(Config{
+		IndexDir: idxDir,
+		ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(unpinned): %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if got := strings.Join(eng.Meta().TopicsAvailable, ","); got != "deja,shared" {
+		t.Fatalf("initial TopicsAvailable = %q, want deja,shared", got)
+	}
+
+	// Adding dir2 to config.toml triggers reload on ReloadIfStale.
+	writeCfg(dir1, dir2)
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale(add dir2): %v", reloadErr)
+	}
+	if got := strings.Join(eng.Meta().TopicsAvailable, ","); got != "apinet,deja,shared" {
+		t.Fatalf("reloaded TopicsAvailable = %q, want apinet,deja,shared", got)
+	}
+	if sr := eng.Search(SearchRequest{Query: "+topic:shared"}); sr.Topic == nil || sr.Topic.Board != "#shared-dir1" {
+		t.Fatalf("expected dir1 shared card to win first, got %+v", sr.Topic)
+	}
+
+	// Reordering roots to [dir2, dir1] reloads with dir2 winning duplicate slug.
+	writeCfg(dir2, dir1)
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale(reorder): %v", reloadErr)
+	}
+	if sr := eng.Search(SearchRequest{Query: "+topic:shared"}); sr.Topic == nil || sr.Topic.Board != "#shared-dir2" {
+		t.Fatalf("expected dir2 shared card to win after reorder, got %+v", sr.Topic)
+	}
+
+	// Clearing [topics] roots empties topics on reload.
+	writeCfg()
+	if reloadErr := eng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("ReloadIfStale(clear): %v", reloadErr)
+	}
+	if got := eng.Meta().TopicsAvailable; len(got) != 0 {
+		t.Fatalf("expected empty TopicsAvailable after clearing roots, got %v", got)
+	}
+
+	// 2. Engine started via userconfig.Apply() (matching deja serve / deja daemon startup) also live-reloads.
+	writeCfg(dir1)
+	restore := userconfig.Apply()
+	t.Cleanup(restore)
+	appliedEng, err := NewEngine(Config{
+		IndexDir:  idxDir,
+		TopicsDir: os.Getenv("DEJA_TOPICS_DIR"),
+		ReadOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(applied): %v", err)
+	}
+	t.Cleanup(func() { _ = appliedEng.Close() })
+	if got := strings.Join(appliedEng.Meta().TopicsAvailable, ","); got != "deja,shared" {
+		t.Fatalf("applied initial TopicsAvailable = %q, want deja,shared", got)
+	}
+	writeCfg(dir1, dir2)
+	if reloadErr := appliedEng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("applied ReloadIfStale(add dir2): %v", reloadErr)
+	}
+	if got := strings.Join(appliedEng.Meta().TopicsAvailable, ","); got != "apinet,deja,shared" {
+		t.Fatalf("applied reloaded TopicsAvailable = %q, want apinet,deja,shared", got)
+	}
+	restore()
+
+	// 3. Pinned TopicsDir (--topics-dir or explicit dir) is NOT overridden when config.toml changes.
+	writeCfg(dir2)
+	pinnedEng, err := NewEngine(Config{
+		IndexDir:  idxDir,
+		TopicsDir: dir1,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(pinned): %v", err)
+	}
+	t.Cleanup(func() { _ = pinnedEng.Close() })
+	if got := strings.Join(pinnedEng.Meta().TopicsAvailable, ","); got != "deja,shared" {
+		t.Fatalf("pinned initial TopicsAvailable = %q, want deja,shared", got)
+	}
+	writeCfg(dir2, dir1)
+	if reloadErr := pinnedEng.ReloadIfStale(); reloadErr != nil {
+		t.Fatalf("pinned ReloadIfStale: %v", reloadErr)
+	}
+	if got := strings.Join(pinnedEng.Meta().TopicsAvailable, ","); got != "deja,shared" {
+		t.Fatalf("pinned TopicsAvailable should ignore config.toml edits, got %q", got)
+	}
+
+	// 4. Pinned "off" (--topics-dir=off) stays disabled even when config.toml sets roots.
+	offEng, err := NewEngine(Config{
+		IndexDir:  idxDir,
+		TopicsDir: "off",
+		ReadOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(off): %v", err)
+	}
+	t.Cleanup(func() { _ = offEng.Close() })
+	if got := offEng.Meta().TopicsAvailable; len(got) != 0 {
+		t.Fatalf("pinned off TopicsAvailable = %v, want empty", got)
 	}
 }

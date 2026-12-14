@@ -227,6 +227,71 @@ func TestResolveTopicsDirMultiDirAndSiblingDiscovery(t *testing.T) {
 	}
 }
 
+func TestResolveTopicsDirUserConfigPriority(t *testing.T) {
+	tmp := hermeticEnv(t)
+	home := os.Getenv("HOME")
+	unsetTestEnv(t, envTopicsDir, envUmbrellaRoots)
+
+	autoTopics := filepath.Join(home, "Projects", "beanp", "wiki", "topics")
+	cfgDir1 := filepath.Join(tmp, "cfg-topics-1")
+	cfgDir2 := filepath.Join(tmp, "cfg-topics-2")
+	envDir := filepath.Join(tmp, "env-topics")
+	flagDir := filepath.Join(tmp, "flag-topics")
+	umbBase := filepath.Join(tmp, "custom-umbrella")
+	umbTopics := filepath.Join(umbBase, "apinet-ops", "wiki", "topics")
+	for _, d := range []string{autoTopics, cfgDir1, cfgDir2, envDir, flagDir, umbTopics} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sep := string(os.PathListSeparator)
+	cfgPath := filepath.Join(tmp, "config.toml")
+	cfgSrc := "[topics]\nroots = [" +
+		`"` + filepath.ToSlash(cfgDir1) + `", ` +
+		`"` + filepath.ToSlash(cfgDir2) + `"]` + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_CONFIG_FILE", cfgPath)
+
+	// 1. [topics] roots beats auto-discovery when DEJA_TOPICS_DIR and --topics-dir are unset.
+	wantCfg := filepath.ToSlash(cfgDir1) + sep + filepath.ToSlash(cfgDir2)
+	if got := resolveTopicsDir("", false); got != wantCfg {
+		t.Fatalf("resolveTopicsDir([topics] roots) = %q, want %q", got, wantCfg)
+	}
+
+	// 2. DEJA_TOPICS_DIR env beats [topics] roots (including explicit disable "off").
+	t.Setenv(envTopicsDir, envDir)
+	if got := resolveTopicsDir("", false); got != envDir {
+		t.Fatalf("resolveTopicsDir(env > config) = %q, want %q", got, envDir)
+	}
+	t.Setenv(envTopicsDir, "off")
+	if got := resolveTopicsDir("", false); got != "" {
+		t.Fatalf("resolveTopicsDir(DEJA_TOPICS_DIR=off) = %q, want empty", got)
+	}
+
+	// 3. --topics-dir flag beats DEJA_TOPICS_DIR and [topics] roots.
+	if got := resolveTopicsDir(flagDir, true); got != flagDir {
+		t.Fatalf("resolveTopicsDir(flag > env > config) = %q, want %q", got, flagDir)
+	}
+	if got := resolveTopicsDir("off", true); got != "" {
+		t.Fatalf("resolveTopicsDir(--topics-dir=off) = %q, want empty", got)
+	}
+
+	// 4. Omitting [topics] roots falls back to [workspace] umbrella_roots + ~/Projects auto-discovery.
+	if err := os.Unsetenv(envTopicsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("[workspace]\numbrella_roots = [\""+filepath.ToSlash(umbBase)+"\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantUmbAuto := umbTopics + sep + autoTopics
+	if got := resolveTopicsDir("", false); got != wantUmbAuto {
+		t.Fatalf("resolveTopicsDir(umbrella + auto) = %q, want %q", got, wantUmbAuto)
+	}
+}
+
 func TestServeResumeResolver(t *testing.T) {
 	hermeticEnv(t)
 	workDir := filepath.Join(t.TempDir(), "proj")

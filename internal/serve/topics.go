@@ -110,6 +110,24 @@ func isDuplicateFileInfo(seen []os.FileInfo, cand os.FileInfo) bool {
 	return false
 }
 
+func expandTopicsHome(p string) string {
+	home := strings.TrimSpace(sources.Home())
+	if home == "" || p == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func sameTopicsDirList(raw string, roots []string) bool {
+	return slices.Equal(splitTopicsDirs(raw), splitTopicsDirs(strings.Join(roots, string(os.PathListSeparator))))
+}
+
 func splitTopicsDirs(raw string) []string {
 	if isDisabledTopicsDirEntry(raw) {
 		return nil
@@ -123,7 +141,7 @@ func splitTopicsDirs(raw string) []string {
 		if isDisabledTopicsDirEntry(part) {
 			continue
 		}
-		clean := filepath.Clean(part)
+		clean := filepath.Clean(expandTopicsHome(part))
 		if clean == "" || seen[clean] {
 			continue
 		}

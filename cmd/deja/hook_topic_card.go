@@ -14,12 +14,14 @@ import (
 	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/sources"
+	"github.com/vshulcz/deja-vu/internal/userconfig"
 )
 
 const (
 	wikiTopicLabelPrefix      = " — in wiki/topics/"
 	wikiTopicPromptPrefix     = "topic wiki/topics/"
 	envTopicCardsDir          = "DEJA_TOPIC_CARDS_DIR"
+	envUmbrellaRoots          = "DEJA_UMBRELLA_ROOTS"
 	wikiTopicStalePrefix      = " [stale: "
 	wikiTopicGitStaleTimeout  = 500 * time.Millisecond
 	wikiTopicMaxAnchoredFiles = 24
@@ -177,19 +179,67 @@ func addGoSrcHostSiblingWikiTopicsDirs(col *topicDirCollector, srcDir string) {
 	}
 }
 
-func splitExistingTopicCardsDirs(raw string) []string {
-	if isDisabledDirSetting(raw) {
-		return nil
+func expandTopicHomePath(p string) string {
+	p = strings.TrimSpace(p)
+	home := strings.TrimSpace(sources.Home())
+	if home == "" || p == "" {
+		return p
 	}
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func collectExistingTopicCardsDirs(parts []string, activeRepoRoot string) []string {
 	col := newTopicDirCollector()
-	for _, part := range filepath.SplitList(raw) {
+	if trimmedRoot := strings.TrimSpace(activeRepoRoot); trimmedRoot != "" {
+		col.exclude(filepath.Join(filepath.Clean(trimmedRoot), "wiki", "topics"))
+	}
+	for _, part := range parts {
 		trimmed := strings.TrimSpace(part)
 		if isDisabledDirSetting(trimmed) {
 			continue
 		}
-		col.addExisting(trimmed)
+		col.addExisting(expandTopicHomePath(trimmed))
 	}
 	return col.dirs
+}
+
+func splitExistingTopicCardsDirs(raw, activeRepoRoot string) []string {
+	if isDisabledDirSetting(raw) {
+		return nil
+	}
+	return collectExistingTopicCardsDirs(filepath.SplitList(raw), activeRepoRoot)
+}
+
+func resolveConfiguredUmbrellaRoots() []string {
+	if env, ok := os.LookupEnv(envUmbrellaRoots); ok {
+		if isDisabledDirSetting(env) {
+			return nil
+		}
+		var out []string
+		for _, part := range filepath.SplitList(env) {
+			trimmed := strings.TrimSpace(part)
+			if isDisabledDirSetting(trimmed) {
+				continue
+			}
+			out = append(out, expandTopicHomePath(trimmed))
+		}
+		return out
+	}
+	var out []string
+	for _, part := range userconfig.Load().Workspace.UmbrellaRoots {
+		trimmed := strings.TrimSpace(part)
+		if isDisabledDirSetting(trimmed) {
+			continue
+		}
+		out = append(out, expandTopicHomePath(trimmed))
+	}
+	return out
 }
 
 // resolveSharedTopicCardsDirs locates fallback shared and sibling 5C
@@ -197,10 +247,13 @@ func splitExistingTopicCardsDirs(raw string) []string {
 // and inode identity.
 func resolveSharedTopicCardsDirs(activeRepoRoot string) []string {
 	if env, ok := os.LookupEnv(envTopicCardsDir); ok {
-		return splitExistingTopicCardsDirs(env)
+		return splitExistingTopicCardsDirs(env, activeRepoRoot)
 	}
 	if env, ok := os.LookupEnv(envTopicsDir); ok {
-		return splitExistingTopicCardsDirs(env)
+		return splitExistingTopicCardsDirs(env, activeRepoRoot)
+	}
+	if cfg := userconfig.Load(); len(cfg.Topics.Roots) > 0 {
+		return collectExistingTopicCardsDirs(cfg.Topics.Roots, activeRepoRoot)
 	}
 	col := newTopicDirCollector()
 	home := strings.TrimSpace(sources.Home())
@@ -219,6 +272,9 @@ func resolveSharedTopicCardsDirs(activeRepoRoot string) []string {
 		if !skipBroadParent {
 			addSiblingWikiTopicsDirs(col, parent, false)
 		}
+	}
+	for _, umbrella := range resolveConfiguredUmbrellaRoots() {
+		addSiblingWikiTopicsDirs(col, umbrella, false)
 	}
 	if home != "" {
 		addSiblingWikiTopicsDirs(col, filepath.Join(home, "Projects"), true)
@@ -872,23 +928,32 @@ func resolvePromptTopicsDirs(cwd string, pol policy.Policy, clientName string) (
 			return nil, ""
 		}
 	}
+	col := newTopicDirCollector()
 	var out []resolvedTopicsDir
 	if cwdRoot != "" {
 		inRepoCand := filepath.Join(cwdRoot, "wiki", "topics")
 		if existingDir(inRepoCand) != "" && wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, inRepoCand, dirCache) {
-			out = append(out, resolvedTopicsDir{
-				dir:        inRepoCand,
-				topicsRoot: cwdRoot,
-				inRepo:     true,
-			})
+			col.addExisting(inRepoCand)
+			if len(col.dirs) == 1 {
+				out = append(out, resolvedTopicsDir{
+					dir:        col.dirs[0],
+					topicsRoot: cwdRoot,
+					inRepo:     true,
+				})
+			}
 		}
 	}
 	for _, shared := range resolveSharedTopicCardsDirs(cwdRoot) {
 		if !wikiTopicDirAllowed(pol, policy.ActivationAuto, clientName, shared, dirCache) {
 			continue
 		}
+		prevLen := len(col.dirs)
+		col.addExisting(shared)
+		if len(col.dirs) == prevLen {
+			continue
+		}
 		out = append(out, resolvedTopicsDir{
-			dir:        shared,
+			dir:        col.dirs[prevLen],
 			topicsRoot: sources.RepoRoot(shared),
 			inRepo:     false,
 		})

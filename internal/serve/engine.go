@@ -167,14 +167,15 @@ type Engine struct {
 	glueStamp string
 	glueState *glueSnapshot
 
-	semMu          sync.Mutex
-	queryVecCache  []queryVecCacheEntry
-	semCosineCache []semCosineCacheEntry
-	breakerURL     string
-	breakerUntil   time.Time
-	cfgFileStamp   string
-	cachedUserCfg  userconfig.Config
-	embedHTTP      *http.Client
+	semMu              sync.Mutex
+	queryVecCache      []queryVecCacheEntry
+	semCosineCache     []semCosineCacheEntry
+	breakerURL         string
+	breakerUntil       time.Time
+	cfgFileStamp       string
+	cachedUserCfg      userconfig.Config
+	embedHTTP          *http.Client
+	topicsFollowConfig bool
 
 	bgWG      sync.WaitGroup
 	semBgSem  chan struct{}
@@ -242,9 +243,25 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	_, envTopicsSet := os.LookupEnv("DEJA_TOPICS_DIR")
+	outerEnvPinned := envTopicsSet && !userconfig.WasApplied("DEJA_TOPICS_DIR")
+	topicsFollowConfig := false
+	if !cfg.TopicsDirPinned && !outerEnvPinned {
+		trimmedTopics := strings.TrimSpace(cfg.TopicsDir)
+		switch {
+		case trimmedTopics == "":
+			topicsFollowConfig = true
+		case !isDisabledTopicsDirEntry(trimmedTopics):
+			userCfg := userconfig.Load()
+			if len(userCfg.Topics.Roots) > 0 && sameTopicsDirList(trimmedTopics, userCfg.Topics.Roots) {
+				topicsFollowConfig = true
+			}
+		}
+	}
 	e := &Engine{
-		cfg:      cfg,
-		semBgSem: make(chan struct{}, 1),
+		cfg:                cfg,
+		semBgSem:           make(chan struct{}, 1),
+		topicsFollowConfig: topicsFollowConfig,
 	}
 	snap, err := e.loadSnapshotWithPrev(nil)
 	if err != nil {
@@ -263,6 +280,20 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 func (e *Engine) now() time.Time {
 	return e.cfg.Now()
+}
+
+func (e *Engine) effectiveTopicsDir() string {
+	if !e.topicsFollowConfig {
+		return e.cfg.TopicsDir
+	}
+	if env, ok := os.LookupEnv("DEJA_TOPICS_DIR"); ok && !userconfig.WasApplied("DEJA_TOPICS_DIR") {
+		return env
+	}
+	cfg := e.loadUserConfigCached()
+	if len(cfg.Topics.Roots) > 0 {
+		return strings.Join(cfg.Topics.Roots, string(os.PathListSeparator))
+	}
+	return ""
 }
 
 func baseVecStamp(s string) string {
@@ -332,7 +363,7 @@ func (e *Engine) ReloadIfStale() error {
 	}
 
 	idxStamp := index.Stamp(e.cfg.IndexDir)
-	topStamp := topicsDirStamp(e.cfg.TopicsDir)
+	topStamp := topicsDirStamp(e.effectiveTopicsDir())
 	polStamp := policyFileStamp()
 	vecStamp := vectorsSidecarStamp(e.cfg.IndexDir)
 
@@ -368,7 +399,7 @@ func (e *Engine) ReloadIfStale() error {
 
 	cur = e.snapshot()
 	idxStamp = index.Stamp(e.cfg.IndexDir)
-	topStamp = topicsDirStamp(e.cfg.TopicsDir)
+	topStamp = topicsDirStamp(e.effectiveTopicsDir())
 	polStamp = policyFileStamp()
 	vecStamp = vectorsSidecarStamp(e.cfg.IndexDir)
 	if cur != nil && !cur.purgedForLock && cur.stamp == idxStamp && cur.topicsStamp == topStamp && cur.policyStamp == polStamp && cur.vecStamp == vecStamp {
@@ -511,7 +542,7 @@ func (e *Engine) TriggerReloadIfStaleAsync() error {
 		return e.ReloadIfStale()
 	}
 	if cur.stamp == index.Stamp(e.cfg.IndexDir) &&
-		cur.topicsStamp == topicsDirStamp(e.cfg.TopicsDir) &&
+		cur.topicsStamp == topicsDirStamp(e.effectiveTopicsDir()) &&
 		cur.policyStamp == policyFileStamp() &&
 		cur.vecStamp == vectorsSidecarStamp(e.cfg.IndexDir) {
 		return nil
@@ -707,7 +738,8 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	}
 	facts := index.ReadSessionFacts(dir)
 	rules := loadFacetRules(e.cfg.FacetsConfig)
-	topics := loadTopics(e.cfg.TopicsDir)
+	topicsDir := e.effectiveTopicsDir()
+	topics := loadTopics(topicsDir)
 	pol := policy.Load()
 
 	hiddenProjects := make(map[string]bool)
@@ -836,7 +868,7 @@ func (e *Engine) loadSnapshotWithPrev(prev *catalogSnapshot) (*catalogSnapshot, 
 	strPool = nil
 
 	curVecStamp := vectorsSidecarStamp(dir)
-	curTopicsStamp := topicsDirStamp(e.cfg.TopicsDir)
+	curTopicsStamp := topicsDirStamp(topicsDir)
 	curPolicyStamp := policyFileStamp()
 	var vec *sidecarHandle
 	if prev != nil && prev.vec != nil && curVecStamp != "" && prev.vecStamp == curVecStamp && prev.vec.acquire() {
@@ -1050,7 +1082,6 @@ func topicsDirStamp(dir string) string {
 	if len(dirs) == 0 {
 		return ""
 	}
-	multi := len(dirs) > 1
 	var b strings.Builder
 	for _, d := range dirs {
 		entries, readErr := os.ReadDir(d)
@@ -1063,10 +1094,8 @@ func topicsDirStamp(dir string) string {
 				continue
 			}
 			if fi, infoErr := de.Info(); infoErr == nil {
-				if multi {
-					b.WriteString(d)
-					b.WriteByte('/')
-				}
+				b.WriteString(d)
+				b.WriteByte('/')
 				b.WriteString(name)
 				b.WriteByte(':')
 				b.WriteString(fi.ModTime().UTC().Format(time.RFC3339Nano))

@@ -637,3 +637,159 @@ func TestTOMLParserStringsIntsArraysAndSyntaxErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestTopicsAndWorkspaceConfigBindingsAndValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	unsetTestEnv(t, "DEJA_TOPICS_DIR", "DEJA_UMBRELLA_ROOTS")
+
+	// Omitted [topics] and [workspace] emit zero env bindings.
+	emptyPath := filepath.Join(t.TempDir(), "empty.toml")
+	if err := os.WriteFile(emptyPath, []byte("[hooks]\nrecall = \"safe\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyCfg, err := LoadPath(emptyPath)
+	if err != nil {
+		t.Fatalf("LoadPath(empty) = %v", err)
+	}
+	for _, b := range emptyCfg.EnvBindings() {
+		if b.Key == "DEJA_TOPICS_DIR" || b.Key == "DEJA_UMBRELLA_ROOTS" {
+			t.Fatalf("omitted [topics]/[workspace] emitted unexpected binding %+v", b)
+		}
+	}
+
+	// Valid [topics] roots & [workspace] umbrella_roots expand ~/, skip empty strings,
+	// join with os.PathListSeparator, and report zero unknown keys.
+	cfgPath := filepath.Join(t.TempDir(), "topics-workspace.toml")
+	absTopics := filepath.Join(t.TempDir(), "extra,with,comma", "topics")
+	src := `
+[topics]
+roots = [
+  "~/Projects/beanp/wiki/topics",
+  "   ",
+  "",
+  "` + filepath.ToSlash(absTopics) + `",
+]
+
+[workspace]
+umbrella_roots = [
+  "~",
+  "~/Projects",
+  "",
+]
+`
+	if err = os.WriteFile(cfgPath, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diag := DiagnosePath(cfgPath)
+	if diag.Err != nil {
+		t.Fatalf("DiagnosePath error: %v", diag.Err)
+	}
+	if len(diag.Unknown) != 0 {
+		t.Fatalf("unexpected unknown keys: %v", diag.Unknown)
+	}
+	wantRoots := []string{
+		filepath.Join(home, "Projects", "beanp", "wiki", "topics"),
+		filepath.ToSlash(absTopics),
+	}
+	if !reflect.DeepEqual(diag.Config.Topics.Roots, wantRoots) {
+		t.Fatalf("Topics.Roots = %v, want %v", diag.Config.Topics.Roots, wantRoots)
+	}
+	wantUmbrella := []string{
+		home,
+		filepath.Join(home, "Projects"),
+	}
+	if !reflect.DeepEqual(diag.Config.Workspace.UmbrellaRoots, wantUmbrella) {
+		t.Fatalf("Workspace.UmbrellaRoots = %v, want %v", diag.Config.Workspace.UmbrellaRoots, wantUmbrella)
+	}
+
+	sep := string(os.PathListSeparator)
+	wantTopicsEnv := strings.Join(wantRoots, sep)
+	wantUmbrellaEnv := strings.Join(wantUmbrella, sep)
+	var gotTopicsEnv, gotUmbrellaEnv string
+	for _, b := range diag.Config.EnvBindings() {
+		switch b.Key {
+		case "DEJA_TOPICS_DIR":
+			gotTopicsEnv = b.Value
+		case "DEJA_UMBRELLA_ROOTS":
+			gotUmbrellaEnv = b.Value
+		}
+	}
+	if gotTopicsEnv != wantTopicsEnv {
+		t.Fatalf("DEJA_TOPICS_DIR binding = %q, want %q", gotTopicsEnv, wantTopicsEnv)
+	}
+	if gotUmbrellaEnv != wantUmbrellaEnv {
+		t.Fatalf("DEJA_UMBRELLA_ROOTS binding = %q, want %q", gotUmbrellaEnv, wantUmbrellaEnv)
+	}
+	if gotSplit := filepath.SplitList(gotTopicsEnv); !reflect.DeepEqual(gotSplit, wantRoots) {
+		t.Fatalf("filepath.SplitList(DEJA_TOPICS_DIR) = %v, want %v", gotSplit, wantRoots)
+	}
+
+	// ApplyPath sets env vars and WasApplied tracks them; restore unsets them.
+	restore := ApplyPath(cfgPath)
+	if got := os.Getenv("DEJA_TOPICS_DIR"); got != wantTopicsEnv || !WasApplied("DEJA_TOPICS_DIR") {
+		t.Fatalf("ApplyPath DEJA_TOPICS_DIR = %q (applied=%v), want %q", got, WasApplied("DEJA_TOPICS_DIR"), wantTopicsEnv)
+	}
+	if got := os.Getenv("DEJA_UMBRELLA_ROOTS"); got != wantUmbrellaEnv || !WasApplied("DEJA_UMBRELLA_ROOTS") {
+		t.Fatalf("ApplyPath DEJA_UMBRELLA_ROOTS = %q (applied=%v), want %q", got, WasApplied("DEJA_UMBRELLA_ROOTS"), wantUmbrellaEnv)
+	}
+	restore()
+	if _, ok := os.LookupEnv("DEJA_TOPICS_DIR"); ok {
+		t.Fatal("restore left DEJA_TOPICS_DIR set")
+	}
+	if _, ok := os.LookupEnv("DEJA_UMBRELLA_ROOTS"); ok {
+		t.Fatal("restore left DEJA_UMBRELLA_ROOTS set")
+	}
+
+	// Empty arrays and whitespace-only entries emit zero bindings.
+	blankArrPath := filepath.Join(t.TempDir(), "blank-arr.toml")
+	if err = os.WriteFile(blankArrPath, []byte("[topics]\nroots = [\"\", \"  \"]\n[workspace]\numbrella_roots = []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blankCfg, err := LoadPath(blankArrPath)
+	if err != nil {
+		t.Fatalf("LoadPath(blank-arr) = %v", err)
+	}
+	if len(blankCfg.EnvBindings()) != 0 {
+		t.Fatalf("blank arrays emitted unexpected bindings: %+v", blankCfg.EnvBindings())
+	}
+
+	// Unknown keys inside [topics] / [workspace] are flagged cleanly.
+	unkPath := filepath.Join(t.TempDir(), "unk.toml")
+	if err = os.WriteFile(unkPath, []byte("[topics]\nfoo = \"bar\"\n[workspace]\nbaz = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unkDiag := DiagnosePath(unkPath)
+	if unkDiag.Err != nil {
+		t.Fatalf("DiagnosePath(unk) err = %v", unkDiag.Err)
+	}
+	if wantUnk := []string{"topics.foo", "workspace.baz"}; !reflect.DeepEqual(unkDiag.Unknown, wantUnk) {
+		t.Fatalf("Unknown = %v, want %v", unkDiag.Unknown, wantUnk)
+	}
+
+	// Type validation rejects non-array values for topics.roots and workspace.umbrella_roots.
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"topics.roots string", "[topics]\nroots = \"~/Projects/beanp/wiki/topics\"\n", "topics.roots"},
+		{"topics.roots bool", "[topics]\nroots = true\n", "topics.roots"},
+		{"topics.roots int", "[topics]\nroots = 42\n", "topics.roots"},
+		{"workspace.umbrella_roots string", "[workspace]\numbrella_roots = \"~/Projects\"\n", "workspace.umbrella_roots"},
+		{"workspace.umbrella_roots bool", "[workspace]\numbrella_roots = false\n", "workspace.umbrella_roots"},
+		{"workspace.umbrella_roots int", "[workspace]\numbrella_roots = 7\n", "workspace.umbrella_roots"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := filepath.Join(t.TempDir(), "err.toml")
+			if wErr := os.WriteFile(ep, []byte(tc.src), 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			_, lErr := LoadPath(ep)
+			if lErr == nil || !strings.Contains(lErr.Error(), tc.want) {
+				t.Fatalf("LoadPath(%s) = %v, want error containing %q", tc.name, lErr, tc.want)
+			}
+		})
+	}
+}

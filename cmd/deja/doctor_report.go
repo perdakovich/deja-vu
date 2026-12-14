@@ -320,6 +320,8 @@ var configEnvToKey = map[string]string{ //nolint:gosec // env var name to config
 	"DEJA_EXCLUDE_HARNESSES":     "index.exclude_harnesses",
 	"DEJA_STORES":                "index.stores",
 	"DEJA_SEARCH_ONLY":           "index.search_only",
+	"DEJA_TOPICS_DIR":            "topics.roots",
+	"DEJA_UMBRELLA_ROOTS":        "workspace.umbrella_roots",
 }
 
 func configuredConfigKeys(cfg userconfig.Config) []string {

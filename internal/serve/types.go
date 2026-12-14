@@ -113,6 +113,7 @@ type OpenResolver func(harness, id, path string) OpenInfo
 type Config struct {
 	IndexDir        string           // defaults to index.DefaultDir()
 	TopicsDir       string           // optional directory of Markdown 5C topic cards
+	TopicsDirPinned bool             // true when caller explicitly pinned TopicsDir (e.g. --topics-dir flag)
 	FacetsConfig    string           // optional JSON file with aliases/implies rules
 	ReadOnly        bool             // never rebuild or mutate the on-disk index
 	AllowBootLocked bool             // start with purged 423 snapshot if vault is locked at boot

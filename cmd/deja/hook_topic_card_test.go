@@ -492,7 +492,7 @@ Board: #gb
 		t.Fatalf("DEJA_TOPIC_CARDS_DIR=off should silence fallback, got:\n%s", outOff)
 	}
 
-	// 7. Default HOME fallback order: ~/src/phorge.lan/source/beanp/wiki/topics, then ~/Projects/beanp/wiki/topics.
+	// 7. Default HOME fallback order: ~/Projects/beanp/wiki/topics over ~/src/<host>/<org>/beanp/wiki/topics.
 	t.Setenv(envTopicCardsDir, "")
 	if err := os.Unsetenv(envTopicCardsDir); err != nil {
 		t.Fatal(err)
@@ -502,22 +502,22 @@ Board: #gb
 		t.Fatal(err)
 	}
 	homeDir := filepath.Join(tmp, "home")
-	phorgeTopics := filepath.Join(homeDir, "src", "phorge.lan", "source", "beanp", "wiki", "topics")
-	if err := os.MkdirAll(phorgeTopics, 0o755); err != nil {
+	forgeTopics := filepath.Join(homeDir, "src", "forge.example", "source", "beanp", "wiki", "topics")
+	if err := os.MkdirAll(forgeTopics, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(phorgeTopics, "deja.md"), []byte(sharedCards["deja.md"]), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(forgeTopics, "deja.md"), []byte(sharedCards["deja.md"]), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveSharedTopicCardsDir(); got != phorgeTopics {
-		t.Fatalf("resolveSharedTopicCardsDir() = %q, want %q", got, phorgeTopics)
+	if got := resolveSharedTopicCardsDir(); got != forgeTopics {
+		t.Fatalf("resolveSharedTopicCardsDir() = %q, want %q", got, forgeTopics)
 	}
 	projectsTopics := filepath.Join(homeDir, "Projects", "beanp", "wiki", "topics")
 	if err := os.MkdirAll(projectsTopics, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got := resolveSharedTopicCardsDir(); got != projectsTopics {
-		t.Fatalf("resolveSharedTopicCardsDir() should prefer Projects/beanp over src/phorge.lan, got %q want %q", got, projectsTopics)
+		t.Fatalf("resolveSharedTopicCardsDir() should prefer Projects/beanp over src/forge.example, got %q want %q", got, projectsTopics)
 	}
 }
 
@@ -880,5 +880,209 @@ Board: #zeta-relay
 		if blockedSymPrompt := promptRun("sess-pol-sym-prompt", sibKorolCore, "топик korol"); strings.Contains(blockedSymPrompt, "wiki/topics/") {
 			t.Fatalf("symlink ignore gate failed to block symlinked vault topics on prompt hook:\n%s", blockedSymPrompt)
 		}
+	}
+}
+
+func TestWikiTopicCardConfiguredRootsLocalPriorityUmbrellaAndDoctor(t *testing.T) {
+	tmp := hermeticEnv(t)
+	dir := filepath.Join(tmp, "index.db")
+	t.Setenv("DEJA_INDEX_DIR", dir)
+	unsetTestEnv(t, envTopicCardsDir, envTopicsDir, envUmbrellaRoots)
+
+	home := os.Getenv("HOME")
+	externalBase := filepath.Join(tmp, "external-roots")
+	beanpTopics := filepath.Join(externalBase, "beanp", "wiki", "topics")
+	homelabTopics := filepath.Join(externalBase, "homelab-infra", "wiki", "topics")
+	apinetTopics := filepath.Join(externalBase, "apinet-ops", "wiki", "topics")
+	for _, d := range []string{beanpTopics, homelabTopics, apinetTopics} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCard := func(topicsDir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(topicsDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCard(beanpTopics, "deja.md", `# TOPIC: deja
+
+Topic: deja
+Board: #deja
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Configured Root Deja Rule**: Always preserve shadow-free vet in `+"`cmd/deja/daemon.go`"+`.
+`)
+	writeCard(homelabTopics, "homelab.md", `# TOPIC: homelab
+
+Topic: homelab
+Board: #infra
+Aliases: homelab-infra, korol-config
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Configured Root Homelab Rule**: Validate systemd units before reload in `+"`systemd/korol.service`"+`.
+`)
+	writeCard(apinetTopics, "apinet.md", `# TOPIC: apinet
+
+Topic: apinet
+Board: #apinet
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Configured Root Apinet Rule**: Keep zero-downtime reload in `+"`cmd/gateway/main.go`"+`.
+`)
+
+	// Create repos outside externalBase so only [topics] roots can find these cards.
+	workBase := filepath.Join(tmp, "work-repos")
+	makeRepoFile := func(repoName, rel, body string) (string, string) {
+		t.Helper()
+		repoRoot := filepath.Join(workBase, repoName)
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return repoRoot, full
+	}
+
+	dejaRoot, dejaFile := makeRepoFile("deja-vu", "cmd/deja/daemon.go", "package main\n")
+	korolRoot, korolFile := makeRepoFile("korol-config", "systemd/korol.service", "[Unit]\n")
+	apinetRoot, apinetGatewayFile := makeRepoFile("apinet-core", "cmd/gateway/main.go", "package main\n")
+	apinetLocalRelayFile := filepath.Join(apinetRoot, "cmd", "relay", "queue.go")
+	if err := os.MkdirAll(filepath.Dir(apinetLocalRelayFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apinetLocalRelayFile, []byte("package relay\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apinetLocalTopics := filepath.Join(apinetRoot, "wiki", "topics")
+	if err := os.MkdirAll(apinetLocalTopics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCard(apinetLocalTopics, "relay.md", `# TOPIC: relay
+
+Topic: relay
+Board: #apinet-local
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Local Priority Relay Rule**: Cap queue size in `+"`cmd/relay/queue.go`"+`.
+`)
+	// Shadowed relay.md in configured root must lose to local apinet-core/wiki/topics/relay.md.
+	writeCard(apinetTopics, "relay.md", `# TOPIC: relay
+
+Topic: relay
+Board: #apinet-remote
+
+## 3. Constraints & Non-Negotiable Invariants (C3)
+1. **Remote Shadowed Relay Rule**: Should never beat local repo wiki/topics.
+`)
+
+	// Symlink to apinetLocalTopics inside configured roots verifies canonical/SameFile dedupe.
+	apinetLocalLink := filepath.Join(tmp, "apinet-local-topics-link")
+	_ = os.Symlink(apinetLocalTopics, apinetLocalLink)
+
+	cfgPath := filepath.Join(tmp, "config.toml")
+	cfgSrc := fmt.Sprintf(`
+[topics]
+roots = [
+  %q,
+  %q,
+  %q,
+  %q,
+  %q,
+]
+
+[workspace]
+umbrella_roots = [%q]
+`, filepath.ToSlash(beanpTopics), filepath.ToSlash(homelabTopics), filepath.ToSlash(apinetTopics), filepath.ToSlash(apinetLocalTopics), filepath.ToSlash(apinetLocalLink), filepath.ToSlash(workBase))
+	if err := os.WriteFile(cfgPath, []byte(cfgSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_CONFIG_FILE", cfgPath)
+
+	// Doctor config report recognizes topics.roots and workspace.umbrella_roots with zero unknown keys.
+	docCfg := collectDoctorConfig()
+	if docCfg == nil || !docCfg.Valid || len(docCfg.Unknown) != 0 {
+		t.Fatalf("unexpected doctor config report: %+v", docCfg)
+	}
+	joinedKeys := strings.Join(docCfg.Keys, ",")
+	if !strings.Contains(joinedKeys, "topics.roots") || !strings.Contains(joinedKeys, "workspace.umbrella_roots") {
+		t.Fatalf("doctor config keys = %v, want topics.roots and workspace.umbrella_roots", docCfg.Keys)
+	}
+
+	promptRun := func(sessID, cwd, text string) string {
+		t.Helper()
+		payload := fmt.Sprintf(`{"prompt":%q,"session_id":%q,"cwd":%q}`, text, sessID, cwd)
+		var out strings.Builder
+		if err := runHookPrompt(dir, strings.NewReader(payload), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	// 1. deja-vu (no local wiki/topics/) resolves beanp/wiki/topics/deja.md via [topics] roots.
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-1","cwd":%q}`, dejaFile, dejaRoot)); !strings.Contains(out, "Configured Root Deja Rule") {
+		t.Fatalf("deja-vu failed to load deja.md from [topics] roots:\n%s", out)
+	}
+
+	// 2. korol-config (no local wiki/topics/) resolves homelab-infra/wiki/topics/homelab.md via [topics] roots.
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-2","cwd":%q}`, korolFile, korolRoot)); !strings.Contains(out, "Configured Root Homelab Rule") {
+		t.Fatalf("korol-config failed to load homelab.md from [topics] roots:\n%s", out)
+	}
+
+	// 3. apinet-core (HAS local wiki/topics/) gives local relay.md highest priority AND still finds configured apinet.md.
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-3a","cwd":%q}`, apinetLocalRelayFile, apinetRoot)); !strings.Contains(out, "Local Priority Relay Rule") || strings.Contains(out, "Remote Shadowed Relay Rule") {
+		t.Fatalf("expected local relay.md to beat configured root:\n%s", out)
+	}
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-3b","cwd":%q}`, apinetGatewayFile, apinetRoot)); !strings.Contains(out, "Configured Root Apinet Rule") {
+		t.Fatalf("expected apinet-core to still resolve apinet.md from configured [topics] roots:\n%s", out)
+	}
+	// Verify resolveSharedTopicCardsDirs deduplicates local wiki/topics and its symlink.
+	for _, shared := range resolveSharedTopicCardsDirs(apinetRoot) {
+		if filepath.Clean(shared) == filepath.Clean(apinetLocalTopics) || filepath.Clean(shared) == filepath.Clean(apinetLocalLink) {
+			t.Fatalf("resolveSharedTopicCardsDirs did not deduplicate local wiki/topics: %q", shared)
+		}
+	}
+
+	// 4. Umbrella dir ($HOME, no .git) resolves cards from all three configured roots.
+	if out := promptRun("sess-umb-1", home, "топик deja"); !strings.Contains(out, "Configured Root Deja Rule") {
+		t.Fatalf("umbrella $HOME prompt failed to resolve deja.md:\n%s", out)
+	}
+	if out := promptRun("sess-umb-2", home, "топик homelab"); !strings.Contains(out, "Configured Root Homelab Rule") {
+		t.Fatalf("umbrella $HOME prompt failed to resolve homelab.md:\n%s", out)
+	}
+	if out := promptRun("sess-umb-3", home, "топик apinet"); !strings.Contains(out, "Configured Root Apinet Rule") {
+		t.Fatalf("umbrella $HOME prompt failed to resolve apinet.md:\n%s", out)
+	}
+
+	// 5. Explicit disable DEJA_TOPICS_DIR=off and DEJA_TOPIC_CARDS_DIR=off silence configured roots.
+	t.Setenv(envTopicsDir, "off")
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-off1","cwd":%q}`, dejaFile, dejaRoot)); strings.Contains(out, "wiki/topics/") {
+		t.Fatalf("DEJA_TOPICS_DIR=off should silence configured [topics] roots:\n%s", out)
+	}
+	if err := os.Unsetenv(envTopicsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envTopicCardsDir, "off")
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-off2","cwd":%q}`, dejaFile, dejaRoot)); strings.Contains(out, "wiki/topics/") {
+		t.Fatalf("DEJA_TOPIC_CARDS_DIR=off should silence configured [topics] roots:\n%s", out)
+	}
+	if err := os.Unsetenv(envTopicCardsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Umbrella discovery via [workspace] umbrella_roots when [topics] roots is omitted.
+	umbCfgPath := filepath.Join(tmp, "umbrella-only.toml")
+	if err := os.WriteFile(umbCfgPath, []byte(fmt.Sprintf("[workspace]\numbrella_roots = [%q]\n", filepath.ToSlash(externalBase))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_CONFIG_FILE", umbCfgPath)
+	if out := toolHookRun(t, fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":%q},"session_id":"sess-cfg-umb","cwd":%q}`, dejaFile, dejaRoot)); !strings.Contains(out, "Configured Root Deja Rule") {
+		t.Fatalf("expected [workspace] umbrella_roots fallback to discover externalBase/beanp/wiki/topics/deja.md:\n%s", out)
 	}
 }
