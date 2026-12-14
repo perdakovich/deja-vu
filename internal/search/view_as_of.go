@@ -461,14 +461,22 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 	repoRoot := cwdRepo()
 	queryHasCurrCue := hasCurrentStateCue(queryStr)
 
-	// Precompute per-hit query term membership, page-local DF, snippets, and config slots.
+	// Precompute per-hit query term membership, page-local DF, and snippets;
+	// config slots are extracted lazily only when a pair reaches Channel 2.
 	df := make(map[string]int, len(qTerms))
 	holds := make([]map[string]bool, n)
 	snips := make([]map[string]bool, n)
 	slots := make([]map[string]map[string]bool, n)
+	slotsComputed := make([]bool, n)
+	slotAt := func(idx int) map[string]map[string]bool {
+		if !slotsComputed[idx] {
+			slots[idx] = extractConfigSlots(hits[idx])
+			slotsComputed[idx] = true
+		}
+		return slots[idx]
+	}
 	for i := range n {
 		snips[i] = snippetWordSet(hits[i])
-		slots[i] = extractConfigSlots(hits[i])
 		if len(qTerms) > 0 {
 			m := make(map[string]bool, len(qTerms))
 			for _, t := range qTerms {
@@ -604,7 +612,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 			return true
 		}
 		// Channel 2: Config Key=Value / --flag / port N slot mutation.
-		if hasConfigSlotMutation(slots[i], slots[j]) && (ov > 0 || sharedFile || len(staleMatched) > 0) {
+		if hasConfigSlotMutation(slotAt(i), slotAt(j)) && (ov > 0 || sharedFile || len(staleMatched) > 0) {
 			return true
 		}
 		// Channel 3: Failing / GaveUp session -> verified repair.
