@@ -52,6 +52,9 @@ func RerankAndFuseMmap(ctx context.Context, dir string, hits []search.Hit, o sea
 		}
 	}
 	fused := fuseHybridMmap(hits, extra, q, m)
+	if o.DeferSnippets {
+		search.RenderSnippets(fused, o, 50)
+	}
 	fused = search.ViewAsOf(fused, o.Query, o.Clock())
 	search.LiftNotesAboveTheirSource(fused)
 	return fused, len(extra) > 0, nil

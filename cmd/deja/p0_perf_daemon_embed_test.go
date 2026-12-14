@@ -291,6 +291,19 @@ func TestDaemonIdleEmbedWorkerUpdatesSidecarAndRespectsGuards(t *testing.T) {
 	}
 	t.Setenv("DEJA_DAEMON_EMBED_INTERVAL", "")
 
+	// 1c. Unconfigured or "off" DEJA_EMBED_URL disables idle daemon embedding so
+	// unrelated localhost Ollama/LM Studio servers are never probed unasked.
+	savedURL := os.Getenv("DEJA_EMBED_URL")
+	t.Setenv("DEJA_EMBED_URL", "")
+	if _, ok := resolveDaemonEmbedInterval(); ok {
+		t.Fatal("unset DEJA_EMBED_URL should disable idle embed worker")
+	}
+	t.Setenv("DEJA_EMBED_URL", "off")
+	if _, ok := resolveDaemonEmbedInterval(); ok {
+		t.Fatal("DEJA_EMBED_URL=off should disable idle embed worker")
+	}
+	t.Setenv("DEJA_EMBED_URL", savedURL)
+
 	// 2. --read-only disables the idle embed worker even when DEJA_DAEMON_EMBED is enabled.
 	t.Setenv("DEJA_DAEMON_EMBED", "1")
 	_, _, stopRO := startTestUnifiedDaemon(t, dir, []string{

@@ -51,7 +51,7 @@ func runEmbedContext(ctx context.Context, dir string, args []string, errOut io.W
 	if err != nil {
 		return err
 	}
-	_, err = embed.IndexContext(ctx, dir, client, keep)
+	err = embed.EmbedIndexOnlyContext(ctx, dir, client, keep)
 	// Said out loud, because the alternative is a sidecar that quietly covers
 	// less than the index and semantic search that quietly answers from less.
 	if n := held(); n > 0 {

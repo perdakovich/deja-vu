@@ -35,8 +35,13 @@ var (
 	daemonEmbedInitialDelay = 2 * time.Minute
 )
 
+func hasConfiguredEmbedEndpoint() bool {
+	endpoint := strings.TrimSpace(os.Getenv("DEJA_EMBED_URL"))
+	return endpoint != "" && !strings.EqualFold(endpoint, "off")
+}
+
 func resolveDaemonEmbedInterval() (time.Duration, bool) {
-	if embedOff() || embed.Off() {
+	if embedOff() || embed.Off() || !hasConfiguredEmbedEndpoint() {
 		return 0, false
 	}
 	if raw := strings.TrimSpace(os.Getenv("DEJA_DAEMON_EMBED")); raw != "" && isDisabledListenerSetting(raw) {
@@ -62,9 +67,14 @@ func runDaemonEmbedPass(ctx context.Context, dir string, eng *serve.Engine, daem
 	if ctx.Err() != nil || daemonClosed.Load() || activeOps.Load() > 0 || (eng != nil && eng.IsReloading()) || index.Manual() || index.IsReadOnly(dir) {
 		return
 	}
-	if dek, err := vault.CheckUnlocked(dir); err != nil {
+	if !hasConfiguredEmbedEndpoint() {
 		return
-	} else if len(dek) > 0 {
+	}
+	dek, err := vault.CheckUnlocked(dir)
+	if err != nil {
+		return
+	}
+	if len(dek) > 0 {
 		clear(dek)
 	}
 	client, err := embed.NewContext(ctx)
@@ -75,10 +85,13 @@ func runDaemonEmbedPass(ctx context.Context, dir string, eng *serve.Engine, daem
 	if err != nil {
 		return
 	}
-	if err = embed.EmbedIndexOnly(dir, client, keep); err != nil {
+	if err = embed.EmbedIndexOnlyContext(ctx, dir, client, keep); err != nil {
 		return
 	}
-	if eng != nil && !daemonClosed.Load() {
+	if ctx.Err() != nil || daemonClosed.Load() {
+		return
+	}
+	if eng != nil {
 		_ = eng.TriggerReloadIfStaleAsync()
 	}
 	runtime.GC()

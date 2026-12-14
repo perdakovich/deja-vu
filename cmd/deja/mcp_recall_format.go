@@ -1084,6 +1084,9 @@ func recallRankFromWithLiveForClient(dir, q string, o search.Options, result ind
 	}
 	o.Semantic = semantic
 	if !o.Regex && o.Sort != search.SortDate {
+		if o.DeferSnippets {
+			search.RenderSnippets(hits, o, 50)
+		}
 		hits = search.ViewAsOf(hits, o.Query, o.Clock())
 		if o.Session == "" {
 			hits = search.HumanFirstRank(hits, recallParentLookup(dir, o, live, liveKnown, clientName))

@@ -792,6 +792,8 @@ const roleToolOutput = "tool-output"
 // when a caller asks for it by role (#3384).
 const roleSummary = "summary"
 
+const sparseRebukeMaxGap = 15 * time.Minute
+
 // decidesSomething reports whether a session contains an answer rather than a
 // conversation about one. It looks only at non-user turns: a user writing "we
 // should just pin it" is a proposal, and the same words from the side that did
@@ -801,8 +803,6 @@ const roleSummary = "summary"
 // assistant message explicitly rebukes or corrects it, that claim is
 // disqualified. A later non-user turn that settles something without being
 // rebuked can still earn decisionBoost.
-const sparseRebukeMaxGap = 15 * time.Minute
-
 func decidesSomething(s model.Session) bool {
 	sparse := s.Held > len(s.Messages)
 	skipUntil := -1
