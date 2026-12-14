@@ -10,6 +10,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/policy"
 )
 
 const (
@@ -319,7 +320,7 @@ func formatKeySourcesMarkdown(refs []digest.WebChatSource, budget int) string {
 	return sb.String()
 }
 
-func writeResearchSingleSessionInner(inner *strings.Builder, src resolvedTransmuteSource, innerBudget, tailTurns int, pointerMode bool) {
+func writeResearchSingleSessionInner(inner *strings.Builder, pol policy.Policy, dirCache map[string]string, src resolvedTransmuteSource, innerBudget, tailTurns int, pointerMode bool) {
 	// Reserve room at the bottom for deduplicated Key Sources and Open Questions so
 	// verbose tail answers never crowd out citations or unresolved decisions.
 	refs := collectDedupedWebSources([]resolvedTransmuteSource{src}, 8)
@@ -424,6 +425,42 @@ func writeResearchSingleSessionInner(inner *strings.Builder, src resolvedTransmu
 				}
 				inner.WriteString(block)
 				inner.WriteByte('\n')
+			}
+		}
+	} else if len(src.sliced.Messages) > 0 {
+		type cleanRawMsg struct {
+			role string
+			text string
+		}
+		filtered := make([]cleanRawMsg, 0, min(len(src.sliced.Messages), tailTurns*2+4))
+		for _, m := range src.sliced.Messages {
+			rawTxt, ok := sanitizeRawFallbackMessageText(pol, src.sliced.Project, src.workDir, dirCache, m)
+			if !ok {
+				continue
+			}
+			if txt := cleanTransmuteText(rawTxt); txt != "" {
+				filtered = append(filtered, cleanRawMsg{role: m.Role, text: txt})
+			}
+		}
+		const recentHdr = "## Recent Turns\n\n"
+		if len(filtered) > 0 && inner.Len()+len(recentHdr)+24 <= bodyBudget {
+			inner.WriteString(recentHdr)
+			for idx := max(0, len(filtered)-tailTurns*2); idx < len(filtered); idx++ {
+				avail := bodyBudget - inner.Len()
+				if avail <= 16 {
+					break
+				}
+				m := filtered[idx]
+				roleTag := "[" + cleanSingleLine(m.role) + "] "
+				bodyCap := min(600, avail-len(roleTag)-2)
+				if bodyCap <= 8 {
+					break
+				}
+				entry := roleTag + clipUTF8Bytes(m.text, bodyCap) + "\n\n"
+				if inner.Len()+len(entry) > bodyBudget {
+					break
+				}
+				inner.WriteString(entry)
 			}
 		}
 	}

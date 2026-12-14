@@ -346,6 +346,10 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 		}
 		writeJSONRequest(w, r, http.StatusOK, e.Topics(req), isHead)
 	case "/api/t3/projects":
+		if rem := strings.TrimSpace(r.RemoteAddr); rem != "" && !isLoopbackHost(hostFromHostPort(rem)) {
+			writeJSONRequest(w, r, http.StatusOK, T3ProjectsResponse{Available: false, Projects: []T3Project{}}, isHead)
+			return
+		}
 		writeJSONRequest(w, r, http.StatusOK, ListT3Projects(), isHead)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found", isHead)

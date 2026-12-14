@@ -467,11 +467,11 @@ code {
   height: var(--control-h);
   max-width: 132px;
   padding: 0 7px;
-  background: var(--surface-2);
+  background: var(--panel-2);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-family: var(--mono);
+  border-radius: var(--radius-sm);
+  color: var(--body);
+  font-family: var(--font-mono);
   font-size: 11px;
   cursor: pointer;
 }
@@ -492,7 +492,8 @@ code {
 }
 
 .ctrl-btn[data-state="busy"],
-.row-act[data-state="busy"] {
+.row-act[data-state="busy"],
+.turn-fork-btn[data-state="busy"] {
   opacity: 0.72;
   cursor: wait;
 }

@@ -96,9 +96,10 @@ type LaunchSpec struct {
 	T3Worktree        string   // optional `t3 thread start --worktree` ref
 	T3Branch          string   // optional `t3 thread start --branch` name
 	T3Provider        string   // optional `t3 thread start --provider`
-	T3Model           string   // optional `t3 thread start --model`
-	T3Options         []string // optional repeatable `t3 thread start --option k=v`
-	SpinePath         string   // optional 0600 lossless spine file path for target=="transmute"
+	T3Model                string   // optional `t3 thread start --model`
+	T3Options              []string // optional repeatable `t3 thread start --option k=v`
+	RestrictT3ToRegistered bool     // true on HTTP /api/open to forbid arbitrary host dirs
+	SpinePath              string   // optional 0600 lossless spine file path for target=="transmute"
 	WebURL            string   // validated http/https URL
 	Container         string   // optional Firefox cookieStoreId
 	PointerPath       string   // validated canonical file or /tmp/gorge_* basket dir for target=="bucket"
@@ -109,10 +110,12 @@ type LaunchSpec struct {
 }
 
 // T3Project describes one registered project in T3 Code's local state.
+// WorkspaceRoot is retained server-side for directory matching and omitted from
+// HTTP JSON responses so local host paths are never exposed over /api/t3/projects.
 type T3Project struct {
 	ID            string `json:"id"`
 	Title         string `json:"title"`
-	WorkspaceRoot string `json:"workspace_root"`
+	WorkspaceRoot string `json:"-"`
 	IsUmbrella    bool   `json:"is_umbrella,omitempty"`
 	IsScratch     bool   `json:"is_scratch,omitempty"`
 }

@@ -9,10 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/vshulcz/deja-vu/internal/policy"
 	"github.com/vshulcz/deja-vu/internal/proc"
 	"github.com/vshulcz/deja-vu/internal/sources"
 )
@@ -27,10 +30,17 @@ const (
 	t3LaunchTimeout = 30 * time.Second
 )
 
+var (
+	t3ThreadIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._:@%-]+$`)
+	t3OptionKeyPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
 type t3ProjectsCache struct {
 	mu       sync.Mutex
 	path     string
 	stamp    string
+	homeKey  string
+	t3Key    string
 	projects []T3Project
 }
 
@@ -131,28 +141,148 @@ func canonicalDirPath(p string) string {
 	return clean
 }
 
-func (c *t3ProjectsCache) load(dbPath, home string) []T3Project {
+func hasUnsafeControlRune(s string) bool {
+	for _, r := range s {
+		if r == 0 || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+		if (r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+			return true
+		}
+	}
+	return false
+}
+
+func validateT3FlagToken(field, raw string, allowSpaces bool) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if hasUnsafeControlRune(v) {
+		return "", fmt.Errorf("invalid %s: control characters are not allowed", field)
+	}
+	if strings.HasPrefix(v, "-") {
+		return "", fmt.Errorf("invalid %s: value must not start with '-'", field)
+	}
+	if !allowSpaces {
+		for _, r := range v {
+			if unicode.IsSpace(r) {
+				return "", fmt.Errorf("invalid %s: whitespace is not allowed", field)
+			}
+		}
+	}
+	return v, nil
+}
+
+func validateT3Option(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if hasUnsafeControlRune(v) {
+		return "", errors.New("invalid t3 option: control characters are not allowed")
+	}
+	k, val, ok := strings.Cut(v, "=")
+	k = strings.TrimSpace(k)
+	val = strings.TrimSpace(val)
+	if !ok || k == "" || val == "" || !t3OptionKeyPattern.MatchString(k) {
+		return "", fmt.Errorf("invalid t3 option %q (want key=value)", raw)
+	}
+	return k + "=" + val, nil
+}
+
+func validateT3LaunchRequestFields(t3Project, worktree, branch, provider, modelSlug, title string, options []string) error {
+	if _, err := validateT3FlagToken("t3_project", t3Project, true); err != nil {
+		return err
+	}
+	if _, err := validateT3FlagToken("t3_worktree", worktree, false); err != nil {
+		return err
+	}
+	if _, err := validateT3FlagToken("t3_branch", branch, false); err != nil {
+		return err
+	}
+	if _, err := validateT3FlagToken("t3_provider", provider, false); err != nil {
+		return err
+	}
+	if _, err := validateT3FlagToken("t3_model", modelSlug, false); err != nil {
+		return err
+	}
+	if t := strings.TrimSpace(title); t != "" && hasUnsafeControlRune(t) {
+		return errors.New("invalid t3_title: control characters are not allowed")
+	}
+	for _, opt := range options {
+		if _, err := validateT3Option(opt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sanitizeT3Title(raw string) string {
+	clean := clipRunes(safeLine(raw), 96)
+	if strings.HasPrefix(clean, "-") {
+		clean = " " + clean
+	}
+	return clean
+}
+
+func filterT3ProjectsByPolicy(projects []T3Project) []T3Project {
+	if len(projects) == 0 {
+		return projects
+	}
+	pol := policy.Load()
+	dirCache := make(map[string]string, len(projects))
+	out := make([]T3Project, 0, len(projects))
+	for _, p := range projects {
+		title := strings.TrimSpace(p.Title)
+		if !p.IsUmbrella && !p.IsScratch {
+			if title != "" && (sources.ExcludedProject(title) || !pol.Allows(policy.ActivationSearch, title)) {
+				continue
+			}
+		}
+		if root := strings.TrimSpace(p.WorkspaceRoot); root != "" && !p.IsUmbrella && !p.IsScratch {
+			if isTransmutePathBlocked(pol, title, root, dirCache) {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (c *t3ProjectsCache) load(dbPath, home, t3Home string) []T3Project {
 	stamp, ok := sources.T3StateStamp(dbPath)
 	if !ok {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	canonHome := canonicalDirPath(home)
+	canonT3Home := canonicalDirPath(t3Home)
 
-	if c.path == dbPath && c.stamp == stamp {
+	c.mu.Lock()
+	if c.path == dbPath && c.stamp == stamp && c.homeKey == canonHome && c.t3Key == canonT3Home {
 		out := make([]T3Project, len(c.projects))
 		copy(out, c.projects)
+		c.mu.Unlock()
 		return out
 	}
+	var fallback []T3Project
+	if c.path == dbPath && c.homeKey == canonHome && c.t3Key == canonT3Home && len(c.projects) > 0 {
+		fallback = make([]T3Project, len(c.projects))
+		copy(fallback, c.projects)
+	}
+	c.mu.Unlock()
 
+	// Run read-only SQLite subprocess outside c.mu so concurrent callers never stall.
 	rows, err := sources.ReadT3Projects(dbPath)
 	if err != nil {
-		return nil
+		return fallback
 	}
-	canonHome := canonicalDirPath(home)
+
 	t3Scratch := ""
-	if home != "" {
-		t3Scratch = canonicalDirPath(filepath.Join(home, ".t3", "scratch"))
+	if canonT3Home != "" {
+		t3Scratch = canonicalDirPath(filepath.Join(canonT3Home, "scratch"))
+	} else if canonHome != "" {
+		t3Scratch = canonicalDirPath(filepath.Join(canonHome, ".t3", "scratch"))
 	}
 
 	projects := make([]T3Project, 0, len(rows))
@@ -176,17 +306,22 @@ func (c *t3ProjectsCache) load(dbPath, home string) []T3Project {
 			IsScratch:     isScratch,
 		})
 	}
+
+	c.mu.Lock()
 	c.path = dbPath
 	c.stamp = stamp
+	c.homeKey = canonHome
+	c.t3Key = canonT3Home
 	c.projects = projects
-
 	out := make([]T3Project, len(projects))
 	copy(out, projects)
+	c.mu.Unlock()
 	return out
 }
 
 // ListT3Projects reads registered projects from T3 Code's local statev2.sqlite
-// read-only and reports whether the `t3` CLI is available on this host.
+// read-only, filters them through the active policy/exclusion rules, and
+// reports whether the `t3` CLI is available on this host.
 func ListT3Projects() T3ProjectsResponse {
 	home, _ := os.UserHomeDir()
 	env := SanitizeDesktopEnv(os.Environ())
@@ -196,7 +331,8 @@ func ListT3Projects() T3ProjectsResponse {
 func listT3ProjectsWith(env []string, home string, lookPath func(string, []string) (string, error)) T3ProjectsResponse {
 	_, binErr := resolveT3Binary(env, home, lookPath)
 	dbPath := t3StateDBPath(env, home)
-	projects := defaultT3ProjectsCache.load(dbPath, home)
+	t3Home := t3HomeDir(env, home)
+	projects := filterT3ProjectsByPolicy(defaultT3ProjectsCache.load(dbPath, home, t3Home))
 	if projects == nil {
 		projects = []T3Project{}
 	}
@@ -261,15 +397,26 @@ func matchT3Project(projects []T3Project, query string) (T3Project, bool) {
 	return T3Project{}, false
 }
 
-func resolveT3ProjectArg(projects []T3Project, explicit, workDir, sessionProject, envDefault, home string) (projectArg string, matched T3Project, err error) {
+func resolveT3ProjectArg(projects []T3Project, explicit, workDir, sessionProject, envDefault, home string, restrictToRegistered bool) (projectArg string, matched T3Project, err error) {
 	// 1. Explicit override (--t3-project or UI selector).
 	if exp := strings.TrimSpace(explicit); exp != "" {
+		if _, verr := validateT3FlagToken("t3_project", exp, true); verr != nil {
+			return "", T3Project{}, verr
+		}
 		if p, ok := matchT3Project(projects, exp); ok {
 			return p.ID, p, nil
 		}
+		if restrictToRegistered {
+			return "", T3Project{}, fmt.Errorf("unknown T3 project %q", exp)
+		}
 		if filepath.IsAbs(exp) {
 			if fi, serr := os.Stat(exp); serr == nil && fi.IsDir() {
-				return filepath.Clean(exp), T3Project{Title: filepath.Base(exp), WorkspaceRoot: filepath.Clean(exp)}, nil
+				cleanDir := filepath.Clean(exp)
+				pol := policy.Load()
+				if isTransmutePathBlocked(pol, filepath.Base(cleanDir), cleanDir, make(map[string]string, 2)) {
+					return "", T3Project{}, fmt.Errorf("T3 project directory %q is withheld by policy", exp)
+				}
+				return cleanDir, T3Project{Title: filepath.Base(cleanDir), WorkspaceRoot: cleanDir}, nil
 			}
 		}
 		if len(projects) > 0 {
@@ -411,6 +558,9 @@ func buildT3DeepLink(envID, threadID string) string {
 	if envID == "" || threadID == "" {
 		return ""
 	}
+	if !safeIDPattern.MatchString(envID) || !t3ThreadIDPattern.MatchString(threadID) {
+		return ""
+	}
 	return fmt.Sprintf("t3-thread://v2/%s/%s", envID, threadID)
 }
 
@@ -421,6 +571,10 @@ func (l *DesktopLauncher) launchT3(ctx context.Context, spec LaunchSpec) (OpenRe
 	if strings.TrimSpace(spec.Seed) == "" {
 		return OpenResponse{}, errors.New("empty transmute seed for T3 launch")
 	}
+	if err := validateT3LaunchRequestFields(spec.T3Project, spec.T3Worktree, spec.T3Branch, spec.T3Provider, spec.T3Model, spec.Title, spec.T3Options); err != nil {
+		return OpenResponse{}, err
+	}
+
 	cleanEnv := SanitizeDesktopEnv(l.environ())
 	home := strings.TrimSpace(l.homeDir())
 
@@ -429,40 +583,43 @@ func (l *DesktopLauncher) launchT3(ctx context.Context, spec LaunchSpec) (OpenRe
 		return OpenResponse{}, err
 	}
 
+	t3Home := t3HomeDir(cleanEnv, home)
 	dbPath := t3StateDBPath(cleanEnv, home)
-	projects := defaultT3ProjectsCache.load(dbPath, home)
+	projects := filterT3ProjectsByPolicy(defaultT3ProjectsCache.load(dbPath, home, t3Home))
 	envDefault := strings.TrimSpace(envValue(cleanEnv, envDejaT3DefaultProject))
-	projectArg, matchedProj, err := resolveT3ProjectArg(projects, spec.T3Project, spec.WorkDir, spec.Project, envDefault, home)
+	projectArg, matchedProj, err := resolveT3ProjectArg(projects, spec.T3Project, spec.WorkDir, spec.Project, envDefault, home, spec.RestrictT3ToRegistered)
 	if err != nil {
 		return OpenResponse{}, err
+	}
+	if _, verr := validateT3FlagToken("project", projectArg, true); verr != nil {
+		return OpenResponse{}, verr
 	}
 
 	args := []string{"thread", "start", "--json"}
 	if customHome := strings.TrimSpace(envValue(cleanEnv, envDejaT3Home)); customHome != "" {
-		args = append(args, "--base-dir", filepath.Clean(customHome))
+		args = append(args, "--base-dir="+filepath.Clean(customHome))
 	}
-	cleanTitle := clipRunes(safeLine(spec.Title), 96)
-	if cleanTitle != "" {
-		args = append(args, "--title", cleanTitle)
+	if cleanTitle := sanitizeT3Title(spec.Title); cleanTitle != "" {
+		args = append(args, "--title="+cleanTitle)
 	}
 	if !spec.ExplicitTitle {
 		args = append(args, "--generate-title")
 	}
-	if wt := strings.TrimSpace(spec.T3Worktree); wt != "" {
-		args = append(args, "--worktree", wt)
+	if wt, _ := validateT3FlagToken("t3_worktree", spec.T3Worktree, false); wt != "" {
+		args = append(args, "--worktree="+wt)
 	}
-	if br := strings.TrimSpace(spec.T3Branch); br != "" {
-		args = append(args, "--branch", br)
+	if br, _ := validateT3FlagToken("t3_branch", spec.T3Branch, false); br != "" {
+		args = append(args, "--branch="+br)
 	}
-	if prov := strings.TrimSpace(spec.T3Provider); prov != "" {
-		args = append(args, "--provider", prov)
+	if prov, _ := validateT3FlagToken("t3_provider", spec.T3Provider, false); prov != "" {
+		args = append(args, "--provider="+prov)
 	}
-	if mod := strings.TrimSpace(spec.T3Model); mod != "" {
-		args = append(args, "--model", mod)
+	if mod, _ := validateT3FlagToken("t3_model", spec.T3Model, false); mod != "" {
+		args = append(args, "--model="+mod)
 	}
-	for _, opt := range spec.T3Options {
-		if trimmed := strings.TrimSpace(opt); trimmed != "" {
-			args = append(args, "--option", trimmed)
+	for _, rawOpt := range spec.T3Options {
+		if opt, _ := validateT3Option(rawOpt); opt != "" {
+			args = append(args, "--option="+opt)
 		}
 	}
 	args = append(args, projectArg, "-")

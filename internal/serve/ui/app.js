@@ -2200,6 +2200,7 @@
     if (!sel) return;
     const projects = Array.isArray(state.t3 && state.t3.projects) ? state.t3.projects : [];
     if (!canDriveT3 || !projects.length) {
+      sel.value = '';
       sel.hidden = true;
       return;
     }
@@ -2289,7 +2290,8 @@
       const label = (payload && payload.label) || fallbackLabel;
       const t3Link = payload && payload.t3_link ? String(payload.t3_link) : '';
       if (t3Link) {
-        copyText(t3Link, null, `${label} · link copied`, { alwaysToast: true, tone: 'ok' });
+        const copied = await writeClipboardString(t3Link);
+        showStatus(copied ? `${label} · link copied` : label, 'ok');
       } else {
         showStatus(label, 'ok');
       }
@@ -2411,19 +2413,24 @@
         }, 1800);
       }
       const t3Link = payload && payload.t3_link ? String(payload.t3_link) : '';
-      const toastMsg =
+      let toastMsg =
         payload && payload.action === 'focused' && payload.pane_id
           ? `${label} · ${payload.pane_id}`
-          : t3Link
-          ? `${label} · link copied`
           : label;
+      let linkCopied = false;
       if (t3Link) {
-        copyText(t3Link, null, toastMsg, { alwaysToast: true, tone: 'ok' });
-      } else {
-        showStatus(toastMsg, 'ok');
+        linkCopied = await writeClipboardString(t3Link);
+        if (linkCopied) {
+          toastMsg = `${label} · link copied`;
+        }
       }
+      showStatus(toastMsg, 'ok');
       if (state.reader.open && state.reader.id === id) {
-        showReaderOpenStatus(toastMsg, 'ok');
+        if (t3Link && !linkCopied) {
+          armReaderOpenCopyFallback(t3Link, `${label} · click to copy link`, btn);
+        } else {
+          showReaderOpenStatus(toastMsg, 'ok');
+        }
       }
     } catch (err) {
       if (resolvedTarget === 'agy-web' && safeWeb) {
@@ -2832,6 +2839,7 @@
       }
       if (state.reader.open && state.reader.session) {
         populateReaderT3Projects(state.reader.session);
+        renderSessionReader();
       }
     } catch (_err) {
       // Non-fatal: T3 controls stay hidden when T3 Code is unavailable.
@@ -9479,11 +9487,13 @@
     document.querySelectorAll('#reader-lens-bar .lens-tab').forEach((tab) => {
       tab.addEventListener('click', () => setReaderLens(tab.dataset.lens || 'turns'));
     });
+    const activeReaderT3Project = () =>
+      state.reader.open && readerT3Project && !readerT3Project.hidden ? readerT3Project.value || '' : '';
     if (basketSynthT3Btn) {
       basketSynthT3Btn.addEventListener('click', () =>
         triggerSynthesizeBasket(basketSynthT3Btn, {
           launcher: 't3',
-          t3Project: (readerT3Project && readerT3Project.value) || '',
+          t3Project: activeReaderT3Project(),
         })
       );
     }
@@ -9500,7 +9510,7 @@
       graphSynthT3Btn.addEventListener('click', () =>
         triggerSynthesizeBasket(graphSynthT3Btn, {
           launcher: 't3',
-          t3Project: (readerT3Project && readerT3Project.value) || '',
+          t3Project: activeReaderT3Project(),
         })
       );
     }

@@ -48,7 +48,12 @@ func ReadT3Projects(db string) ([]T3ProjectRow, error) {
 		`) from projection_projects where deleted_at is null order by lower(coalesce(title,'')), project_id`
 	raw, err := sqliteOutput(db, query)
 	if err != nil {
-		// Fallback for older schemas without deleted_at.
+		// Only fall back when the schema lacks deleted_at; never double-wait on
+		// transient SQLITE_BUSY or I/O errors.
+		lowErr := strings.ToLower(err.Error())
+		if !strings.Contains(lowErr, "no such column") && !strings.Contains(lowErr, "deleted_at") {
+			return nil, err
+		}
 		const fallbackQuery = `select json_object(` +
 			`'project_id',cast(project_id as text),` +
 			`'title',coalesce(cast(title as text),''),` +

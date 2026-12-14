@@ -144,39 +144,46 @@ func TestResolveT3ProjectArgHierarchyAndFallbacks(t *testing.T) {
 	}
 
 	// 1. Symlinked WorkDir resolves to non-umbrella repo project, not umbrella.
-	arg, proj, err := resolveT3ProjectArg(projects, "", repoSymlink, "", "", home)
+	arg, proj, err := resolveT3ProjectArg(projects, "", repoSymlink, "", "", home, false)
 	if err != nil || arg != "proj-deja" || proj.Title != "deja-vu" {
 		t.Fatalf("symlink workDir resolved (%q, %+v, %v), want proj-deja", arg, proj, err)
 	}
 
 	// 2. Worktree path resolves to repo project by name.
 	wtPath := filepath.Join(home, ".t3", "worktrees", "deja-vu", "t3-deadbeef")
-	arg, proj, err = resolveT3ProjectArg(projects, "", wtPath, "", "", home)
+	arg, proj, err = resolveT3ProjectArg(projects, "", wtPath, "", "", home, false)
 	if err != nil || arg != "proj-deja" {
 		t.Fatalf("worktree path resolved (%q, %+v, %v), want proj-deja", arg, proj, err)
 	}
 
 	// 3. Flat .crv session (no workDir, no project) defaults to umbrella project (`huuh`).
-	arg, proj, err = resolveT3ProjectArg(projects, "", "", "", "", home)
+	arg, proj, err = resolveT3ProjectArg(projects, "", "", "", "", home, false)
 	if err != nil || arg != "proj-huuh" || proj.Title != "huuh" {
 		t.Fatalf("flat .crv resolved (%q, %+v, %v), want umbrella proj-huuh", arg, proj, err)
 	}
 
 	// 4. DEJA_T3_DEFAULT_PROJECT overrides umbrella fallback.
-	arg, proj, err = resolveT3ProjectArg(projects, "", "", "", "No project", home)
+	arg, proj, err = resolveT3ProjectArg(projects, "", "", "", "No project", home, false)
 	if err != nil || arg != "proj-scratch" {
 		t.Fatalf("env default resolved (%q, %+v, %v), want proj-scratch", arg, proj, err)
 	}
 
 	// 5. Explicit override by title wins over WorkDir.
-	arg, proj, err = resolveT3ProjectArg(projects, "No project", repoReal, "deja-vu", "", home)
+	arg, proj, err = resolveT3ProjectArg(projects, "No project", repoReal, "deja-vu", "", home, false)
 	if err != nil || arg != "proj-scratch" {
 		t.Fatalf("explicit override resolved (%q, %+v, %v), want proj-scratch", arg, proj, err)
 	}
 
-	// 6. Unknown explicit project returns helpful error listing registered names.
-	if _, _, err := resolveT3ProjectArg(projects, "nonexistent", "", "", "", home); err == nil || !strings.Contains(err.Error(), "deja-vu") {
+	// 6. Unknown explicit project returns helpful error listing registered names on CLI,
+	//    and refuses arbitrary existing host directories when restrictToRegistered is true (HTTP).
+	if _, _, err := resolveT3ProjectArg(projects, "nonexistent", "", "", "", home, false); err == nil || !strings.Contains(err.Error(), "deja-vu") {
 		t.Fatalf("expected error naming registered projects, got %v", err)
+	}
+	if _, _, err := resolveT3ProjectArg(projects, tmp, "", "", "", home, true); err == nil || strings.Contains(err.Error(), "deja-vu") {
+		t.Fatalf("expected HTTP restrictToRegistered refusal without listing projects, got %v", err)
+	}
+	if _, _, err := resolveT3ProjectArg(projects, "--output-schema=/etc/passwd", "", "", "", home, false); err == nil {
+		t.Fatalf("expected leading-dash flag injection refusal")
 	}
 }
 
@@ -235,13 +242,13 @@ func TestDesktopLauncherLaunchT3AndHTTPProjectsAPI(t *testing.T) {
 	joined := strings.Join(gotArgs, " ")
 	for _, want := range []string{
 		"thread start --json",
-		"--base-dir " + t3Home,
-		"--title void linux systemd musl",
+		"--base-dir=" + t3Home,
+		"--title=void linux systemd musl",
 		"--generate-title",
-		"--worktree main",
-		"--branch exp/void-musl",
-		"--provider agy-acp",
-		"--model gemini-4-neon",
+		"--worktree=main",
+		"--branch=exp/void-musl",
+		"--provider=agy-acp",
+		"--model=gemini-4-neon",
 		" -",
 	} {
 		if !strings.Contains(joined, want) {
@@ -305,6 +312,7 @@ func TestDesktopLauncherLaunchT3AndHTTPProjectsAPI(t *testing.T) {
 	t.Setenv("DEJA_T3_HOME", t3Home)
 	projReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/t3/projects", nil)
 	projReq.Host = "127.0.0.1:8071"
+	projReq.RemoteAddr = "127.0.0.1:54321"
 	projRec := httptest.NewRecorder()
 	h.ServeHTTP(projRec, projReq)
 	if projRec.Code != http.StatusOK {
@@ -321,6 +329,7 @@ func TestDesktopLauncherLaunchT3AndHTTPProjectsAPI(t *testing.T) {
 	openBody := `{"harness":"ai-mode","id":"02202fb041b40ef8","target":"transmute","launcher":"t3","goal":"Write a comparison matrix"}`
 	openReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/open", bytes.NewBufferString(openBody))
 	openReq.Host = "127.0.0.1:8071"
+	openReq.RemoteAddr = "127.0.0.1:54321"
 	openReq.Header.Set("Content-Type", "application/json")
 	openReq.Header.Set("X-Deja-Action", "open")
 	openRec := httptest.NewRecorder()
@@ -337,5 +346,63 @@ func TestDesktopLauncherLaunchT3AndHTTPProjectsAPI(t *testing.T) {
 	}
 	if !strings.Contains(gotStdin, "Goal: Write a comparison matrix") || !strings.Contains(gotStdin, "## Key Sources") {
 		t.Errorf("HTTP transmute(t3) stdin seed missing Goal or Key Sources:\n%s", gotStdin)
+	}
+
+	// Verify workspace_root is never serialized in /api/t3/projects JSON.
+	if strings.Contains(projRec.Body.String(), "workspace_root") {
+		t.Errorf("GET /api/t3/projects must not expose workspace_root: %s", projRec.Body.String())
+	}
+
+	// Verify remote non-loopback client gets available:false from /api/t3/projects and 403 on launcher:"t3".
+	remoteHandler := NewHandler(eng, "tok-secret")
+	remProjReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/t3/projects", nil)
+	remProjReq.Host = "10.0.0.5:8071"
+	remProjReq.RemoteAddr = "10.0.0.99:54321"
+	remProjReq.Header.Set("Authorization", "Bearer tok-secret")
+	remProjRec := httptest.NewRecorder()
+	remoteHandler.ServeHTTP(remProjRec, remProjReq)
+	if remProjRec.Code != http.StatusOK {
+		t.Fatalf("remote GET /api/t3/projects status = %d", remProjRec.Code)
+	}
+	var remProjResp T3ProjectsResponse
+	if err := json.Unmarshal(remProjRec.Body.Bytes(), &remProjResp); err != nil {
+		t.Fatalf("decode remote /api/t3/projects: %v", err)
+	}
+	if remProjResp.Available || len(remProjResp.Projects) != 0 || remProjResp.EnvironmentID != "" {
+		t.Errorf("remote /api/t3/projects leaked host T3 state: %+v", remProjResp)
+	}
+
+	remOpenReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/open", bytes.NewBufferString(openBody))
+	remOpenReq.Host = "10.0.0.5:8071"
+	remOpenReq.RemoteAddr = "10.0.0.99:54321"
+	remOpenReq.Header.Set("Authorization", "Bearer tok-secret")
+	remOpenReq.Header.Set("Content-Type", "application/json")
+	remOpenReq.Header.Set("X-Deja-Action", "open")
+	remOpenRec := httptest.NewRecorder()
+	remoteHandler.ServeHTTP(remOpenRec, remOpenReq)
+	if remOpenRec.Code != http.StatusForbidden {
+		t.Errorf("remote POST /api/open(t3) status = %d, want 403: %s", remOpenRec.Code, remOpenRec.Body.String())
+	}
+
+	// Verify flag injection in HTTP POST /api/open(t3) returns 400.
+	badFlagReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/open", bytes.NewBufferString(
+		`{"harness":"ai-mode","id":"02202fb041b40ef8","target":"transmute","launcher":"t3","t3_worktree":"--evil"}`,
+	))
+	badFlagReq.Host = "127.0.0.1:8071"
+	badFlagReq.RemoteAddr = "127.0.0.1:54321"
+	badFlagReq.Header.Set("Content-Type", "application/json")
+	badFlagReq.Header.Set("X-Deja-Action", "open")
+	badFlagRec := httptest.NewRecorder()
+	h.ServeHTTP(badFlagRec, badFlagReq)
+	if badFlagRec.Code != http.StatusBadRequest {
+		t.Errorf("flag-injection POST /api/open(t3) status = %d, want 400: %s", badFlagRec.Code, badFlagRec.Body.String())
+	}
+
+	// Verify buildT3DeepLink accepts colon thread IDs (mcp:launch:...) and rejects unsafe tokens.
+	if got := buildT3DeepLink("env-1", "mcp:launch:deadbeef"); got != "t3-thread://v2/env-1/mcp:launch:deadbeef" {
+		t.Errorf("buildT3DeepLink valid colon id = %q", got)
+	}
+	if got := buildT3DeepLink("env-1", "bad thread\nid"); got != "" {
+		t.Errorf("buildT3DeepLink accepted unsafe threadID: %q", got)
 	}
 }

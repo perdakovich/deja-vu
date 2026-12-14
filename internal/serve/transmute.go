@@ -1728,7 +1728,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 			labels = append(labels, fmt.Sprintf("+%d more", len(sources)-labelLimit))
 		}
 		fmt.Fprintf(&hdr, "You are synthesizing %d sessions (%s) in %s.\n",
-			len(sources), strings.Join(labels, ", "), cleanSingleLine(target))
+			len(sources), strings.Join(labels, ", "), targetLabel)
 		if spineFilePath != "" {
 			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
 		}
@@ -1806,7 +1806,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 
 	var inner strings.Builder
 	if researchMode && len(sources) == 1 {
-		writeResearchSingleSessionInner(&inner, primary, innerBudget, tailTurns, pointerMode)
+		writeResearchSingleSessionInner(&inner, pol, dirCache, primary, innerBudget, tailTurns, pointerMode)
 	} else {
 		if contested := computeContestedFiles(sources); len(contested) > 0 && innerBudget >= 120 {
 			var cb strings.Builder
@@ -2342,6 +2342,14 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 			return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("unsupported transmute target %q", req.To)
 		}
 	}
+	if launcherMode == "t3" {
+		if isRemoteOpenContext(ctx) {
+			return OpenResponse{}, http.StatusForbidden, errors.New("t3 launcher is restricted to local loopback requests")
+		}
+		if err := validateT3LaunchRequestFields(req.T3Project, req.T3Worktree, req.T3Branch, req.T3Provider, req.T3Model, req.T3Title, nil); err != nil {
+			return OpenResponse{}, http.StatusBadRequest, err
+		}
+	}
 
 	if len(req.IDs)+len(req.Items) > maxBucketIDs {
 		return OpenResponse{}, http.StatusBadRequest, fmt.Errorf("too many session ids (max %d)", maxBucketIDs)
@@ -2591,12 +2599,13 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		Seed:          seed,
 		Title:         title,
 		ExplicitTitle: explicitTitle,
-		T3Project:     strings.TrimSpace(req.T3Project),
-		T3Worktree:    strings.TrimSpace(req.T3Worktree),
-		T3Branch:      strings.TrimSpace(req.T3Branch),
-		T3Provider:    strings.TrimSpace(req.T3Provider),
-		T3Model:       strings.TrimSpace(req.T3Model),
-		SpinePath:     spinePath,
+		T3Project:              strings.TrimSpace(req.T3Project),
+		T3Worktree:             strings.TrimSpace(req.T3Worktree),
+		T3Branch:               strings.TrimSpace(req.T3Branch),
+		T3Provider:             strings.TrimSpace(req.T3Provider),
+		T3Model:                strings.TrimSpace(req.T3Model),
+		RestrictT3ToRegistered: true,
+		SpinePath:              spinePath,
 		WebURL:        primary.info.WebURL,
 		PointerPath:   primary.pointerPath,
 		URI:           primary.uri,
