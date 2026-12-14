@@ -146,6 +146,27 @@ func canonicalGlueFileKeyFromSafeLow(norm string) string {
 		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
+		if seg == ".t3" && i+3 < len(parts) && parts[i+1] == "worktrees" {
+			if slug := canonicalRepoAlias(cleanSlug(parts[i+2])); slug != "" && !genericDirs[slug] {
+				cleaned = append(cleaned, slug)
+				i += 3 // collapse .t3/worktrees/<repo>/<wt> -> <repo>
+				continue
+			}
+		}
+		if seg == ".gemini" && i+4 < len(parts) && parts[i+1] == "antigravity-cli" && parts[i+2] == "worktrees" {
+			if slug := canonicalRepoAlias(cleanSlug(parts[i+3])); slug != "" && !genericDirs[slug] {
+				cleaned = append(cleaned, slug)
+				i += 4 // collapse .gemini/antigravity-cli/worktrees/<repo>/<wt> -> <repo>
+				continue
+			}
+		}
+		if seg == "antigravity-cli" && i+3 < len(parts) && parts[i+1] == "worktrees" {
+			if slug := canonicalRepoAlias(cleanSlug(parts[i+2])); slug != "" && !genericDirs[slug] {
+				cleaned = append(cleaned, slug)
+				i += 3 // collapse antigravity-cli/worktrees/<repo>/<wt> -> <repo>
+				continue
+			}
+		}
 		if i+1 < len(parts) {
 			if m := dotWorktreeRE.FindStringSubmatch(seg); len(m) == 2 {
 				if slug := canonicalRepoAlias(cleanSlug(m[1])); slug != "" && !genericDirs[slug] {

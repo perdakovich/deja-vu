@@ -156,6 +156,78 @@ func resolveCoordGitWorktree(cwd string) (string, string) {
 	}
 }
 
+// resolveCoordGitCommonRoot resolves a worktree root and gitDir (as returned
+// by resolveCoordGitWorktree) to the canonical shared repository root. For a
+// main checkout this is wt; for a linked worktree (such as
+// .t3/worktrees/<repo>/t3-*) it follows <gitDir>/commondir (falling back to
+// /.git/worktrees/<name>) so sibling worktrees map to the same common root.
+func resolveCoordGitCommonRoot(wt, gitDir string) string {
+	if wt == "" {
+		return ""
+	}
+	if gitDir == "" || gitDir == filepath.Join(wt, ".git") {
+		return wt
+	}
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil && len(data) <= 4096 {
+		if common := strings.TrimSpace(string(data)); common != "" {
+			resolved := coordCanonicalPath(gitDir, filepath.FromSlash(common))
+			if resolved != "" {
+				if filepath.Base(resolved) == ".git" {
+					parent := filepath.Dir(resolved)
+					if parent != "" && parent != "." && parent != filepath.Dir(parent) {
+						return parent
+					}
+				}
+				return resolved
+			}
+		}
+	}
+	slash := filepath.ToSlash(gitDir)
+	if idx := strings.Index(slash, "/.git/worktrees/"); idx > 0 {
+		if mainRoot := coordCanonicalPath("", filepath.FromSlash(slash[:idx])); mainRoot != "" {
+			return mainRoot
+		}
+	}
+	return wt
+}
+
+type coordFileLogical struct {
+	commonRoot   string
+	relPath      string
+	worktreeRoot string
+}
+
+func coordLogicalFileKey(canonicalPath string) coordFileLogical {
+	if canonicalPath == "" {
+		return coordFileLogical{}
+	}
+	wt, gitDir := resolveCoordGitWorktree(canonicalPath)
+	if wt == "" {
+		return coordFileLogical{}
+	}
+	commonRoot := resolveCoordGitCommonRoot(wt, gitDir)
+	if commonRoot == "" {
+		return coordFileLogical{worktreeRoot: wt}
+	}
+	rel, err := filepath.Rel(wt, canonicalPath)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return coordFileLogical{commonRoot: commonRoot, worktreeRoot: wt}
+	}
+	return coordFileLogical{
+		commonRoot:   commonRoot,
+		relPath:      filepath.ToSlash(rel),
+		worktreeRoot: wt,
+	}
+}
+
+func coordPathWithin(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func coordShortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
@@ -197,10 +269,37 @@ func coordSameLineage(dir, selfID, selfParent, transcript, harness, otherID stri
 	if selfParent != "" && coordIsAncestor(st, selfParent, otherID) {
 		return true
 	}
-	if *cachedLineage == nil && dir != "" && selfID != "" {
-		*cachedLineage = askerLineageForHarness(dir, selfID, transcript, harness, selfParent)
+	if *cachedLineage == nil && selfID != "" {
+		var lin map[string]bool
+		if dir != "" {
+			lin = askerLineageForHarness(dir, selfID, transcript, harness, selfParent)
+		}
+		if lin == nil {
+			lin = map[string]bool{selfID: true}
+		}
+		for _, p := range resolveAntigravityParentIDs(selfID, transcript, harness, nil) {
+			lin[p] = true
+		}
+		*cachedLineage = lin
 	}
-	return (*cachedLineage)[otherID]
+	if (*cachedLineage)[otherID] {
+		return true
+	}
+	// Check Antigravity parent-child in the reverse direction (parent touching a
+	// file edited by its own Antigravity subagent). Siblings share a parent but
+	// neither is the other's parent, so sibling collisions still fire.
+	otherHarness := ""
+	if otherSess := st.Sessions[otherID]; otherSess != nil {
+		otherHarness = otherSess.Harness
+	}
+	if otherHarness == "" || otherHarness == "antigravity" {
+		for _, p := range resolveAntigravityParentIDs(otherID, "", "antigravity", nil) {
+			if p == selfID || coordIsAncestor(st, p, selfID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isPostToolEvent(eventName string) bool {
@@ -534,14 +633,25 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 	postEvent := isPostToolEvent(view.EventName)
 	checkCollisions := action == coordActionEdit || (action == coordActionRead && postEvent)
 	wt, _ := resolveCoordGitWorktree(view.CWD)
+	logicalCache := map[string]coordFileLogical{}
+	logicalOf := func(p string) coordFileLogical {
+		if k, ok := logicalCache[p]; ok {
+			return k
+		}
+		k := coordLogicalFileKey(p)
+		logicalCache[p] = k
+		return k
+	}
+	if wt == "" && len(paths) > 0 {
+		wt = logicalOf(paths[0]).worktreeRoot
+	}
 	now := coordNow()
 	nowUnix := now.UTC().Unix()
 
-	release := holdCoordLock(dir)
+	tx, release := hookengine.NewCoordStore(dir).Lock()
 	defer release()
 
-	st := loadCoordState(dir)
-	pruneCoordState(&st, now)
+	st := tx.LoadPruned(now)
 
 	selfParent := view.ParentSessionID
 	if existing := st.Sessions[view.SessionID]; existing != nil && selfParent == "" {
@@ -552,16 +662,60 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 	var warnings []string
 	if checkCollisions {
 		for _, p := range paths {
+			pKey := logicalOf(p)
 			var newestID string
 			var newestTouch coordFileTouch
+			var newestCrossWT bool
+			var newestOtherWT string
 			for otherID, other := range st.Sessions {
+				if other == nil || len(other.Edits) == 0 {
+					continue
+				}
+				var matchedTouch coordFileTouch
+				matched := false
+				crossWT := false
+				otherWT := ""
+				if touch, ok := other.Edits[p]; ok {
+					matchedTouch = touch
+					matched = true
+				}
+				if pKey.commonRoot != "" && pKey.relPath != "" {
+					for otherPath, touch := range other.Edits {
+						if otherPath == p {
+							continue
+						}
+						if matched && touch.AtUnix <= matchedTouch.AtUnix {
+							continue
+						}
+						oKey := logicalOf(otherPath)
+						if oKey.commonRoot == pKey.commonRoot && oKey.relPath == pKey.relPath {
+							matchedTouch = touch
+							matched = true
+							crossWT = true
+							otherWT = oKey.worktreeRoot
+						}
+					}
+				}
+				if !matched {
+					continue
+				}
+				// Prefer the newest edit; on equal timestamps, prefer a direct
+				// same-worktree collision over a sibling worktree, with a
+				// deterministic session ID tie-break.
+				better := newestID == "" ||
+					matchedTouch.AtUnix > newestTouch.AtUnix ||
+					(matchedTouch.AtUnix == newestTouch.AtUnix && !crossWT && newestCrossWT) ||
+					(matchedTouch.AtUnix == newestTouch.AtUnix && crossWT == newestCrossWT && otherID < newestID)
+				if !better {
+					continue
+				}
 				if coordSameLineage(dir, view.SessionID, selfParent, view.TranscriptPath, view.Harness, otherID, st, &cachedLineage) {
 					continue
 				}
-				if touch, ok := other.Edits[p]; ok && touch.AtUnix > newestTouch.AtUnix {
-					newestTouch = touch
-					newestID = otherID
-				}
+				newestTouch = matchedTouch
+				newestID = otherID
+				newestCrossWT = crossWT
+				newestOtherWT = otherWT
 			}
 			if newestID == "" {
 				continue
@@ -572,12 +726,20 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 			}
 			st.Stamps[stampKey] = coordStamp{AtUnix: nowUnix, Val: newestTouch.AtUnix}
 			ageSec := max(nowUnix-newestTouch.AtUnix, 0)
-			warnings = append(warnings, fmt.Sprintf(
+			msg := fmt.Sprintf(
 				"parallel edit radar: %s was edited %s ago by another active session (%s)",
 				coordDisplayPath(view.CWD, p),
 				coordFormatAge(ageSec),
 				coordShortID(newestID),
-			))
+			)
+			if newestCrossWT {
+				wtName := filepath.Base(newestOtherWT)
+				if wtName == "" || wtName == "." {
+					wtName = "another worktree"
+				}
+				msg += " in sibling worktree " + wtName
+			}
+			warnings = append(warnings, msg)
 		}
 	}
 	if stopNotice := coordFailStreakNoticeLocked(&st, view.SessionID, view.CWD, nowUnix); stopNotice != "" {
@@ -611,7 +773,7 @@ func coordHandleToolFile(dir, cwd string, input toolHookInput, raw []byte) strin
 		}
 	}
 	pruneCoordState(&st, now)
-	saveCoordState(dir, st)
+	tx.Save(st)
 
 	if len(warnings) == 0 {
 		return ""
@@ -909,11 +1071,10 @@ func coordCheckMutatingGit(dir, cwd string, input toolHookInput, raw []byte) str
 	now := coordNow()
 	nowUnix := now.UTC().Unix()
 
-	release := holdCoordLock(dir)
+	tx, release := hookengine.NewCoordStore(dir).Lock()
 	defer release()
 
-	st := loadCoordState(dir)
-	pruneCoordState(&st, now)
+	st := tx.LoadPruned(now)
 	var warnings []string
 
 	wtLabel := ""
@@ -961,17 +1122,50 @@ func coordCheckMutatingGit(dir, cwd string, input toolHookInput, raw []byte) str
 		var latestEditAt int64
 		var sampleFile string
 		editCount := 0
+		fileWTCache := map[string]string{}
+		worktreeOfFile := func(fPath string) string {
+			if cached, ok := fileWTCache[fPath]; ok {
+				return cached
+			}
+			fWT, _ := resolveCoordGitWorktree(fPath)
+			fileWTCache[fPath] = fWT
+			return fWT
+		}
 		for otherID, other := range st.Sessions {
-			if other.Worktree != wt || coordSameLineage(dir, view.SessionID, selfParent, view.TranscriptPath, view.Harness, otherID, st, &cachedLineage) {
+			if other == nil || len(other.Edits) == 0 {
 				continue
 			}
+			var sessionMatches int
+			var sessionLatestAt int64
+			var sessionSample string
 			for fPath, touch := range other.Edits {
-				editCount++
-				if touch.AtUnix > latestEditAt {
-					latestEditAt = touch.AtUnix
-					colliderID = otherID
-					sampleFile = fPath
+				fWT := worktreeOfFile(fPath)
+				inTargetWT := false
+				if fWT != "" {
+					inTargetWT = fWT == wt
+				} else {
+					inTargetWT = coordPathWithin(wt, fPath) || other.Worktree == wt
 				}
+				if !inTargetWT {
+					continue
+				}
+				sessionMatches++
+				if touch.AtUnix > sessionLatestAt {
+					sessionLatestAt = touch.AtUnix
+					sessionSample = fPath
+				}
+			}
+			if sessionMatches == 0 {
+				continue
+			}
+			if coordSameLineage(dir, view.SessionID, selfParent, view.TranscriptPath, view.Harness, otherID, st, &cachedLineage) {
+				continue
+			}
+			editCount += sessionMatches
+			if sessionLatestAt > latestEditAt {
+				latestEditAt = sessionLatestAt
+				colliderID = otherID
+				sampleFile = sessionSample
 			}
 		}
 		if colliderID != "" {
@@ -987,7 +1181,7 @@ func coordCheckMutatingGit(dir, cwd string, input toolHookInput, raw []byte) str
 	}
 
 	if len(warnings) > 0 {
-		saveCoordState(dir, st)
+		tx.Save(st)
 	}
 	if len(warnings) == 0 {
 		return ""
@@ -1009,11 +1203,10 @@ func coordRecordPreCommand(dir, cwd string, input toolHookInput, raw []byte) {
 	now := coordNow()
 	nowUnix := now.UTC().Unix()
 
-	release := holdCoordLock(dir)
+	tx, release := hookengine.NewCoordStore(dir).Lock()
 	defer release()
 
-	st := loadCoordState(dir)
-	pruneCoordState(&st, now)
+	st := tx.LoadPruned(now)
 	sess := ensureCoordSession(&st, view.SessionID, nowUnix)
 	if view.ParentSessionID != "" && sess.ParentID == "" {
 		sess.ParentID = view.ParentSessionID
@@ -1024,7 +1217,7 @@ func coordRecordPreCommand(dir, cwd string, input toolHookInput, raw []byte) {
 	if wt != "" {
 		sess.Worktree = wt
 	}
-	saveCoordState(dir, st)
+	tx.Save(st)
 }
 
 func isCoordVerifyCommand(cmd string) bool {
@@ -1340,16 +1533,15 @@ func coordCheckFailStreakNotice(dir, sessionID, cwd string) string {
 	now := coordNow()
 	nowUnix := now.UTC().Unix()
 
-	release := holdCoordLock(dir)
+	tx, release := hookengine.NewCoordStore(dir).Lock()
 	defer release()
 
-	st := loadCoordState(dir)
-	pruneCoordState(&st, now)
+	st := tx.LoadPruned(now)
 	notice := coordFailStreakNoticeLocked(&st, sessionID, cwd, nowUnix)
 	if notice == "" {
 		return ""
 	}
-	saveCoordState(dir, st)
+	tx.Save(st)
 	return defuseHostTriggers(notice)
 }
 
@@ -1359,14 +1551,14 @@ func coordClearFailStreakStopStamp(dir, streakKey string) {
 	}
 	stopKey := coordFailStreakStopStampKey(streakKey)
 
-	release := holdCoordLock(dir)
+	tx, release := hookengine.NewCoordStore(dir).Lock()
 	defer release()
 
-	st := loadCoordState(dir)
+	st := tx.Load()
 	if _, exists := st.Stamps[stopKey]; !exists {
 		return
 	}
 	delete(st.Stamps, stopKey)
 	pruneCoordState(&st, coordNow())
-	saveCoordState(dir, st)
+	tx.Save(st)
 }

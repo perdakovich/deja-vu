@@ -5,13 +5,16 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/vshulcz/deja-vu/internal/atomicfile"
 	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/query"
@@ -43,12 +46,71 @@ const (
 	// session with hooks wired restamps on every prompt and every action, so
 	// the window only has to outlast one turn — and it has to be short,
 	// because when it is wrong it hides a prior session that could have
-	// answered. Twenty minutes is one long turn.
-	liveSessionWindow = 20 * time.Minute
+	// answered. Five minutes outlasts a slow turn without imposing a long
+	// global blackout on completed sibling subagents.
+	liveSessionWindow = 5 * time.Minute
 	// liveSessionsMax bounds the file. One row per agent working on this
 	// machine at once; the oldest goes when a new one arrives.
-	liveSessionsMax = 256
+	liveSessionsMax    = 256
+	liveSessionLockMax = 180 * time.Millisecond
 )
+
+var liveSessionMutexes sync.Map
+
+func liveSessionMutexFor(lockPath string) *sync.Mutex {
+	key := filepath.Clean(lockPath)
+	if v, ok := liveSessionMutexes.Load(key); ok {
+		if mu, ok := v.(*sync.Mutex); ok {
+			return mu
+		}
+	}
+	actual, _ := liveSessionMutexes.LoadOrStore(key, &sync.Mutex{})
+	if mu, ok := actual.(*sync.Mutex); ok {
+		return mu
+	}
+	return &sync.Mutex{}
+}
+
+func lockLiveSessions(dir string) (release func(), ok bool) {
+	if strings.TrimSpace(dir) == "" {
+		return func() {}, false
+	}
+	lockPath := liveSessionsPath(dir) + ".lock"
+	mu := liveSessionMutexFor(lockPath)
+	mu.Lock()
+	_ = atomicfile.MkdirSharedAll(filepath.Dir(lockPath))
+	advRelease, acquired, busy := atomicfile.TakeAdvisoryLock(lockPath, false)
+	if !acquired && busy {
+		deadline := time.Now().Add(liveSessionLockMax)
+		delay := 2 * time.Millisecond
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				break
+			}
+			jitter := time.Duration(rand.IntN(2000)) * time.Microsecond
+			time.Sleep(min(delay+jitter, rem))
+			advRelease, acquired, busy = atomicfile.TakeAdvisoryLock(lockPath, false)
+			if acquired || !busy {
+				break
+			}
+			delay = min(delay+delay/2, 10*time.Millisecond)
+		}
+	}
+	if !acquired {
+		mu.Unlock()
+		return func() {}, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if advRelease != nil {
+				advRelease()
+			}
+			mu.Unlock()
+		})
+	}, true
+}
 
 func liveSessionsPath(dir string) string { return dir + liveSessionsFile }
 
@@ -67,6 +129,11 @@ func markSessionLive(dir, id string) {
 	if dir == "" || id == "" || !hookseenField(id) {
 		return
 	}
+	release, locked := lockLiveSessions(dir)
+	if !locked {
+		return
+	}
+	defer release()
 	rows, err := readLiveSessionsErr(dir)
 	if err != nil {
 		return
@@ -84,30 +151,47 @@ func endSessionLive(dir, id string) {
 	if dir == "" || id == "" {
 		return
 	}
+	release, locked := lockLiveSessions(dir)
+	if !locked {
+		return
+	}
+	defer release()
 	rows, err := readLiveSessionsErr(dir)
 	if err != nil {
 		return
 	}
-	if _, ok := rows[id]; !ok {
+	_, hadID := rows[id]
+	cutoff := time.Now().UTC().Add(-liveSessionWindow)
+	hadExpired := false
+	for k, when := range rows {
+		if when.Before(cutoff) {
+			delete(rows, k)
+			hadExpired = true
+		}
+	}
+	if !hadID && !hadExpired {
 		return
 	}
 	delete(rows, id)
 	writeLiveSessions(dir, rows)
 }
 
-// runHookSessionEnd is the SessionEnd hook of Claude Code, Codex, Cursor CLI,
-// Gemini CLI, Qwen Code, Kimi Code (its Stop too), Grok and goose, and what the plugins of pi,
-// omp, prime-agent, Senpi, gjc, OpenClaw, Hermes, Cline and dsh run when their
-// host says a session is over. It says nothing back — none of them reads a
-// reply to it — and it runs even with recall off: clearing a stamp never hands
-// anyone anything. With recall on, and a project in the payload or the
-// environment, it also refreshes that project's start digest. The plugins send
-// a bare session id, so for them it does not yet.
 func runHookSessionEnd(dir string, stdin io.Reader) {
+	raw := readHookPayload(stdin, hookStdinWait)
 	var input precompactHookInput
-	_ = json.Unmarshal(readHookPayload(stdin, hookStdinWait), &input)
+	_ = json.Unmarshal(raw, &input)
 	input.adopt()
 	endSessionLive(dir, input.SessionID)
+	var extra map[string]any
+	if len(raw) > 0 && json.Unmarshal(raw, &extra) == nil {
+		for _, key := range []string{"agent_id", "agentId", "conversation_id", "conversationId"} {
+			if sid, ok := extra[key].(string); ok {
+				if sid = strings.TrimSpace(sid); sid != "" && sid != input.SessionID {
+					endSessionLive(dir, sid)
+				}
+			}
+		}
+	}
 	refreshDigestAfterSession(dir, sessionEndProject(input))
 	requestPeriodicEmbed(dir)
 }
@@ -380,6 +464,11 @@ func askerLineageCutForHarness(dir, asker, transcript, harness string, ids ...st
 		}
 	}
 	hName := strings.ToLower(strings.TrimSpace(harness))
+	if hName == "" || hName == "antigravity" || strings.Contains(filepath.ToSlash(strings.TrimSpace(transcript)), "/brain/") {
+		for _, p := range resolveAntigravityParentIDs(asker, transcript, hName, set) {
+			set[p] = true
+		}
+	}
 	var heads []model.Session
 	if asker = strings.TrimSpace(asker); asker != "" && !isSpawnedReader(asker) && !index.HasSession(dir, asker) {
 		if h, ok := askerHeadForHarness(asker, transcript, hName); ok {
@@ -451,6 +540,10 @@ func askerHeadCacheKey(id, transcript, hName string) string {
 		os.Getenv("HERMES_HOME"),
 		os.Getenv("DEJA_HERMES_DB"),
 		os.Getenv("DEJA_HERMES_PG_DSN"),
+		os.Getenv("DEJA_ANTIGRAVITY_ROOT"),
+		os.Getenv("ANTIGRAVITY_HOME"),
+		os.Getenv("GEMINI_HOME"),
+		os.Getenv("HOME"),
 		sources.OpencodeDB(),
 	}, "\x00")
 }
@@ -496,6 +589,11 @@ func askerHeadUncached(id, transcript, hName string) (model.Session, bool) {
 				return s, true
 			}
 			return model.Session{}, false
+		case "antigravity":
+			if parents := resolveAntigravityParentIDs(id, "", "antigravity", nil); len(parents) > 0 {
+				return model.Session{Harness: "antigravity", ID: id, Kind: model.KindSubagent, Parent: parents[0]}, true
+			}
+			return model.Session{}, false
 		default:
 			return model.Session{}, false
 		}
@@ -524,6 +622,10 @@ func askerHeadUncached(id, transcript, hName string) (model.Session, bool) {
 	// parent's transcript names it; Grok's prompt and MCP calls name no file.
 	if s, ok := sources.GrokSessionHead(id, ""); ok && s.Parent != "" {
 		return s, true
+	}
+	// An Antigravity subagent has its sidecar under its parent's brain dir.
+	if parents := resolveAntigravityParentIDs(id, "", "", nil); len(parents) > 0 {
+		return model.Session{Harness: "antigravity", ID: id, Kind: model.KindSubagent, Parent: parents[0]}, true
 	}
 	return model.Session{}, false
 }

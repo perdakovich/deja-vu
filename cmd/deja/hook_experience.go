@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -24,6 +25,7 @@ import (
 const (
 	experienceRadarMaxBytes        = 360
 	hookExperienceMaxDirtySessions = 24
+	hookExpCacheMaxItems           = 400
 )
 
 func hookExperienceMaxDirty(_ bool) int {
@@ -41,20 +43,110 @@ type hookExpCacheEntry struct {
 	Items    []index.ExperienceItem `json:"items,omitempty"`
 }
 
+var reExpEphemeralPodSeg = regexp.MustCompile(`(?:^|/)pod[1-6]-[a-z0-9._-]+$`)
+
+func isEphemeralWorktreeProjectAlias(low string) bool {
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, ".t3/worktrees/") ||
+		strings.Contains(low, "-t3-worktrees-") ||
+		strings.Contains(low, ".t3-worktrees-") ||
+		strings.Contains(low, "antigravity-cli/worktrees/") ||
+		strings.Contains(low, "antigravity-cli-worktrees-") ||
+		strings.Contains(low, ".deja-wt/") ||
+		strings.Contains(low, "-deja-wt-") {
+		return true
+	}
+	if reExpEphemeralPodSeg.MatchString(low) {
+		return true
+	}
+	base := low
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return strings.HasPrefix(base, "t3-") && len(base) >= 4
+}
+
 func hookExpCachePath(dir string, allowedProjects []string) string {
+	all := make([]string, 0, len(allowedProjects))
 	norm := make([]string, 0, len(allowedProjects))
 	seen := make(map[string]bool, len(allowedProjects))
 	for _, p := range allowedProjects {
 		low := strings.ToLower(strings.TrimSpace(p))
-		if low != "" && !seen[low] {
-			seen[low] = true
+		if low == "" || seen[low] {
+			continue
+		}
+		seen[low] = true
+		all = append(all, low)
+		if !isEphemeralWorktreeProjectAlias(low) {
 			norm = append(norm, low)
 		}
+	}
+	if len(norm) == 0 {
+		norm = all
 	}
 	slices.Sort(norm)
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.Join(norm, "\x00")))
 	return fmt.Sprintf("%s.hookcache-exp-%08x", dir, h.Sum32())
+}
+
+func experienceKindPriority(k index.ExperienceKind) int {
+	switch k {
+	case index.ExperienceAbandoned:
+		return 0
+	case index.ExperienceSettled:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func capHookExperienceItems(items []index.ExperienceItem, maxItems int) []index.ExperienceItem {
+	if maxItems <= 0 || len(items) <= maxItems {
+		return items
+	}
+	ranked := slices.Clone(items)
+	slices.SortFunc(ranked, func(a, b index.ExperienceItem) int {
+		if c := cmp.Compare(experienceKindPriority(a.Kind), experienceKindPriority(b.Kind)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.Sessions, a.Sessions); c != 0 {
+			return c
+		}
+		aRich := 0
+		if a.Why != "" {
+			aRich++
+		}
+		if a.Replacement != "" {
+			aRich++
+		}
+		if len(a.Files) > 0 {
+			aRich++
+		}
+		bRich := 0
+		if b.Why != "" {
+			bRich++
+		}
+		if b.Replacement != "" {
+			bRich++
+		}
+		if len(b.Files) > 0 {
+			bRich++
+		}
+		if c := cmp.Compare(bRich, aRich); c != 0 {
+			return c
+		}
+		if !a.Updated.Equal(b.Updated) {
+			if b.Updated.After(a.Updated) {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a.Subject, b.Subject)
+	})
+	return ranked[:maxItems]
 }
 
 func loadBoundedHookExperience(dir, cwd string, pol policy.Policy, allowedProjects []string, persist bool) []index.ExperienceItem {
@@ -84,15 +176,17 @@ func loadBoundedHookExperience(dir, cwd string, pol policy.Policy, allowedProjec
 	}
 	newStamp := index.ExperienceHookStamp(dir)
 	if (persist || os.Getenv("DEJA_HOOK_REFRESH") != "") && newStamp != "" {
+		storedItems := capHookExperienceItems(items, hookExpCacheMaxItems)
 		entry := hookExpCacheEntry{
 			Stamp:    newStamp,
 			Policy:   polGate,
 			Projects: allowedProjects,
 			Capped:   capped,
-			Items:    items,
+			Items:    storedItems,
 		}
 		if b, marshalErr := json.Marshal(entry); marshalErr == nil {
 			_ = atomicfile.Write(cachePath, b, 0o600)
+			gcStaleHookCaches(dir, "")
 		}
 	}
 	return items
@@ -107,7 +201,15 @@ func experienceAllowedProjects(cwd string, pol policy.Policy) []string {
 	if strings.TrimSpace(cwd) == "" {
 		return nil
 	}
-	cands := digest.ProjectNameCandidates(cwd)
+	cacheCWD := canonicalHookCacheCWD(cwd)
+	cands := digest.ProjectNameCandidates(cacheCWD)
+	if cacheCWD != cwd {
+		for _, p := range digest.ProjectNameCandidates(cwd) {
+			if !slices.Contains(cands, p) {
+				cands = append(cands, p)
+			}
+		}
+	}
 	out := make([]string, 0, len(cands))
 	seen := make(map[string]bool, len(cands))
 	for _, p := range cands {

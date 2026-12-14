@@ -146,10 +146,110 @@ func (e hookCacheEntry) servedWithout(exclude ...string) (hookDigestVariant, boo
 	return hookDigestVariant{}, false
 }
 
+const (
+	hookCacheGCMaxAge  = 24 * time.Hour
+	hookCacheGCKeepMin = 16
+	hookCacheGCKeepMax = 64
+)
+
+// canonicalHookCacheCWD maps linked git worktrees (such as
+// .t3/worktrees/<repo>/t3-*) back to their shared main repository checkout
+// root so sibling worktrees share one hookcache instead of cloning per checkout.
+func canonicalHookCacheCWD(cwd string) string {
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" {
+		return ""
+	}
+	wt, gitDir := resolveCoordGitWorktree(trimmed)
+	if wt == "" {
+		return trimmed
+	}
+	common := resolveCoordGitCommonRoot(wt, gitDir)
+	if common == "" {
+		return trimmed
+	}
+	canon := coordCanonicalPath("", trimmed)
+	if canon == "" {
+		return common
+	}
+	if rel, err := filepath.Rel(wt, canon); err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.Join(common, rel)
+	}
+	return common
+}
+
 func hookCachePath(dir, cwd string) string {
+	key := canonicalHookCacheCWD(cwd)
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(cwd))
+	_, _ = h.Write([]byte(key))
 	return fmt.Sprintf("%s.hookcache-%08x", dir, h.Sum32())
+}
+
+// gcStaleHookCaches opportunistically sweeps stale index.db.hookcache-* files
+// older than 24h (always preserving at least the newest 16 hot caches) and
+// removes orphaned .refreshing sentinels whose owner PID is dead or expired.
+func gcStaleHookCaches(dir, keepSentinel string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	parentDir := filepath.Dir(dir)
+	prefix := filepath.Base(dir) + ".hookcache-"
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	type cacheFile struct {
+		path    string
+		modTime time.Time
+	}
+	var caches []cacheFile
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, prefix) || strings.Contains(name, ".tmp") {
+			continue
+		}
+		fullPath := filepath.Join(parentDir, name)
+		fi, statErr := ent.Info()
+		if statErr != nil {
+			continue
+		}
+		if strings.HasSuffix(name, ".refreshing") {
+			if keepSentinel != "" && fullPath == keepSentinel {
+				continue
+			}
+			b, readErr := os.ReadFile(fullPath)
+			if readErr != nil {
+				continue
+			}
+			claim, parsed := parseWarmupClaim(b)
+			if parsed && claim.state() == ownerLive {
+				continue
+			}
+			if (parsed && claim.state() == ownerGone) || !within(now.Sub(fi.ModTime()), 2*time.Minute) {
+				_ = os.Remove(fullPath)
+			}
+			continue
+		}
+		caches = append(caches, cacheFile{path: fullPath, modTime: fi.ModTime()})
+	}
+	if len(caches) <= hookCacheGCKeepMin {
+		return
+	}
+	sort.Slice(caches, func(i, j int) bool {
+		if !caches[i].modTime.Equal(caches[j].modTime) {
+			return caches[i].modTime.After(caches[j].modTime)
+		}
+		return caches[i].path < caches[j].path
+	})
+	for i := hookCacheGCKeepMin; i < len(caches); i++ {
+		if now.Sub(caches[i].modTime) > hookCacheGCMaxAge || i >= hookCacheGCKeepMax {
+			_ = os.Remove(caches[i].path)
+		}
+	}
 }
 
 // hookGate identifies the rules a digest was built under: the recall mode and
@@ -229,11 +329,12 @@ func cachedHookDigestFor(dir, fromPayload string, exclude ...string) (string, in
 	if !index.HasManifest(dir) || !index.IsCurrentVersion(dir) || index.HookDamaged(dir) {
 		requestWarmupIfIdle(dir)
 	}
-	gate := hookGateFor(cwd)
+	cacheCWD := canonicalHookCacheCWD(cwd)
+	gate := hookGateFor(cacheCWD)
 	p := hookCachePath(dir, cwd)
 	if b, err := os.ReadFile(p); err == nil {
 		var e hookCacheEntry
-		if json.Unmarshal(b, &e) == nil && e.Digest != "" && e.CWD == cwd && e.Gate == gate {
+		if json.Unmarshal(b, &e) == nil && e.Digest != "" && (e.CWD == cacheCWD || e.CWD == cwd) && e.Gate == gate {
 			if v, ok := e.servedWithout(exclude...); ok {
 				if time.Since(e.At) >= hookDigestTTL {
 					// Serve stale instantly; a detached self-refresh rebuilds
@@ -272,11 +373,13 @@ func writeHookCacheEntry(dir, cwd string, e hookCacheEntry) {
 	if e.Digest == "" {
 		return
 	}
-	e.At, e.CWD, e.Gate = time.Now(), cwd, hookGateFor(cwd)
+	cacheCWD := canonicalHookCacheCWD(cwd)
+	e.At, e.CWD, e.Gate = time.Now(), cacheCWD, hookGateFor(cacheCWD)
 	// Renamed into place: a hook reading while the refresh writes would
 	// otherwise see a torn entry and rebuild.
 	if b, err := json.Marshal(e); err == nil {
 		_ = atomicfile.Write(hookCachePath(dir, cwd), b, 0o600)
+		gcStaleHookCaches(dir, "")
 	}
 }
 
@@ -377,10 +480,14 @@ func runHookRefresh(dir string) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+	sentinel := hookCachePath(dir, cwd) + ".refreshing"
 	busy := false
 	defer func() {
 		if !busy {
-			_ = os.Remove(hookCachePath(dir, cwd) + ".refreshing")
+			_ = os.Remove(sentinel)
+			gcStaleHookCaches(dir, "")
+		} else {
+			gcStaleHookCaches(dir, sentinel)
 		}
 	}()
 	// The digest is recomputed from the index, so refreshing it off a stale

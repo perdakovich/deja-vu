@@ -260,6 +260,13 @@ func TestActiveFileRadarLineageAndWorktreeIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	unrelatedRepo := filepath.Join(tmp, "other-unrelated-repo")
+	makeFakeGitRepo(t, unrelatedRepo)
+	unrelatedFile := filepath.Join(unrelatedRepo, "shared.go")
+	if err := os.WriteFile(unrelatedFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// Parent P edits repo1/shared.go.
 	_ = coordRunToolHook(t, dir, map[string]any{
 		"hook_event_name": "PreToolUse",
@@ -284,15 +291,27 @@ func TestActiveFileRadarLineageAndWorktreeIsolation(t *testing.T) {
 		t.Fatalf("child should not collide with parent edit, got %q", out)
 	}
 
-	// Separate linked git worktree editing its own shared.go does NOT warn either.
+	// Separate unrelated repository editing its own shared.go does NOT warn.
 	if out := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": unrelatedFile},
+		"session_id":      "worker-unrelated",
+		"cwd":             unrelatedRepo,
+	}); out != "" {
+		t.Fatalf("unrelated git repository should not false-alarm, got %q", out)
+	}
+
+	// Linked sibling git worktree editing the same logical shared.go DOES warn.
+	wtWarn := coordRunToolHook(t, dir, map[string]any{
 		"hook_event_name": "PreToolUse",
 		"tool_name":       "Edit",
 		"tool_input":      map[string]any{"file_path": file2},
 		"session_id":      "worker-wt2",
 		"cwd":             wt2,
-	}); out != "" {
-		t.Fatalf("separate git worktree should not false-alarm, got %q", out)
+	})
+	if !strings.Contains(wtWarn, "parallel edit radar:") || !strings.Contains(wtWarn, "in sibling worktree") {
+		t.Fatalf("linked git worktree editing same logical file should warn, got %q", wtWarn)
 	}
 
 	// Parallel sibling S DOES warn on Child C's edit in the same worktree.
@@ -957,5 +976,127 @@ func TestCoordFailStreakCircuitBreakerAndReset(t *testing.T) {
 	}
 	if _, exists := stAfterPass.Stamps[coordFailStreakStopStampKey(streakKey)]; exists {
 		t.Fatalf("passing command did not clear circuit breaker stop stamp")
+	}
+}
+
+func TestCrossWorktreeEditCollisionAndPerFileGitRadar(t *testing.T) {
+	hermeticEnv(t)
+	hostsNoWarmup(t)
+	dir := index.DefaultDir()
+	now := withFrozenCoordClock(t, time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC))
+
+	tmp := t.TempDir()
+	mainRepo := filepath.Join(tmp, "demo")
+	makeFakeGitRepo(t, mainRepo)
+	wtA := filepath.Join(tmp, ".t3", "worktrees", "demo", "t3-aaa11111")
+	wtB := filepath.Join(tmp, ".t3", "worktrees", "demo", "t3-bbb22222")
+	gdA := makeFakeLinkedWorktree(t, mainRepo, wtA, "t3-aaa11111")
+	gdB := makeFakeLinkedWorktree(t, mainRepo, wtB, "t3-bbb22222")
+	// Write real git commondir pointers like `git worktree add`.
+	if err := os.WriteFile(filepath.Join(gdA, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gdB, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, root := range []string{mainRepo, wtA, wtB} {
+		for _, rel := range []string{"pkg/foo.go", "pkg/bar.go"} {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("package pkg\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Main checkout edits pkg/foo.go -> linked worktree t3-aaa11111 editing pkg/foo.go MUST warn.
+	if out := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": filepath.Join(mainRepo, "pkg", "foo.go")},
+		"session_id":      "sess-main-1",
+		"cwd":             mainRepo,
+	}); out != "" {
+		t.Fatalf("first editor should not warn, got %q", out)
+	}
+
+	*now = now.Add(10 * time.Second)
+	warnA := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": filepath.Join(wtA, "pkg", "foo.go")},
+		"session_id":      "sess-wta-2",
+		"cwd":             wtA,
+	})
+	if !strings.Contains(warnA, "parallel edit radar:") || !strings.Contains(warnA, "sess-main-1") || !strings.Contains(warnA, "in sibling worktree") {
+		t.Fatalf("expected cross-worktree collision warning main->wtA, got %q", warnA)
+	}
+
+	// 2. Sibling worktree t3-bbb22222 editing pkg/foo.go warns against newest editor (sess-wta-2).
+	*now = now.Add(10 * time.Second)
+	warnB := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": filepath.Join(wtB, "pkg", "foo.go")},
+		"session_id":      "sess-wtb-3",
+		"cwd":             wtB,
+	})
+	if !strings.Contains(warnB, "parallel edit radar:") || !strings.Contains(warnB, "sess-wta-2") || !strings.Contains(warnB, "t3-aaa11111") {
+		t.Fatalf("expected cross-worktree collision warning wtA->wtB, got %q", warnB)
+	}
+
+	// 3. Editing a distinct file pkg/bar.go in wtB stays silent.
+	if out := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": filepath.Join(wtB, "pkg", "bar.go")},
+		"session_id":      "sess-wtb-3",
+		"cwd":             wtB,
+	}); out != "" {
+		t.Fatalf("different logical file in sibling worktree should not warn, got %q", out)
+	}
+
+	// 4. Per-file repo scoping in coordCheckMutatingGit:
+	//    Session X sits in repoA (sess.Worktree == repoA) but edits a file inside repoB.
+	repoA := filepath.Join(tmp, "repo-alpha")
+	repoB := filepath.Join(tmp, "repo-beta")
+	makeFakeGitRepo(t, repoA)
+	makeFakeGitRepo(t, repoB)
+	repoBFile := filepath.Join(repoB, "service.go")
+	if err := os.WriteFile(repoBFile, []byte("package beta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_input":      map[string]any{"file_path": repoBFile},
+		"session_id":      "sess-out-of-wt",
+		"cwd":             repoA,
+	})
+
+	// Mutating git in repoA must NOT false-alarm about repoB/service.go.
+	if falseWarn := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "git commit -m test"},
+		"session_id":      "sess-committer-a",
+		"cwd":             repoA,
+	}); falseWarn != "" {
+		t.Fatalf("out-of-worktree edit in repoB falsely triggered git radar in repoA: %q", falseWarn)
+	}
+
+	// Mutating git in repoB MUST detect sess-out-of-wt's edit to repoB/service.go.
+	trueWarn := coordRunToolHook(t, dir, map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "git commit -m test"},
+		"session_id":      "sess-committer-b",
+		"cwd":             repoB,
+	})
+	if !strings.Contains(trueWarn, "git radar: 1 file(s) in this worktree recently edited by active session sess-out-of-") || !strings.Contains(trueWarn, "service.go") {
+		t.Fatalf("per-file repo git radar missed out-of-worktree edit in repoB: %q", trueWarn)
 	}
 }

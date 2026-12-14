@@ -2,11 +2,14 @@ package hookengine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/vshulcz/deja-vu/internal/atomicfile"
 )
 
 func TestCoordStoreRoundTripAndCorruptRecovery(t *testing.T) {
@@ -238,5 +241,116 @@ func TestCoordStoreEmptyAndDirectHelpers(t *testing.T) {
 	}
 	if got := cs.LoadState(); got.Sessions["unlocked-s1"] == nil {
 		t.Fatal("LoadState did not reload SaveState session")
+	}
+}
+
+func TestCoordStoreLockBoundedBackoffAndSkipUnlockedWrite(t *testing.T) {
+	dir := t.TempDir() + "/index.db"
+	cs := NewCoordStore(dir)
+	nowUnix := time.Now().UTC().Unix()
+
+	tx0, rel0, err := cs.TryLock()
+	if err != nil || !tx0.Locked() {
+		t.Fatalf("initial TryLock failed: err=%v locked=%v", err, tx0.Locked())
+	}
+	seed := tx0.Load()
+	seed.EnsureSession("seed-sess", nowUnix)
+	tx0.Save(seed)
+	rel0()
+
+	// Hold the advisory lock externally across the full bounded wait.
+	holdRel, ok, busy := atomicfile.TakeAdvisoryLock(cs.lockPath, false)
+	if !ok || busy {
+		t.Fatalf("setup TakeAdvisoryLock failed: ok=%v busy=%v", ok, busy)
+	}
+	start := time.Now()
+	txBusy, relBusy, busyErr := cs.TryLock()
+	elapsed := time.Since(start)
+	if !errors.Is(busyErr, ErrLockBusy) {
+		holdRel()
+		relBusy()
+		t.Fatalf("TryLock under held flock = %v, want ErrLockBusy", busyErr)
+	}
+	if txBusy.Locked() {
+		holdRel()
+		relBusy()
+		t.Fatal("TryLock reported Locked()==true while external flock held")
+	}
+	if elapsed < 120*time.Millisecond || elapsed > 600*time.Millisecond {
+		t.Errorf("TryLock bounded wait = %v, want ~180ms", elapsed)
+	}
+	// Attempting Save on an unlocked transaction must NOT overwrite .coord.
+	clobber := CoordState{Version: CoordStateVersion, Sessions: map[string]*CoordSession{"clobber": {ID: "clobber", UpdatedAt: nowUnix}}}
+	txBusy.Save(clobber)
+	relBusy()
+	holdRel()
+
+	after := cs.LoadState()
+	if after.Sessions["seed-sess"] == nil || after.Sessions["clobber"] != nil {
+		t.Fatalf("unlocked Save clobbered .coord state: %+v", after.Sessions)
+	}
+
+	// Verify short contention (<180ms) succeeds once the holder releases.
+	holdRel2, ok2, busy2 := atomicfile.TakeAdvisoryLock(cs.lockPath, false)
+	if !ok2 || busy2 {
+		t.Fatalf("second setup TakeAdvisoryLock failed: ok=%v busy=%v", ok2, busy2)
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		holdRel2()
+	}()
+	txWait, relWait, waitErr := cs.TryLock()
+	defer relWait()
+	if waitErr != nil || !txWait.Locked() {
+		t.Fatalf("TryLock should acquire after 30ms release: err=%v locked=%v", waitErr, txWait.Locked())
+	}
+}
+
+func TestCoordStoreConcurrent16GoroutineWriteRetention(t *testing.T) {
+	dir := t.TempDir() + "/index.db"
+	cs := NewCoordStore(dir)
+	now := time.Now().UTC()
+	nowUnix := now.Unix()
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range workers {
+		wg.Go(func() {
+			<-start
+			sid := fmt.Sprintf("worker-%02d", g)
+			filePath := fmt.Sprintf("/repo/pkg/file_%02d.go", g)
+			for i := range 5 {
+				tx, rel := cs.Lock()
+				if !tx.Locked() {
+					rel()
+					t.Errorf("worker %d iter %d failed to acquire lock", g, i)
+					return
+				}
+				st := tx.LoadPruned(now)
+				sess := st.EnsureSession(sid, nowUnix)
+				if sess.Edits == nil {
+					sess.Edits = map[string]CoordFileTouch{}
+				}
+				sess.Edits[filePath] = CoordFileTouch{AtUnix: nowUnix + int64(i)}
+				tx.Save(st)
+				rel()
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	final := cs.LoadState()
+	if len(final.Sessions) != workers {
+		t.Fatalf("retained %d/%d sessions after 16-goroutine concurrent writes", len(final.Sessions), workers)
+	}
+	for g := range workers {
+		sid := fmt.Sprintf("worker-%02d", g)
+		filePath := fmt.Sprintf("/repo/pkg/file_%02d.go", g)
+		sess := final.Sessions[sid]
+		if sess == nil || sess.Edits[filePath].AtUnix != nowUnix+4 {
+			t.Fatalf("lost update for %s: %+v", sid, sess)
+		}
 	}
 }

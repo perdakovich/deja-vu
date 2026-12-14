@@ -330,16 +330,13 @@ func (l *Ledger) Lock() (tx *SeenTx, release func(), contended bool) {
 	if inProcContended {
 		mu.Lock()
 	}
-	advRelease, ok, busy := atomicfile.TakeAdvisoryLock(l.lockPath, false)
-	if !ok && busy {
+	_ = atomicfile.MkdirSharedAll(filepath.Dir(l.lockPath))
+	advRelease, advOK, advContended := acquireAdvisoryLockBounded(l.lockPath, ledgerLockMaxWait)
+	if advContended {
 		inProcContended = true
-		for attempt := 0; attempt < 12 && !ok && busy; attempt++ {
-			time.Sleep(2 * time.Millisecond)
-			advRelease, ok, busy = atomicfile.TakeAdvisoryLock(l.lockPath, false)
-		}
 	}
 	var once sync.Once
-	tx = &SeenTx{ledger: l}
+	tx = &SeenTx{ledger: l, lockFailed: !advOK}
 	release = func() {
 		once.Do(func() {
 			if advRelease != nil {
@@ -419,7 +416,14 @@ func (l *Ledger) ForgetCheckpoint(conversationID, marker string) bool {
 
 // SeenTx operates on the ledger inside an active Lock() transaction.
 type SeenTx struct {
-	ledger *Ledger
+	ledger     *Ledger
+	lockFailed bool
+}
+
+// Locked reports whether the transaction acquired the cross-process advisory
+// lock and is permitted to mutate .hookseen.
+func (tx *SeenTx) Locked() bool {
+	return tx != nil && !tx.lockFailed
 }
 
 // Load reads the current ledger snapshot under the active transaction.
@@ -446,7 +450,7 @@ func (tx *SeenTx) RecordForProject(sid, project string, ids ...string) {
 }
 
 func (tx *SeenTx) appendRecords(sid, stamp, project string, ids []string) {
-	if tx == nil || tx.ledger == nil || tx.ledger.path == "" || sid == "" {
+	if tx == nil || tx.ledger == nil || tx.ledger.path == "" || tx.lockFailed || sid == "" {
 		return
 	}
 	p := tx.ledger.path
@@ -510,7 +514,7 @@ func (tx *SeenTx) ForgetSessions(sids ...string) {
 // ClaimOnce checks under the active lock whether token is already recorded for
 // key, recording it if absent.
 func (tx *SeenTx) ClaimOnce(key, token string) bool {
-	if tx == nil || tx.ledger == nil || tx.ledger.path == "" {
+	if tx == nil || tx.ledger == nil || tx.ledger.path == "" || tx.lockFailed {
 		return false
 	}
 	if strings.TrimSpace(key) == "" || !IsSeenField(token) {
@@ -526,7 +530,7 @@ func (tx *SeenTx) ClaimOnce(key, token string) bool {
 // ForgetCheckpoint records an idempotent compaction marker for conversationID
 // and clears its prior prompt/digest/start rows in a single atomic rewrite.
 func (tx *SeenTx) ForgetCheckpoint(conversationID, marker string) bool {
-	if tx == nil || tx.ledger == nil || tx.ledger.path == "" {
+	if tx == nil || tx.ledger == nil || tx.ledger.path == "" || tx.lockFailed {
 		return false
 	}
 	if strings.TrimSpace(conversationID) == "" || strings.TrimSpace(marker) == "" {
@@ -543,7 +547,7 @@ func (tx *SeenTx) ForgetCheckpoint(conversationID, marker string) bool {
 }
 
 func (tx *SeenTx) rewriteOmitting(sids, appendLines []string) {
-	if tx == nil || tx.ledger == nil || tx.ledger.path == "" {
+	if tx == nil || tx.ledger == nil || tx.ledger.path == "" || tx.lockFailed {
 		return
 	}
 	p := tx.ledger.path

@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vshulcz/deja-vu/internal/hookengine"
 	"github.com/vshulcz/deja-vu/internal/index"
@@ -1844,5 +1846,134 @@ func TestExperienceRadarExcludesCallerLineageAndCacheServesCleanly(t *testing.T)
 	}
 	if _, ok := e.servedWithout("selfrad2-2222"); ok {
 		t.Fatalf("servedWithout served a cached entry whose digest cites the caller in recall radar")
+	}
+}
+
+func TestHookCacheWorktreeDedupeCapAndStaleRefreshingGC(t *testing.T) {
+	hermeticEnv(t)
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "index.db")
+
+	mainRepo := filepath.Join(tmp, "src", "demo")
+	makeFakeGitRepo(t, mainRepo)
+	wtA := filepath.Join(tmp, ".t3", "worktrees", "demo", "t3-aaa11111")
+	wtB := filepath.Join(tmp, ".t3", "worktrees", "demo", "t3-bbb22222")
+	gdA := makeFakeLinkedWorktree(t, mainRepo, wtA, "t3-aaa11111")
+	gdB := makeFakeLinkedWorktree(t, mainRepo, wtB, "t3-bbb22222")
+	if err := os.WriteFile(filepath.Join(gdA, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gdB, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Sibling worktrees and main checkout must resolve to ONE shared hookcache path.
+	pMain := hookCachePath(dir, mainRepo)
+	pA := hookCachePath(dir, wtA)
+	pB := hookCachePath(dir, wtB)
+	if pMain != pA || pMain != pB {
+		t.Fatalf("worktree hookCachePath diverged: main=%s wtA=%s wtB=%s", pMain, pA, pB)
+	}
+
+	// 2. hookExpCachePath filters ephemeral t3-* worktree aliases so sibling worktrees share ONE exp cache.
+	expMain := hookExpCachePath(dir, []string{"src/demo", "demo"})
+	expA := hookExpCachePath(dir, []string{"src/demo", "demo", "demo/t3-aaa11111", "t3-aaa11111"})
+	expB := hookExpCachePath(dir, []string{"src/demo", "demo", "demo/t3-bbb22222", "t3-bbb22222", "-home-alice--t3-worktrees-demo-t3-bbb22222"})
+	if expMain != expA || expMain != expB {
+		t.Fatalf("worktree hookExpCachePath diverged: main=%s wtA=%s wtB=%s", expMain, expA, expB)
+	}
+
+	// 3. capHookExperienceItems bounds to hookExpCacheMaxItems and prioritizes Abandoned/Settled over Concepts.
+	now := time.Now().UTC()
+	var items []index.ExperienceItem
+	for i := range 500 {
+		items = append(items, index.ExperienceItem{
+			Kind:     index.ExperienceConcept,
+			Subject:  fmt.Sprintf("concept-%03d", i),
+			Sessions: 1,
+			Updated:  now.Add(-time.Duration(i) * time.Minute),
+		})
+	}
+	for i := range 50 {
+		items = append(items, index.ExperienceItem{
+			Kind:        index.ExperienceAbandoned,
+			Subject:     fmt.Sprintf("abandoned-%02d", i),
+			Replacement: "better_pkg",
+			Why:         "broke under load",
+			Sessions:    2,
+			Updated:     now,
+		})
+	}
+	capped := capHookExperienceItems(items, hookExpCacheMaxItems)
+	if len(capped) != hookExpCacheMaxItems {
+		t.Fatalf("capHookExperienceItems len = %d, want %d", len(capped), hookExpCacheMaxItems)
+	}
+	abandonedKept := 0
+	for _, it := range capped {
+		if it.Kind == index.ExperienceAbandoned {
+			abandonedKept++
+		}
+	}
+	if abandonedKept != 50 {
+		t.Fatalf("capHookExperienceItems dropped high-signal abandoned items: kept %d/50", abandonedKept)
+	}
+
+	// 4. Opportunistic GC removes >24h hookcache files beyond newest 16 and cleans orphaned .refreshing sentinels.
+	oldTime := time.Now().Add(-48 * time.Hour)
+	for i := range 22 {
+		p := fmt.Sprintf("%s.hookcache-%08x", dir, i+1)
+		if err := os.WriteFile(p, []byte(`{"digest":"stale"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := oldTime.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Expired unparsed sentinel (>2m old) should be removed.
+	expiredSentinel := dir + ".hookcache-deadbeef.refreshing"
+	if err := os.WriteFile(expiredSentinel, []byte("12345\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleSentTime := time.Now().Add(-5 * time.Minute)
+	if err := os.Chtimes(expiredSentinel, staleSentTime, staleSentTime); err != nil {
+		t.Fatal(err)
+	}
+	// Dead-PID sentinel should be removed even if recent.
+	deadSentinel := dir + ".hookcache-dead0001.refreshing"
+	deadOwner := warmupOwner{pid: os.Getpid(), start: "0", host: warmupHost()}
+	writeClaim(t, deadSentinel, 10*time.Second, deadOwner.line()+"\n")
+
+	// Live-PID sentinel must be preserved.
+	liveSentinel := dir + ".hookcache-live0001.refreshing"
+	liveStart, alive, known := processStart(os.Getpid())
+	if known && alive {
+		liveOwner := warmupOwner{pid: os.Getpid(), start: liveStart, host: warmupHost()}
+		writeClaim(t, liveSentinel, 5*time.Minute, liveOwner.line()+"\n")
+	}
+
+	gcStaleHookCaches(dir, "")
+
+	if _, err := os.Stat(expiredSentinel); !os.IsNotExist(err) {
+		t.Errorf("expired .refreshing sentinel survived GC: err=%v", err)
+	}
+	if known && alive {
+		if _, err := os.Stat(deadSentinel); !os.IsNotExist(err) {
+			t.Errorf("dead-PID .refreshing sentinel survived GC: err=%v", err)
+		}
+		if _, err := os.Stat(liveSentinel); err != nil {
+			t.Errorf("live-PID .refreshing sentinel was removed by GC: err=%v", err)
+		}
+	}
+	// Newest 16 cache files kept; oldest 6 removed.
+	remaining := 0
+	for i := range 22 {
+		p := fmt.Sprintf("%s.hookcache-%08x", dir, i+1)
+		if _, err := os.Stat(p); err == nil {
+			remaining++
+		}
+	}
+	if remaining != hookCacheGCKeepMin {
+		t.Fatalf("after GC, remaining stale hookcaches = %d, want %d", remaining, hookCacheGCKeepMin)
 	}
 }

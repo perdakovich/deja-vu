@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -108,6 +109,15 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 		convFallback = workspaceFromConversation(input.TranscriptPath, input.ConversationID)
 	}
 	workspace, projectWorkspace := selectAntigravityWorkspaces(input.WorkspacePaths, input.EffectiveWorkspace(convFallback), tailSteps)
+	agParentID := ""
+	agParentTranscript := ""
+	if input.ConversationID != "" {
+		if parents := resolveAntigravityParentIDs(input.ConversationID, input.TranscriptPath, "antigravity", nil); len(parents) > 0 {
+			agParentID = parents[0]
+			agParentTranscript = antigravityParentTranscriptPath(input.TranscriptPath, agParentID)
+			coordLinkParent(dir, input.ConversationID, agParentID, projectWorkspace)
+		}
+	}
 	if !isSubagentTranscriptPath(input.TranscriptPath) {
 		syncAntigravitySessionRules(dir, projectWorkspace, input.ConversationID, tailSteps)
 	}
@@ -160,6 +170,11 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 		if recovery != "" {
 			steps = append(steps, newAntigravitySystemStep(recovery, "**deja** restored compaction recovery context"))
 		}
+		if agParentID != "" {
+			if brief := coordSubagentBriefForStart(dir, input.ConversationID, agParentID, agParentTranscript, projectWorkspace); brief != "" {
+				steps = append(steps, newAntigravitySystemStep(frameRecall(brief), "**deja** shared parent session context"))
+			}
+		}
 		editCalls := latestEditCallsFromSteps(tailSteps)
 		for _, c := range editCalls {
 			if sources.IsCompactionEditTool(c.ToolName) {
@@ -172,11 +187,11 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 				break
 			}
 		}
-		if line := editFileCallLines(dir, editCalls, input.ConversationID, projectWorkspace); line != "" {
+		if line := editFileCallLinesWithHarness(dir, editCalls, input.ConversationID, projectWorkspace, input.TranscriptPath, "antigravity"); line != "" {
 			steps = append(steps, antigravityInjectStep{EphemeralMessage: line})
 		}
 		if failedOut == "" {
-			if cmdLine := commandCallLines(dir, latestCommandCallsFromSteps(tailSteps), input.ConversationID, projectWorkspace); cmdLine != "" {
+			if cmdLine := commandCallLinesWithHarness(dir, latestCommandCallsFromSteps(tailSteps), input.ConversationID, projectWorkspace, input.TranscriptPath, "antigravity"); cmdLine != "" {
 				steps = append(steps, antigravityInjectStep{EphemeralMessage: cmdLine})
 			}
 			if searchLine := antigravitySearchWhisperBlock(dir, tailSteps, input.ConversationID, projectWorkspace); searchLine != "" {
@@ -213,6 +228,11 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 	if recovery != "" {
 		steps = append(steps, newAntigravitySystemStep(recovery, "**deja** restored compaction recovery context"))
 	}
+	if agParentID != "" {
+		if brief := coordSubagentBriefForStart(dir, input.ConversationID, agParentID, agParentTranscript, projectWorkspace); brief != "" {
+			steps = append(steps, newAntigravitySystemStep(frameRecall(brief), "**deja** shared parent session context"))
+		}
+	}
 	var self []string
 	if input.ConversationID != "" {
 		lineage, _ := askerLineageCutForHarness(dir, input.ConversationID, input.TranscriptPath, "antigravity")
@@ -230,7 +250,7 @@ func runHookAntigravity(dir string, stdin io.Reader, stdout io.Writer) error {
 			rememberInjectedIDs(dir, input.ConversationID, ids...)
 		}
 		digest = frameRecall(startLead(antigravityLead) + digest)
-		usage.RecordDigestPolicySessionsFrom(dir, usage.KindHook, digest, "", sessions, raw,
+		usage.RecordDigestPolicySessionsFrom(dir, usage.KindHook, digest, input.ConversationID, sessions, raw,
 			policy.Load().Describe(policy.ActivationAuto), ids, projects)
 		steps = append(steps, newAntigravitySystemStep(digest, antigravityDigestBadge(sessions, projects)))
 	}
@@ -329,6 +349,40 @@ func antigravityCompactionPacket(dir string, input antigravityHookInput, workspa
 		return ""
 	}
 	return strings.TrimSpace(out.String())
+}
+
+func antigravityParentTranscriptPath(childTranscript, parentID string) string {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" || strings.ContainsAny(parentID, "/\\*?[") {
+		return ""
+	}
+	var roots []string
+	seen := map[string]bool{}
+	addRoot := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		clean := filepath.Clean(r)
+		if !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	slashTP := filepath.ToSlash(strings.TrimSpace(childTranscript))
+	if idx := strings.Index(slashTP, "/brain/"); idx > 0 {
+		addRoot(filepath.FromSlash(slashTP[:idx]))
+	}
+	for _, r := range sources.AntigravityRoots() {
+		addRoot(r)
+	}
+	for _, root := range roots {
+		cand := filepath.Join(root, "brain", parentID, ".system_generated", "logs", "transcript.jsonl")
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
 }
 
 func antigravitySubagentIDs(transcriptPath string) []string {

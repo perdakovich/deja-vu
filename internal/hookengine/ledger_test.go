@@ -552,3 +552,39 @@ func TestLedgerCorruptAndMigrationErrorBranches(t *testing.T) {
 		t.Fatal("migrateLedgerSidecar on directory succeeded")
 	}
 }
+
+func TestLedgerLockSkipsUnlockedOverwriteWhenContended(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "index.db")
+	l := NewLedger(dir)
+	l.RecordIDs("seed", "tok1")
+
+	holdRel, ok, busy := atomicfile.TakeAdvisoryLock(l.lockPath, false)
+	if !ok || busy {
+		t.Fatalf("TakeAdvisoryLock setup failed: ok=%v busy=%v", ok, busy)
+	}
+	tx, rel, contended := l.Lock()
+	if !contended {
+		holdRel()
+		rel()
+		t.Fatal("Ledger.Lock reported contended=false under held flock")
+	}
+	if tx.Locked() {
+		holdRel()
+		rel()
+		t.Fatal("Ledger.Lock reported Locked()=true under held flock")
+	}
+	if tx.ClaimOnce("new-key", "tok2") {
+		t.Error("unlocked SeenTx.ClaimOnce succeeded")
+	}
+	tx.RecordIDs("other", "tok-dropped")
+	tx.ForgetSessions("seed")
+	rel()
+	holdRel()
+
+	if !l.Read().Injected("seed")["tok1"] {
+		t.Fatal("unlocked ForgetSessions erased seed token")
+	}
+	if l.Read().Injected("other")["tok-dropped"] {
+		t.Fatal("unlocked RecordIDs wrote to .hookseen")
+	}
+}

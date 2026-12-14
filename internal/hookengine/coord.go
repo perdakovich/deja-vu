@@ -3,6 +3,8 @@ package hookengine
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,47 @@ import (
 
 	"github.com/vshulcz/deja-vu/internal/atomicfile"
 )
+
+// ErrLockBusy reports that a bounded advisory lock acquisition timed out.
+var ErrLockBusy = errors.New("hookengine: advisory lock busy")
+
+const (
+	coordLockMaxWait  = 180 * time.Millisecond
+	ledgerLockMaxWait = 150 * time.Millisecond
+)
+
+// acquireAdvisoryLockBounded retries non-blocking TakeAdvisoryLock with
+// jittered exponential backoff up to maxWait so concurrent processes serialize
+// cleanly instead of proceeding unlocked and clobbering shared sidecar state.
+func acquireAdvisoryLockBounded(lockPath string, maxWait time.Duration) (release func(), ok, contended bool) {
+	rel, acquired, busy := atomicfile.TakeAdvisoryLock(lockPath, false)
+	if acquired {
+		return rel, true, false
+	}
+	if !busy {
+		return nil, false, false
+	}
+	contended = true
+	deadline := time.Now().Add(maxWait)
+	delay := 2 * time.Millisecond
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, false, true
+		}
+		jitter := time.Duration(rand.IntN(2000)) * time.Microsecond
+		wait := min(delay+jitter, rem)
+		time.Sleep(wait)
+		rel, acquired, busy = atomicfile.TakeAdvisoryLock(lockPath, false)
+		if acquired {
+			return rel, true, true
+		}
+		if !busy {
+			return nil, false, true
+		}
+		delay = min(delay+delay/2, 10*time.Millisecond)
+	}
+}
 
 // Coordination store schema version, retention TTL, and bounding caps.
 const (
@@ -116,27 +159,26 @@ func (cs *CoordStore) SaveState(st CoordState) {
 
 // Lock acquires the in-process mutex and bounded cross-process advisory lock
 // for .coord, returning a transaction handle and an idempotent release func.
+// If the advisory lock cannot be acquired within the bounded wait, the returned
+// transaction reports Locked()==false and Save refuses to overwrite .coord.
 func (cs *CoordStore) Lock() (tx *CoordTx, release func()) {
+	tx, release, _ = cs.TryLock()
+	return tx, release
+}
+
+// TryLock acquires the in-process mutex and bounded cross-process advisory lock
+// for .coord, returning ErrLockBusy when the cross-process lock could not be
+// acquired within the bounded backoff window.
+func (cs *CoordStore) TryLock() (tx *CoordTx, release func(), err error) {
 	if cs == nil || cs.path == "" {
-		return &CoordTx{store: cs}, func() {}
+		return &CoordTx{store: cs}, func() {}, nil
 	}
 	mu := ledgerMutexFor(cs.lockPath)
 	mu.Lock()
 	_ = atomicfile.MkdirSharedAll(filepath.Dir(cs.lockPath))
-	var advRelease func()
-	for i := range 5 {
-		rel, ok, busy := atomicfile.TakeAdvisoryLock(cs.lockPath, false)
-		if ok {
-			advRelease = rel
-			break
-		}
-		if !busy || i == 4 {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	advRelease, advOK, _ := acquireAdvisoryLockBounded(cs.lockPath, coordLockMaxWait)
 	var once sync.Once
-	return &CoordTx{store: cs}, func() {
+	rel := func() {
 		once.Do(func() {
 			if advRelease != nil {
 				advRelease()
@@ -144,6 +186,10 @@ func (cs *CoordStore) Lock() (tx *CoordTx, release func()) {
 			mu.Unlock()
 		})
 	}
+	if !advOK {
+		return &CoordTx{store: cs, lockFailed: true}, rel, ErrLockBusy
+	}
+	return &CoordTx{store: cs}, rel, nil
 }
 
 // RecordOutcome updates the failure streak and verification command state for
@@ -200,7 +246,14 @@ func (cs *CoordStore) RecordOutcome(now time.Time, opts CoordOutcome) int {
 
 // CoordTx operates on .coord inside an active Lock() transaction.
 type CoordTx struct {
-	store *CoordStore
+	store      *CoordStore
+	lockFailed bool
+}
+
+// Locked reports whether the transaction holds the cross-process advisory lock
+// and is permitted to persist updates.
+func (tx *CoordTx) Locked() bool {
+	return tx != nil && !tx.lockFailed
 }
 
 // Load reads and parses the current .coord state, falling back to an empty
@@ -240,8 +293,10 @@ func (tx *CoordTx) LoadPruned(now time.Time) CoordState {
 }
 
 // Save atomically persists st to .coord using CoordStateVersion.
+// When the transaction failed to acquire the advisory lock, Save skips the
+// write rather than clobbering concurrent peers unlocked.
 func (tx *CoordTx) Save(st CoordState) {
-	if tx == nil || tx.store == nil || tx.store.path == "" {
+	if tx == nil || tx.store == nil || tx.store.path == "" || tx.lockFailed {
 		return
 	}
 	st.Version = CoordStateVersion

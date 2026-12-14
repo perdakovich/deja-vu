@@ -288,6 +288,10 @@ func runAntigravityHookTool(dir string, body map[string]any) string {
 }
 
 func editFileCallLines(dir string, calls []sources.EditCall, conversationID, workspace string) string {
+	return editFileCallLinesWithHarness(dir, calls, conversationID, workspace, "", "")
+}
+
+func editFileCallLinesWithHarness(dir string, calls []sources.EditCall, conversationID, workspace, transcriptPath, harness string) string {
 	var lines []string
 	seen := make(map[string]bool, len(calls))
 	for _, c := range calls {
@@ -307,13 +311,20 @@ func editFileCallLines(dir string, calls []sources.EditCall, conversationID, wor
 		if c.ToolName != "" && !sources.IsCompactionEditTool(c.ToolName) {
 			toolName = "read_file"
 		}
-		if line := runAntigravityHookTool(dir, map[string]any{
+		body := map[string]any{
 			"hook_event_name": "PostToolUse",
 			"tool_name":       toolName,
 			"tool_input":      toolInput,
 			"session_id":      conversationID,
 			"cwd":             workspace,
-		}); line != "" {
+		}
+		if strings.TrimSpace(transcriptPath) != "" {
+			body["transcript_path"] = transcriptPath
+		}
+		if strings.TrimSpace(harness) != "" {
+			body["harness"] = harness
+		}
+		if line := runAntigravityHookTool(dir, body); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -321,6 +332,10 @@ func editFileCallLines(dir string, calls []sources.EditCall, conversationID, wor
 }
 
 func commandCallLines(dir string, cmds []string, conversationID, workspace string) string {
+	return commandCallLinesWithHarness(dir, cmds, conversationID, workspace, "", "")
+}
+
+func commandCallLinesWithHarness(dir string, cmds []string, conversationID, workspace, transcriptPath, harness string) string {
 	var lines []string
 	seen := make(map[string]bool, len(cmds))
 	for _, cmd := range cmds {
@@ -329,13 +344,20 @@ func commandCallLines(dir string, cmds []string, conversationID, workspace strin
 			continue
 		}
 		seen[cmd] = true
-		if line := runAntigravityHookTool(dir, map[string]any{
+		body := map[string]any{
 			"hook_event_name": "PostToolUse",
 			"tool_name":       "Bash",
 			"tool_input":      map[string]string{"command": cmd},
 			"session_id":      conversationID,
 			"cwd":             workspace,
-		}); line != "" {
+		}
+		if strings.TrimSpace(transcriptPath) != "" {
+			body["transcript_path"] = transcriptPath
+		}
+		if strings.TrimSpace(harness) != "" {
+			body["harness"] = harness
+		}
+		if line := runAntigravityHookTool(dir, body); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -437,6 +459,7 @@ func antigravityPromptBlockFrom(dir, question, conversationID, workspace, transc
 		"prompt":     question,
 		"session_id": conversationID,
 		"cwd":        workspace,
+		"harness":    "antigravity",
 	}
 	if strings.TrimSpace(transcriptPath) != "" {
 		body["transcript_path"] = transcriptPath
@@ -607,6 +630,7 @@ func antigravitySearchWhisperBlock(dir string, steps []transcriptStep, convID, w
 		"tool_response":   map[string]string{"output": out},
 		"session_id":      convID,
 		"cwd":             workspace,
+		"harness":         "antigravity",
 	})
 	if err != nil {
 		return ""
@@ -673,6 +697,7 @@ func antigravityFixPair(dir, output, conversationID, workspace string) string {
 		"tool_response":   map[string]string{"output": output},
 		"session_id":      conversationID,
 		"cwd":             workspace,
+		"harness":         "antigravity",
 	})
 	if err != nil {
 		return ""

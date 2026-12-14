@@ -87,6 +87,7 @@ func fileHookLineInternal(dir, cwd, path, editText string, readOnly, strictReadO
 	editSymbols, fileSymbols := fileHookSymbols(cwd, path, editText)
 	allSymbols := append(slices.Clone(editSymbols), fileSymbols...)
 	repoDec := repoMemoryDecisionForFile(cwd, path, allSymbols, pol)
+	freshNote := freshNotesDecisionForFile(cwd, path, allSymbols, projects, pol, coordNow())
 	topicClause, topicSpecific := wikiTopicDecisionForFile(cwd, path, allSymbols, pol, used)
 	changedSyms := changedDeclarationSymbols(cwd, path, editText)
 	sigCallers := crossFileCallersLine(cwd, path, changedSyms)
@@ -99,6 +100,8 @@ func fileHookLineInternal(dir, cwd, path, editText string, readOnly, strictReadO
 		var cold string
 		if repoDec != "" {
 			cold = name + repoDecisionLabel + repoDec
+		} else if freshNote != "" {
+			cold = name + recentNoteLabel + freshNote
 		} else if topicClause != "" {
 			cold = name + topicClause
 		} else if !isTestFilePath(path) && planIndexReady(dir) {
@@ -155,6 +158,8 @@ func fileHookLineInternal(dir, cwd, path, editText string, readOnly, strictReadO
 		dec = standingLabel + promoted
 	case repoDec != "":
 		dec = repoDecisionLabel + repoDec
+	case freshNote != "":
+		dec = recentNoteLabel + freshNote
 	case topicSpecific && topicClause != "":
 		dec = topicClause
 	default:
@@ -354,7 +359,7 @@ func assembleFileHookLine(head, dec, co, ran string) string {
 		co = ""
 	}
 	if dec != "" && ran != "" && len(head)+len(dec)+len(co)+len(ran) > toolHookMaxBytes {
-		for _, label := range []string{standingLabel, repoDecisionLabel, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
+		for _, label := range []string{standingLabel, repoDecisionLabel, recentNoteLabel, decisionLabel, modelOrderLabel, revertedLabel, breakageLabel} {
 			if strings.HasPrefix(dec, label) {
 				avail := toolHookMaxBytes - len(head) - len(co) - len(ran) - len(label)
 				if avail < 90 && strings.HasPrefix(ran, " — test target: ") {
@@ -373,7 +378,7 @@ func assembleFileHookLine(head, dec, co, ran string) string {
 	}
 	var body string
 	switch {
-	case dec != "" && (strings.HasPrefix(dec, standingLabel) || strings.HasPrefix(dec, repoDecisionLabel) || strings.HasPrefix(dec, wikiTopicLabelPrefix)):
+	case dec != "" && (strings.HasPrefix(dec, standingLabel) || strings.HasPrefix(dec, repoDecisionLabel) || strings.HasPrefix(dec, recentNoteLabel) || strings.HasPrefix(dec, wikiTopicLabelPrefix)):
 		body = dec
 		if co != "" && len(head)+len(body)+len(co) <= toolHookMaxBytes {
 			body += co
@@ -582,6 +587,127 @@ func isGenericDirPart(w string) bool {
 // not do is claim to be about the file the agent is holding.
 const standingLabel = " — standing decision in this project: "
 const repoDecisionLabel = " — in " + repoFileShown + ": "
+const recentNoteLabel = " — recent note: "
+const freshNoteHookWindow = 24 * time.Hour
+
+// freshNotesDecisionForFile surfaces recent (<=24h) project-scoped decisions
+// and gotchas written to notes.jsonl (via `deja remember` or `deja promote`)
+// immediately on file hooks without waiting for a full index rebuild.
+func freshNotesDecisionForFile(cwd, path string, allSymbols []string, projects func() []string, pol policy.Policy, now time.Time) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	cutoff := now.UTC().Add(-freshNoteHookWindow)
+	clientName := activeClientForPolicy()
+	probe := cwd
+	if probe == "" && filepath.IsAbs(path) {
+		probe = filepath.Dir(path)
+	}
+	root := sources.RepoRoot(probe)
+	if root == "" && filepath.IsAbs(path) {
+		root = sources.RepoRoot(filepath.Dir(path))
+	}
+
+	var projCands []string
+	projLoaded := false
+	projectMatches := func(proj string) bool {
+		proj = strings.TrimSpace(proj)
+		if proj == "" {
+			return false
+		}
+		if !pol.Allows(policy.ActivationAuto, proj) || !clientAllowsProjectStrict(pol, clientName, proj) {
+			return false
+		}
+		if !projLoaded {
+			projLoaded = true
+			if projects != nil {
+				projCands = append(projCands, projects()...)
+			}
+			if root != "" {
+				if rp := sources.RepoMemoryProject(root); rp != "" && !slices.Contains(projCands, rp) {
+					projCands = append(projCands, rp)
+				}
+			}
+		}
+		bare := proj
+		if idx := strings.LastIndex(bare, "/"); idx >= 0 {
+			bare = bare[idx+1:]
+		}
+		for _, cand := range projCands {
+			if cand == "" {
+				continue
+			}
+			if index.ProjectInScope(proj, cand) || (bare != "" && strings.HasSuffix(cand, "/"+bare)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	matchesFile := func(text string) bool {
+		return repoEntryMentionsFile(root, path, text) ||
+			mentionsFile(path, text) ||
+			mentionsSpecificSymbol(allSymbols, text)
+	}
+
+	var bestText string
+	var bestAt time.Time
+	consider := func(at time.Time, text string) {
+		text = strings.TrimSpace(text)
+		if text == "" || at.IsZero() || at.Before(cutoff) {
+			return
+		}
+		if !matchesFile(text) {
+			return
+		}
+		if bestText == "" || at.After(bestAt) {
+			bestText = text
+			bestAt = at
+		}
+	}
+
+	for _, s := range sources.LoadNotes() {
+		if !s.Updated.IsZero() && s.Updated.Before(cutoff) {
+			continue
+		}
+		lowTitle := strings.ToLower(strings.TrimSpace(s.Title))
+		if strings.HasPrefix(lowTitle, "[rejected]") || strings.HasPrefix(lowTitle, "[stale]") || strings.HasPrefix(lowTitle, "[superseded]") ||
+			strings.HasSuffix(lowTitle, "[rejected]") || strings.HasSuffix(lowTitle, "[stale]") || strings.HasSuffix(lowTitle, "[superseded]") {
+			continue
+		}
+		if !projectMatches(s.Project) {
+			continue
+		}
+		for _, m := range s.Messages {
+			lowMsg := strings.ToLower(strings.TrimSpace(m.Text))
+			if strings.HasPrefix(lowMsg, "[rejected]") || strings.HasPrefix(lowMsg, "[stale]") || strings.HasPrefix(lowMsg, "[superseded]") {
+				continue
+			}
+			at := m.Time
+			if at.IsZero() {
+				at = s.Updated
+			}
+			consider(at, m.Text)
+		}
+	}
+	for _, n := range sources.LoadPromotedNotes() {
+		if n.State != "accepted" || n.At.IsZero() || n.At.Before(cutoff) {
+			continue
+		}
+		if !projectMatches(n.Project) {
+			continue
+		}
+		text := strings.TrimSpace(n.Text)
+		if text == "" {
+			text = strings.TrimSpace(n.Title)
+		}
+		consider(n.At, text)
+	}
+	if bestText == "" {
+		return ""
+	}
+	return trimTrailingFragment(search.SafeText(clipDecision(bestText, toolHookDecisionBudget)))
+}
 
 // repoMemoryDecisionForFile returns the highest-priority entry from the
 // checkout's .deja/memory.jsonl that names this file or one of its symbols.
