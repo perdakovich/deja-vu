@@ -115,6 +115,9 @@ func ResolveProjectInput(project, fallbackCWD string) (string, []string) {
 			names = appendUniqueScopeProject(names, ProjectNamesForDir(dir)...)
 		}
 		names = appendUniqueScopeProject(names, pathProjectCandidatesFromString(expanded)...)
+		if canon := sources.CanonicalProjectName(expanded); canon != "" && canon != "*" {
+			names = appendUniqueScopeProject(names, canon)
+		}
 		names = appendUniqueScopeProject(names, expanded, project)
 		return dir, names
 	}
@@ -131,26 +134,68 @@ func ResolveProjectInput(project, fallbackCWD string) (string, []string) {
 		}
 	}
 	if !expandedHome && !isRelDot && !isAbsFS && !isExistingSubdir {
-		return "", []string{project}
+		names := []string{project}
+		if strings.ContainsAny(project, `/\`) {
+			if canon := sources.CanonicalProjectName(project); canon != "" && canon != "*" {
+				names = appendUniqueScopeProject(names, canon)
+			}
+		}
+		return "", names
 	}
 	if !filepath.IsAbs(expanded) && fallbackCWD != "" {
 		expanded = filepath.Join(fallbackCWD, filepath.FromSlash(strings.ReplaceAll(expanded, "\\", "/")))
 	}
 	dir := filepath.Clean(expanded)
 	names := ProjectNamesForDir(dir)
-	names = appendUniqueScopeProject(names, sources.ClaudeProjectName(dir), dir, project)
+	if canon := sources.CanonicalProjectForDir(dir); canon != "" && canon != "*" {
+		names = appendUniqueScopeProject(names, canon)
+	}
+	if !sources.IsUmbrellaRoot(dir) && !sources.IsGVFSPath(dir) {
+		names = appendUniqueScopeProject(names, sources.ClaudeProjectName(dir), dir, project)
+	}
 	return dir, names
 }
 
 // NormalizeProjectName normalizes a raw project argument or directory path into
-// the canonical project label when it resolves to a directory.
+// the canonical project label when it resolves to a directory or structured
+// project identifier.
 func NormalizeProjectName(project, fallbackCWD string) string {
 	project = strings.TrimSpace(project)
 	if project == "" {
 		return ""
 	}
+	if project == "*" {
+		return "*"
+	}
+	if sources.IsGVFSPath(project) {
+		return ""
+	}
 	dir, names := ResolveProjectInput(project, fallbackCWD)
 	if dir != "" {
+		if sources.IsGVFSPath(dir) {
+			return ""
+		}
+		if sources.IsUmbrellaRoot(dir) {
+			return "*"
+		}
+		if p := sources.CanonicalProjectForDir(dir); p != "" {
+			return p
+		}
+		if sources.IsEphemeralTempPath(dir) {
+			// Reject shallow temp scratch paths (/tmp/ai, /var/tmp/scratch, etc.)
+			// even if they exist on disk, while allowing deeply nested existing
+			// temp workspace directories (such as test fixtures under t.TempDir())
+			// passed explicitly via --project to normalize to their basename.
+			if rel, rerr := filepath.Rel(os.TempDir(), dir); rerr == nil &&
+				!strings.HasPrefix(rel, "..") && strings.Count(filepath.ToSlash(rel), "/") >= 2 {
+				if fi, serr := os.Stat(dir); serr == nil && fi.IsDir() {
+					if base := filepath.Base(dir); base != "" && base != "." && base != string(filepath.Separator) {
+						return base
+					}
+				}
+			}
+			return ""
+		}
 		if p := sources.ClaudeProjectName(dir); p != "" {
 			return p
 		}
@@ -158,17 +203,23 @@ func NormalizeProjectName(project, fallbackCWD string) string {
 			return names[0]
 		}
 	}
+	if canon := sources.CanonicalProjectName(project); canon != "" {
+		return canon
+	}
 	return project
 }
 
 // ProjectNamesForDir returns candidate project names ordered with the directory's
-// human-facing label first.
+// human-facing label first. Umbrella roots return nil (unscoped).
 func ProjectNamesForDir(cwd string) []string {
 	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
+	if cwd == "" || sources.IsUmbrellaRoot(cwd) || sources.IsGVFSPath(cwd) {
 		return nil
 	}
 	names := digest.ProjectNameCandidates(cwd)
+	if canon := sources.CanonicalProjectForDir(cwd); canon != "" && canon != "*" {
+		names = appendUniqueScopeProject(names, canon)
+	}
 	if label := digest.ProjectLabel(cwd); label != "" {
 		names = append([]string{label}, slices.DeleteFunc(names, func(name string) bool { return name == label })...)
 	}
@@ -184,6 +235,9 @@ func ResolveQueryScope(in QueryScopeInput) (QueryScope, error) {
 	}
 	project := strings.TrimSpace(in.Project)
 	global := in.AllProjects || (in.RespectGlobalEnv && project == "" && os.Getenv("DEJA_RECALL_GLOBAL") == "1")
+	if !global && project == "" && sources.IsUmbrellaRoot(in.CWD) {
+		global = true
+	}
 	var projectDir string
 	var projects []string
 	if !global {
@@ -191,6 +245,9 @@ func ResolveQueryScope(in QueryScopeInput) (QueryScope, error) {
 			projectDir, projects = ResolveProjectInput(project, in.CWD)
 		} else {
 			projects = ProjectNamesForDir(in.CWD)
+			if len(projects) > 0 {
+				projects = appendUniqueScopeProject(projects, "*")
+			}
 		}
 	}
 	scope := QueryScope{
@@ -252,12 +309,17 @@ func ScopeName(scope []string) string {
 }
 
 // ProjectMatches reports whether recordProject matches any normalized scope name
-// case-insensitively, or returns true when projects is empty.
+// case-insensitively, or returns true when projects is empty or recordProject is
+// the global wildcard ("*").
 func ProjectMatches(recordProject string, projects []string) bool {
 	if len(projects) == 0 {
 		return true
 	}
-	low := strings.ToLower(recordProject)
+	trimmed := strings.TrimSpace(recordProject)
+	if trimmed == "*" {
+		return true
+	}
+	low := strings.ToLower(trimmed)
 	for _, name := range projects {
 		name = strings.ToLower(strings.TrimSpace(name))
 		if name != "" && strings.Contains(low, name) {

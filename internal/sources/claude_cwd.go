@@ -210,6 +210,9 @@ func cwdProjectName(cwd string) string {
 	if p, ok := fileURIPath(cwd); ok {
 		cwd = p
 	}
+	if IsGVFSPath(cwd) {
+		return ""
+	}
 	if name, ok := ProjectAliasFor(cwd); ok {
 		return name
 	}
@@ -220,6 +223,16 @@ func cwdProjectName(cwd string) string {
 func plainCWDProjectName(cwd string) string {
 	if p, ok := fileURIPath(cwd); ok {
 		cwd = p
+	}
+	if IsGVFSPath(cwd) {
+		return ""
+	}
+	if repo, collapsed, ok := collapseSyntheticWorktree(cwd); ok {
+		if collapsed != "" {
+			cwd = collapsed
+		} else if repo != "" {
+			return repo
+		}
 	}
 	segs := dropChatFolder(strings.FieldsFunc(cwd, func(r rune) bool { return r == '/' || r == '\\' }))
 	switch {

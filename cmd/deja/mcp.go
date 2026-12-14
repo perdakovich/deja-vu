@@ -1131,12 +1131,22 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 		if _, repo, _ := repoRememberKind(targetProject); repo || targetProject == "" {
 			targetProject = "notes"
 			if cwd, err := os.Getwd(); err == nil {
-				if p := sources.ClaudeProjectName(cwd); p != "" {
+				if sources.IsUmbrellaRoot(cwd) {
+					targetProject = "*"
+				} else if p := sources.CanonicalProjectForDir(cwd); p != "" {
+					targetProject = p
+				} else if p := sources.ClaudeProjectName(cwd); p != "" {
 					targetProject = p
 				}
 			}
+		} else if !search.IsGlobalProject(targetProject) {
+			norm := normalizeProjectName(targetProject, howCwd())
+			if norm == "" {
+				return "", argErrorf("invalid or ephemeral project %q (use '*' for global notes)", targetProject)
+			}
+			targetProject = norm
 		} else {
-			targetProject = normalizeProjectName(targetProject, howCwd())
+			targetProject = "*"
 		}
 		if err := checkMCPAccessAs(dir, clientName, "write", targetProject); err != nil {
 			return "", err
@@ -1156,18 +1166,7 @@ func callMCPToolRawFor(dir, name string, raw json.RawMessage, served *int, clien
 			}
 			return out, err
 		}
-		if strings.TrimSpace(a.Project) == "" {
-			// Filed where `deja remember` files it, under the project the
-			// server runs in, so the hooks there serve it back.
-			a.Project = "notes"
-			if cwd, err := os.Getwd(); err == nil {
-				if p := sources.ClaudeProjectName(cwd); p != "" {
-					a.Project = p
-				}
-			}
-		} else {
-			a.Project = targetProject
-		}
+		a.Project = targetProject
 		switch err := sources.AppendNoteTagged(a.Project, a.Text, a.Tags, time.Now()); {
 		case errors.Is(err, sources.ErrNoteExists):
 			// Not an error to the agent: the fact it wanted stored is stored.

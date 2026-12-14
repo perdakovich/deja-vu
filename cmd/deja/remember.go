@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -100,18 +101,40 @@ func runRemember(dir string, args []string) error {
 		if cwdErr != nil {
 			return cwdErr
 		}
-		project = sources.ClaudeProjectName(cwd)
+		switch {
+		case toRepo:
+			if repoRoot := sources.NotesRepoRoot(cwd); repoRoot != "" {
+				project = sources.CanonicalProjectForDir(repoRoot)
+				if project == "" {
+					project = filepath.Base(repoRoot)
+				}
+			} else {
+				project = sources.CanonicalProjectForDir(cwd)
+			}
+		case sources.IsUmbrellaRoot(cwd):
+			project = "*"
+		default:
+			project = sources.CanonicalProjectForDir(cwd)
+		}
+		if project == "" {
+			project = "*"
+		}
 	} else if !search.IsGlobalProject(strings.TrimSpace(project)) {
-		project = normalizeProjectName(project, cwd)
+		norm := normalizeProjectName(project, cwd)
+		if norm == "" {
+			return fmt.Errorf("remember: invalid or ephemeral --project %q (use --project '*' for global notes)", project)
+		}
+		project = norm
+	} else {
+		project = "*"
 	}
 	now := time.Now()
 	if err := checkCLIAccess(dir, "write", project); err != nil {
 		return err
 	}
 	if toRepo {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return err
+		if cwdErr != nil {
+			return cwdErr
 		}
 		repoRoot := sources.NotesRepoRoot(cwd)
 		masked, err := sources.AppendRepoNoteTagged(repoRoot, project, text, tags, now)

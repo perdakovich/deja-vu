@@ -208,8 +208,9 @@ var commands = map[string]command{
 		return endLineOnTerminal(os.Stdout, func(w io.Writer) error { return runStatusline(dir, os.Stdin, w) })
 	},
 	"stats":    runStats,
-	"remember": runRemember,
-	"promote":  func(dir string, rest []string) error { return runPromote(dir, rest, os.Stdout) },
+	"remember":   runRemember,
+	"promote":    func(dir string, rest []string) error { return runPromote(dir, rest, os.Stdout) },
+	"tidy-notes": runTidyNotes,
 	"rules":    runRules,
 	"repo":     runRepo,
 	"forget":   runForget,

@@ -130,21 +130,27 @@ func runPromote(dir string, args []string, stdout io.Writer) error {
 	if title == "" {
 		title = firstLine(text)
 	}
+	promoteProject := canonicalPromoteProject(s.Project)
+	if promoteProject != s.Project {
+		if cerr := checkCLIAccess(dir, "write", promoteProject); cerr != nil {
+			return cerr
+		}
+	}
 	if toRepo {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return err
+		cwd, gerr := os.Getwd()
+		if gerr != nil {
+			return gerr
 		}
 		repoRoot := sources.NotesRepoRoot(cwd)
-		masked, err := sources.AppendRepoPromotedSourced(repoRoot, s.Project, title, text, src, state, tags, s.Updated, time.Now())
-		if err != nil {
-			return notesWriteError(err)
+		masked, aerr := sources.AppendRepoPromotedSourced(repoRoot, promoteProject, title, text, src, state, tags, s.Updated, time.Now())
+		if aerr != nil {
+			return notesWriteError(aerr)
 		}
 		if masked > 0 {
 			fmt.Fprintf(os.Stderr, "deja: %d secret%s masked in .deja/notes.jsonl. pattern redaction is a floor — review before committing; rotate anything that leaked.\n", masked, pluralS(masked))
 		}
-	} else if err := sources.AppendPromotedSourced(s.Project, title, text, src, state, tags, s.Updated, time.Now()); err != nil {
-		return notesWriteError(err)
+	} else if aerr := sources.AppendPromotedSourced(promoteProject, title, text, src, state, tags, s.Updated, time.Now()); aerr != nil {
+		return notesWriteError(aerr)
 	}
 	// The note has to reach the index before the line below claims it outranks
 	// the transcript. `remember` has done this since it was written; promote
@@ -202,7 +208,7 @@ func runPromote(dir string, args []string, stdout io.Writer) error {
 	}
 	if state == "accepted" {
 		all := sources.LoadPromotedNotes()
-		me := sources.PromotedNote{Project: s.Project, Session: src, State: state, Title: title, Text: text, Tags: sources.NormalizeTags(tags)}
+		me := sources.PromotedNote{Project: promoteProject, Session: src, State: state, Title: title, Text: text, Tags: sources.NormalizeTags(tags)}
 		for _, c := range sources.ConflictingNotes(me, all) {
 			fmt.Fprintf(stdout, "conflict: another accepted note covers this ground — %q (from %s, %s). If one replaced the other: deja promote <id> --state superseded\n",
 				firstLine(c.Title+" "+c.Text), c.Session, c.At.Format("2006-01-02"))
@@ -510,4 +516,17 @@ func checkPromoteAllowed(dir, prefix string, s model.Session) error {
 		return fmt.Errorf("%s is in a project your exclude list covers — a note promoted from it is filtered out of recall too; `deja index --rebuild` drops the session, or remove the pattern to promote it", prefix)
 	}
 	return nil
+}
+
+func canonicalPromoteProject(raw string) string {
+	if canon := sources.CanonicalProjectName(raw); canon != "" {
+		return canon
+	}
+	if sources.IsGVFSPath(raw) || sources.IsEphemeralTempPath(raw) || sources.IsHomeOrEmptyProject(raw) {
+		return "*"
+	}
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		return trimmed
+	}
+	return "*"
 }

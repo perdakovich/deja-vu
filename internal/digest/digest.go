@@ -530,6 +530,9 @@ func ProjectNameCandidates(cwd string) []string {
 		add(filepath.Base(filepath.Dir(cwd)) + "/" + base)
 		add(base)
 	}
+	if canon := sources.CanonicalProjectForDir(cwd); canon != "" && canon != "*" {
+		add(canon)
+	}
 	// The same repo appears under every worktree's path; sessions recorded in
 	// one worktree belong to the project, not to that checkout. Each worktree
 	// root contributes its name forms so recall sees one project. Two
@@ -551,10 +554,10 @@ func ProjectNameCandidates(cwd string) []string {
 	return names
 }
 
-// isHomeOrRoot reports whether p is the filesystem root or the user's home
-// directory. Neither is a project: a session started in ~ or under a dotfiles
-// repo at ~ has no project in common with the next unrelated session run from
-// there (#5750).
+// isHomeOrRoot reports whether p is the filesystem root or an umbrella root
+// ($HOME without .git, or any path configured in DEJA_UMBRELLA_ROOTS).
+// Neither is a single project: sessions started there stay global/unscoped
+// instead of siloing under the home directory name (#5750).
 func isHomeOrRoot(p string) bool {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -564,19 +567,7 @@ func isHomeOrRoot(p string) bool {
 	if clean == "." || clean == "/" || clean == string(filepath.Separator) || filepath.Dir(clean) == clean {
 		return true
 	}
-	home := sources.Home()
-	if home == "" {
-		return false
-	}
-	if strings.EqualFold(clean, filepath.Clean(home)) {
-		return true
-	}
-	if r1, err1 := filepath.EvalSymlinks(clean); err1 == nil {
-		if r2, err2 := filepath.EvalSymlinks(home); err2 == nil && strings.EqualFold(r1, r2) {
-			return true
-		}
-	}
-	return false
+	return sources.IsUmbrellaRoot(clean)
 }
 
 // PrimaryProjectName is the first of ProjectNameCandidates, the one a caller
@@ -593,7 +584,11 @@ func ProjectLabel(cwd string) string {
 	if name, ok := sources.ProjectAliasFor(cwd); ok {
 		return name
 	}
-	return sources.CWDProjectName(projectRoot(cwd))
+	root := projectRoot(cwd)
+	if isHomeOrRoot(root) {
+		return ""
+	}
+	return sources.CWDProjectName(root)
 }
 
 // ProjectDirs returns the directory paths that identify the project at cwd:

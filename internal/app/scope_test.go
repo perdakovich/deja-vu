@@ -293,3 +293,79 @@ func TestScopeEdgeCases(t *testing.T) {
 		t.Fatalf("ResolveProjectInput(\"C:/work/sample\", \"\") names = %v, want work/sample and sample", names)
 	}
 }
+
+func TestUmbrellaRootAndCanonicalScopeMatching(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "alice")
+	beanp := filepath.Join(home, "Projects", "beanp")
+	extraUmbrella := filepath.Join(t.TempDir(), "ws-umbrella")
+	for _, d := range []string{home, beanp, extraUmbrella} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("DEJA_UMBRELLA_ROOTS", extraUmbrella)
+
+	// Standing in $HOME or an umbrella root resolves to global/unscoped.
+	for _, root := range []string{home, extraUmbrella} {
+		if names := ProjectNamesForDir(root); len(names) != 0 {
+			t.Errorf("ProjectNamesForDir(%q) = %v, want nil", root, names)
+		}
+		scope, err := ResolveQueryScope(QueryScopeInput{CWD: root})
+		if err != nil {
+			t.Fatalf("ResolveQueryScope(%q): %v", root, err)
+		}
+		if !scope.Global || len(scope.Projects) != 0 {
+			t.Errorf("ResolveQueryScope(%q) = %+v, want Global=true Projects=nil", root, scope)
+		}
+		if !scope.MatchesProject("beanp") || !scope.MatchesProject("*") {
+			t.Errorf("umbrella scope should match all projects: %+v", scope)
+		}
+	}
+
+	// Standing in a specific repo matches beanp, Projects/beanp, source/beanp, and global "*" notes.
+	repoScope, err := ResolveQueryScope(QueryScopeInput{CWD: beanp})
+	if err != nil {
+		t.Fatalf("ResolveQueryScope(beanp): %v", err)
+	}
+	if repoScope.Global {
+		t.Fatalf("repo scope unexpectedly Global: %+v", repoScope)
+	}
+	for _, match := range []string{"beanp", "Projects/beanp", "source/beanp", "*"} {
+		if !repoScope.MatchesProject(match) {
+			t.Errorf("repoScope(%+v) failed to match %q", repoScope.Projects, match)
+		}
+	}
+	if repoScope.MatchesProject("other-repo") {
+		t.Errorf("repoScope(%+v) unexpectedly matched other-repo", repoScope.Projects)
+	}
+
+	// Explicit --project Projects/beanp also matches bare "beanp" and "source/beanp".
+	explicitScope, err := ResolveQueryScope(QueryScopeInput{Project: "Projects/beanp"})
+	if err != nil {
+		t.Fatalf("ResolveQueryScope(Projects/beanp): %v", err)
+	}
+	for _, match := range []string{"beanp", "Projects/beanp", "source/beanp", "*"} {
+		if !explicitScope.MatchesProject(match) {
+			t.Errorf("explicitScope(%+v) failed to match %q", explicitScope.Projects, match)
+		}
+	}
+
+	// NormalizeProjectName collapses paths, parent/base, worktrees, and rejects GVFS/temp.
+	if got := NormalizeProjectName("Projects/beanp", ""); got != "beanp" {
+		t.Errorf("NormalizeProjectName(Projects/beanp) = %q, want beanp", got)
+	}
+	if got := NormalizeProjectName("source/homelab-infra", ""); got != "homelab-infra" {
+		t.Errorf("NormalizeProjectName(source/homelab-infra) = %q, want homelab-infra", got)
+	}
+	if got := NormalizeProjectName(home, ""); got != "*" {
+		t.Errorf("NormalizeProjectName($HOME) = %q, want *", got)
+	}
+	if got := NormalizeProjectName("/run/user/1000/gvfs/sftp:host=files.example", ""); got != "" {
+		t.Errorf("NormalizeProjectName(gvfs) = %q, want empty", got)
+	}
+	if got := NormalizeProjectName("/tmp/ai", ""); got != "" {
+		t.Errorf("NormalizeProjectName(/tmp/ai) = %q, want empty", got)
+	}
+}

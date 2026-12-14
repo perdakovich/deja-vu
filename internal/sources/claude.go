@@ -390,6 +390,12 @@ func claudeProjectName(dir string) string {
 // names ("deja-vu", not "deja/vu"). Falls back to the dash heuristic when the
 // path no longer exists (deleted projects, dirs imported from other machines).
 func decodeProjectBase(base string) string {
+	if IsGVFSPath(base) {
+		return ""
+	}
+	if repo, ok := decodeHomeWorktreeBase(base); ok {
+		return repo
+	}
 	if i := findEncodedWorktreeMarker(base); i > 0 {
 		base = base[:i]
 	}

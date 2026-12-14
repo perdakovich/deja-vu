@@ -81,16 +81,23 @@ func callMCPPromoteFor(dir string, raw json.RawMessage, clientName string) (stri
 		title = firstLine(noteText)
 	}
 
+	promoteProject := canonicalPromoteProject(s.Project)
+	if promoteProject != s.Project {
+		if err := checkMCPAccessAs(dir, clientName, "write", promoteProject); err != nil {
+			return "", err
+		}
+	}
+
 	if a.Repo {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return "", err
 		}
 		repoRoot := sources.NotesRepoRoot(cwd)
-		if _, err := sources.AppendRepoPromotedSourced(repoRoot, s.Project, title, noteText, src, state, a.Tags, s.Updated, time.Now()); err != nil {
+		if _, err := sources.AppendRepoPromotedSourced(repoRoot, promoteProject, title, noteText, src, state, a.Tags, s.Updated, time.Now()); err != nil {
 			return "", notesWriteError(err)
 		}
-	} else if err := sources.AppendPromotedSourced(s.Project, title, noteText, src, state, a.Tags, s.Updated, time.Now()); err != nil {
+	} else if err := sources.AppendPromotedSourced(promoteProject, title, noteText, src, state, a.Tags, s.Updated, time.Now()); err != nil {
 		return "", notesWriteError(err)
 	}
 	usage.RecordResult(dir, usage.KindRemember, len(noteText), 1, false)
@@ -99,7 +106,7 @@ func callMCPPromoteFor(dir string, raw json.RawMessage, clientName string) (stri
 	fmt.Fprintf(&b, "Promoted %s as %s: %s.", safeForStatusline(src, 200), state, search.SafeNote(title))
 	if state == "accepted" {
 		all := sources.LoadPromotedNotes()
-		me := sources.PromotedNote{Project: s.Project, Session: src, State: state, Title: title, Text: noteText, Tags: sources.NormalizeTags(a.Tags)}
+		me := sources.PromotedNote{Project: promoteProject, Session: src, State: state, Title: title, Text: noteText, Tags: sources.NormalizeTags(a.Tags)}
 		for _, c := range sources.ConflictingNotes(me, all) {
 			fmt.Fprintf(&b, "\nconflict: another accepted note covers this ground — %q (from %s). Supersede with mode=\"promote\" state=\"superseded\".",
 				firstLine(c.Title+" "+c.Text), c.Session)
