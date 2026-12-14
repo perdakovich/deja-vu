@@ -55,7 +55,7 @@ func RerankAndFuse(ctx context.Context, dir string, hits []search.Hit, o search.
 	}
 	var extra []search.Hit
 	if dir != "" {
-		semHits, _ := semanticHitsForQuery(dir, o, sidecar, q)
+		semHits, _ := semanticHitsForQueryWithMode(dir, o, sidecar, q, false)
 		lexKeys := make(map[string]bool, len(hits))
 		for _, h := range hits {
 			lexKeys[h.Session.Key()] = true
@@ -405,6 +405,13 @@ func fuseHybridScored(hits, extra []search.Hit, bg background, cosines map[strin
 	}
 	// Symmetric [0, 1] convex combination (Bruch et al., ACM TOIS 2023).
 	fused := func(p, e float64) float64 { return (p + e) / 2 }
+	hasCodingLex := false
+	for _, h := range hits {
+		if !isWebChatHarness(h.Session.Harness) {
+			hasCodingLex = true
+			break
+		}
+	}
 	type scored struct {
 		hit   search.Hit
 		score float64
@@ -419,7 +426,11 @@ func fuseHybridScored(hits, extra []search.Hit, bg background, cosines map[strin
 		} else if cohortN > 0 {
 			e = min(p, cohort)
 		}
-		all = append(all, scored{h, fused(p, e), i})
+		sc := fused(p, e)
+		if isDelegationBoilerplateHit(h) {
+			sc *= 0.85
+		}
+		all = append(all, scored{h, sc, i})
 	}
 	for i, h := range extra {
 		ea := extraAdj[i]
@@ -428,6 +439,12 @@ func fuseHybridScored(hits, extra []search.Hit, bg background, cosines map[strin
 		if bg.sigma > 0 && bg.tau >= 2.0 && ea.zAdj >= 1.25*bg.tau {
 			rescueLift := 0.20 * min(max((ea.zAdj-1.25*bg.tau)/(0.25*bg.tau), 0), 1.0) * e
 			score += rescueLift
+		}
+		if hasCodingLex && isWebChatHarness(h.Session.Harness) {
+			score *= 0.85
+		}
+		if isDelegationBoilerplateHit(h) {
+			score *= 0.85
 		}
 		all = append(all, scored{h, score, len(hits) + i})
 	}
@@ -574,6 +591,92 @@ func hasInnerCamelCase(tok string) bool {
 		}
 	}
 	return false
+}
+
+func isWebChatHarness(h string) bool {
+	return h == "ai-mode" || h == "gemini-web"
+}
+
+func isDelegationBoilerplateHit(h search.Hit) bool {
+	if h.Session.Harness == notesHarness {
+		return false
+	}
+	if search.IsDelegationBoilerplate(h.Session.Title) {
+		return true
+	}
+	if len(h.Snippets) == 0 {
+		return false
+	}
+	for _, sn := range h.Snippets {
+		if !search.IsDelegationBoilerplate(sn) {
+			return false
+		}
+	}
+	return true
+}
+
+// isCodeOrIdentifierQuery reports whether q names a concrete code identifier,
+// path, flag, quoted phrase, or hyphenated technical slug (such as
+// "manifest-immich", "b450-bios", "--max-tokens", "internal/foo.go").
+// Ordinary natural-language / cross-lingual / Cyrillic conceptual paraphrases
+// return false so semantic-only paraphrase recall stays untouched.
+func isCodeOrIdentifierQuery(q string) bool {
+	if namesSomethingConcrete(q) {
+		return true
+	}
+	for _, raw := range strings.Fields(q) {
+		tok := strings.Trim(raw, `"'()[]{}.,:;!?`)
+		if tok == "" {
+			continue
+		}
+		if search.SymbolShaped(tok) && strings.ContainsFunc(tok, unicode.IsLetter) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	codeIdentifierTailOnset = 1.25
+	webChatTailOnset        = 1.40
+	codeIdentifierFloorBump = 0.08
+	webChatFloorBump        = 0.12
+	maxRaisedSemanticFloor  = 0.85
+)
+
+// semanticFloorsForQuery computes the acceptance floors for coding sessions vs
+// web-chat sessions (ai-mode / gemini-web). Conceptual & cross-lingual prose
+// queries keep the exact baseFloor for coding sessions; during 0-lexical
+// fallback (zeroLex=true) on concrete code/identifier queries, coding sessions
+// require a stricter tail threshold and unrequested web-chat hallucinations are
+// suppressed. During hybrid fusion (zeroLex=false), coding sessions keep
+// baseFloor while web-chat noise remains gated.
+func semanticFloorsForQuery(o search.Options, baseFloor float64, bg background, useEB, zeroLex bool) (codingFloor, webChatFloor float64, blockWebChat bool) {
+	codingFloor = baseFloor
+	webChatFloor = baseFloor
+	hasEB := useEB && bg.sigma > 0 && bg.tau > 0
+	if isCodeOrIdentifierQuery(o.Query) {
+		if zeroLex {
+			if hasEB {
+				codingFloor = bg.med + codeIdentifierTailOnset*bg.tau*bg.sigma
+			} else {
+				codingFloor = min(baseFloor+codeIdentifierFloorBump, maxRaisedSemanticFloor)
+			}
+		}
+		webChatFloor = codingFloor
+		if o.Harness == "" {
+			blockWebChat = true
+		}
+		return codingFloor, webChatFloor, blockWebChat
+	}
+	if o.Harness == "" {
+		if hasEB {
+			webChatFloor = bg.med + webChatTailOnset*bg.tau*bg.sigma
+		} else {
+			webChatFloor = min(baseFloor+webChatFloorBump, maxRaisedSemanticFloor)
+		}
+	}
+	return codingFloor, webChatFloor, false
 }
 
 var errBadQueryVector = &queryVectorError{}

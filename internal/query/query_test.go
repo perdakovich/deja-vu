@@ -204,3 +204,136 @@ func MatchesQuery(text, q string) bool {
 	terms, phrases := QueryParts(q)
 	return MatchesParts(text, terms, phrases, nil)
 }
+
+func TestORClausesParsingAndSafety(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "simple_two_terms",
+			in:   "foo OR bar",
+			want: []string{"foo", "bar"},
+		},
+		{
+			name: "quoted_phrases",
+			in:   `"StoreRead" OR "ExcludedHarnesses"`,
+			want: []string{`"StoreRead"`, `"ExcludedHarnesses"`},
+		},
+		{
+			name: "multi_word_clauses",
+			in:   `term1 OR term2 commonTerm`,
+			want: []string{"term1", "term2 commonTerm"},
+		},
+		{
+			name: "three_clauses",
+			in:   `alpha OR beta OR gamma`,
+			want: []string{"alpha", "beta", "gamma"},
+		},
+		{
+			name: "paren_group_distribution",
+			in:   `(StoreRead OR ExcludedHarnesses) policy`,
+			want: []string{"StoreRead policy", "ExcludedHarnesses policy"},
+		},
+		{
+			name: "trailing_paren_group",
+			in:   `policy (StoreRead OR ExcludedHarnesses)`,
+			want: []string{"policy StoreRead", "policy ExcludedHarnesses"},
+		},
+		{
+			name: "apostrophes_not_quotes",
+			in:   `user's OR admin's`,
+			want: []string{"user's", "admin's"},
+		},
+		{
+			name: "lowercase_or_in_prose_not_split",
+			in:   `yes or no`,
+			want: nil,
+		},
+		{
+			name: "mixed_case_Or_not_split",
+			in:   `foo Or bar`,
+			want: nil,
+		},
+		{
+			name: "quoted_OR_not_split",
+			in:   `"foo OR bar"`,
+			want: nil,
+		},
+		{
+			name: "single_quoted_OR_not_split",
+			in:   `'foo OR bar'`,
+			want: nil,
+		},
+		{
+			name: "backtick_OR_not_split",
+			in:   "`foo OR bar`",
+			want: nil,
+		},
+		{
+			name: "word_containing_OR_not_split",
+			in:   `ORDER BY created`,
+			want: nil,
+		},
+		{
+			name: "leading_OR_only_one_clause",
+			in:   `OR foo`,
+			want: nil,
+		},
+		{
+			name: "trailing_OR_only_one_clause",
+			in:   `foo OR`,
+			want: nil,
+		},
+		{
+			name: "duplicate_clauses_collapsed",
+			in:   `StoreRead OR storeread`,
+			want: nil,
+		},
+		{
+			name: "stopword_only_branch_dropped",
+			in:   `StoreRead OR the`,
+			want: nil,
+		},
+		{
+			name: "unclosed_quote_falls_back",
+			in:   `foo OR "bar`,
+			want: nil,
+		},
+		{
+			name: "capped_at_maxORClauses",
+			in:   `c1 OR c2 OR c3 OR c4 OR c5 OR c6 OR c7 OR c8 OR c9 OR c10`,
+			want: []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SplitORClauses(tc.in)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("SplitORClauses(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+			wantDisj := len(tc.want) >= 2
+			if IsDisjunction(tc.in) != wantDisj {
+				t.Errorf("IsDisjunction(%q) = %v, want %v", tc.in, IsDisjunction(tc.in), wantDisj)
+			}
+		})
+	}
+}
+
+func TestMatchesClauses(t *testing.T) {
+	clauses := ORClauses(`"StoreRead" OR "ExcludedHarnesses"`)
+	if len(clauses) != 2 {
+		t.Fatalf("len(clauses) = %d, want 2", len(clauses))
+	}
+	if !MatchesClauses("calling StoreRead on snapshot", clauses, nil) {
+		t.Error("expected first clause to match")
+	}
+	if !MatchesClauses("respecting ExcludedHarnesses config", clauses, nil) {
+		t.Error("expected second clause to match")
+	}
+	if MatchesClauses("completely unrelated text", clauses, nil) {
+		t.Error("unrelated text should not match")
+	}
+}

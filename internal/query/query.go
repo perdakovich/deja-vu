@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 var stopWords = map[string]bool{
@@ -256,6 +257,360 @@ const (
 	// snippet, not re-scored against the paste's words.
 	TierError = "error"
 )
+
+// Clause is one conjunctive branch of a boolean OR query.
+type Clause struct {
+	Raw     string
+	Terms   []string
+	Phrases []string
+}
+
+const maxORClauses = 8
+
+// IsDisjunction reports whether q contains an explicit uppercase OR disjunction
+// separating at least two distinct searchable clauses.
+func IsDisjunction(q string) bool {
+	return len(ORClauses(q)) >= 2
+}
+
+// SplitORClauses returns the raw text of each conjunctive clause when q
+// contains an explicit uppercase OR disjunction separating >= 2 distinct
+// searchable clauses, or nil when q should be evaluated as a single conjunctive
+// query. Lowercase "or" in prose and OR inside quotes are never split.
+func SplitORClauses(q string) []string {
+	clauses := ORClauses(q)
+	if len(clauses) < 2 {
+		return nil
+	}
+	out := make([]string, len(clauses))
+	for i, c := range clauses {
+		out[i] = c.Raw
+	}
+	return out
+}
+
+// ORClauses parses an explicit uppercase OR disjunction (outside quotes) into
+// up to maxORClauses distinct conjunctive clauses, also expanding single-level
+// balanced parenthesized disjunctions such as "(foo OR bar) baz".
+//
+// Returns nil when q has fewer than two distinct content-bearing clauses (for
+// example lowercase "or" prose, quoted "A OR B", or dangling leading/trailing OR).
+func ORClauses(q string) []Clause {
+	if !strings.Contains(q, "OR") {
+		return nil
+	}
+	rawBranches, ok := splitTopLevelOR(q)
+	if !ok {
+		return nil
+	}
+	var expanded []string
+	for _, br := range rawBranches {
+		br = strings.TrimSpace(br)
+		if br == "" {
+			continue
+		}
+		parts, pok := expandParenOR(br, maxORClauses-len(expanded))
+		if !pok {
+			return nil
+		}
+		expanded = append(expanded, parts...)
+		if len(expanded) >= maxORClauses {
+			expanded = expanded[:maxORClauses]
+			break
+		}
+	}
+	if len(expanded) < 2 {
+		return nil
+	}
+	seen := make(map[string]bool, len(expanded))
+	out := make([]Clause, 0, len(expanded))
+	for _, raw := range expanded {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		terms, phrases := QueryParts(raw)
+		if !clauseHasContent(terms, phrases) {
+			continue
+		}
+		key := clauseCanonicalKey(terms, phrases)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, Clause{Raw: raw, Terms: terms, Phrases: phrases})
+		if len(out) >= maxORClauses {
+			break
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
+}
+
+func clauseHasContent(terms, phrases []string) bool {
+	if len(phrases) > 0 {
+		return true
+	}
+	for _, t := range terms {
+		if !stopWords[t] {
+			return true
+		}
+	}
+	return false
+}
+
+func clauseCanonicalKey(terms, phrases []string) string {
+	var b strings.Builder
+	for i, t := range terms {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		b.WriteString(t)
+	}
+	b.WriteByte('\x01')
+	for i, p := range phrases {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		b.WriteString(p)
+	}
+	return b.String()
+}
+
+type orLexToken struct {
+	raw      string
+	isOR     bool
+	isGroup  bool
+	branches []string
+}
+
+func scanORTokens(s string, allowGroups bool) ([]orLexToken, bool) {
+	var out []orLexToken
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n {
+			r, w := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += w
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		ch := s[i]
+		if ch == '"' || ch == '\'' || ch == '`' {
+			end, closed := scanORQuoted(s, i, ch)
+			if !closed {
+				return nil, false
+			}
+			out = append(out, orLexToken{raw: s[start:end]})
+			i = end
+			continue
+		}
+		if allowGroups && ch == '(' {
+			if end, inner, ok := scanORParenGroup(s, i); ok {
+				sub, sok := splitTopLevelORFlat(inner)
+				if sok && len(sub) >= 2 {
+					out = append(out, orLexToken{raw: s[start:end], isGroup: true, branches: sub})
+					i = end
+					continue
+				}
+			}
+		}
+		for i < n {
+			r, w := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			if w == 1 && (s[i] == '"' || s[i] == '`') {
+				end, closed := scanORQuoted(s, i, s[i])
+				if !closed {
+					return nil, false
+				}
+				i = end
+				continue
+			}
+			i += w
+		}
+		tok := s[start:i]
+		out = append(out, orLexToken{raw: tok, isOR: tok == "OR"})
+	}
+	return out, true
+}
+
+func scanORQuoted(s string, start int, quote byte) (int, bool) {
+	n := len(s)
+	for i := start + 1; i < n; i++ {
+		if quote != '`' && s[i] == '\\' && i+1 < n {
+			i++
+			continue
+		}
+		if s[i] == quote {
+			return i + 1, true
+		}
+	}
+	return n, false
+}
+
+// scanORParenGroup matches a single-level balanced (...) token that starts at
+// start and ends at whitespace or end-of-string.
+func scanORParenGroup(s string, start int) (int, string, bool) {
+	n := len(s)
+	if start >= n || s[start] != '(' {
+		return 0, "", false
+	}
+	i := start + 1
+	for i < n {
+		c := s[i]
+		if c == '(' {
+			// Nested parens: leave literal rather than misparsing code.
+			return 0, "", false
+		}
+		if c == '"' || c == '`' || (c == '\'' && (i == start+1 || isSpaceBefore(s, i))) {
+			end, closed := scanORQuoted(s, i, c)
+			if !closed {
+				return 0, "", false
+			}
+			i = end
+			continue
+		}
+		if c == ')' {
+			end := i + 1
+			if end < n {
+				r, _ := utf8.DecodeRuneInString(s[end:])
+				if !unicode.IsSpace(r) {
+					return 0, "", false
+				}
+			}
+			return end, s[start+1 : i], true
+		}
+		i++
+	}
+	return 0, "", false
+}
+
+func isSpaceBefore(s string, idx int) bool {
+	if idx <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:idx])
+	return unicode.IsSpace(r)
+}
+
+func splitTopLevelOR(s string) ([]string, bool) {
+	toks, ok := scanORTokens(s, true)
+	if !ok {
+		return nil, false
+	}
+	return joinORBranches(toks), true
+}
+
+func splitTopLevelORFlat(s string) ([]string, bool) {
+	toks, ok := scanORTokens(s, false)
+	if !ok {
+		return nil, false
+	}
+	branches := joinORBranches(toks)
+	nonEmpty := make([]string, 0, len(branches))
+	for _, b := range branches {
+		if t := strings.TrimSpace(b); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	return nonEmpty, true
+}
+
+func joinORBranches(toks []orLexToken) []string {
+	var branches []string
+	var cur []string
+	for _, tok := range toks {
+		if tok.isOR {
+			if len(cur) > 0 {
+				branches = append(branches, strings.Join(cur, " "))
+				cur = cur[:0]
+			}
+			continue
+		}
+		cur = append(cur, tok.raw)
+	}
+	if len(cur) > 0 {
+		branches = append(branches, strings.Join(cur, " "))
+	}
+	return branches
+}
+
+func expandParenOR(branch string, limit int) ([]string, bool) {
+	if limit <= 0 {
+		return nil, true
+	}
+	if !strings.ContainsRune(branch, '(') || !strings.Contains(branch, "OR") {
+		return []string{branch}, true
+	}
+	toks, ok := scanORTokens(branch, true)
+	if !ok {
+		return nil, false
+	}
+	hasGroup := false
+	for _, tok := range toks {
+		if tok.isGroup {
+			hasGroup = true
+			break
+		}
+	}
+	if !hasGroup {
+		return []string{branch}, true
+	}
+	acc := [][]string{{}}
+	for _, tok := range toks {
+		if !tok.isGroup {
+			for i := range acc {
+				acc[i] = append(acc[i], tok.raw)
+			}
+			continue
+		}
+		next := make([][]string, 0, min(len(acc)*len(tok.branches), limit))
+		for _, base := range acc {
+			for _, alt := range tok.branches {
+				if len(next) >= limit {
+					break
+				}
+				cp := make([]string, len(base)+1)
+				copy(cp, base)
+				cp[len(base)] = alt
+				next = append(next, cp)
+			}
+			if len(next) >= limit {
+				break
+			}
+		}
+		acc = next
+	}
+	out := make([]string, 0, len(acc))
+	for _, parts := range acc {
+		out = append(out, strings.Join(parts, " "))
+	}
+	return out, true
+}
+
+// MatchesClauses reports whether text matches at least one clause in clauses.
+func MatchesClauses(text string, clauses []Clause, variants map[string][]string) bool {
+	return MatchesLoweredClauses(Lower(text), clauses, variants)
+}
+
+// MatchesLoweredClauses is MatchesClauses for already-lowered text.
+func MatchesLoweredClauses(low string, clauses []Clause, variants map[string][]string) bool {
+	for _, c := range clauses {
+		if MatchesLowered(low, c.Terms, c.Phrases, variants) {
+			return true
+		}
+	}
+	return false
+}
 
 // QueryParts separates ordinary terms from quoted phrases without changing
 // the query syntax used by callers.

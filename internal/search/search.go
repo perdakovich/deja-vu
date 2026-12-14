@@ -236,6 +236,162 @@ func runScored(ss []model.Session, o Options) ([]Hit, error) {
 }
 
 func runScoredWithCorpus(ss []model.Session, o Options, explicitStats *CorpusStats) ([]Hit, error) {
+	if !o.Regex {
+		if clauses := query.ORClauses(o.Query); len(clauses) >= 2 {
+			return runScoredDisjunction(ss, o, clauses, explicitStats)
+		}
+	}
+	return runScoredSingleClause(ss, o, explicitStats)
+}
+
+// MergeDisjunctionHits unions ranked hits from multiple OR clauses, keeping
+// each session's strongest clause score plus a bounded multi-clause bonus,
+// summing match counts, and merging up to 3 unique excerpts.
+func MergeDisjunctionHits(clauseHits [][]Hit, o Options) []Hit {
+	type mergedEntry struct {
+		hit            Hit
+		baseScore      float64
+		otherScoreSum  float64
+		bestTierRank   int
+		matchedClauses int
+	}
+	tierRank := func(tier string, strict bool) int {
+		if strict {
+			return 4
+		}
+		switch tier {
+		case TierExact:
+			return 4
+		case TierError:
+			return 3
+		case TierStemmed:
+			return 2
+		case TierClose:
+			return 1
+		default:
+			return 0
+		}
+	}
+	byKey := make(map[string]*mergedEntry)
+	order := make([]string, 0)
+	for _, chits := range clauseHits {
+		for _, h := range chits {
+			k := h.Session.Key()
+			rank := tierRank(h.Tier, h.Strict)
+			ex, ok := byKey[k]
+			if !ok {
+				cp := cloneHitForRollup(h)
+				byKey[k] = &mergedEntry{
+					hit:            cp,
+					baseScore:      h.Score,
+					bestTierRank:   rank,
+					matchedClauses: 1,
+				}
+				order = append(order, k)
+				continue
+			}
+			ex.matchedClauses++
+			ex.hit.Count += h.Count
+			if h.Strict {
+				ex.hit.Strict = true
+			}
+			better := rank > ex.bestTierRank || (rank == ex.bestTierRank && h.Score > ex.baseScore)
+			if better {
+				ex.otherScoreSum += ex.baseScore
+				ex.baseScore = h.Score
+				ex.bestTierRank = rank
+				ex.hit.Tier = h.Tier
+				ex.hit.TierDetail = h.TierDetail
+				if h.LexRaw > ex.hit.LexRaw {
+					ex.hit.LexRaw = h.LexRaw
+				}
+				if h.LexCov > ex.hit.LexCov {
+					ex.hit.LexCov = h.LexCov
+				}
+				// Prefer the stronger clause's excerpts first, preserving others.
+				prevSnips := ex.hit.Snippets
+				prevQuoted := ex.hit.quoted
+				prevTexts := ex.hit.snipTexts
+				ex.hit.Snippets = append([]string(nil), h.Snippets...)
+				ex.hit.quoted = append([]string(nil), h.quoted...)
+				ex.hit.snipTexts = append([]string(nil), h.snipTexts...)
+				appendUniqueHitExcerpts(&ex.hit, prevSnips, prevQuoted, prevTexts)
+			} else {
+				ex.otherScoreSum += h.Score
+				appendUniqueHitExcerpts(&ex.hit, h.Snippets, h.quoted, h.snipTexts)
+			}
+			for _, mi := range h.matched {
+				if !slices.Contains(ex.hit.matched, mi) {
+					ex.hit.matched = append(ex.hit.matched, mi)
+				}
+			}
+		}
+	}
+	out := make([]Hit, 0, len(order))
+	for _, k := range order {
+		e := byKey[k]
+		score := e.baseScore
+		if e.otherScoreSum > 0 && e.baseScore > 0 {
+			bonus := min(0.35*e.baseScore, 0.15*e.otherScoreSum)
+			score += bonus
+			if e.hit.LexRaw > 0 {
+				e.hit.LexRaw += bonus
+			}
+		}
+		e.hit.Score = score
+		out = append(out, e.hit)
+	}
+	sortHits(out)
+	liftNotesAboveTheirSource(out)
+	renderSnippets(out, o, earlierAttemptWindow)
+	markEarlierAttemptsAt(out, o.Clock())
+	return out
+}
+
+func appendUniqueHitExcerpts(dst *Hit, snips, quoted, texts []string) {
+	for i, sn := range snips {
+		if len(dst.Snippets)+len(dst.snipTexts) >= 3 {
+			break
+		}
+		if sn == "" || slices.Contains(dst.Snippets, sn) {
+			continue
+		}
+		dst.Snippets = append(dst.Snippets, sn)
+		if i < len(quoted) {
+			dst.quoted = append(dst.quoted, quoted[i])
+		}
+	}
+	for _, raw := range texts {
+		if len(dst.Snippets)+len(dst.snipTexts) >= 3 {
+			break
+		}
+		if raw == "" || slices.Contains(dst.snipTexts, raw) || slices.Contains(dst.quoted, raw) {
+			continue
+		}
+		dst.snipTexts = append(dst.snipTexts, raw)
+	}
+}
+
+func runScoredDisjunction(ss []model.Session, o Options, clauses []query.Clause, explicitStats *CorpusStats) ([]Hit, error) {
+	perClause := make([][]Hit, 0, len(clauses))
+	for _, cl := range clauses {
+		co := o
+		co.Query = cl.Raw
+		chits, err := runScoredSingleClause(ss, co, explicitStats)
+		if err != nil {
+			return nil, err
+		}
+		if len(chits) > 0 {
+			perClause = append(perClause, chits)
+		}
+	}
+	if len(perClause) == 0 {
+		return nil, nil
+	}
+	return MergeDisjunctionHits(perClause, o), nil
+}
+
+func runScoredSingleClause(ss []model.Session, o Options, explicitStats *CorpusStats) ([]Hit, error) {
 	var re *regexp.Regexp
 	qtoks, phrases := QueryParts(o.Query)
 	// Cross-script CJK: prepared once, used only when a raw match scores zero.
@@ -416,9 +572,12 @@ func runScoredWithCorpus(ss []model.Session, o Options, explicitStats *CorpusSta
 	}
 	hits := scoreBM25AtWithUtility(documents, scoreDF, scoreCorpusDocs, scoreAvgLength, len(qtoks), o.RecallWorn, o.RecallUtility, now)
 	// markEarlierAttempts reads the quoted text of the top 50, so those are
-	// rendered here; everything below them waits for the cap.
+	// rendered here; everything below them waits for the cap. Archival and
+	// regex queries bypass ViewAsOf promotion, so leave their hits unmarked.
 	renderSnippets(hits, o, earlierAttemptWindow)
-	markEarlierAttemptsAt(hits, now)
+	if !o.Regex && !IsArchivalQuery(o.Query) {
+		markEarlierAttemptsAt(hits, now)
+	}
 	return hits, nil
 }
 
@@ -538,10 +697,10 @@ func (sq scoredQuery) scanOneMessage(doc *bm25Document, mi int, m model.Message,
 		prev = make([]int, len(scoreToks))
 	}
 	copy(prev, doc.termCount)
-	// Pasted Markdown reports and advisor-LLM document walls inside role:"user"
-	// must not inherit userRoleBoost or humanTurnPrior; short typed human turns
-	// in the same session still count into userCount normally.
-	countAsUser := m.Role == "user" && doc.hit.Session.Harness != notesHarness && !isPastedUserDocument(text)
+	// Pasted Markdown reports, advisor-LLM document walls, and raw subagent/
+	// delegation meta-wrappers inside role:"user" must not inherit userRoleBoost
+	// or humanTurnPrior; short typed human turns still count into userCount.
+	countAsUser := m.Role == "user" && doc.hit.Session.Harness != notesHarness && !isPastedUserDocument(text) && !IsDelegationBoilerplate(text)
 	var stackPrevUser [16]int
 	var prevUser []int
 	if countAsUser && !doc.hasUserCorrection && c == 0 && re == nil && len(phrases) == 0 && len(scoreToks) >= 3 {
@@ -899,6 +1058,12 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 			if b.Session.Harness == notesHarness {
 				continue
 			}
+			// A lower-authority session (synthetic artifact/swarm or orphan subagent)
+			// must never mark a human conversation as superseded, because
+			// HumanFirstRank demotes it back below the human conversation.
+			if humanFirstBucket(b.Session) > humanFirstBucket(a.Session) {
+				continue
+			}
 			if (isWebChatHarness(a.Session.Harness) || isWebChatHarness(b.Session.Harness)) && a.Session.ID != b.Session.ID {
 				continue
 			}
@@ -922,7 +1087,7 @@ func markEarlierAttemptsAt(hits []Hit, now time.Time) {
 				continue
 			}
 			ov := snippetOverlap(sets[i], sets[j])
-			if ov < 0.6 && !(ov > 0 && sharedTouchedTarget(a.Session, b.Session)) {
+			if ov < 0.6 && !(ov >= 0.15 && sharedTouchedTarget(a.Session, b.Session)) {
 				continue
 			}
 			// Pick the latest valid superseder so a three-step chain

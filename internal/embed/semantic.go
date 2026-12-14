@@ -44,6 +44,10 @@ func SemanticSearch(ctx context.Context, dir string, o search.Options, sidecar S
 }
 
 func semanticHitsForQuery(dir string, o search.Options, sidecar Sidecar, query []float32) ([]search.Hit, error) {
+	return semanticHitsForQueryWithMode(dir, o, sidecar, query, true)
+}
+
+func semanticHitsForQueryWithMode(dir string, o search.Options, sidecar Sidecar, query []float32, zeroLex bool) ([]search.Hit, error) {
 	if Stale(dir, sidecar) {
 		return nil, nil
 	}
@@ -60,11 +64,11 @@ func semanticHitsForQuery(dir string, o search.Options, sidecar Sidecar, query [
 		return nil, err
 	}
 	if sameLayout(sidecar.Generation, gen) && o.Role == "" {
-		if hits, ok, oerr := semanticHitsByOffset(dir, o, sidecar, query, byKey); ok || oerr != nil {
+		if hits, ok, oerr := semanticHitsByOffset(dir, o, sidecar, query, byKey, zeroLex); ok || oerr != nil {
 			return hits, oerr
 		}
 	}
-	return semanticHitsViaCatalog(dir, gen, o, sidecar, query, byKey)
+	return semanticHitsViaCatalog(dir, gen, o, sidecar, query, byKey, zeroLex)
 }
 
 // identEntry is a 24-byte pointer-free (GC noscan) record locator streamed via
@@ -284,13 +288,13 @@ func (c *identCatalog) findMeta(v Vector, layout bool) (offset int64, role strin
 	return e.offset, c.roles[e.roleID], true
 }
 
-func semanticHitsViaCatalog(dir, gen string, o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+func semanticHitsViaCatalog(dir, gen string, o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session, zeroLex bool) ([]search.Hit, error) {
 	cat, err := loadIdentCatalog(dir, gen, sidecar.Version)
 	if err != nil {
 		return nil, err
 	}
 	layout := sameLayout(sidecar.Generation, gen)
-	out, best, heldNotes, floor := rankVectors(o, sidecar, query, byKey, func(v Vector) (index.Record, bool) {
+	out, best, heldNotes, floor := rankVectors(o, sidecar, query, byKey, zeroLex, func(v Vector) (index.Record, bool) {
 		_, role, ok := cat.findMeta(v, layout)
 		if !ok {
 			return index.Record{}, false
@@ -330,8 +334,8 @@ func semanticHitsViaCatalog(dir, gen string, o search.Options, sidecar Sidecar, 
 	return out, nil
 }
 
-func semanticHitsByOffset(dir string, o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, bool, error) {
-	out, best, heldNotes, floor := rankVectors(o, sidecar, query, byKey, nil)
+func semanticHitsByOffset(dir string, o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session, zeroLex bool) ([]search.Hit, bool, error) {
+	out, best, heldNotes, floor := rankVectors(o, sidecar, query, byKey, zeroLex, nil)
 	offsets := make([]int64, 0, len(out))
 	for _, hit := range out {
 		offsets = append(offsets, hitMatch(hit, best, heldNotes, floor).vector.Offset)
@@ -387,7 +391,7 @@ func effectiveSemanticFloor(modelName string, candidates map[string]match) float
 	return effectiveSemanticFloorFromScores(modelName, scores)
 }
 
-func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session, find func(Vector) (index.Record, bool)) ([]search.Hit, map[string]match, map[string]match, float64) {
+func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[string]model.Session, zeroLex bool, find func(Vector) (index.Record, bool)) ([]search.Hit, map[string]match, map[string]match, float64) {
 	candidates := make(map[string]match)
 	var zeroHash [16]byte
 	seenByKey := make(map[string]map[[16]byte]struct{})
@@ -439,14 +443,26 @@ func rankVectors(o search.Options, sidecar Sidecar, query []float32, byKey map[s
 			candidates[key] = m
 		}
 	}
-	return finalizeSemanticRank(o, candidates, floor)
+	codingFloor, webChatFloor, blockWebChat := semanticFloorsForQuery(o, floor, bg, useEB, zeroLex)
+	return finalizeSemanticRankWithPolicy(o, candidates, codingFloor, webChatFloor, blockWebChat)
 }
 
 func finalizeSemanticRank(o search.Options, candidates map[string]match, floor float64) ([]search.Hit, map[string]match, map[string]match, float64) {
+	return finalizeSemanticRankWithPolicy(o, candidates, floor, floor, false)
+}
+
+func finalizeSemanticRankWithPolicy(o search.Options, candidates map[string]match, floor, webChatFloor float64, blockWebChat bool) ([]search.Hit, map[string]match, map[string]match, float64) {
 	best := make(map[string]match)
 	heldNotes := make(map[string]match)
 	for key, m := range candidates {
-		if m.score < floor {
+		candFloor := floor
+		if isWebChatHarness(m.session.Harness) && o.Harness == "" {
+			if blockWebChat {
+				continue
+			}
+			candFloor = webChatFloor
+		}
+		if m.score < candFloor {
 			// A promoted note is held rather than dropped. It is one distilled
 			// line where its transcript is a whole session, so it is often
 			// worded further from the query than the source it was made from —

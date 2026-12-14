@@ -1038,11 +1038,189 @@ func recallRankWithLive(dir, q string, o search.Options, live map[string]bool, l
 }
 
 func recallRankWithLiveForClient(dir, q string, o search.Options, live map[string]bool, liveKnown bool, clientName string) (index.SearchResult, search.Options, []search.Hit, int, error) {
+	if !o.Regex {
+		if clauses := query.ORClauses(o.Query); len(clauses) >= 2 {
+			return recallRankDisjunctionWithLiveForClient(dir, o, clauses, live, liveKnown, clientName)
+		}
+	}
 	result, err := recallSearch(dir, o, mcpProgress())
 	if err != nil {
 		return index.SearchResult{}, o, nil, 0, err
 	}
 	return recallRankFromWithLiveForClient(dir, q, o, result, live, liveKnown, clientName)
+}
+
+func recallRankDisjunctionWithLiveForClient(dir string, o search.Options, clauses []query.Clause, live map[string]bool, liveKnown bool, clientName string) (index.SearchResult, search.Options, []search.Hit, int, error) {
+	type clauseOutcome struct {
+		result index.SearchResult
+		hits   []search.Hit
+		strong bool
+	}
+	outcomes := make([]clauseOutcome, 0, len(clauses))
+	hasStrong := false
+	for _, cl := range clauses {
+		co := o
+		co.Query = cl.Raw
+		co.FellThrough = 0
+		res, err := recallSearch(dir, co, mcpProgress())
+		if err != nil {
+			return index.SearchResult{}, o, nil, 0, err
+		}
+		ss := app.WithoutScopedSessions(res.Sessions, res.Unread)
+		if liveKnown {
+			ss = withoutExcludedSessions(ss, live)
+		} else {
+			ss = withoutLiveSessions(dir, ss)
+		}
+		app.ApplySearchResult(&co, searchLadderInput(res))
+		var chits []search.Hit
+		if res.Tier == search.TierError {
+			chits = search.ErrorHits(ss, co.Query)
+		} else if res.Tier == search.TierRelevance {
+			chits = markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(cl.Raw, res), res.TermIDF), res)
+		} else {
+			var runErr error
+			chits, runErr = search.Run(ss, co)
+			if runErr != nil {
+				return index.SearchResult{}, o, nil, 0, runErr
+			}
+		}
+		// Render top clause snippets with the matching clause's query so each
+		// excerpt centres on the branch that actually matched.
+		search.RenderSnippets(chits, co, 50)
+		strong := res.Tier != search.TierRelevance && len(chits) > 0
+		if strong {
+			hasStrong = true
+		}
+		outcomes = append(outcomes, clauseOutcome{result: res, hits: chits, strong: strong})
+	}
+
+	tierPriority := func(tier string) int {
+		switch tier {
+		case search.TierExact:
+			return 4
+		case search.TierError:
+			return 3
+		case search.TierStemmed:
+			return 2
+		case search.TierClose:
+			return 1
+		default:
+			return 0
+		}
+	}
+
+	var contributingHits [][]search.Hit
+	mergedRes := index.SearchResult{Tier: search.TierRelevance}
+	bestTierPri := -1
+	sessByKey := make(map[string]int)
+	var mergedSessions []model.Session
+	var unreadTotal, unreadWithheld int
+	unreadEstimated := false
+	anyUnread := false
+	allScopeWhole := true
+
+	for _, oc := range outcomes {
+		if len(oc.hits) == 0 {
+			continue
+		}
+		if hasStrong && !oc.strong {
+			continue
+		}
+		contributingHits = append(contributingHits, oc.hits)
+		if p := tierPriority(oc.result.Tier); p > bestTierPri {
+			bestTierPri = p
+			mergedRes.Tier = oc.result.Tier
+		}
+		if oc.result.Unread != nil {
+			anyUnread = true
+			unreadTotal += oc.result.Unread.Sessions
+			unreadWithheld += oc.result.Unread.Withheld
+			unreadEstimated = unreadEstimated || oc.result.Unread.Estimated
+			if !oc.result.Unread.ScopeWhole {
+				allScopeWhole = false
+			}
+		}
+		for _, s := range oc.result.Sessions {
+			k := s.Key()
+			if idx, exists := sessByKey[k]; exists {
+				mergedSessions[idx] = mergeDisjunctionSession(mergedSessions[idx], s)
+				continue
+			}
+			sessByKey[k] = len(mergedSessions)
+			mergedSessions = append(mergedSessions, s)
+		}
+	}
+	mergedRes.Sessions = mergedSessions
+	if anyUnread {
+		mergedRes.Unread = &query.Unread{
+			Sessions:   unreadTotal,
+			Withheld:   unreadWithheld,
+			Estimated:  unreadEstimated,
+			ScopeWhole: allScopeWhole,
+		}
+	}
+	if len(contributingHits) == 0 && len(outcomes) > 0 {
+		mergedRes.Fell = outcomes[0].result.Fell
+	}
+	app.ApplySearchResult(&o, searchLadderInput(mergedRes))
+
+	hits := search.MergeDisjunctionHits(contributingHits, o)
+	hits, policyHidden := policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
+	policyHidden += app.UnreadWithheld(mergedRes.Unread)
+	o.Activation = policy.ActivationMCP
+	if !embedOff() && len(hits) > 0 {
+		hits = maybeRerank(dir, hits, o, os.Stderr)
+	}
+	var semantic bool
+	hits, semantic = maybeSemantic(dir, hits, o, os.Stderr)
+	if semantic {
+		hits, _ = policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
+	}
+	o.Semantic = semantic
+	if !o.Regex && o.Sort != search.SortDate {
+		if o.DeferSnippets {
+			search.RenderSnippets(hits, o, 50)
+		}
+		hits = search.ViewAsOf(hits, o.Query, o.Clock())
+		if o.Session == "" {
+			hits = search.HumanFirstRank(hits, recallParentLookup(dir, o, live, liveKnown, clientName))
+		}
+		search.LiftNotesAboveTheirSource(hits)
+		if len(hits) > 0 && hits[0].Superseded != "" {
+			hits[0].Superseded = ""
+			hits[0].SupersededBy = ""
+		}
+	}
+	return mergedRes, o, hits, policyHidden, nil
+}
+
+func mergeDisjunctionSession(dst, src model.Session) model.Session {
+	if len(src.Messages) == 0 {
+		return dst
+	}
+	type msgKey struct {
+		role string
+		ts   int64
+		text string
+	}
+	seen := make(map[msgKey]bool, len(dst.Messages))
+	for _, m := range dst.Messages {
+		seen[msgKey{role: m.Role, ts: m.Time.UnixNano(), text: m.Text}] = true
+	}
+	merged := append([]model.Message(nil), dst.Messages...)
+	for _, m := range src.Messages {
+		k := msgKey{role: m.Role, ts: m.Time.UnixNano(), text: m.Text}
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, m)
+		}
+	}
+	dst.Messages = merged
+	if src.Updated.After(dst.Updated) {
+		dst.Updated = src.Updated
+	}
+	return dst
 }
 
 // recallSearch is the index search recall ranks; a test counts the calls.
@@ -1071,7 +1249,7 @@ func recallRankFromWithLiveForClient(dir, q string, o search.Options, result ind
 	hits, policyHidden := policyFilterHitsCountedForClient(policy.ActivationMCP, clientName, hits)
 	policyHidden += app.UnreadWithheld(result.Unread)
 	o.Activation = policy.ActivationMCP
-	if !embedOff() {
+	if !embedOff() && len(hits) > 0 {
 		hits = maybeRerank(dir, hits, o, os.Stderr)
 	}
 	var semantic bool
@@ -1092,6 +1270,10 @@ func recallRankFromWithLiveForClient(dir, q string, o search.Options, result ind
 			hits = search.HumanFirstRank(hits, recallParentLookup(dir, o, live, liveKnown, clientName))
 		}
 		search.LiftNotesAboveTheirSource(hits)
+		if len(hits) > 0 && hits[0].Superseded != "" {
+			hits[0].Superseded = ""
+			hits[0].SupersededBy = ""
+		}
 	}
 	return result, o, hits, policyHidden, nil
 }
@@ -1110,6 +1292,10 @@ func inProjectHits(hits []search.Hit, names []string) []search.Hit {
 				break
 			}
 		}
+	}
+	if len(out) > 0 && out[0].Superseded != "" {
+		out[0].Superseded = ""
+		out[0].SupersededBy = ""
 	}
 	return out
 }

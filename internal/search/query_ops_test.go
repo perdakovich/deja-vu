@@ -280,3 +280,23 @@ func TestParseQueryOpsTopicOperatorAndCrossRepoWidening(t *testing.T) {
 		t.Fatalf("ApplyToOptions clobbered explicit fields: %+v", oExplicit)
 	}
 }
+
+func TestParseQueryOpsPreservesORDisjunctionsWithOperators(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	ops := ParseQueryOps(`proj:deja-vu role:dialogue since:7d harness:claude "StoreRead" OR "ExcludedHarnesses"`, now)
+	if !ops.HasOps || ops.Project != "deja-vu" || ops.Role != "dialogue" || ops.Harness != "claude" || ops.Since != 7*24*time.Hour {
+		t.Fatalf("ParseQueryOps ops = %+v", ops)
+	}
+	if ops.Query != `"StoreRead" OR "ExcludedHarnesses"` {
+		t.Fatalf("Query = %q, want %q", ops.Query, `"StoreRead" OR "ExcludedHarnesses"`)
+	}
+
+	opsTopic := ParseQueryOps(`topic:deja (StoreRead OR ExcludedHarnesses) policy`, now)
+	if !opsTopic.HasOps || opsTopic.Topic != "deja" || !opsTopic.AllProjects {
+		t.Fatalf("topic OR ops = %+v", opsTopic)
+	}
+	if opsTopic.Query != `(StoreRead OR ExcludedHarnesses) policy` {
+		t.Fatalf("topic OR Query = %q", opsTopic.Query)
+	}
+}

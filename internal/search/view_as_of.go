@@ -25,8 +25,17 @@ import (
 // the id of the session that replaced it. A query asking explicitly about the
 // past (IsArchivalQuery) is left exactly as ranked.
 func ViewAsOf(hits []Hit, queryStr string, now time.Time) []Hit {
-	if len(hits) < 2 || IsArchivalQuery(queryStr) {
+	if len(hits) < 2 {
 		return hits
+	}
+	if IsArchivalQuery(queryStr) {
+		if hits[0].Superseded == "" {
+			return hits
+		}
+		out := append([]Hit(nil), hits...)
+		out[0].Superseded = ""
+		out[0].SupersededBy = ""
+		return out
 	}
 	out := append([]Hit(nil), hits...)
 	markEarlierAttemptsAt(out, now)
@@ -236,6 +245,9 @@ func sameProjectOrTarget(a, b model.Session) bool {
 // terms are present.
 func sameSupersessionScope(stale, cand model.Session, hasQueryTerms bool) bool {
 	if stale.Harness == notesHarness || cand.Harness == notesHarness {
+		return false
+	}
+	if humanFirstBucket(cand) > humanFirstBucket(stale) {
 		return false
 	}
 	if (isWebChatHarness(stale.Harness) || isWebChatHarness(cand.Harness)) && stale.ID != cand.ID {
@@ -522,6 +534,10 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		if cand.Session.Updated.After(now) && cand.Session.Updated.UTC().Format("2006-01-02") != now.UTC().Format("2006-01-02") {
 			return false
 		}
+		ov := snippetOverlap(snips[i], snips[j])
+		sharedFile := sharedTouchedTarget(stale.Session, cand.Session)
+		markedByCand := stale.SupersededBy != "" && stale.SupersededBy == cand.Session.ID
+
 		// Score & marathon parity gate (relaxed for concise updates vs verbose marathons;
 		// TierRelevance uses countdown ranks as Score, so allow top-10 relevance candidates).
 		hasStateCue := queryHasCurrCue || hasStateUpdateCue(cand)
@@ -590,6 +606,17 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 						break
 					}
 				}
+				// On TierExact / Strict retrieval every hit on the page holds
+				// every query term by construction (df[t] == n); allow promotion
+				// only when strong same-ground evidence exists (high snippet
+				// overlap >= 0.55 or verified HEAD line replacement) so a newer
+				// session that merely touched a common file cannot displace a
+				// sharper older answer.
+				if !hasSpecific && len(evalTerms) > 0 &&
+					(stale.Tier == TierExact || stale.Strict) && (cand.Tier == TierExact || cand.Strict) &&
+					(ov >= 0.55 || headSupersedes(stale.Session, cand.Session, repoRoot)) {
+					hasSpecific = true
+				}
 			}
 			rareOK := holds[j][evalTerms[0]] || (len(evalTerms) >= 3 && holds[j][evalTerms[1]] && matchedCount >= len(evalTerms)-1)
 			if !rareOK || !hasSpecific {
@@ -600,10 +627,7 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 			}
 		}
 
-		ov := snippetOverlap(snips[i], snips[j])
-		sharedFile := sharedTouchedTarget(stale.Session, cand.Session)
-
-		if stale.Tier == TierRelevance && !queryHasCurrCue && !sharedFile {
+		if stale.Tier == TierRelevance && !queryHasCurrCue && !sharedFile && !(ov >= 0.60 && subjCov >= 0.85) {
 			return false
 		}
 
@@ -627,12 +651,15 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 			if ov >= 0.45 {
 				return true
 			}
-			if ov > 0 && sharedFile {
+			if ov >= 0.15 && sharedFile {
 				return true
 			}
 			if hasStateCue && (ov >= 0.12 || (stale.Tier == TierRelevance && j < min(6, n) && ov >= 0.05)) {
 				return true
 			}
+		}
+		if markedByCand && ov >= 0.60 && subjCov >= 0.85 && (stale.Score <= 0 || cand.Score >= 0.50*stale.Score) {
+			return true
 		}
 		if hasStateCue && stale.Tier == TierRelevance && j < min(3, n) && len(evalTerms) >= 3 && subjCov >= 0.60 && ov >= 0.05 {
 			return true
@@ -718,7 +745,26 @@ func promoteLatestInCluster(hits []Hit, queryStr string, now time.Time) []Hit {
 		holds[i], holds[bestIdx] = holds[bestIdx], holds[i]
 		snips[i], snips[bestIdx] = snips[bestIdx], snips[i]
 		slots[i], slots[bestIdx] = slots[bestIdx], slots[i]
+		slotsComputed[i], slotsComputed[bestIdx] = slotsComputed[bestIdx], slotsComputed[i]
 		promoted[clusterID(latest.Session.Project, latest.Session.ID)] = true
+	}
+	// In ViewAsOf mode, a hit should only carry "[earlier attempt]" when its
+	// named superseder actually ranks above it (k < i). Clearing downward-
+	// pointing marks left over from markEarlierAttemptsAt (where the candidate
+	// below failed promoteLatestInCluster's relevance/subject gates) prevents
+	// Rank #1 or post-ranked hits from showing contradictory supersession flags.
+	seenAbove := make(map[string]bool, n)
+	for i := range n {
+		if hits[i].Superseded != "" {
+			if hits[i].SupersededBy == "" || !seenAbove[hits[i].SupersededBy] {
+				hits[i].Superseded = ""
+				hits[i].SupersededBy = ""
+			}
+		}
+		seenAbove[hits[i].Session.ID] = true
+		if hits[i].Session.OrigID != "" {
+			seenAbove[hits[i].Session.OrigID] = true
+		}
 	}
 	return hits
 }

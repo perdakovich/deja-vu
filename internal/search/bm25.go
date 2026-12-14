@@ -286,6 +286,12 @@ func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments 
 		if looksPasted(doc.hit.Session) {
 			score *= pastePenalty
 		}
+		// Raw subagent/delegation meta-wrappers ("invoked by a caller agent",
+		// "[Message] timestamp=") echo prompt boilerplate rather than primary
+		// human/coding dialogue; damp them modestly so genuine sessions lead.
+		if !isNote && looksDelegationBoilerplate(doc.hit.Session) {
+			score *= delegationBoilerplatePenalty
+		}
 		// A session whose own text says the approach was backed out and reached
 		// no other conclusion is the dead end, not the answer: handed to an
 		// agent first, it invites repeating what already failed — and the
@@ -961,6 +967,63 @@ func isMarkdownBulletLine(trimmed string) bool {
 // trace someone diagnosed, a config that turned out to be wrong — so this
 // lowers them behind real discussion rather than hiding them.
 const pastePenalty = 0.5
+
+// delegationBoilerplatePenalty modestly damps sessions dominated by raw
+// subagent/delegation wrapper boilerplate ("invoked by a caller agent",
+// "[Message] timestamp=") so genuine human/coding sessions rank ahead of
+// automated delegation wrappers without hiding them or penalizing ordinary
+// human threads that receive occasional background task notifications.
+const delegationBoilerplatePenalty = 0.80
+
+// IsDelegationBoilerplate reports whether text is a raw subagent/delegation
+// wrapper turn that should not receive human-turn priors or outrank genuine
+// human/coding turns.
+func IsDelegationBoilerplate(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 20 {
+		return false
+	}
+	head := trimmed
+	if len(head) > 2048 {
+		head = head[:2048]
+	}
+	low := lower(head)
+	if strings.Contains(low, "invoked by a caller agent") {
+		return true
+	}
+	return strings.HasPrefix(low, "[message] timestamp=")
+}
+
+func looksDelegationBoilerplate(s model.Session) bool {
+	if s.Harness == notesHarness {
+		return false
+	}
+	if IsDelegationBoilerplate(s.Title) {
+		return true
+	}
+	boiler, total := 0, 0
+	firstUserChecked := false
+	for _, m := range s.Messages {
+		if m.Role == "wrote" || m.Role == "edit" || m.Role == "command" || m.Role == roleToolOutput || m.Role == model.RoleTool {
+			continue
+		}
+		if m.Role == "user" && !firstUserChecked {
+			firstUserChecked = true
+			head := strings.TrimSpace(m.Text)
+			if len(head) > 2048 {
+				head = head[:2048]
+			}
+			if strings.Contains(lower(head), "invoked by a caller agent") {
+				return true
+			}
+		}
+		total++
+		if IsDelegationBoilerplate(m.Text) {
+			boiler++
+		}
+	}
+	return total > 0 && boiler*4 >= total*3
+}
 
 // gaveUpPenalty damps a session whose own text reports the approach was backed
 // out. Same magnitude as pastePenalty and for the same reason: it lowers the

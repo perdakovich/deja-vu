@@ -867,3 +867,167 @@ func TestSnippetCentresOnContentWordsNotStopWords(t *testing.T) {
 		t.Fatalf("snippet centred on stop words instead of content terms: %q", got)
 	}
 }
+
+func TestRunORDisjunctionAndProseSafety(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s1 := model.Session{
+		ID: "s-storeread", Harness: "claude", Project: "deja-vu", Updated: now.Add(-2 * time.Hour),
+		Messages: []model.Message{{Role: "user", Time: now.Add(-2 * time.Hour), Text: "audited StoreRead lock behavior in snapshot"}},
+	}
+	s2 := model.Session{
+		ID: "s-excluded", Harness: "claude", Project: "deja-vu", Updated: now.Add(-1 * time.Hour),
+		Messages: []model.Message{{Role: "assistant", Time: now.Add(-1 * time.Hour), Text: "respecting ExcludedHarnesses in index manifest"}},
+	}
+	sBoth := model.Session{
+		ID: "s-both", Harness: "claude", Project: "deja-vu", Updated: now.Add(-3 * time.Hour),
+		Messages: []model.Message{{Role: "user", Time: now.Add(-3 * time.Hour), Text: "StoreRead respects ExcludedHarnesses policy"}},
+	}
+	sOtherProj := model.Session{
+		ID: "s-other", Harness: "codex", Project: "other", Updated: now,
+		Messages: []model.Message{{Role: "user", Time: now, Text: "StoreRead in other project"}},
+	}
+
+	// Quoted OR disjunction unions both branches and boosts multi-clause matches.
+	hits, err := Run([]model.Session{s1, s2, sBoth, sOtherProj}, Options{
+		Query:   `"StoreRead" OR "ExcludedHarnesses"`,
+		Project: "deja-vu",
+		Now:     now,
+		All:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("OR query matched %d sessions, want 3 (s-other filtered out): %+v", len(hits), hits)
+	}
+	if hits[0].Session.ID != "s-both" {
+		t.Fatalf("multi-clause hit did not lead: got %s first", hits[0].Session.ID)
+	}
+
+	// Lowercase "or" stays a stopword (AND over non-stop terms), not a disjunction.
+	proseHits, err := Run([]model.Session{s1, s2, sBoth}, Options{
+		Query: "StoreRead or ExcludedHarnesses",
+		Now:   now,
+		All:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proseHits) != 1 || proseHits[0].Session.ID != "s-both" {
+		t.Fatalf("lowercase 'or' split prose query: got %d hits (%+v), want only s-both", len(proseHits), proseHits)
+	}
+
+	// Parenthesized group distribution: (StoreRead OR ExcludedHarnesses) policy.
+	parenHits, err := Run([]model.Session{s1, s2, sBoth}, Options{
+		Query: `(StoreRead OR ExcludedHarnesses) policy`,
+		Now:   now,
+		All:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parenHits) != 1 || parenHits[0].Session.ID != "s-both" {
+		t.Fatalf("parenthesized OR distribution = %+v, want only s-both", parenHits)
+	}
+
+	// Multi-term right clause: StoreRead OR ExcludedHarnesses manifest.
+	mixedHits, err := Run([]model.Session{s1, s2, sBoth}, Options{
+		Query: `StoreRead OR ExcludedHarnesses manifest`,
+		Now:   now,
+		All:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mixedHits) != 3 {
+		t.Fatalf("mixed OR query matched %d sessions, want 3: %+v", len(mixedHits), mixedHits)
+	}
+}
+
+func TestViewAsOfFixesRank1EarlierAttemptLeaksOnLargeExactPage(t *testing.T) {
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+
+	// Build 10 TierExact hits that ALL hold both query terms ("pgbouncer", "pool"),
+	// reproducing df[t] == n == 10 > specificDFCap (5) where promoteLatestInCluster
+	// previously bailed out and left stale-old at Rank #1 marked [earlier attempt].
+	hits := make([]Hit, 0, 10)
+	hits = append(hits, Hit{
+		Session:  model.Session{ID: "stale-old", Harness: "claude", Project: "api", Updated: now.Add(-24 * time.Hour)},
+		Snippets: []string{"pgbouncer pool configured for staging cluster transaction timeout"},
+		Score:    12.0, LexRaw: 12.0, Tier: TierExact, Count: 5,
+	})
+	for i := range 8 {
+		hits = append(hits, Hit{
+			Session:  model.Session{ID: "dist-" + string(rune('a'+i)), Harness: "claude", Project: "other", Updated: now.Add(-12 * time.Hour)},
+			Snippets: []string{"pgbouncer pool unrelated metrics dashboard"},
+			Score:    10.0 - float64(i)*0.2, LexRaw: 10.0 - float64(i)*0.2, Tier: TierExact, Count: 2,
+		})
+	}
+	hits = append(hits, Hit{
+		Session:  model.Session{ID: "fresh-new", Harness: "claude", Project: "api", Updated: now.Add(-30 * time.Minute)},
+		Snippets: []string{"pgbouncer pool configured for staging cluster transaction timeout updated"},
+		Score:    5.0, LexRaw: 5.0, Tier: TierExact, Count: 1,
+	})
+
+	got := ViewAsOf(hits, "pgbouncer pool", now)
+	if got[0].Session.ID != "fresh-new" {
+		t.Fatalf("Rank #1 = %s (superseded=%q by %q), want fresh-new promoted ahead of stale-old",
+			got[0].Session.ID, got[0].Superseded, got[0].SupersededBy)
+	}
+	if got[0].Superseded != "" {
+		t.Fatalf("Rank #1 still carries Superseded=%q", got[0].Superseded)
+	}
+	foundOld := false
+	for _, h := range got[1:] {
+		if h.Session.ID == "stale-old" {
+			foundOld = true
+			if h.SupersededBy != "fresh-new" {
+				t.Fatalf("stale-old SupersededBy = %q, want fresh-new", h.SupersededBy)
+			}
+		}
+	}
+	if !foundOld {
+		t.Fatal("stale-old missing from results")
+	}
+
+	// Subagent/synthetic sessions must NEVER mark a human conversation superseded.
+	humanOld := Hit{
+		Session:  model.Session{ID: "human-old", Harness: "claude", Project: "api", Updated: now.Add(-5 * time.Hour)},
+		Snippets: []string{"pgbouncer pool configured for staging cluster transaction timeout"},
+		Score:    10.0, LexRaw: 10.0, Tier: TierExact, Count: 3,
+	}
+	subNew := Hit{
+		Session:  model.Session{ID: "sub-new", Harness: "claude", Project: "api", Kind: model.KindSubagent, Updated: now.Add(-10 * time.Minute)},
+		Snippets: []string{"pgbouncer pool configured for staging cluster transaction timeout"},
+		Score:    9.0, LexRaw: 9.0, Tier: TierExact, Count: 2,
+	}
+	gotSub := ViewAsOf([]Hit{humanOld, subNew}, "pgbouncer pool", now)
+	if gotSub[0].Session.ID != "human-old" || gotSub[0].Superseded != "" {
+		t.Fatalf("subagent superseded human conversation: %+v", gotSub[0])
+	}
+}
+
+func TestDelegationBoilerplateDownweighted(t *testing.T) {
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	boiler := model.Session{
+		ID: "boiler", Harness: "antigravity", Project: "deja-vu", Updated: now,
+		Messages: []model.Message{{
+			Role: "user", Time: now,
+			Text: "You were invoked by a caller agent. [Message] timestamp=2026-12-14 investigate pgbouncer pool_mode leak and pgbouncer pool_mode timeout.",
+		}},
+	}
+	human := model.Session{
+		ID: "human", Harness: "claude", Project: "deja-vu", Updated: now,
+		Messages: []model.Message{{
+			Role: "user", Time: now,
+			Text: "investigate pgbouncer pool_mode leak in staging",
+		}},
+	}
+	hits, err := Run([]model.Session{boiler, human}, Options{Query: "pgbouncer pool_mode", Now: now, All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 || hits[0].Session.ID != "human" {
+		t.Fatalf("delegation boilerplate outranked genuine human session: %+v", hits)
+	}
+}

@@ -40,7 +40,7 @@ func RerankAndFuseMmap(ctx context.Context, dir string, hits []search.Hit, o sea
 	}
 	var extra []search.Hit
 	if dir != "" {
-		semHits, _ := semanticHitsForQueryMmap(dir, o, m, q)
+		semHits, _ := semanticHitsForQueryMmapWithMode(dir, o, m, q, false)
 		lexKeys := make(map[string]bool, len(hits))
 		for _, h := range hits {
 			lexKeys[h.Session.Key()] = true
@@ -91,6 +91,10 @@ func SemanticSearchMmap(ctx context.Context, dir string, o search.Options, m *Mm
 }
 
 func semanticHitsForQueryMmap(dir string, o search.Options, m *MmapSidecar, query []float32) ([]search.Hit, error) {
+	return semanticHitsForQueryMmapWithMode(dir, o, m, query, true)
+}
+
+func semanticHitsForQueryMmapWithMode(dir string, o search.Options, m *MmapSidecar, query []float32, zeroLex bool) ([]search.Hit, error) {
 	if StaleMmap(dir, m) {
 		return nil, nil
 	}
@@ -107,19 +111,19 @@ func semanticHitsForQueryMmap(dir string, o search.Options, m *MmapSidecar, quer
 		return nil, err
 	}
 	if sameLayout(m.Generation(), gen) && o.Role == "" {
-		if hits, ok, oerr := semanticHitsByOffsetMmap(dir, o, m, query, byKey); ok || oerr != nil {
+		if hits, ok, oerr := semanticHitsByOffsetMmap(dir, o, m, query, byKey, zeroLex); ok || oerr != nil {
 			return hits, oerr
 		}
 	}
-	return semanticHitsViaCatalogMmap(dir, gen, o, m, query, byKey)
+	return semanticHitsViaCatalogMmap(dir, gen, o, m, query, byKey, zeroLex)
 }
 
-func semanticHitsByOffsetMmap(dir string, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, bool, error) {
+func semanticHitsByOffsetMmap(dir string, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session, zeroLex bool) ([]search.Hit, bool, error) {
 	matches := m.maxSessionMatches(query, func(k string) bool {
 		_, ok := byKey[k]
 		return ok
 	})
-	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches)
+	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches, zeroLex)
 	if len(out) == 0 {
 		return out, true, nil
 	}
@@ -147,10 +151,10 @@ func semanticHitsByOffsetMmap(dir string, o search.Options, m *MmapSidecar, quer
 	return out, true, nil
 }
 
-func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session, zeroLex bool) ([]search.Hit, error) {
 	layout := sameLayout(m.Generation(), gen)
 	if o.Role == "" {
-		return semanticHitsByIdentMmap(dir, layout, o, m, query, byKey)
+		return semanticHitsByIdentMmap(dir, layout, o, m, query, byKey, zeroLex)
 	}
 	cat, err := loadIdentCatalog(dir, gen, m.Version())
 	if err != nil {
@@ -158,7 +162,7 @@ func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSideca
 	}
 	matches := m.maxSessionMatchesWithRole(query, byKey, cat, layout, o.Role)
 
-	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches)
+	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches, zeroLex)
 	if len(out) == 0 {
 		return out, nil
 	}
@@ -199,12 +203,12 @@ func semanticHitsViaCatalogMmap(dir, gen string, o search.Options, m *MmapSideca
 
 // semanticHitsByIdentMmap resolves snippets for top-K winning sessions after an
 // index rewrite without scanning records.bin into a process-wide identCatalog.
-func semanticHitsByIdentMmap(dir string, layout bool, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session) ([]search.Hit, error) {
+func semanticHitsByIdentMmap(dir string, layout bool, o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session, zeroLex bool) ([]search.Hit, error) {
 	matches := m.maxSessionMatches(query, func(k string) bool {
 		_, ok := byKey[k]
 		return ok
 	})
-	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches)
+	out, best, heldNotes, floor := rankMmapMatches(o, m, query, byKey, matches, zeroLex)
 	if len(out) == 0 {
 		return out, nil
 	}
@@ -374,7 +378,7 @@ func (m *MmapSidecar) maxSessionMatchesWithRole(query []float32, byKey map[strin
 	return out
 }
 
-func rankMmapMatches(o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session, matches map[string]mmapSessionBest) ([]search.Hit, map[string]match, map[string]match, float64) {
+func rankMmapMatches(o search.Options, m *MmapSidecar, query []float32, byKey map[string]model.Session, matches map[string]mmapSessionBest, zeroLex bool) ([]search.Hit, map[string]match, map[string]match, float64) {
 	candidates := make(map[string]match, len(matches))
 	rawScores := make([]float64, 0, len(matches))
 	for key, bm := range matches {
@@ -404,7 +408,8 @@ func rankMmapMatches(o search.Options, m *MmapSidecar, query []float32, byKey ma
 			candidates[key] = cm
 		}
 	}
-	return finalizeSemanticRank(o, candidates, floor)
+	codingFloor, webChatFloor, blockWebChat := semanticFloorsForQuery(o, floor, bg, useEB, zeroLex)
+	return finalizeSemanticRankWithPolicy(o, candidates, codingFloor, webChatFloor, blockWebChat)
 }
 
 func hitMmapMatch(hit search.Hit, best, heldNotes map[string]match, floor float64) match {
