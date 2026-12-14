@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/vshulcz/deja-vu/internal/cjkfold"
+	"github.com/vshulcz/deja-vu/internal/digest"
 	"github.com/vshulcz/deja-vu/internal/model"
 )
 
@@ -240,6 +241,9 @@ func scoreBM25AtWithUtility(documents []bm25Document, df []int, corpusDocuments 
 		}
 		if hasUserMatch {
 			score *= humanTurnPrior
+		}
+		if doc.hasUserCorrection && !isNote {
+			score *= userCorrectionBoost
 		}
 		score *= proximityBoost(doc.minWindow, queryTokenCount)
 		score *= titleBoost(doc.titleHits, queryTokenCount)
@@ -774,6 +778,12 @@ func lifecycleSummary(h Hit) string {
 // question, and there is a test for exactly that.
 const decisionBoost = 2.0
 
+// userCorrectionBoost lifts sessions containing a matched non-pasted user
+// correction or rebuke so terse human ground truth can surface against verbose
+// assistant prose. Kept modest so a settled decision still outranks an
+// unresolved rebuke.
+const userCorrectionBoost = 1.25
+
 // roleToolOutput mirrors sources.RoleToolOutput; this package sits below it.
 const roleToolOutput = "tool-output"
 
@@ -786,22 +796,164 @@ const roleSummary = "summary"
 // conversation about one. It looks only at non-user turns: a user writing "we
 // should just pin it" is a proposal, and the same words from the side that did
 // the work are a record of what happened.
+//
+// Turn-local rebuke cancellation: if the next human user turn after a claiming
+// assistant message explicitly rebukes or corrects it, that claim is
+// disqualified. A later non-user turn that settles something without being
+// rebuked can still earn decisionBoost.
+const sparseRebukeMaxGap = 15 * time.Minute
+
 func decidesSomething(s model.Session) bool {
-	for _, m := range s.Messages {
-		// Tool output is not the assistant concluding something. Before #559 it
-		// arrived labelled `user` and was skipped here by accident; now it is
-		// labelled honestly and has to be skipped on purpose.
-		if m.Role == "user" || m.Role == "" || m.Role == roleToolOutput {
+	sparse := s.Held > len(s.Messages)
+	skipUntil := -1
+	for i, m := range s.Messages {
+		if i <= skipUntil {
 			continue
 		}
-		low := lower(m.Text)
-		for _, phrase := range decisionPhrases {
-			if strings.Contains(low, phrase) {
-				return true
-			}
+		// Tool output and other work records are not the assistant concluding
+		// something. Before #559 tool output arrived labelled `user` and was
+		// skipped by accident; now work roles are skipped explicitly.
+		if m.Role == "user" || m.Role == "" || m.Role == model.RoleTool || model.IsWorkRole(m.Role) {
+			continue
+		}
+		if !messageMatchesDecisionPhrase(m.Text) {
+			continue
+		}
+		rebuked, nextIdx := nextUserRebukes(s.Messages, i, sparse)
+		if rebuked {
+			skipUntil = nextIdx
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func cleanUserTurnForEpistemic(text string) string {
+	if strings.Contains(text, "<") || strings.Contains(text, "[") || strings.Contains(text, " says: ") {
+		return digest.StripHarnessBlocks(text)
+	}
+	return strings.TrimSpace(text)
+}
+
+func messageMatchesDecisionPhrase(text string) bool {
+	low := lower(text)
+	for _, phrase := range decisionPhrases {
+		if strings.Contains(low, phrase) {
+			return true
 		}
 	}
 	return false
+}
+
+// nextUserRebukes inspects the next human user turn after msgs[after]
+// (skipping intermediate tool/assistant-streaming messages, host notifications,
+// and compaction summaries) and reports whether it rebukes or corrects the
+// assistant turn, along with the index of that user turn so decidesSomething
+// stays strictly O(N).
+func nextUserRebukes(msgs []model.Message, after int, sparse bool) (bool, int) {
+	claimAt := msgs[after].Time
+	for j := after + 1; j < len(msgs); j++ {
+		if msgs[j].Role != "user" {
+			continue
+		}
+		clean := cleanUserTurnForEpistemic(msgs[j].Text)
+		if clean == "" || digest.IsCompactionSummary(clean) {
+			continue
+		}
+		if sparse && !claimAt.IsZero() && !msgs[j].Time.IsZero() && msgs[j].Time.Sub(claimAt) > sparseRebukeMaxGap {
+			return false, j
+		}
+		if isPastedUserDocument(clean) {
+			return false, j
+		}
+		return digest.CarriesUserRebuke(clean) || digest.CarriesUserCorrection(clean), j
+	}
+	return false, len(msgs)
+}
+
+// pastedUserDocMinLines matches digest's documentLines threshold so short
+// multi-line prompts or quick checklists inside role:"user" are never damped.
+const pastedUserDocMinLines = 20
+
+// isPastedUserDocument reports whether a role:"user" message is a pasted
+// Markdown report, spec, or advisor-LLM document wall rather than a typed human
+// utterance. High-precision: requires >= 20 non-empty lines plus strong
+// Markdown document structure (via digest.IsDocumentItem or multi-heading /
+// structured report shape), ignoring headings inside fenced code blocks.
+func isPastedUserDocument(text string) bool {
+	if len(text) < 200 || strings.Count(text, "\n") < pastedUserDocMinLines-1 {
+		return false
+	}
+	nonEmpty, proseLines, headings, tableRows, fences, bullets := 0, 0, 0, 0, 0, 0
+	inFence := false
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		nonEmpty++
+		if isCodeFenceLine(trimmed) {
+			inFence = !inFence
+			fences++
+			continue
+		}
+		if inFence {
+			continue
+		}
+		proseLines++
+		switch {
+		case isMarkdownHeadingLine(trimmed):
+			headings++
+		case isMarkdownTableRow(trimmed):
+			tableRows++
+		case isMarkdownBulletLine(trimmed):
+			bullets++
+		}
+	}
+	if nonEmpty < pastedUserDocMinLines {
+		return false
+	}
+	if proseLines >= pastedUserDocMinLines && (headings+tableRows+bullets)*10 >= proseLines*8 {
+		return true
+	}
+	if headings >= 2 {
+		return true
+	}
+	if headings >= 1 && (tableRows >= 3 || fences >= 2 || bullets >= 6) {
+		return true
+	}
+	return tableRows >= 6
+}
+
+func isCodeFenceLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")
+}
+
+func isMarkdownHeadingLine(trimmed string) bool {
+	hashes := 0
+	for hashes < len(trimmed) && hashes < 5 && trimmed[hashes] == '#' {
+		hashes++
+	}
+	if hashes < 1 || hashes > 4 || hashes >= len(trimmed) || trimmed[hashes] != ' ' {
+		return false
+	}
+	return strings.TrimSpace(trimmed[hashes+1:]) != ""
+}
+
+func isMarkdownTableRow(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "|") && strings.Contains(trimmed[1:], "|")
+}
+
+func isMarkdownBulletLine(trimmed string) bool {
+	if len(trimmed) >= 2 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') && trimmed[1] == ' ' {
+		return true
+	}
+	i := 0
+	for i < len(trimmed) && i < 4 && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	return i > 0 && i+1 < len(trimmed) && trimmed[i] == '.' && trimmed[i+1] == ' '
 }
 
 // pastePenalty damps a session whose matched text is a dump rather than a

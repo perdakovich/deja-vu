@@ -273,6 +273,252 @@ func CarriesUserCorrection(text string) bool {
 	return false
 }
 
+type rebukeMarker struct {
+	phrase   string
+	exactEnd bool
+}
+
+// userRebukeMarkers detect explicit bilingual (EN + RU) user rejections and
+// rebukes of an assistant claim, matched on word boundaries outside code spans.
+var userRebukeMarkers = []rebukeMarker{
+	// Russian rebuke / rejection stems and phrases.
+	{phrase: "бред"},
+	{phrase: "чушь"},
+	{phrase: "фигн"},
+	{phrase: "хуйн"},
+	{phrase: "баклан"},
+	{phrase: "ерунд"},
+	{phrase: "выдумал"},
+	{phrase: "выдумыва"},
+	{phrase: "нафантазировал"},
+	{phrase: "наврал"},
+	{phrase: "врёшь", exactEnd: true},
+	{phrase: "врешь", exactEnd: true},
+	{phrase: "неправда"},
+	{phrase: "не то", exactEnd: true},
+	// English rebuke / rejection stems and phrases.
+	{phrase: "bullshit"},
+	{phrase: "hallucinat"},
+	{phrase: "completely wrong", exactEnd: true},
+	{phrase: "totally wrong", exactEnd: true},
+	{phrase: "dead wrong", exactEnd: true},
+	{phrase: "that's wrong", exactEnd: true},
+	{phrase: "thats wrong", exactEnd: true},
+	{phrase: "that is wrong", exactEnd: true},
+	{phrase: "you're wrong", exactEnd: true},
+	{phrase: "youre wrong", exactEnd: true},
+	{phrase: "you are wrong", exactEnd: true},
+	{phrase: "low iq", exactEnd: true},
+	{phrase: "low-iq", exactEnd: true},
+	{phrase: "made that up", exactEnd: true},
+	{phrase: "made it up", exactEnd: true},
+	{phrase: "making that up", exactEnd: true},
+	{phrase: "stop guessing", exactEnd: true},
+	{phrase: "that's not true", exactEnd: true},
+	{phrase: "thats not true", exactEnd: true},
+	{phrase: "that is not true", exactEnd: true},
+	{phrase: "this is not true", exactEnd: true},
+	{phrase: "it's not true", exactEnd: true},
+	{phrase: "its not true", exactEnd: true},
+	{phrase: "it is not true", exactEnd: true},
+	{phrase: "simply not true", exactEnd: true},
+	{phrase: "just not true", exactEnd: true},
+	{phrase: "not true", exactEnd: true},
+	{phrase: "fake", exactEnd: true},
+}
+
+// fakeTestDoubleNouns are ordinary programming nouns that follow "fake" in
+// test-double discussions ("use a fake client") rather than epistemic rebukes.
+var fakeTestDoubleNouns = map[string]bool{
+	"adapter": true, "api": true, "auth": true, "backend": true,
+	"cache": true, "cert": true, "client": true, "clock": true,
+	"config": true, "conn": true, "connection": true, "credential": true,
+	"data": true, "database": true, "db": true, "dir": true, "driver": true,
+	"email": true, "endpoint": true, "env": true, "event": true,
+	"file": true, "filesystem": true, "fixture": true, "fs": true,
+	"handler": true, "header": true, "host": true, "http": true,
+	"id": true, "impl": true, "implementation": true, "job": true,
+	"key": true, "log": true, "logger": true, "message": true,
+	"metric": true, "mock": true, "node": true, "object": true,
+	"path": true, "payload": true, "pool": true, "port": true,
+	"provider": true, "proxy": true, "queue": true, "record": true,
+	"repo": true, "repository": true, "request": true, "response": true,
+	"rpc": true, "secret": true, "server": true, "service": true,
+	"session": true, "socket": true, "state": true, "store": true,
+	"stream": true, "stub": true, "table": true, "task": true,
+	"timer": true, "token": true, "transport": true, "tx": true,
+	"url": true, "user": true, "uuid": true, "webhook": true,
+	"worker": true,
+}
+
+// CarriesUserRebuke reports whether a user message explicitly rebukes or
+// rejects an assistant claim. Kept separate from CarriesUserCorrection so
+// disambiguation-focused callers do not pick up rebuke noise.
+func CarriesUserRebuke(text string) bool {
+	prose := stripCodeForRebuke(text)
+	if strings.TrimSpace(prose) == "" {
+		return false
+	}
+	low := strings.ReplaceAll(strings.ToLower(prose), "\u2019", "'")
+	for _, m := range userRebukeMarkers {
+		if marksRebuke(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCodeForRebuke(text string) string {
+	if !strings.ContainsAny(text, "`~") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	inFence := false
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fence := trimmed[:3]
+			if inFence || !strings.Contains(trimmed[3:], fence) {
+				inFence = !inFence
+				b.WriteByte('\n')
+				continue
+			}
+		}
+		if inFence {
+			b.WriteByte('\n')
+			continue
+		}
+		b.WriteString(stripInlineBackticks(line))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func stripInlineBackticks(line string) string {
+	if !strings.ContainsRune(line, '`') {
+		return line
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		ticks := 1
+		for i+ticks < len(line) && line[i+ticks] == '`' {
+			ticks++
+		}
+		delim := line[i : i+ticks]
+		closeOff := strings.Index(line[i+ticks:], delim)
+		if closeOff < 0 {
+			b.WriteString(line[i:])
+			break
+		}
+		b.WriteByte(' ')
+		i += ticks + closeOff + ticks
+	}
+	return b.String()
+}
+
+func isRebukeWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func marksRebuke(low string, m rebukeMarker) bool {
+	if m.phrase == "" {
+		return false
+	}
+	for i := 0; i < len(low); {
+		j := strings.Index(low[i:], m.phrase)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		end := at + len(m.phrase)
+		i = at + 1
+		if at > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(low[:at])
+			if isRebukeWordRune(prev) {
+				continue
+			}
+		}
+		if m.exactEnd && end < len(low) {
+			next, _ := utf8.DecodeRuneInString(low[end:])
+			if isRebukeWordRune(next) {
+				continue
+			}
+		}
+		if m.phrase == "не то" {
+			rest := strings.TrimLeft(low[end:], " \t")
+			rest = strings.TrimPrefix(rest, ",")
+			if w := nextLowerWord(rest); w == "чтобы" || w == "чтоб" {
+				continue
+			}
+		}
+		if m.phrase == "not true" && !isClauseOpening(low[:at]) {
+			continue
+		}
+		if m.phrase == "fake" && isFakeTestDoubleNoun(nextLowerWord(low[end:])) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isClauseOpening(before string) bool {
+	trimmed := strings.TrimRight(before, " \t")
+	if trimmed == "" {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(trimmed)
+	switch r {
+	case '\n', '\r', '.', '!', '?', ';', ':', '—', '–', '-', '(':
+		return true
+	}
+	return false
+}
+
+func isFakeTestDoubleNoun(w string) bool {
+	if w == "" {
+		return false
+	}
+	if fakeTestDoubleNouns[w] {
+		return true
+	}
+	if strings.HasSuffix(w, "s") && fakeTestDoubleNouns[strings.TrimSuffix(w, "s")] {
+		return true
+	}
+	if strings.HasSuffix(w, "es") && fakeTestDoubleNouns[strings.TrimSuffix(w, "es")] {
+		return true
+	}
+	return false
+}
+
+func nextLowerWord(rest string) string {
+	idx := 0
+	for idx < len(rest) {
+		r, sz := utf8.DecodeRuneInString(rest[idx:])
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '-' {
+			idx += sz
+			continue
+		}
+		break
+	}
+	start := idx
+	for idx < len(rest) {
+		r, sz := utf8.DecodeRuneInString(rest[idx:])
+		if !isRebukeWordRune(r) {
+			break
+		}
+		idx += sz
+	}
+	return rest[start:idx]
+}
+
 // announcesItself reports whether the line opens by saying what the speaker is
 // about to do. Only at the opening: a plan mentioned later in a line that
 // reports an outcome is what planAfterMarker is for.

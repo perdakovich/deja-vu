@@ -169,6 +169,9 @@ type bm25Document struct {
 	minWindow int
 	// titleHits counts query tokens found in the session title.
 	titleHits int
+	// hasUserCorrection reports whether a matched, non-pasted user message
+	// carries an explicit human correction or rebuke.
+	hasUserCorrection bool
 }
 
 // countIn scores one message against the query the way the exact tier does:
@@ -532,17 +535,49 @@ func (sq scoredQuery) scanOneMessage(doc *bm25Document, mi int, m model.Message,
 		prev = make([]int, len(scoreToks))
 	}
 	copy(prev, doc.termCount)
+	// Pasted Markdown reports and advisor-LLM document walls inside role:"user"
+	// must not inherit userRoleBoost or humanTurnPrior; short typed human turns
+	// in the same session still count into userCount normally.
+	countAsUser := m.Role == "user" && doc.hit.Session.Harness != notesHarness && !isPastedUserDocument(text)
+	var stackPrevUser [16]int
+	var prevUser []int
+	if countAsUser && !doc.hasUserCorrection && c == 0 && re == nil && len(phrases) == 0 && len(scoreToks) >= 3 {
+		if len(scoreToks) <= len(stackPrevUser) {
+			prevUser = stackPrevUser[:len(scoreToks)]
+		} else {
+			prevUser = make([]int, len(scoreToks))
+		}
+		copy(prevUser, doc.userCount)
+	}
 	// Counted over the pair the match was found on: a cross-script hit
 	// is counted above through the fold and, scored against the surface
 	// text where the query's words appear nowhere, would take a term
 	// frequency of zero and rank below a record that matched once.
-	doc.length += countDocumentWords(scoreLow, scoreToks, o.FuzzyVariants, doc.termCount, doc.userCount, m.Role == "user")
+	doc.length += countDocumentWords(scoreLow, scoreToks, o.FuzzyVariants, doc.termCount, doc.userCount, countAsUser)
 	for ti, tok := range scoreToks {
 		if ti < len(doc.termCount) && doc.termCount[ti] == prev[ti] && tok != "" && strings.Contains(scoreLow, tok) {
 			n := strings.Count(scoreLow, tok)
 			doc.termCount[ti] += n
-			if m.Role == "user" {
+			if countAsUser {
 				doc.userCount[ti] += n
+			}
+		}
+	}
+	if countAsUser && !doc.hasUserCorrection {
+		userMatched := c > 0
+		if !userMatched && len(prevUser) > 0 {
+			tokHits := 0
+			for ti := range prevUser {
+				if ti < len(doc.userCount) && doc.userCount[ti] > prevUser[ti] {
+					tokHits++
+				}
+			}
+			userMatched = tokHits >= 2 && tokHits*2 >= len(scoreToks)
+		}
+		if userMatched {
+			clean := cleanUserTurnForEpistemic(text)
+			if clean != "" && (digest.CarriesUserCorrection(clean) || digest.CarriesUserRebuke(clean)) {
+				doc.hasUserCorrection = true
 			}
 		}
 	}

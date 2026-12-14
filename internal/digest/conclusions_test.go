@@ -170,6 +170,72 @@ func TestAnnouncesPlanAndCarriesUserCorrection(t *testing.T) {
 	}
 }
 
+func TestCarriesUserRebukeBilingualAndBoundaries(t *testing.T) {
+	rebukes := []string{
+		"бред, ты всё выдумал",
+		"полная чушь, проверь конфиг руками",
+		"фигня какая-то, откати",
+		"хуйню написал про прокси",
+		"баклан, это вообще другой хост",
+		"это совсем не то, что я просил",
+		"не то!",
+		"ерунда полная",
+		"ты это нафантазировал из головы",
+		"врёшь, такого флага нет",
+		"это неправда, порт 5432",
+		"total bullshit, check the actual file",
+		"you are hallucinating that flag name",
+		"that's completely wrong, we use pgx",
+		"that’s wrong — it runs on korol, not jenkem",
+		"you're wrong about the pool cap",
+		"dead wrong, revert that",
+		"low iq guess, read the code",
+		"those benchmark numbers are fake",
+		"you made that up",
+		"stop guessing and run the test",
+		"not true, staging has no redis",
+		"that's not true, staging has no redis",
+		"```foo``` бред, проверь руками",
+	}
+	for _, msg := range rebukes {
+		if !CarriesUserRebuke(msg) {
+			t.Errorf("expected CarriesUserRebuke(%q) = true", msg)
+		}
+	}
+
+	benign := []string{
+		"не только конфиг, но и прокси надо обновить",
+		"не тот файл открыл, посмотри соседний",
+		"не точно помню номер порта, проверь",
+		"не торопись, сначала прогони тесты",
+		"не то чтобы я против, давай попробуем",
+		"не то, чтобы я против, давай попробуем",
+		"баклажаны и помидоры на ужин",
+		"use a fake client and fake clock in unit tests",
+		"use fake clients, fake servers, fake data, and fake-client fixtures",
+		"instantiate fake_client with faker data",
+		"configure `fake` and ``fake`` and `bullshit` fixtures inside code",
+		"return early if ok is not true in the retry loop",
+		"```go\n// fake numbers in test fixture; stop guessing\nvar notTrue = false\n```\nplease add unit tests",
+		"how does connection pooling work under load?",
+		"the parser returns wrong exit code on empty input",
+	}
+	for _, msg := range benign {
+		if CarriesUserRebuke(msg) {
+			t.Errorf("expected CarriesUserRebuke(%q) = false", msg)
+		}
+	}
+
+	// CarriesUserCorrection stays focused on disambiguation and must not pick up
+	// bare rebukes that lack disambiguation markers.
+	if CarriesUserCorrection("бред, ты всё выдумал") {
+		t.Error("expected CarriesUserCorrection not to fire on bare rebuke")
+	}
+	if CarriesUserCorrection("that's completely wrong, stop guessing") {
+		t.Error("expected CarriesUserCorrection not to fire on English rebuke")
+	}
+}
+
 func TestConclusionsPromotesTrajectoryVerifiedSynthesisWithoutMarkers(t *testing.T) {
 	s := model.Session{
 		ID:      "traj-conclusions",
