@@ -866,7 +866,7 @@ var mcpModeSpecs = []mcpModeSpec{
 		Mode:           "recall",
 		Target:         "recall",
 		Aliases:        []string{"search"},
-		Summary:        "search sessions (1-3 terms; ops: role: since: re: session: proj: harness:).",
+		Summary:        "search sessions (1-3 terms; ops: role: since: re: session: proj: topic: harness:).",
 		QField:         "query",
 		AcceptsProject: true,
 		AcceptsHarness: true,
