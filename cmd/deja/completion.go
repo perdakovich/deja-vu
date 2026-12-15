@@ -115,10 +115,14 @@ _deja_completion() {
         bench)
             if (( COMP_CWORD == 2 )); then
                 COMPREPLY=( $(compgen -W "recall context prompt block ingest read live replay experience blame how fix" -- "$cur") )
-            elif [[ "$prev" == "--seed" ]]; then
+            elif [[ "$prev" == "--seed" || "$prev" == "--after" || "$prev" == "--before" || "$prev" == "--limit" ]]; then
                 COMPREPLY=()
+            elif [[ "$prev" == "--manifest" || "$prev" == "--diff" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
             elif [[ "$action" == "live" ]]; then
                 COMPREPLY=( $(compgen -W "--delivery --json" -- "$cur") )
+            elif [[ "$action" == "replay" ]]; then
+                COMPREPLY=( $(compgen -W "--manifest --after --before --limit --diff --json" -- "$cur") )
             elif [[ "$action" == "recall" || "$action" == "context" || "$action" == "prompt"|| "$action" == "block" || "$action" == "ingest" || "$action" == "read" || "$action" == "experience" || "$action" == "blame" || "$action" == "how" || "$action" == "fix" ]]; then
                 COMPREPLY=( $(compgen -W "--json --seed" -- "$cur") )
             fi
@@ -313,7 +317,7 @@ _deja_completion() {
             elif [[ "$prev" == "--project" || "$prev" == "--since" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--json --impact --year --html --redaction --card --no-index --harness --project --since --role" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--json --impact --year --html --redaction --card --no-index --spans --harness --project --since --role" -- "$cur") )
             fi
             ;;
         sync)
@@ -412,6 +416,13 @@ _deja_completion() {
                 COMPREPLY=()
             else
                 COMPREPLY=( $(compgen -W "--state --note --tag --to --repo" -- "$cur") )
+            fi
+            ;;
+        tidy-notes)
+            if [[ "$prev" == "--file" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--dry-run --file --json" -- "$cur") )
             fi
             ;;
         friction)
@@ -567,6 +578,8 @@ _deja() {
         _values 'benchmark' recall context prompt block ingest read live replay experience blame how fix
       elif [[ "$words[3]" == "live" ]]; then
         _arguments '--delivery[audit harness delivery wiring and push/pull efficiency]' '--json[print JSON]'
+      elif [[ "$words[3]" == "replay" ]]; then
+        _arguments '--manifest=[replay manifest JSON path]:file:_files' '--after=[include prompts on or after date]:date:' '--before=[include prompts on or before date]:date:' '--limit=[maximum prompts]:count:' '--diff=[baseline JSON for differential top-3 diff]:file:_files' '--json[print JSON]'
       else
         _arguments '--json[print JSON]' '--seed=[benchmark seed]:seed:'
       fi
@@ -665,7 +678,7 @@ _deja() {
       _arguments '--limit=[maximum findings]:count:' '--json[print JSON]' '--scrub[rewrite files to remove secrets]' '--dry-run[show what --scrub would change]'
       ;;
     stats)
-      _arguments '--json[print JSON]' '--impact[measured impact report]' '--year[your last twelve months in one screen]' '--html=[write HTML timeline]:path:_files' '--redaction[include redaction facts]' '--card=[write SVG card]:path:_files' '--no-index[scan local stores without writing an index]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)'
+      _arguments '--json[print JSON]' '--impact[measured impact report]' '--year[your last twelve months in one screen]' '--html=[write HTML timeline]:path:_files' '--redaction[include redaction facts]' '--card=[write SVG card]:path:_files' '--no-index[scan local stores without writing an index]' '--spans[include detailed edit-span inventory]' '--harness=[filter by harness]:harness:($harnesses)' '--project=[filter by project]:project:' '--since=[filter by age]:duration:' '--role=[filter by role]:role:(%ROLES%)'
       ;;
     sync)
       if (( CURRENT == 3 )); then
@@ -716,6 +729,9 @@ _deja() {
       else
         _arguments '--state=[mark the note]:state:(%NOTE_STATES%)' '--note=[the note text]:text:' '*--tag=[tag the note, repeatable]:tag:' '--to=[also append the note to a Markdown file]:file:_files' '--repo[write to .deja/notes.jsonl in the repository]' '1:session ID prefix:'
       fi
+      ;;
+    tidy-notes)
+      _arguments '--dry-run[preview rewrites without writing]' '--file=[path to notes.jsonl]:file:_files' '--json[print JSON]'
       ;;
     friction)
       _arguments '--limit=[max results]:count:' '--json[print JSON]' '--settle=[mark a wall fixed by the id its row prints]:wall id:' '--unsettle=[take a --settle back]:wall id:'
@@ -822,6 +838,11 @@ complete -c deja -n '__fish_seen_subcommand_from origin review' -l limit -r
 complete -c deja -n '__fish_seen_subcommand_from bench; and not __fish_seen_subcommand_from recall context prompt block ingest read live replay experience blame how fix' -a 'recall context prompt block ingest read live replay experience blame how fix'
 complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read live replay experience blame how fix' -l json
 complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from live' -l delivery -d 'Audit harness delivery wiring and push/pull efficiency'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from replay' -l manifest -r -F -d 'Replay manifest JSON path'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from replay' -l after -r -d 'Only prompts on or after date'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from replay' -l before -r -d 'Only prompts on or before date'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from replay' -l limit -r -d 'Maximum prompts to replay'
+complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from replay' -l diff -r -F -d 'Baseline JSON for differential top-3 diff'
 complete -c deja -n '__fish_seen_subcommand_from bench; and __fish_seen_subcommand_from recall context prompt block ingest read experience blame how fix' -l seed -r
 complete -c deja -n '__fish_seen_subcommand_from doctor' -l json
 complete -c deja -n '__fish_seen_subcommand_from doctor' -l offline
@@ -969,6 +990,7 @@ complete -c deja -n '__fish_seen_subcommand_from stats' -l html -r
 complete -c deja -n '__fish_seen_subcommand_from stats' -l redaction
 complete -c deja -n '__fish_seen_subcommand_from stats' -l card -r
 complete -c deja -n '__fish_seen_subcommand_from stats' -l no-index -d 'Scan local stores without writing an index'
+complete -c deja -n '__fish_seen_subcommand_from stats' -l spans -d 'Include detailed edit-span inventory'
 complete -c deja -n '__fish_seen_subcommand_from stats' -l harness -r -a '%HARNESSES%'
 complete -c deja -n '__fish_seen_subcommand_from stats' -l project -r
 complete -c deja -n '__fish_seen_subcommand_from stats' -l since -r
@@ -1016,6 +1038,9 @@ complete -c deja -n '__fish_seen_subcommand_from promote' -l note -x -d 'The not
 complete -c deja -n '__fish_seen_subcommand_from promote' -l tag -x -d 'Tag the note, repeatable'
 complete -c deja -n '__fish_seen_subcommand_from promote' -l to -r -F -d 'Also append the note to a Markdown file'
 complete -c deja -n '__fish_seen_subcommand_from promote' -l repo -d 'Write to .deja/notes.jsonl in the repository'
+complete -c deja -n '__fish_seen_subcommand_from tidy-notes' -l dry-run -d 'Preview rewrites without writing'
+complete -c deja -n '__fish_seen_subcommand_from tidy-notes' -l file -r -F -d 'Path to notes.jsonl'
+complete -c deja -n '__fish_seen_subcommand_from tidy-notes' -l json -d 'Print JSON'
 complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -a 'export ack import ssh forget'
 complete -c deja -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from export ack import ssh forget' -l full
 complete -c deja -n '__fish_seen_subcommand_from sync; and __fish_seen_subcommand_from export' -l include-imported
@@ -1085,8 +1110,9 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
             }
             'bench' {
                 if ($argumentPosition -eq 1) { @('recall', 'context', 'prompt', 'block', 'ingest', 'read', 'live', 'replay', 'experience', 'blame', 'how', 'fix') }
-                elseif ($previous -eq '--seed') { @() }
+                elseif ($previous -in @('--seed', '--manifest', '--after', '--before', '--limit', '--diff')) { @() }
                 elseif ($action -eq 'live') { @('--delivery', '--json') }
+                elseif ($action -eq 'replay') { @('--manifest', '--after', '--before', '--limit', '--diff', '--json') }
                 else { @('--json', '--seed') }
             }
             'completion' { @('bash', 'zsh', 'fish', 'powershell', 'pwsh') }
@@ -1184,7 +1210,7 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -eq '--role') { $roles }
                 elseif ($previous -in @('--project', '--since')) { @() }
-                else { @('--json', '--impact', '--year', '--html', '--redaction', '--card', '--no-index', '--harness', '--project', '--since', '--role') }
+                else { @('--json', '--impact', '--year', '--html', '--redaction', '--card', '--no-index', '--spans', '--harness', '--project', '--since', '--role') }
             }
             'sync' {
                 if ($argumentPosition -eq 1) { @('export', 'ack', 'import', 'ssh', 'forget', '--full') }
@@ -1229,6 +1255,10 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 if ($previous -eq '--state') { $noteStates }
                 elseif ($previous -in @('--note', '--tag', '--to')) { @() }
                 else { @('--state', '--note', '--tag', '--to', '--repo') }
+            }
+            'tidy-notes' {
+                if ($previous -eq '--file') { @() }
+                else { @('--dry-run', '--file', '--json') }
             }
             'friction' {
                 if ($previous -in @('--limit', '--settle', '--unsettle')) { @() }
