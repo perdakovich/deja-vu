@@ -58,9 +58,6 @@ type handoverArgs struct {
 	t3Provider  string
 	t3Model     string
 	t3Title     string
-	query       string
-	top         int
-	topSet      bool
 	jsonOut     bool
 }
 
@@ -95,7 +92,6 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 	args = splitKnownValueFlags(args,
 		"--to", "--project", "--harness", "--at-turn", "--merge", "--goal", "--launcher",
 		"--mode", "--t3-project", "--worktree", "--branch", "--provider", "--model", "--title",
-		"--query", "--top",
 	)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -250,23 +246,6 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 			}
 			out.t3Title = strings.TrimSpace(args[i+1])
 			i++
-		case "--query":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, errors.New("transmute: --query needs a search phrase")
-			}
-			out.query = strings.TrimSpace(args[i+1])
-			i++
-		case "--top":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, errors.New("transmute: --top needs a number between 1 and 5")
-			}
-			n, nerr := strconv.Atoi(strings.TrimSpace(args[i+1]))
-			if nerr != nil || n < 1 || n > 5 {
-				return handoverArgs{}, fmt.Errorf("transmute: --top must be between 1 and 5, not %q", args[i+1])
-			}
-			out.top = n
-			out.topSet = true
-			i++
 		case "--json":
 			out.jsonOut = true
 		case "--fresh":
@@ -278,20 +257,6 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 			if err := consumeHandoverSelector(&out, "transmute", "transmute", true, true, dir, args[i]); err != nil {
 				return handoverArgs{}, err
 			}
-		}
-	}
-	if out.topSet && out.query == "" {
-		return handoverArgs{}, errors.New("transmute: --top requires --query")
-	}
-	if out.query != "" {
-		if out.prefix != "" || out.rawSelector != "" {
-			return handoverArgs{}, errors.New("transmute: --query conflicts with an explicit session id")
-		}
-		if out.atTurn > 0 {
-			return handoverArgs{}, errors.New("transmute: --query conflicts with --at-turn (select a session id first, then use <id>@T<N>)")
-		}
-		if !out.topSet {
-			out.top = 1
 		}
 	}
 	if err := finalizeHandoverTarget(&out, "transmute", "transmute", true); err != nil {

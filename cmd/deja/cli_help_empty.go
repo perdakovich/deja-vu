@@ -241,7 +241,7 @@ var (
 		"--at-turn", "--merge", "--goal", "--spine-file",
 		"--herdr", "--t3", "--launcher", "--fresh",
 		"--mode", "--split", "--t3-project", "--worktree", "--branch",
-		"--provider", "--model", "--title", "--query", "--top", "--json",
+		"--provider", "--model", "--title", "--json",
 	}
 	statusFlags = []string{"--json", "--harness"}
 	trailFlags  = []string{"--json", "--all-projects", "--project", "--harness", "--limit"}

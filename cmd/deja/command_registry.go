@@ -582,8 +582,6 @@ var commandSpecs = []CommandSpec{
 			{Name: "--provider", TakesValue: true},
 			{Name: "--model", TakesValue: true},
 			{Name: "--title", TakesValue: true},
-			{Name: "--query", TakesValue: true},
-			{Name: "--top", TakesValue: true},
 			{Name: "--json"},
 		},
 	},

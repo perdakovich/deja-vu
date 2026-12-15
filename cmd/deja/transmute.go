@@ -12,15 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vshulcz/deja-vu/internal/app"
 	"github.com/vshulcz/deja-vu/internal/digest"
-	"github.com/vshulcz/deja-vu/internal/index"
 	"github.com/vshulcz/deja-vu/internal/model"
-	"github.com/vshulcz/deja-vu/internal/nfcfold"
-	"github.com/vshulcz/deja-vu/internal/policy"
-	"github.com/vshulcz/deja-vu/internal/search"
 	"github.com/vshulcz/deja-vu/internal/serve"
-	"github.com/vshulcz/deja-vu/internal/sources"
 	"github.com/vshulcz/deja-vu/internal/usage"
 )
 
@@ -65,45 +59,22 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var s model.Session
-	var allSessions []model.Session
-	var mergeSources []serve.TransmuteSource
-	seenKeys := map[string]bool{}
-
-	if p.query != "" {
-		picked, qerr := resolveTransmuteQuerySessions(dir, p)
-		if qerr != nil {
-			return qerr
+	s, err := resolveHandoverSession(dir, p, "transmute", "transmute")
+	if err != nil {
+		return err
+	}
+	if s.IsPromotedNote() || strings.EqualFold(s.Harness, model.NotesHarness) {
+		return errors.New("transmute: promoted notes cannot be transmuted as sessions")
+	}
+	if p.atTurn > 0 {
+		if _, _, serr := serve.SliceSessionAtTurn(s, p.atTurn); serr != nil {
+			return fmt.Errorf("transmute: %w", serr)
 		}
-		s = picked[0]
-		seenKeys[s.Key()] = true
-		allSessions = append(allSessions, s)
-		for _, extra := range picked[1:] {
-			if seenKeys[extra.Key()] {
-				continue
-			}
-			seenKeys[extra.Key()] = true
-			mergeSources = append(mergeSources, serve.TransmuteSource{Session: extra})
-			allSessions = append(allSessions, extra)
-		}
-	} else {
-		var rerr error
-		s, rerr = resolveHandoverSession(dir, p, "transmute", "transmute")
-		if rerr != nil {
-			return rerr
-		}
-		if s.IsPromotedNote() || strings.EqualFold(s.Harness, model.NotesHarness) {
-			return errors.New("transmute: promoted notes cannot be transmuted as sessions")
-		}
-		if p.atTurn > 0 {
-			if _, _, serr := serve.SliceSessionAtTurn(s, p.atTurn); serr != nil {
-				return fmt.Errorf("transmute: %w", serr)
-			}
-		}
-		seenKeys[s.Key()] = true
-		allSessions = append(allSessions, s)
 	}
 
+	allSessions := make([]model.Session, 0, 1+len(p.merges))
+	allSessions = append(allSessions, s)
+	var mergeSources []serve.TransmuteSource
 	for _, m := range p.merges {
 		ms, merr := resolveHandoverSession(dir, handoverArgs{
 			prefix:      m.prefix,
@@ -121,10 +92,6 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 				return fmt.Errorf("transmute: %s: %w", m.rawSelector, serr)
 			}
 		}
-		if m.atTurn <= 0 && seenKeys[ms.Key()] {
-			continue
-		}
-		seenKeys[ms.Key()] = true
 		mergeSources = append(mergeSources, serve.TransmuteSource{
 			Session: ms,
 			AtTurn:  m.atTurn,
@@ -138,7 +105,7 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 	if useDesktopLauncher &&
 		!useT3Launcher &&
 		p.atTurn <= 0 &&
-		len(mergeSources) == 0 &&
+		len(p.merges) == 0 &&
 		strings.TrimSpace(p.goal) == "" &&
 		!p.fresh &&
 		strings.EqualFold(strings.TrimSpace(s.Harness), canonTarget) {
@@ -206,21 +173,13 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 			toFlag = " --to " + p.target
 		}
 		if p.pasteOnly {
-			if p.query != "" {
-				fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", ""))
-			} else {
-				fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", selArg))
-			}
+			fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", selArg))
 		} else if canonTarget == "t3" {
 			splitFlag := ""
 			if p.mode == "split" {
 				splitFlag = " --split"
 			}
-			if p.query != "" {
-				fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s%s --t3\n", transmuteQueryRerunFlags(p), splitFlag)
-			} else {
-				fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s%s --t3\n", prefixArg(selArg), splitFlag)
-			}
+			fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s%s --t3\n", prefixArg(selArg), splitFlag)
 		} else {
 			argv, _ := handoffCommand(p.target, "")
 			head := make([]string, 0, len(argv))
@@ -229,16 +188,8 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 					head = append(head, a)
 				}
 			}
-			splitFlag := ""
-			if p.mode == "split" {
-				splitFlag = " --split"
-			}
-			targetArg := prefixArg(selArg)
-			if p.query != "" {
-				targetArg = transmuteQueryRerunFlags(p)
-			}
-			fmt.Fprintf(os.Stderr, "\ncontinue it in %s:\n  %s \"$(deja transmute%s%s%s)\"\nor run it now: deja transmute%s%s%s --exec\n",
-				p.target, strings.Join(head, " "), toFlag, targetArg, splitFlag, toFlag, targetArg, splitFlag)
+			fmt.Fprintf(os.Stderr, "\ncontinue it in %s:\n  %s \"$(deja transmute%s%s)\"\nor run it now: deja transmute%s%s --exec\n",
+				p.target, strings.Join(head, " "), toFlag, prefixArg(selArg), toFlag, prefixArg(selArg))
 		}
 		return nil
 	}
@@ -263,16 +214,6 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 				if len(allSessions) > 1 {
 					if g := strings.TrimSpace(p.goal); g != "" {
 						title = g
-					} else if p.query != "" {
-						safeQ := strings.TrimSpace(search.SafeLine(p.query))
-						if runes := []rune(safeQ); len(runes) > 64 {
-							safeQ = string(runes[:63]) + "…"
-						}
-						if safeQ == "" {
-							title = fmt.Sprintf("synth: %d sessions", len(allSessions))
-						} else {
-							title = fmt.Sprintf("restore: %s (%d sessions)", safeQ, len(allSessions))
-						}
 					} else {
 						title = fmt.Sprintf("synth: %d sessions", len(allSessions))
 					}
@@ -419,254 +360,4 @@ func transmuteWorkDir(s model.Session) string {
 		return wd
 	}
 	return ""
-}
-
-func shellSingleQuote(s string) string {
-	safe := search.SafeLine(s)
-	return "'" + strings.ReplaceAll(safe, "'", `'\''`) + "'"
-}
-
-func transmuteQueryRerunFlags(p handoverArgs) string {
-	var b strings.Builder
-	b.WriteString(" --query ")
-	b.WriteString(shellSingleQuote(p.query))
-	if p.topSet && p.top > 1 {
-		fmt.Fprintf(&b, " --top %d", p.top)
-	}
-	if strings.TrimSpace(p.project) != "" {
-		b.WriteString(" --project ")
-		b.WriteString(shellSingleQuote(p.project))
-	}
-	if strings.TrimSpace(p.harness) != "" {
-		b.WriteString(" --harness ")
-		b.WriteString(shellSingleQuote(p.harness))
-	}
-	return b.String()
-}
-
-func resolveTransmuteQuerySessions(dir string, p handoverArgs) ([]model.Session, error) {
-	q := strings.TrimSpace(p.query)
-	if q == "" {
-		return nil, errors.New("transmute: --query needs a search phrase")
-	}
-	ops := search.ParseQueryOps(q, search.Options{}.Clock())
-	effectiveQ := q
-	if ops.HasOps {
-		effectiveQ = strings.TrimSpace(ops.Query)
-	}
-	if effectiveQ == "" {
-		return nil, errors.New("transmute: --query needs search terms (pass a session id directly to transmute one session)")
-	}
-	if ops.Topic != "" {
-		return nil, fmt.Errorf("transmute: topic:%s is not supported inside --query yet (run `deja recall topic:%s` to inspect sessions, then pass id or --merge)", ops.Topic, ops.Topic)
-	}
-	harness := strings.TrimSpace(p.harness)
-	if ops.Harness != "" {
-		if harness != "" && !strings.EqualFold(harness, ops.Harness) {
-			return nil, fmt.Errorf("transmute: --harness %q conflicts with query harness %q", harness, ops.Harness)
-		}
-		harness = ops.Harness
-	}
-	if err := checkHarness(&harness); err != nil {
-		return nil, err
-	}
-	project := strings.TrimSpace(p.project)
-	flagGlobal := search.IsGlobalProject(project)
-	if flagGlobal {
-		project = ""
-	}
-	if ops.AllProjects && project != "" {
-		return nil, fmt.Errorf("transmute: --project %q conflicts with global scope in query", project)
-	}
-	if ops.Project != "" {
-		if project != "" && !strings.EqualFold(project, ops.Project) {
-			return nil, fmt.Errorf("transmute: --project %q conflicts with query project %q", project, ops.Project)
-		}
-		project = ops.Project
-	}
-	gateProject := project
-	if flagGlobal || ops.AllProjects {
-		gateProject = "*"
-		project = ""
-	}
-	if gateProject != "" {
-		if err := checkCLIAccess(dir, "read", gateProject); err != nil {
-			return nil, err
-		}
-	}
-
-	top := p.top
-	if top <= 0 {
-		top = 1
-	}
-	window := max(top*20, 100)
-	o := search.Options{
-		Query:      nfcfold.Compose(effectiveQ),
-		Harness:    harness,
-		Project:    project,
-		Role:       ops.Role,
-		Since:      ops.Since,
-		Regex:      ops.Regex,
-		Session:    ops.Session,
-		RecallWorn: usage.WornSessionsForQuery(dir, effectiveQ),
-		Activation: policy.ActivationSearch,
-		Limit:      window,
-		Window:     window,
-	}
-	if err := ensureForCLISearch(dir, o, false, os.Stderr); err != nil {
-		if !staleUnwritableIndex(dir, err) {
-			return nil, err
-		}
-		fmt.Fprintf(os.Stderr, "deja: answering from the index as it was — %v\n", ensureError(dir, err))
-	}
-	result, err := index.SearchWithRecoveryDetailed(dir, o, os.Stderr)
-	if err != nil {
-		return nil, err
-	}
-	clientName := cliClientName()
-	ss := search.WithoutIgnored(result.Sessions)
-	ss, prePolicyHidden := policyFilterSessionsCountedForClient(policy.ActivationSearch, clientName, ss)
-	o.Tier = result.Tier
-	switch app.ApplySearchLadder(&o, searchLadderInput(result)) {
-	case app.RungExact:
-	case app.RungNeighbour:
-		printNeighbour(os.Stderr, result.Variants)
-	case app.RungStemmed:
-		printStemmed(os.Stderr, result.Variants)
-	case app.RungFuzzy:
-		printSpellings(os.Stderr, result.Variants)
-	}
-	var hits []search.Hit
-	if result.Tier == search.TierError {
-		hits, _ = capTierHits(search.ErrorHits(ss, o.Query), o)
-	} else if result.Tier == search.TierRelevance {
-		o.Strict = result.Strict
-		hits, _ = capTierHits(markStrictHits(search.RelevanceHitsWeighted(ss, relevanceMatchTermsFor(o.Query, result), result.TermIDF), result), o)
-	} else if hits, err = search.Run(ss, o); err != nil {
-		if o.Regex {
-			return nil, rePatternError(o.Query, err)
-		}
-		return nil, err
-	}
-	hits, policyHidden := policyFilterHitsCounted(policy.ActivationSearch, hits)
-	policyHidden += prePolicyHidden
-	if !o.Regex && !o.NoEmbed && !embedOff() && o.Sort != search.SortDate {
-		notice, closeNotice := noticeFileForWriter(os.Stderr)
-		if len(hits) > 0 {
-			hits = maybeRerank(dir, hits, o, notice)
-		}
-		var semantic bool
-		hits, semantic = maybeSemantic(dir, hits, o, notice)
-		closeNotice()
-		if semantic {
-			var semHidden int
-			hits, semHidden = policyFilterHitsCounted(policy.ActivationSearch, hits)
-			policyHidden += semHidden
-		}
-	}
-	if !o.Regex && o.Sort != search.SortDate {
-		hits = search.ViewAsOf(hits, o.Query, o.Clock())
-	}
-	hits = dropCopiedHits(dir, hits)
-	attachLifecycles(dir, hits)
-	demoteRejected(hits)
-
-	pol := policy.Load()
-	dirCache := make(map[string]string, 8)
-	seen := make(map[string]bool, top)
-	picked := make([]model.Session, 0, top)
-	skippedImported := 0
-	ignoredHidden := 0
-
-	for _, h := range hits {
-		if len(picked) >= top {
-			break
-		}
-		cand := h.Session
-		if cand.ID == "" || seen[cand.Key()] {
-			continue
-		}
-		if !isHandoverSession(cand) || cand.IsPromotedNote() || sources.IsSubagentPath(cand.Path) {
-			continue
-		}
-		if sources.HarnessExcluded(cand.Harness) || sources.ExcludedProject(cand.Project) {
-			continue
-		}
-		if isHandoverPathIgnored(pol, cand.Path, cand.Project, dirCache) {
-			ignoredHidden++
-			continue
-		}
-		if !pol.Allows(policy.ActivationSearch, cand.Project) || !clientAllowsProjectStrict(pol, clientName, cand.Project) {
-			policyHidden++
-			continue
-		}
-		if p.doExec && cand.IsImported() {
-			skippedImported++
-			continue
-		}
-		loaded, ok, ferr := index.FindByIdentity(dir, cand.Harness, cand.ID)
-		if ferr != nil {
-			if errors.Is(ferr, index.ErrStoreWithheld) {
-				return nil, ferr
-			}
-			continue
-		}
-		if !ok {
-			continue
-		}
-		full := loaded
-		if len(full.Messages) == 0 || !isHandoverSession(full) || full.IsPromotedNote() || sources.IsSubagentPath(full.Path) {
-			continue
-		}
-		if sources.HarnessExcluded(full.Harness) || sources.ExcludedProject(full.Project) {
-			continue
-		}
-		if isHandoverPathIgnored(pol, full.Path, full.Project, dirCache) {
-			ignoredHidden++
-			continue
-		}
-		if !pol.Allows(policy.ActivationSearch, full.Project) || !clientAllowsProjectStrict(pol, clientName, full.Project) {
-			policyHidden++
-			continue
-		}
-		if p.doExec && full.IsImported() {
-			skippedImported++
-			continue
-		}
-		seen[cand.Key()] = true
-		seen[full.Key()] = true
-		picked = append(picked, full)
-	}
-
-	if len(picked) == 0 {
-		if ignoredHidden > 0 {
-			fmt.Fprint(os.Stderr, ignoredHiddenNoteFor("transmute", ignoredHidden))
-		}
-		if policyHidden > 0 {
-			fmt.Fprint(os.Stderr, policyHiddenNote(policy.ActivationSearch, policyHidden))
-		}
-		if skippedImported > 0 {
-			return nil, fmt.Errorf("transmute: %q only matched synced remote sessions (cannot launch locally; omit --t3/--exec to print the seed)", effectiveQ)
-		}
-		return nil, fmt.Errorf("transmute: no eligible session matches %q", effectiveQ)
-	}
-
-	fmt.Fprintf(os.Stderr, "deja: --query %q matched %d session(s):\n", search.SafeLine(q), len(picked))
-	for i, ps := range picked {
-		age := "unknown age"
-		if !ps.Updated.IsZero() {
-			age = humanAge(time.Since(ps.Updated))
-		}
-		proj := ps.Project
-		if proj == "" {
-			proj = ps.Harness
-		}
-		title := strings.TrimSpace(search.SafeLine(ps.Title))
-		if runes := []rune(title); len(runes) > 64 {
-			title = string(runes[:63]) + "…"
-		}
-		fmt.Fprintf(os.Stderr, "  #%d %s:%s · %s · %s (%s)\n",
-			i+1, search.SafeLine(ps.Harness), search.SafeLine(digest.Short(ps.ID)), search.SafeLine(proj), title, age)
-	}
-	return picked, nil
 }
