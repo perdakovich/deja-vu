@@ -177,7 +177,9 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "auto herdr terminal t3" -- "$cur") )
             elif [[ "$prev" == "--mode" ]]; then
                 COMPREPLY=( $(compgen -W "auto research code split" -- "$cur") )
-            elif [[ "$prev" == "--project" || "$prev" == "--at-turn" || "$prev" == "--merge" || "$prev" == "--goal" || "$prev" == "--t3-project" || "$prev" == "--worktree" || "$prev" == "--branch" || "$prev" == "--provider" || "$prev" == "--model" || "$prev" == "--title" || "$prev" == "--query" || "$prev" == "--top" ]]; then
+            elif [[ "$prev" == "--top" ]]; then
+                COMPREPLY=( $(compgen -W "1 2 3 4 5" -- "$cur") )
+            elif [[ "$prev" == "--project" || "$prev" == "--at-turn" || "$prev" == "--merge" || "$prev" == "--goal" || "$prev" == "--t3-project" || "$prev" == "--worktree" || "$prev" == "--branch" || "$prev" == "--provider" || "$prev" == "--model" || "$prev" == "--title" || "$prev" == "--query" ]]; then
                 COMPREPLY=()
             else
                 COMPREPLY=( $(compgen -W "--to --project --harness --exec --at-turn --merge --goal --spine-file --herdr --t3 --launcher --fresh --mode --split --t3-project --worktree --branch --provider --model --title --query --top --json" -- "$cur") )
@@ -1143,7 +1145,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 elseif ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -eq '--launcher') { @('auto', 'herdr', 'terminal', 't3') }
                 elseif ($previous -eq '--mode') { @('auto', 'research', 'code', 'split') }
-                elseif ($previous -in @('--project', '--at-turn', '--merge', '--goal', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--query', '--top')) { @() }
+                elseif ($previous -eq '--top') { @('1', '2', '3', '4', '5') }
+                elseif ($previous -in @('--project', '--at-turn', '--merge', '--goal', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--query')) { @() }
                 else { @('--to', '--project', '--harness', '--exec', '--at-turn', '--merge', '--goal', '--spine-file', '--herdr', '--t3', '--launcher', '--fresh', '--mode', '--split', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--query', '--top', '--json') }
             }
             'status' {

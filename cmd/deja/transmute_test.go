@@ -740,6 +740,15 @@ func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
 	}
 	t.Setenv("DEJA_POLICY_FILE", "")
 
+	// Control chars (multiline / tab pasted query) are sanitized before auto-generated T3 title.
+	fake.specs = nil
+	if _, err := captureRun(t, "transmute", "--query", "Void\n\tmusl", "--top", "2", "--t3", "--json"); err != nil {
+		t.Fatalf("deja transmute --query with control chars failed: %v", err)
+	}
+	if len(fake.specs) != 1 || strings.ContainsAny(fake.specs[0].Title, "\n\r\t\x1b") {
+		t.Fatalf("auto-generated T3 title retained control chars: %+v", fake.specs)
+	}
+
 	// Conflicting / invalid `--query` & `--top` combinations fail cleanly.
 	for _, bad := range [][]string{
 		{"--top", "2", "aabbccddeeff0011"},
@@ -749,10 +758,20 @@ func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
 		{"--query", "musl", "--at-turn", "2"},
 		{"--query", "harness:claude musl", "--harness", "ai-mode"},
 		{"--query", "proj:foo musl", "--project", "bar"},
+		{"--query", "proj:* musl", "--project", "bar"},
+		{"--query", "topic:deja musl"},
 	} {
 		var buf bytes.Buffer
 		if rerr := runTransmute(dir, bad, &buf); rerr == nil {
 			t.Errorf("runTransmute(%v) succeeded, want error", bad)
 		}
 	}
+
+	// Excluded harness hides all matching ai-mode sessions cleanly.
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "ai-mode")
+	var exHarnessBuf bytes.Buffer
+	if rerr := runTransmute(dir, []string{"--query", "musl"}, &exHarnessBuf); rerr == nil {
+		t.Errorf("expected error when matching harness is excluded")
+	}
+	t.Setenv("DEJA_EXCLUDE_HARNESSES", "")
 }
