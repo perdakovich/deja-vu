@@ -575,6 +575,7 @@ var commandSpecs = []CommandSpec{
 			{Name: "--launcher", TakesValue: true},
 			{Name: "--fresh"},
 			{Name: "--mode", TakesValue: true},
+			{Name: "--split"},
 			{Name: "--t3-project", TakesValue: true},
 			{Name: "--worktree", TakesValue: true},
 			{Name: "--branch", TakesValue: true},

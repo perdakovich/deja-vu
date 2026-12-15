@@ -1695,3 +1695,147 @@ test('Drive in T3: /api/t3/projects hydration, .crv umbrella default, reader pro
   assert.equal(openBodies[2].at_turn, 1);
   assert.equal(openBodies[2].t3_project, 'proj-scratch');
 });
+
+test('Phase-Boundary Split UI: Split -> Fresh T3 gated on turns >= 12, preview dialog fetches /api/transmute/preview and launches mode=split', async () => {
+  const previewURLs = [];
+  const openBodies = [];
+  const h = bootHarness(async (url, init) => {
+    if (url.startsWith('/api/meta')) {
+      return { ok: true, status: 200, json: async () => ({ harness_colors: {}, topics_available: [] }) };
+    }
+    if (url.startsWith('/api/t3/projects')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          environment_id: 'env-t3-1',
+          default_project_id: 'proj-huuh',
+          projects: [
+            { id: 'proj-huuh', title: 'huuh', is_umbrella: true },
+            { id: 'proj-deja', title: 'deja-vu' },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 2,
+          facets: {},
+          episodes: [
+            {
+              id: 'short05',
+              short_id: 'short05',
+              harness: 'claude',
+              project: 'deja-vu',
+              title: 'Short 5-turn chat',
+              total_turns: 5,
+              can_transmute: true,
+              snippets: [],
+            },
+            {
+              id: 'long30',
+              short_id: 'long30',
+              harness: 'claude',
+              project: 'deja-vu',
+              title: 'Long 30-turn multi-phase session',
+              total_turns: 30,
+              can_transmute: true,
+              snippets: [],
+            },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/session')) {
+      const id = new URL('http://localhost' + url).searchParams.get('id');
+      const isLong = id === 'long30';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id,
+          short_id: id,
+          harness: 'claude',
+          project: 'deja-vu',
+          title: isLong ? 'Long 30-turn multi-phase session' : 'Short 5-turn chat',
+          total_turns: isLong ? 30 : 5,
+          can_transmute: true,
+          messages: [
+            { turn_index: 0, spine_turn: isLong ? 30 : 5, role: 'user', text: 'Latest turn', is_work: false, is_match: false, highlights: [] },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/transmute/preview')) {
+      previewURLs.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          harness: 'claude',
+          id: 'long30',
+          short_id: 'long30',
+          mode: 'split',
+          to: 't3',
+          total_turns: 30,
+          bytes: 512,
+          default_project_id: 'proj-deja',
+          seed: '## Verified Invariants & Landed Commits\n- commit 906b16e6\n\n## User Anti-Criteria & Taste\n- [T1] Keep it simple\n\n## Current Phase Goal\n- Ship split\n\n## Open Loops\n- Verify live',
+        }),
+      };
+    }
+    if (url.startsWith('/api/open')) {
+      openBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          action: 'transmuted',
+          target: 't3',
+          label: 'started in T3 (deja-vu)',
+          thread_id: 'thr-split-99',
+          t3_link: 't3-thread://v2/env-t3-1/thr-split-99',
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await h.flush();
+  const cards = h.byId.get('episodes-stream').children;
+  assert.equal(cards.length, 2);
+
+  // Short session (< 12 turns) has NO Split button; long session (>= 12 turns) HAS Split ↗ button.
+  assert.equal(cards[0].querySelector('.row-act-split'), null);
+  const longSplitBtn = cards[1].querySelector('.row-act-split');
+  assert.ok(longSplitBtn, 'expected .row-act-split on 30-turn card');
+
+  // Open long session in Reader -> #reader-split-t3-btn is visible.
+  cards[1].click();
+  await h.flush();
+  assert.equal(h.byId.get('reader-split-t3-btn').hidden, false);
+
+  // Click #reader-split-t3-btn -> opens preview dialog and fetches /api/transmute/preview?mode=split&to=t3.
+  h.byId.get('reader-split-t3-btn').click();
+  await h.flush();
+  assert.equal(previewURLs.length, 1);
+  assert.ok(previewURLs[0].includes('mode=split') && previewURLs[0].includes('to=t3'));
+  assert.ok(h.byId.get('split-seed-preview').textContent.includes('## User Anti-Criteria & Taste'));
+
+  // Set optional goal override and click Launch Fresh T3 ↗.
+  h.byId.get('split-goal-input').value = 'Focus on phase 2';
+  h.byId.get('split-launch-t3-btn').click();
+  await h.flush();
+  assert.equal(openBodies.length, 1);
+  assert.equal(openBodies[0].target, 'transmute');
+  assert.equal(openBodies[0].launcher, 't3');
+  assert.equal(openBodies[0].mode, 'split');
+  assert.equal(openBodies[0].t3_project, 'proj-deja');
+  assert.equal(openBodies[0].goal, 'Focus on phase 2');
+});

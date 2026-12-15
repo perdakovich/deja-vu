@@ -145,7 +145,7 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		Fresh:        p.fresh,
 		Mode:         p.mode,
 	}
-	if p.spineFile || p.doExec {
+	if p.spineFile || (p.doExec && p.mode != "split") {
 		spinePath, serr := serve.WriteTransmuteSpineFile(s, opts)
 		if serr != nil {
 			if p.spineFile {
@@ -175,7 +175,11 @@ func runTransmute(dir string, args []string, stdout io.Writer) error {
 		if p.pasteOnly {
 			fmt.Fprint(os.Stderr, pasteOnlyFooterForCmd("transmute", selArg))
 		} else if canonTarget == "t3" {
-			fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s --t3\n", prefixArg(selArg))
+			splitFlag := ""
+			if p.mode == "split" {
+				splitFlag = " --split"
+			}
+			fmt.Fprintf(os.Stderr, "\nstart a T3 Code thread now:\n  deja transmute%s%s --t3\n", prefixArg(selArg), splitFlag)
 		} else {
 			argv, _ := handoffCommand(p.target, "")
 			head := make([]string, 0, len(argv))

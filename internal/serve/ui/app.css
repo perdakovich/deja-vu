@@ -486,6 +486,11 @@ code {
   color: var(--hi);
 }
 
+.row-act-split {
+  border-color: var(--amber-line);
+  color: var(--hi);
+}
+
 .turn-fork-t3-btn {
   border-color: var(--ph-line);
   color: var(--hi);
@@ -3349,6 +3354,67 @@ html:not([data-kb-nav="1"]) .recall-row:hover {
   padding-bottom: var(--sp-2);
   border-bottom: 1px solid var(--line);
   margin-bottom: var(--sp-3);
+}
+
+.split-dialog {
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(86vh, 680px);
+}
+
+.split-dialog-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.split-dialog-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.split-goal-input {
+  flex: 1 1 220px;
+  height: var(--control-h);
+  padding: 0 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--hi);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.split-goal-input:focus-visible {
+  outline: 1px solid var(--ph);
+  border-color: var(--ph-line);
+}
+
+.split-seed-preview {
+  margin: 0 0 var(--sp-3) 0;
+  padding: var(--sp-3);
+  max-height: min(50vh, 410px);
+  overflow: auto;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--body);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.split-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
 }
 
 .dialog-grid {

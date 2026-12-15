@@ -250,6 +250,7 @@
             <button type="button" id="reader-open-btn" class="ctrl-btn ctrl-accent" title="Open session (o)" hidden>Open ↗</button>
             <select id="reader-t3-project" class="ctrl-select" title="Target T3 project" aria-label="Target T3 project" hidden></select>
             <button type="button" id="reader-t3-btn" class="ctrl-btn ctrl-accent" title="Continue in T3 Code" hidden>T3 ↗</button>
+            <button type="button" id="reader-split-t3-btn" class="ctrl-btn" title="Phase-boundary split into a fresh T3 thread (preview seed)" hidden>Split -> Fresh T3</button>
             <button type="button" id="reader-transmute-btn" class="ctrl-btn" title="Fork in agy" hidden>agy ↗</button>
             <button type="button" id="reader-zoom-l2-btn" class="ctrl-btn" title="Drill into L2 Turn DAG">Turns ↘</button>
             <button type="button" id="reader-point-btn" class="ctrl-btn" title="Copy file pointer" hidden>Point</button>
@@ -330,6 +331,26 @@
           <div><dt><code>since:7d</code></dt><dd>Bound recency (<code>7d</code>, <code>30d</code>, <code>YYYY-MM-DD</code>)</dd></div>
         </dl>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="split-preview-dialog" class="help-dialog split-dialog" aria-labelledby="split-dialog-title">
+    <div class="dialog-head">
+      <div class="split-dialog-title-wrap">
+        <h2 id="split-dialog-title" class="pane-heading">Split -> Fresh T3</h2>
+        <span id="split-dialog-meta" class="pane-sub"></span>
+      </div>
+      <button type="button" id="split-dialog-close" class="ctrl-btn">Esc</button>
+    </div>
+    <div class="split-dialog-controls">
+      <select id="split-t3-project" class="ctrl-select" title="Target T3 project" aria-label="Target T3 project"></select>
+      <input id="split-goal-input" class="split-goal-input" type="text" placeholder="Optional Current Phase Goal override..." aria-label="Optional phase goal override" />
+      <button type="button" id="split-refresh-btn" class="ctrl-btn">Refresh</button>
+    </div>
+    <pre id="split-seed-preview" class="split-seed-preview"></pre>
+    <div class="split-dialog-foot">
+      <button type="button" id="split-copy-btn" class="ctrl-btn">Copy seed</button>
+      <button type="button" id="split-launch-t3-btn" class="ctrl-btn ctrl-accent">Launch Fresh T3 ↗</button>
     </div>
   </dialog>
 

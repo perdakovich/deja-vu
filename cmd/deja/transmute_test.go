@@ -634,15 +634,45 @@ func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
 		t.Fatalf("unexpected JSON response: %+v", gotResp)
 	}
 
-	// 3. Conflicting flags (`--t3` + `--herdr`, invalid `--mode`) fail cleanly.
+	// 3. Conflicting flags (`--t3` + `--herdr`, `--split` + `--mode code`, invalid `--mode`) fail cleanly.
 	for _, bad := range [][]string{
 		{"aabbccddeeff0011", "--t3", "--herdr"},
 		{"aabbccddeeff0011", "--t3", "--launcher", "terminal"},
 		{"aabbccddeeff0011", "--mode", "bogus"},
+		{"aabbccddeeff0011", "--split", "--mode", "code"},
 	} {
 		var buf bytes.Buffer
 		if rerr := runTransmute(dir, bad, &buf); rerr == nil {
 			t.Errorf("runTransmute(%v) succeeded, want error", bad)
 		}
+	}
+
+	// 4. Phase-boundary `--split --to t3` (dry-run) and `--split --t3` (launch without spine duplication).
+	splitDry, err := captureRun(t, "transmute", "ai-mode:aabbccddeeff0011", "--split", "--to", "t3")
+	if err != nil {
+		t.Fatalf("deja transmute --split --to t3 failed: %v", err)
+	}
+	if len(splitDry) > serve.DefaultTransmuteSplitBudget {
+		t.Fatalf("split CLI output exceeded 4 KB: %d bytes", len(splitDry))
+	}
+	for _, want := range []string{
+		"Phase-boundary split from ai-mode",
+		"Parent session: deja:aabbccddeeff",
+		"## Verified Invariants & Landed Commits",
+		"## User Anti-Criteria & Taste",
+		"## Current Phase Goal",
+		"## Open Loops",
+	} {
+		if !strings.Contains(splitDry, want) {
+			t.Errorf("split CLI dry-run missing %q:\n%s", want, splitDry)
+		}
+	}
+
+	fake.specs = nil
+	if _, err := captureRun(t, "transmute", "aabbccddeeff0011", "--split", "--t3", "--json"); err != nil {
+		t.Fatalf("deja transmute --split --t3 --json failed: %v", err)
+	}
+	if len(fake.specs) != 1 || fake.specs[0].SpinePath != "" || len(fake.specs[0].Seed) > serve.DefaultTransmuteSplitBudget {
+		t.Fatalf("expected split T3 launch with empty SpinePath and <=4KB seed, got %+v", fake.specs)
 	}
 }

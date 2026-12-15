@@ -242,7 +242,11 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"open-status-slot",
 		"reader-transmute-btn",
 		"reader-t3-btn",
+		"reader-split-t3-btn",
 		"reader-t3-project",
+		"split-preview-dialog",
+		"split-seed-preview",
+		"split-launch-t3-btn",
 		"ctrl-select",
 		"basket-synth-t3-btn",
 		"graph-synth-t3-btn",
@@ -273,6 +277,7 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"X-Deja-Action",
 		"/api/open",
 		"/api/t3/projects",
+		"/api/transmute/preview",
 		"/api/topics",
 		"topics_rail",
 		"topicsLRU",
@@ -343,6 +348,7 @@ func TestXSSSafeDOMAPIsAntiSlopAndTokenDiscipline(t *testing.T) {
 		"turn-fork-btn",
 		"turn-fork-t3-btn",
 		"row-act-t3",
+		"row-act-split",
 	} {
 		if !strings.Contains(cleanCSS, "."+sharedClass) {
 			t.Errorf("app.css missing shared v2/v3 selector .%s", sharedClass)

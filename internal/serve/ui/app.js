@@ -9,6 +9,7 @@
   const FACET_TOP_DEFAULT = 7;
   const TOOL_CLIP_LINES = 12;
   const INSPECT_CACHE_MAX = 32;
+  const SPLIT_RECOMMENDED_MIN_TURNS = 12;
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -75,6 +76,12 @@
       environment_id: '',
       default_project_id: '',
       projects: [],
+    },
+    splitPreview: {
+      item: null,
+      seed: '',
+      seq: 0,
+      abort: null,
     },
     topicsData: null,
     topicsCacheKey: '',
@@ -2187,15 +2194,63 @@
     return projects[0].id || '';
   }
 
+  function sessionTurnCount(item) {
+    if (!item) return 0;
+    const explicit = Number(item.total_turns || 0);
+    if (explicit > 0) return explicit;
+    if (Array.isArray(item.messages) && item.messages.length) {
+      let maxSpine = 0;
+      let userCount = 0;
+      for (const m of item.messages) {
+        const st = Number(m && m.spine_turn);
+        if (st > maxSpine) maxSpine = st;
+        if (m && m.role === 'user') userCount++;
+      }
+      if (maxSpine > 0) return maxSpine;
+      if (userCount > 0) return userCount;
+    }
+    return 0;
+  }
+
+  function canSplitSessionToT3(item) {
+    return Boolean(
+      state.t3 &&
+        state.t3.available &&
+        item &&
+        canTransmuteSession(item) &&
+        sessionTurnCount(item) >= SPLIT_RECOMMENDED_MIN_TURNS
+    );
+  }
+
+  function fillT3ProjectSelect(sel, item, overrideId) {
+    if (!sel) return;
+    const projects = Array.isArray(state.t3 && state.t3.projects) ? state.t3.projects : [];
+    clear(sel);
+    projects.forEach((p) => {
+      sel.appendChild(el('option', { value: p.id }, p.title || p.id));
+    });
+    const preferred = overrideId || defaultT3ProjectForSession(item);
+    if (preferred) {
+      sel.value = preferred;
+    }
+  }
+
   function populateReaderT3Projects(sess) {
     const sel = document.getElementById('reader-t3-project');
     const t3Btn = document.getElementById('reader-t3-btn');
+    const splitBtn = document.getElementById('reader-split-t3-btn');
     const canDriveT3 = Boolean(state.t3 && state.t3.available && sess && canTransmuteSession(sess));
     if (t3Btn) {
       delete t3Btn.dataset.state;
       t3Btn.disabled = false;
       t3Btn.removeAttribute('aria-busy');
       t3Btn.hidden = !canDriveT3;
+    }
+    if (splitBtn) {
+      delete splitBtn.dataset.state;
+      splitBtn.disabled = false;
+      splitBtn.removeAttribute('aria-busy');
+      splitBtn.hidden = !canSplitSessionToT3(sess);
     }
     if (!sel) return;
     const projects = Array.isArray(state.t3 && state.t3.projects) ? state.t3.projects : [];
@@ -2204,17 +2259,86 @@
       sel.hidden = true;
       return;
     }
-    clear(sel);
-    projects.forEach((p) => {
-      const label = p.title || p.id;
-      const opt = el('option', { value: p.id }, label);
-      sel.appendChild(opt);
-    });
-    const preferred = defaultT3ProjectForSession(sess);
-    if (preferred) {
-      sel.value = preferred;
-    }
+    fillT3ProjectSelect(sel, sess, '');
     sel.hidden = false;
+  }
+
+  async function refreshSplitPreview() {
+    const item = state.splitPreview.item;
+    if (!item || !item.id) return;
+    const previewEl = document.getElementById('split-seed-preview');
+    const metaEl = document.getElementById('split-dialog-meta');
+    const goalInput = document.getElementById('split-goal-input');
+    const projSel = document.getElementById('split-t3-project');
+    const launchBtn = document.getElementById('split-launch-t3-btn');
+
+    if (state.splitPreview.abort) {
+      state.splitPreview.abort.abort();
+    }
+    const ctrl = new AbortController();
+    state.splitPreview.abort = ctrl;
+    const seq = ++state.splitPreview.seq;
+
+    if (previewEl) previewEl.textContent = 'Building <=4 KB phase-boundary split seed...';
+    if (metaEl) metaEl.textContent = '';
+    if (launchBtn) launchBtn.disabled = true;
+
+    const params = new URLSearchParams();
+    if (item.harness) params.set('harness', String(item.harness));
+    params.set('id', String(item.id));
+    params.set('mode', 'split');
+    params.set('to', 't3');
+    const goal = goalInput ? String(goalInput.value || '').trim() : '';
+    if (goal) params.set('goal', goal);
+
+    try {
+      const data = await fetchJSON(`/api/transmute/preview?${params.toString()}`, ctrl.signal);
+      if (seq !== state.splitPreview.seq) return;
+      const seed = String((data && data.seed) || '');
+      state.splitPreview.seed = seed;
+      if (previewEl) previewEl.textContent = seed || '(empty seed)';
+      if (metaEl) {
+        const kb = (Number((data && data.bytes) || seed.length) / 1024).toFixed(1);
+        const turns = Number((data && data.total_turns) || sessionTurnCount(item));
+        const sid = (data && data.short_id) || item.short_id || String(item.id).slice(0, 8);
+        metaEl.textContent = `${kb} KB · ${fmtNum(turns)} turns · deja:${sid}`;
+      }
+      if (projSel && data && data.default_project_id && !projSel.dataset.userPicked) {
+        projSel.value = data.default_project_id;
+      }
+      if (launchBtn) launchBtn.disabled = !seed;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== state.splitPreview.seq) return;
+      state.splitPreview.seed = '';
+      const msg = (err && err.message) || 'preview failed';
+      if (previewEl) previewEl.textContent = `Preview failed: ${msg}`;
+      if (launchBtn) launchBtn.disabled = true;
+    }
+  }
+
+  function openSplitPreviewDialog(item) {
+    if (!item || !item.id) return;
+    const dialog = document.getElementById('split-preview-dialog');
+    const projSel = document.getElementById('split-t3-project');
+    const goalInput = document.getElementById('split-goal-input');
+    const readerSel = document.getElementById('reader-t3-project');
+    state.splitPreview.item = item;
+    state.splitPreview.seed = '';
+    if (goalInput) goalInput.value = '';
+    if (projSel) {
+      delete projSel.dataset.userPicked;
+      const inheritedProj = state.reader.open && readerSel && !readerSel.hidden ? readerSel.value : '';
+      fillT3ProjectSelect(projSel, item, inheritedProj);
+    }
+    if (dialog) {
+      if (typeof dialog.showModal === 'function') {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.open = true;
+      }
+    }
+    refreshSplitPreview();
   }
 
   async function triggerSynthesizeBasket(btn, extraOpts) {
@@ -4064,6 +4188,22 @@
               },
             },
             'Open ↗'
+          )
+        : null,
+      canSplitSessionToT3(ep)
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-split',
+              title: 'Phase-boundary split into a fresh T3 thread (preview seed)',
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                openSplitPreviewDialog(ep);
+              },
+            },
+            'Split ↗'
           )
         : null,
       canTransmute && state.t3 && state.t3.available
@@ -9403,6 +9543,7 @@
     const foldBtn = document.getElementById('reader-fold-work');
     const openBtn = document.getElementById('reader-open-btn');
     const readerT3Btn = document.getElementById('reader-t3-btn');
+    const readerSplitT3Btn = document.getElementById('reader-split-t3-btn');
     const readerT3Project = document.getElementById('reader-t3-project');
     const transmuteBtn = document.getElementById('reader-transmute-btn');
     const readerZoomL2Btn = document.getElementById('reader-zoom-l2-btn');
@@ -9435,6 +9576,14 @@
         if (s && canTransmuteSession(s)) {
           const t3Project = (readerT3Project && readerT3Project.value) || defaultT3ProjectForSession(s);
           triggerOpenSession(s, 'transmute', readerT3Btn, { launcher: 't3', t3Project });
+        }
+      });
+    }
+    if (readerSplitT3Btn) {
+      readerSplitT3Btn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && canSplitSessionToT3(s)) {
+          openSplitPreviewDialog(s);
         }
       });
     }
@@ -9560,6 +9709,70 @@
     if (helpDialog) {
       helpDialog.addEventListener('click', (ev) => {
         if (ev.target === helpDialog) helpDialog.close();
+      });
+    }
+
+    // Phase-Boundary Split Preview Dialog
+    const splitDialog = document.getElementById('split-preview-dialog');
+    const splitCloseBtn = document.getElementById('split-dialog-close');
+    const splitProjSel = document.getElementById('split-t3-project');
+    const splitGoalInput = document.getElementById('split-goal-input');
+    const splitRefreshBtn = document.getElementById('split-refresh-btn');
+    const splitCopyBtn = document.getElementById('split-copy-btn');
+    const splitLaunchBtn = document.getElementById('split-launch-t3-btn');
+
+    const closeSplitDialog = () => {
+      if (state.splitPreview.abort) {
+        state.splitPreview.abort.abort();
+        state.splitPreview.abort = null;
+      }
+      if (splitDialog) {
+        if (typeof splitDialog.close === 'function') splitDialog.close();
+        else splitDialog.open = false;
+      }
+    };
+    if (splitCloseBtn) splitCloseBtn.addEventListener('click', closeSplitDialog);
+    if (splitDialog) {
+      splitDialog.addEventListener('click', (ev) => {
+        if (ev.target === splitDialog) closeSplitDialog();
+      });
+    }
+    if (splitProjSel) {
+      splitProjSel.addEventListener('change', () => {
+        splitProjSel.dataset.userPicked = '1';
+      });
+    }
+    if (splitRefreshBtn) splitRefreshBtn.addEventListener('click', () => refreshSplitPreview());
+    if (splitGoalInput) {
+      splitGoalInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          refreshSplitPreview();
+        }
+      });
+    }
+    if (splitCopyBtn) {
+      splitCopyBtn.addEventListener('click', () => {
+        if (state.splitPreview.seed) {
+          copyText(state.splitPreview.seed, splitCopyBtn, 'Copied split seed', { preserveIndent: true });
+        }
+      });
+    }
+    if (splitLaunchBtn) {
+      splitLaunchBtn.addEventListener('click', async () => {
+        const item = state.splitPreview.item;
+        if (!item) return;
+        const t3Project = (splitProjSel && splitProjSel.value) || defaultT3ProjectForSession(item);
+        const goal = splitGoalInput ? String(splitGoalInput.value || '').trim() : '';
+        await triggerOpenSession(item, 'transmute', splitLaunchBtn, {
+          launcher: 't3',
+          mode: 'split',
+          t3Project,
+          goal,
+        });
+        if (splitLaunchBtn.dataset.state === 'opened') {
+          closeSplitDialog();
+        }
       });
     }
 

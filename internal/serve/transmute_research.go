@@ -23,7 +23,7 @@ const (
 )
 
 // NormalizeTransmuteMode canonicalizes an optional transmute distillation mode
-// ("", "auto", "research", or "code").
+// ("", "auto", "research", "code", or "split").
 func NormalizeTransmuteMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "auto":
@@ -32,8 +32,10 @@ func NormalizeTransmuteMode(raw string) (string, error) {
 		return "research", nil
 	case "code", "coding":
 		return "code", nil
+	case "split", "phase", "phase-split":
+		return "split", nil
 	default:
-		return "", fmt.Errorf("invalid transmute mode %q (want auto, research, or code)", raw)
+		return "", fmt.Errorf("invalid transmute mode %q (want auto, research, code, or split)", raw)
 	}
 }
 

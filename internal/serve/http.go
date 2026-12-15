@@ -351,6 +351,38 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			return
 		}
 		writeJSONRequest(w, r, http.StatusOK, ListT3Projects(), isHead)
+	case "/api/transmute/preview":
+		id := strings.TrimSpace(q.Get("id"))
+		if id == "" {
+			writeJSONError(w, http.StatusBadRequest, "missing id parameter", isHead)
+			return
+		}
+		atTurn := 0
+		if rawTurn := strings.TrimSpace(q.Get("at_turn")); rawTurn != "" {
+			parsed, err := strconv.Atoi(rawTurn)
+			if err != nil || parsed < 0 {
+				writeJSONError(w, http.StatusBadRequest, "invalid at_turn parameter", isHead)
+				return
+			}
+			atTurn = parsed
+		}
+		prevReq := TransmutePreviewRequest{
+			Harness: q.Get("harness"),
+			ID:      id,
+			To:      q.Get("to"),
+			Mode:    q.Get("mode"),
+			AtTurn:  atTurn,
+			Goal:    q.Get("goal"),
+		}
+		resp, status, err := e.PreviewTransmute(prevReq)
+		if err != nil {
+			writeJSONError(w, status, err.Error(), isHead)
+			return
+		}
+		if rem := strings.TrimSpace(r.RemoteAddr); rem != "" && !isLoopbackHost(hostFromHostPort(rem)) {
+			resp.DefaultProjectID = ""
+		}
+		writeJSONRequest(w, r, http.StatusOK, resp, isHead)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not found", isHead)
 	}

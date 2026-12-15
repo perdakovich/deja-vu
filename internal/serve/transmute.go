@@ -1619,9 +1619,12 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	spineFilePath := cleanHeaderPath(strings.TrimSpace(opts.SpinePath))
 	pointerMode := spineFilePath != ""
 
+	splitMode := isSplitTransmute(opts.Mode)
 	budget := opts.Budget
 	if budget <= 0 {
 		switch {
+		case splitMode:
+			budget = DefaultTransmuteSplitBudget
 		case target == "t3":
 			budget = DefaultTransmuteT3Budget
 		case pointerMode:
@@ -1629,6 +1632,8 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		default:
 			budget = DefaultTransmuteBudget
 		}
+	} else if splitMode && budget > DefaultTransmuteSplitBudget {
+		budget = DefaultTransmuteSplitBudget
 	}
 	tailTurns := opts.TailTurns
 	if tailTurns <= 0 {
@@ -1646,7 +1651,7 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	if len(sources) == 0 || isTransmuteSessionBlocked(pol, opts.Activation, s, opts.TranscriptPath, dirCache) {
 		return clipUTF8Bytes("[deja-transmute: withheld by policy]", max(16, budget-1)) + "\n"
 	}
-	researchMode := isResearchTransmute(opts.Mode, sources)
+	researchMode := !splitMode && isResearchTransmute(opts.Mode, sources)
 	sharedTurns, lcaSpec, compactLCASpec := computeTransmuteLCA(sources)
 	provHdr := buildProvenanceHeaderOpts(sources, target, lcaSpec, false)
 	maxFullProvLen := maxTransmuteHeaderBytes - 16
@@ -1684,7 +1689,28 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	if target == "t3" {
 		targetLabel = "T3 Code"
 	}
-	if len(sources) == 1 {
+	if splitMode && len(sources) == 1 {
+		parentShort := primary.raw.ID
+		if runes := []rune(parentShort); len(runes) > 12 {
+			parentShort = string(runes[:12])
+		}
+		parentShort = sanitizeProvenanceToken(parentShort, "session")
+		fmt.Fprintf(&hdr, "Phase-boundary split from %s (%s, %d turns, updated %s) into %s.\n",
+			cleanSingleLine(harness), cleanSingleLine(baseShortSel), primary.totalTurns, dateStr, targetLabel)
+		fmt.Fprintf(&hdr, "Parent session: deja:%s\n", parentShort)
+		if cleanGoal != "" {
+			fmt.Fprintf(&hdr, "Goal: %s\n", clipRunes(cleanGoal, 240))
+		}
+		if primary.atTurn > 0 {
+			fmt.Fprintf(&hdr, "Forked at: turn %d of %d\n", primary.atTurn, primary.totalTurns)
+		}
+		if title := cleanSingleLine(primary.raw.Title); title != "" {
+			fmt.Fprintf(&hdr, "Title: %s\n", clipRunes(title, 140))
+		}
+		if proj := cleanSingleLine(primary.raw.Project); proj != "" && !strings.EqualFold(proj, harness) {
+			fmt.Fprintf(&hdr, "Project: %s\n", clipRunes(proj, 100))
+		}
+	} else if len(sources) == 1 {
 		sessionKind := "session"
 		if researchMode {
 			sessionKind = "research thread"
@@ -1771,6 +1797,8 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 
 	footer := "\nConfirm you have this context in 1-2 lines and wait for my next message.\n"
 	switch {
+	case splitMode:
+		footer = "\nStart cleanly on Current Phase Goal above while strictly honoring User Anti-Criteria & Taste and Verified Invariants. Pull the parent session via deja only if a specific detail is missing.\n"
 	case target == "t3" && researchMode && strings.TrimSpace(opts.Goal) != "":
 		if pointerMode {
 			footer = fmt.Sprintf("\nRead @%s if earlier turns or media matter, then proceed directly with Goal above.\n", spineFilePath)
@@ -1805,7 +1833,9 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 	innerBudget := max(0, budget-frameOverhead)
 
 	var inner strings.Builder
-	if researchMode && len(sources) == 1 {
+	if splitMode {
+		writeSplitSeedInner(&inner, pol, dirCache, opts, sources, innerBudget)
+	} else if researchMode && len(sources) == 1 {
 		writeResearchSingleSessionInner(&inner, pol, dirCache, primary, innerBudget, tailTurns, pointerMode)
 	} else {
 		if contested := computeContestedFiles(sources); len(contested) > 0 && innerBudget >= 120 {
@@ -2528,9 +2558,13 @@ func (e *Engine) openTransmute(ctx context.Context, snap *catalogSnapshot, req O
 		Fresh:          req.Fresh,
 		Mode:           normMode,
 	}
-	spinePath, spineErr := WriteTransmuteSpineFile(primary.full, opts)
-	if spineErr == nil && spinePath != "" {
-		opts.SpinePath = spinePath
+	spinePath := ""
+	if !isSplitTransmute(normMode) {
+		var spineErr error
+		spinePath, spineErr = WriteTransmuteSpineFile(primary.full, opts)
+		if spineErr == nil && spinePath != "" {
+			opts.SpinePath = spinePath
+		}
 	}
 
 	seed := BuildTransmuteSeed(primary.full, opts)

@@ -240,7 +240,7 @@ var (
 		"--to", "--project", "--harness", "--exec",
 		"--at-turn", "--merge", "--goal", "--spine-file",
 		"--herdr", "--t3", "--launcher", "--fresh",
-		"--mode", "--t3-project", "--worktree", "--branch",
+		"--mode", "--split", "--t3-project", "--worktree", "--branch",
 		"--provider", "--model", "--title", "--json",
 	}
 	statusFlags = []string{"--json", "--harness"}

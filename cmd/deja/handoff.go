@@ -191,14 +191,22 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 			i++
 		case "--mode":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return handoverArgs{}, errors.New("transmute: --mode takes auto, research, or code")
+				return handoverArgs{}, errors.New("transmute: --mode takes auto, research, code, or split")
 			}
 			normMode, merr := serve.NormalizeTransmuteMode(args[i+1])
 			if merr != nil {
 				return handoverArgs{}, fmt.Errorf("transmute: %w", merr)
 			}
+			if out.mode == "split" && normMode != "split" {
+				return handoverArgs{}, fmt.Errorf("transmute: --split conflicts with --mode %s", args[i+1])
+			}
 			out.mode = normMode
 			i++
+		case "--split":
+			if out.mode != "" && out.mode != "split" {
+				return handoverArgs{}, fmt.Errorf("transmute: --split conflicts with --mode %s", out.mode)
+			}
+			out.mode = "split"
 		case "--t3-project":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return handoverArgs{}, errors.New("transmute: --t3-project needs a project id, name, or path")
