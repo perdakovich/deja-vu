@@ -178,15 +178,16 @@ var helpEntries = []helpEntry{
 		examples: []string{"deja handoff", "deja handoff --project deja-vu --harness claude --to codex", "deja handoff --to codex --exec"}},
 	{name: "transmute", group: groupAsk,
 		usage: []string{
-			"deja transmute [id-prefix] [--to <agent|t3>] [--at-turn n] [--merge <id>]...",
+			"deja transmute [id-prefix | --query text [--top n]] [--to <agent|t3>] [--at-turn n] [--merge <id>]...",
 			"    [--goal text] [--mode auto|research|code|split] [--split] [--spine-file] [--project name] [--harness name]",
 			"    [--exec] [--herdr] [--t3] [--launcher auto|herdr|terminal|t3] [--fresh]",
 			"    [--t3-project id|name|path] [--worktree ref] [--branch name] [--provider id] [--model slug] [--title text] [--json]",
 		},
 		desc: "continue, split, fork or merge sessions in T3 Code or Antigravity",
-		more: "Packages a v2 continuation seed (provenance header, research-mode key sources/open decisions for .crv web chats, dead-end ledger, compaction state, and dialogue spine). --split (--mode split) distills a long multi-phase thread into a strict <=4 KB 4-section brief (Verified Invariants & Landed Commits, User Anti-Criteria & Taste, Current Phase Goal, Open Loops) with parent deja:<id> pointer and zero raw transcript duplication. --t3 spawns a fresh T3 Code thread directly via `t3 thread start` over stdin; --herdr spawns a Herdr tab over UDS; --at-turn or <id>@T<n> slices at turn n; repeatable --merge synthesizes sessions.",
+		more: "Packages a v2 continuation seed (provenance header, research-mode key sources/open decisions for .crv web chats, dead-end ledger, compaction state, and dialogue spine). --query searches and auto-selects the top matching session(s) (--top 1..5, skipping notes/subagents) for one-command restore or multi-session synthesis. --split (--mode split) distills a long multi-phase thread into a strict <=4 KB 4-section brief (Verified Invariants & Landed Commits, User Anti-Criteria & Taste, Current Phase Goal, Open Loops) with parent deja:<id> pointer and zero raw transcript duplication. --t3 spawns a fresh T3 Code thread directly via `t3 thread start` over stdin; --herdr spawns a Herdr tab over UDS; --at-turn or <id>@T<n> slices at turn n; repeatable --merge synthesizes sessions.",
 		examples: []string{
 			"deja transmute ai-mode:02202fb0 --t3",
+			"deja transmute --query \"vibevm skills\" --top 3 --t3",
 			"deja transmute 01a00feb --split --t3",
 			"deja transmute gemini-web:002dde10@T5 --t3 --t3-project beanp --goal \"ship option B\"",
 			"deja transmute 01a00feb --merge claude:02b11cfa@T4 --t3",

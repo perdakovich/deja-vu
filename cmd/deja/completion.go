@@ -177,10 +177,10 @@ _deja_completion() {
                 COMPREPLY=( $(compgen -W "auto herdr terminal t3" -- "$cur") )
             elif [[ "$prev" == "--mode" ]]; then
                 COMPREPLY=( $(compgen -W "auto research code split" -- "$cur") )
-            elif [[ "$prev" == "--project" || "$prev" == "--at-turn" || "$prev" == "--merge" || "$prev" == "--goal" || "$prev" == "--t3-project" || "$prev" == "--worktree" || "$prev" == "--branch" || "$prev" == "--provider" || "$prev" == "--model" || "$prev" == "--title" ]]; then
+            elif [[ "$prev" == "--project" || "$prev" == "--at-turn" || "$prev" == "--merge" || "$prev" == "--goal" || "$prev" == "--t3-project" || "$prev" == "--worktree" || "$prev" == "--branch" || "$prev" == "--provider" || "$prev" == "--model" || "$prev" == "--title" || "$prev" == "--query" || "$prev" == "--top" ]]; then
                 COMPREPLY=()
             else
-                COMPREPLY=( $(compgen -W "--to --project --harness --exec --at-turn --merge --goal --spine-file --herdr --t3 --launcher --fresh --mode --split --t3-project --worktree --branch --provider --model --title --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--to --project --harness --exec --at-turn --merge --goal --spine-file --herdr --t3 --launcher --fresh --mode --split --t3-project --worktree --branch --provider --model --title --query --top --json" -- "$cur") )
             fi
             ;;
         status)
@@ -606,7 +606,7 @@ _deja() {
       _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS%)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '1:session ID prefix:'
       ;;
     transmute)
-      _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS% t3)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '--at-turn=[slice session at 1-based turn]:turn:' '*--merge=[additional session selector to synthesize]:selector:' '--goal=[next-task directive]:text:' '--spine-file[write 0600 lossless spine bundle]' '--herdr[spawn a new Herdr tab over UDS]' '--t3[spawn a fresh T3 Code thread]' '--launcher=[launcher backend]:launcher:(auto herdr terminal t3)' '--fresh[allow same-harness fresh continuation]' '--mode=[seed distillation mode]:mode:(auto research code split)' '--split[phase-boundary 4-section split <=4KB]' '--t3-project=[target T3 project id, name, or path]:project:' '--worktree=[git ref for T3 worktree]:ref:' '--branch=[branch name for T3 worktree]:branch:' '--provider=[T3 provider instance id]:provider:' '--model=[T3 model slug]:model:' '--title=[explicit T3 thread title]:title:' '--json[print JSON receipt]' '1:session ID prefix:'
+      _arguments '--to=[target agent]:agent:(%HANDOFF_TARGETS% t3)' '--project=[filter by project]:project:' '--harness=[filter by harness]:harness:($harnesses)' '--exec[launch the target agent]' '--at-turn=[slice session at 1-based turn]:turn:' '*--merge=[additional session selector to synthesize]:selector:' '--goal=[next-task directive]:text:' '--spine-file[write 0600 lossless spine bundle]' '--herdr[spawn a new Herdr tab over UDS]' '--t3[spawn a fresh T3 Code thread]' '--launcher=[launcher backend]:launcher:(auto herdr terminal t3)' '--fresh[allow same-harness fresh continuation]' '--mode=[seed distillation mode]:mode:(auto research code split)' '--split[phase-boundary 4-section split <=4KB]' '--t3-project=[target T3 project id, name, or path]:project:' '--worktree=[git ref for T3 worktree]:ref:' '--branch=[branch name for T3 worktree]:branch:' '--provider=[T3 provider instance id]:provider:' '--model=[T3 model slug]:model:' '--title=[explicit T3 thread title]:title:' '--query=[search query to auto-pick top session(s)]:query:' '--top=[number of matching sessions to synthesize (1-5)]:count:(1 2 3 4 5)' '--json[print JSON receipt]' '1:session ID prefix:'
       ;;
     status)
       _arguments '--harness=[scope wiring check to one harness]:harness:($harnesses)' '--json[print JSON]'
@@ -892,6 +892,8 @@ complete -c deja -n '__fish_seen_subcommand_from transmute' -l branch -r -d 'Bra
 complete -c deja -n '__fish_seen_subcommand_from transmute' -l provider -r -d 'T3 provider instance id'
 complete -c deja -n '__fish_seen_subcommand_from transmute' -l model -r -d 'T3 model slug'
 complete -c deja -n '__fish_seen_subcommand_from transmute' -l title -r -d 'Explicit T3 thread title'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l query -r -d 'Search query to auto-pick top session(s)'
+complete -c deja -n '__fish_seen_subcommand_from transmute' -l top -r -a '1 2 3 4 5' -d 'Number of matching sessions to synthesize'
 complete -c deja -n '__fish_seen_subcommand_from transmute' -l json -d 'Print JSON receipt'
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l plain
 complete -c deja -n '__fish_seen_subcommand_from hook-context' -l once
@@ -1141,8 +1143,8 @@ Register-ArgumentCompleter -Native -CommandName deja -ScriptBlock {
                 elseif ($previous -eq '--harness') { $harnesses }
                 elseif ($previous -eq '--launcher') { @('auto', 'herdr', 'terminal', 't3') }
                 elseif ($previous -eq '--mode') { @('auto', 'research', 'code', 'split') }
-                elseif ($previous -in @('--project', '--at-turn', '--merge', '--goal', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title')) { @() }
-                else { @('--to', '--project', '--harness', '--exec', '--at-turn', '--merge', '--goal', '--spine-file', '--herdr', '--t3', '--launcher', '--fresh', '--mode', '--split', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--json') }
+                elseif ($previous -in @('--project', '--at-turn', '--merge', '--goal', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--query', '--top')) { @() }
+                else { @('--to', '--project', '--harness', '--exec', '--at-turn', '--merge', '--goal', '--spine-file', '--herdr', '--t3', '--launcher', '--fresh', '--mode', '--split', '--t3-project', '--worktree', '--branch', '--provider', '--model', '--title', '--query', '--top', '--json') }
             }
             'status' {
                 if ($previous -eq '--harness') { $harnesses }

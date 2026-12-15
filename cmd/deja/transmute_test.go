@@ -678,4 +678,81 @@ func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
 	if len(fake.specs) != 1 || fake.specs[0].SpinePath != "" || len(fake.specs[0].Seed) > serve.DefaultTransmuteSplitBudget {
 		t.Fatalf("expected split T3 launch with empty SpinePath and <=4KB seed, got %+v", fake.specs)
 	}
+
+	// 5. Query-driven restore (`--query` + `--top`) auto-selects matching sessions, skips notes, and synthesizes into T3.
+	crv2Path := filepath.Join(aiRoot, "1122334455667788-alpine-musl.crv")
+	crv2Body := "---yaml\n" +
+		"id: \"ai-mode:1122334455667788\"\n" +
+		"chat_id: \"1122334455667788\"\n" +
+		"title: \"Alpine musl container sizing\"\n" +
+		"created_at: \"" + now.Add(time.Minute).Format(time.RFC3339) + "\"\n" +
+		"---\n" +
+		"{#turn-1 date=\"" + now.Add(time.Minute).Format(time.RFC3339) + "\"}\n" +
+		"::: turn\n" +
+		"::: user\n" +
+		"Compare Alpine musl container images vs Void musl rootfs.\n" +
+		":::\n" +
+		"::: model\n" +
+		"Alpine uses apk while Void musl uses xbps; both keep static Go binaries tiny.\n" +
+		":::\n" +
+		":::\n"
+	if err := os.WriteFile(crv2Path, []byte(crv2Body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, rerr := captureRun(t, "remember", "--project", "musl-notes", "Void musl note must be skipped by transmute --query"); rerr != nil {
+		t.Fatalf("remember failed: %v", rerr)
+	}
+	if err := index.Ensure(dir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure (query): %v", err)
+	}
+
+	qDry, err := captureRun(t, "transmute", "--query", "Void musl", "--to", "t3")
+	if err != nil {
+		t.Fatalf("deja transmute --query dry-run failed: %v", err)
+	}
+	if !strings.Contains(qDry, "Void Linux musl") && !strings.Contains(qDry, "Alpine musl") {
+		t.Fatalf("query dry-run missed expected musl session:\n%s", qDry)
+	}
+
+	fake.specs = nil
+	if _, err := captureRun(t, "transmute", "--query", "musl", "--top", "2", "--t3", "--json"); err != nil {
+		t.Fatalf("deja transmute --query --top 2 --t3 failed: %v", err)
+	}
+	if len(fake.specs) != 1 || fake.specs[0].Count != 2 || !strings.Contains(fake.specs[0].Title, "restore: musl (2 sessions)") {
+		t.Fatalf("expected 2-session synthesized T3 LaunchSpec, got %+v", fake.specs)
+	}
+	if !strings.Contains(fake.specs[0].Seed, "You are synthesizing 2 sessions") {
+		t.Fatalf("expected multi-session synthesis seed, got:\n%s", fake.specs[0].Seed)
+	}
+
+	// Policy-ignored path must not be returned by `--query`.
+	polFile := filepath.Join(tmp, "pol-ignore-alpine.json")
+	if err := os.WriteFile(polFile, []byte(`{"ignore":["1122334455667788"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+	fake.specs = nil
+	if _, err := captureRun(t, "transmute", "--query", "musl", "--top", "2", "--t3", "--json"); err != nil {
+		t.Fatalf("deja transmute --query with policy ignore failed: %v", err)
+	}
+	if len(fake.specs) != 1 || fake.specs[0].Count != 1 || strings.Contains(fake.specs[0].Seed, "1122334455667788") {
+		t.Fatalf("policy-ignored session leaked into --query result: %+v", fake.specs)
+	}
+	t.Setenv("DEJA_POLICY_FILE", "")
+
+	// Conflicting / invalid `--query` & `--top` combinations fail cleanly.
+	for _, bad := range [][]string{
+		{"--top", "2", "aabbccddeeff0011"},
+		{"--query", "musl", "--top", "0"},
+		{"--query", "musl", "--top", "6"},
+		{"--query", "musl", "aabbccddeeff0011"},
+		{"--query", "musl", "--at-turn", "2"},
+		{"--query", "harness:claude musl", "--harness", "ai-mode"},
+		{"--query", "proj:foo musl", "--project", "bar"},
+	} {
+		var buf bytes.Buffer
+		if rerr := runTransmute(dir, bad, &buf); rerr == nil {
+			t.Errorf("runTransmute(%v) succeeded, want error", bad)
+		}
+	}
 }
