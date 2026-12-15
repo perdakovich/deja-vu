@@ -634,12 +634,15 @@ func TestTransmuteT3CLILaunchAndResearchSeed(t *testing.T) {
 		t.Fatalf("unexpected JSON response: %+v", gotResp)
 	}
 
-	// 3. Conflicting flags (`--t3` + `--herdr`, `--split` + `--mode code`, invalid `--mode`) fail cleanly.
+	// 3. Conflicting flags (`--t3` + `--herdr`, `--split` + `--mode code|auto`, invalid `--mode`) fail cleanly.
 	for _, bad := range [][]string{
 		{"aabbccddeeff0011", "--t3", "--herdr"},
 		{"aabbccddeeff0011", "--t3", "--launcher", "terminal"},
 		{"aabbccddeeff0011", "--mode", "bogus"},
 		{"aabbccddeeff0011", "--split", "--mode", "code"},
+		{"aabbccddeeff0011", "--mode", "code", "--split"},
+		{"aabbccddeeff0011", "--split", "--mode", "auto"},
+		{"aabbccddeeff0011", "--mode", "auto", "--split"},
 	} {
 		var buf bytes.Buffer
 		if rerr := runTransmute(dir, bad, &buf); rerr == nil {

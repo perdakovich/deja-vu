@@ -1827,8 +1827,19 @@ test('Phase-Boundary Split UI: Split -> Fresh T3 gated on turns >= 12, preview d
   assert.equal(previewURLs.length, 1);
   assert.ok(previewURLs[0].includes('mode=split') && previewURLs[0].includes('to=t3'));
   assert.ok(h.byId.get('split-seed-preview').textContent.includes('## User Anti-Criteria & Taste'));
+  assert.equal(h.byId.get('split-preview-dialog').open, true);
 
-  // Set optional goal override and click Launch Fresh T3 ↗.
+  // Escape closes ONLY #split-preview-dialog without closing the underlying Reader.
+  let escPrevented = false;
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape', target: h.byId.get('split-seed-preview'), preventDefault: () => { escPrevented = true; } });
+  await h.flush();
+  assert.equal(escPrevented, true);
+  assert.equal(h.byId.get('split-preview-dialog').open, false);
+  assert.equal(h.byId.get('turn-reader').hidden, false);
+
+  // Reopen, set optional goal override, and click Launch Fresh T3 ↗.
+  h.byId.get('reader-split-t3-btn').click();
+  await h.flush();
   h.byId.get('split-goal-input').value = 'Focus on phase 2';
   h.byId.get('split-launch-t3-btn').click();
   await h.flush();
@@ -1838,4 +1849,5 @@ test('Phase-Boundary Split UI: Split -> Fresh T3 gated on turns >= 12, preview d
   assert.equal(openBodies[0].mode, 'split');
   assert.equal(openBodies[0].t3_project, 'proj-deja');
   assert.equal(openBodies[0].goal, 'Focus on phase 2');
+  assert.equal(h.byId.get('split-preview-dialog').open, false);
 });

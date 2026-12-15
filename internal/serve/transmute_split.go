@@ -2,6 +2,7 @@ package serve
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -10,6 +11,7 @@ import (
 	"github.com/vshulcz/deja-vu/internal/inspect"
 	"github.com/vshulcz/deja-vu/internal/model"
 	"github.com/vshulcz/deja-vu/internal/policy"
+	srcpkg "github.com/vshulcz/deja-vu/internal/sources"
 )
 
 const (
@@ -40,7 +42,7 @@ func isSplitTransmute(mode string) bool {
 }
 
 func isSyntheticUserWrapper(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(stripTransmuteControls(raw))
 	if trimmed == "" {
 		return true
 	}
@@ -63,6 +65,69 @@ func isSyntheticUserWrapper(raw string) bool {
 	return false
 }
 
+func scrubSplitLinePaths(pol policy.Policy, project, workDir string, dirCache map[string]string, line string) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(fields))
+	blockedAny := false
+	for _, tok := range fields {
+		if splitTokenPathBlocked(pol, project, workDir, dirCache, tok) {
+			blockedAny = true
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	if !blockedAny {
+		return trimmed
+	}
+	return strings.Join(kept, " ")
+}
+
+func splitTokenPathBlocked(pol policy.Policy, project, workDir string, dirCache map[string]string, tok string) bool {
+	check := strings.Trim(strings.TrimSpace(tok), `"'`+"`"+`,;()[]<>`)
+	if check == "" {
+		return false
+	}
+	if eq := strings.IndexByte(check, '='); eq > 0 && eq+1 < len(check) {
+		val := strings.Trim(check[eq+1:], `"'`+"`"+`,;()[]<>`)
+		if strings.ContainsAny(val, `/\`) {
+			check = val
+		}
+	}
+	if isTransmuteFilePathBlocked(pol, project, workDir, check, dirCache) {
+		return true
+	}
+	if strings.ContainsAny(check, `/\`) {
+		base := strings.TrimRight(check, ".:,;")
+		if colon := strings.LastIndexByte(base, ':'); colon > 0 {
+			suffix := base[colon+1:]
+			allDigits := len(suffix) > 0
+			for i := 0; i < len(suffix); i++ {
+				if suffix[i] < '0' || suffix[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				base = base[:colon]
+			}
+		}
+		if base != check && isTransmuteFilePathBlocked(pol, project, workDir, base, dirCache) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractSplitVerifiedInvariants(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxItems int) []string {
 	if maxItems <= 0 {
 		maxItems = 6
@@ -72,25 +137,26 @@ func extractSplitVerifiedInvariants(pol policy.Policy, dirCache map[string]strin
 	var checks []string
 	var invariants []string
 
-	addUnique := func(dst *[]string, line string) {
-		line = clipRunes(cleanSingleLine(line), 170)
-		if line == "" || utf8.RuneCountInString(line) < 10 {
-			return
-		}
-		key := strings.ToLower(line)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		*dst = append(*dst, line)
-	}
-
 	for _, src := range sources {
+		addUnique := func(dst *[]string, line string) {
+			line = scrubSplitLinePaths(pol, src.sliced.Project, src.workDir, dirCache, cleanSingleLine(line))
+			line = clipRunes(line, 170)
+			if line == "" || utf8.RuneCountInString(line) < 10 {
+				return
+			}
+			key := strings.ToLower(line)
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			*dst = append(*dst, line)
+		}
+
 		msgs := src.sliced.Messages
 		for i, m := range msgs {
 			switch m.Role {
 			case model.RoleCommand:
-				cmdText := cleanSingleLine(strings.TrimPrefix(strings.TrimSpace(m.Text), "$ "))
+				cmdText := scrubSplitLinePaths(pol, src.sliced.Project, src.workDir, dirCache, cleanSingleLine(strings.TrimPrefix(strings.TrimSpace(m.Text), "$ ")))
 				if cmdText == "" || !splitVerifyCmdRE.MatchString(cmdText) {
 					continue
 				}
@@ -135,9 +201,6 @@ func extractSplitVerifiedInvariants(pol policy.Policy, dirCache map[string]strin
 				}
 			}
 		}
-		// Keep touched-file count hint out unless no explicit invariants were found.
-		_ = pol
-		_ = dirCache
 	}
 
 	out := make([]string, 0, maxItems)
@@ -175,7 +238,7 @@ type splitAntiCriterion struct {
 	text string
 }
 
-func extractSplitUserAntiCriteria(sources []resolvedTransmuteSource, maxItems int) []string {
+func extractSplitUserAntiCriteria(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxItems int) []string {
 	if maxItems <= 0 {
 		maxItems = 7
 	}
@@ -194,6 +257,7 @@ func extractSplitUserAntiCriteria(sources []resolvedTransmuteSource, maxItems in
 					continue
 				}
 				for _, sent := range splitUserSentences(cleaned) {
+					sent = scrubSplitLinePaths(pol, src.sliced.Project, src.workDir, dirCache, sent)
 					if utf8.RuneCountInString(sent) < 10 {
 						continue
 					}
@@ -223,6 +287,7 @@ func extractSplitUserAntiCriteria(sources []resolvedTransmuteSource, maxItems in
 			turnNum++
 			cleaned := cleanTransmuteText(m.Text)
 			for _, sent := range splitUserSentences(cleaned) {
+				sent = scrubSplitLinePaths(pol, src.sliced.Project, src.workDir, dirCache, sent)
 				if utf8.RuneCountInString(sent) < 10 {
 					continue
 				}
@@ -324,10 +389,15 @@ func classifyUserAntiCriterion(sent string) int {
 	return 0
 }
 
-func extractSplitCurrentPhaseGoal(opts TransmuteOptions, sources []resolvedTransmuteSource) []string {
+func extractSplitCurrentPhaseGoal(pol policy.Policy, dirCache map[string]string, opts TransmuteOptions, sources []resolvedTransmuteSource) []string {
 	var out []string
-	if g := clipRunes(cleanSingleLine(opts.Goal), 240); g != "" {
-		out = append(out, "Explicit directive: "+g)
+	goalProject, goalWorkDir := "", ""
+	if len(sources) > 0 {
+		goalProject = sources[len(sources)-1].sliced.Project
+		goalWorkDir = sources[len(sources)-1].workDir
+	}
+	if g := scrubSplitLinePaths(pol, goalProject, goalWorkDir, dirCache, cleanSingleLine(opts.Goal)); g != "" {
+		out = append(out, "Explicit directive: "+clipRunes(g, 240))
 	}
 	if len(sources) == 0 {
 		return out
@@ -343,13 +413,13 @@ func extractSplitCurrentPhaseGoal(opts TransmuteOptions, sources []resolvedTrans
 		t := turns[i]
 		if latestOutcome == "" {
 			if a := cleanTransmuteText(t.AssistantAnswer); a != "" {
-				latestOutcome = firstSubstantiveLine(a, 180)
+				latestOutcome = scrubSplitLinePaths(pol, lastSrc.sliced.Project, lastSrc.workDir, dirCache, firstSubstantiveLine(a, 180))
 			}
 		}
 		if isSyntheticUserWrapper(t.UserPrompt) {
 			continue
 		}
-		u := cleanSingleLine(t.UserPrompt)
+		u := scrubSplitLinePaths(pol, lastSrc.sliced.Project, lastSrc.workDir, dirCache, cleanSingleLine(t.UserPrompt))
 		if u == "" || splitTrivialAckRE.MatchString(u) {
 			continue
 		}
@@ -363,7 +433,7 @@ func extractSplitCurrentPhaseGoal(opts TransmuteOptions, sources []resolvedTrans
 			if m.Role != model.RoleUser || isSyntheticUserWrapper(m.Text) {
 				continue
 			}
-			u := cleanSingleLine(m.Text)
+			u := scrubSplitLinePaths(pol, lastSrc.sliced.Project, lastSrc.workDir, dirCache, cleanSingleLine(m.Text))
 			if u != "" && !splitTrivialAckRE.MatchString(u) {
 				latestAsk = clipRunes(u, 220)
 				break
@@ -378,7 +448,7 @@ func extractSplitCurrentPhaseGoal(opts TransmuteOptions, sources []resolvedTrans
 		}
 	}
 	if latestOutcome != "" {
-		out = append(out, "Latest checkpoint: "+latestOutcome)
+		out = append(out, "Latest checkpoint: "+clipRunes(latestOutcome, 180))
 	}
 	return out
 }
@@ -397,14 +467,15 @@ func firstSubstantiveLine(text string, maxRunes int) string {
 	return clipRunes(cleanSingleLine(text), maxRunes)
 }
 
-func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, sources []resolvedTransmuteSource, maxItems int) []string {
+func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, opts TransmuteOptions, sources []resolvedTransmuteSource, maxItems int) []string {
 	if maxItems <= 0 {
 		maxItems = 6
 	}
 	seen := make(map[string]bool, maxItems*2)
 	var out []string
-	add := func(item string) {
-		item = clipRunes(cleanSingleLine(item), 180)
+	add := func(project, workDir, item string) {
+		item = scrubSplitLinePaths(pol, project, workDir, dirCache, cleanSingleLine(item))
+		item = clipRunes(item, 180)
 		if item == "" || utf8.RuneCountInString(item) < 8 {
 			return
 		}
@@ -417,8 +488,13 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 	}
 
 	// 1. Open questions / unanswered trailing prompt.
+	qProj, qWorkDir := "", ""
+	if len(sources) > 0 {
+		qProj = sources[len(sources)-1].sliced.Project
+		qWorkDir = sources[len(sources)-1].workDir
+	}
 	for _, q := range extractResearchOpenQuestions(sources, 2) {
-		add(q)
+		add(qProj, qWorkDir, q)
 		if len(out) >= maxItems {
 			return out
 		}
@@ -444,7 +520,10 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 						continue
 					}
 					if !digest.IsTrivialCLIError(errSnip) {
-						add("Unresolved failure: " + clipRunes(errSnip, 140))
+						cleanedSnip := scrubSplitLinePaths(pol, src.sliced.Project, src.workDir, dirCache, errSnip)
+						if cleanedSnip != "" {
+							add(src.sliced.Project, src.workDir, "Unresolved failure: "+clipRunes(cleanedSnip, 140))
+						}
 						if len(out) >= maxItems {
 							return out
 						}
@@ -459,7 +538,12 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 		var tickets []string
 		ticketSeen := map[string]bool{}
 		for _, t := range turns[start:] {
-			for _, block := range []string{cleanTransmuteText(t.UserPrompt), cleanTransmuteText(t.AssistantAnswer)} {
+			var blocks []string
+			if !isSyntheticUserWrapper(t.UserPrompt) {
+				blocks = append(blocks, cleanTransmuteText(t.UserPrompt))
+			}
+			blocks = append(blocks, cleanTransmuteText(t.AssistantAnswer))
+			for _, block := range blocks {
 				for _, tid := range splitTicketIDRE.FindAllString(block, 4) {
 					if !ticketSeen[tid] {
 						ticketSeen[tid] = true
@@ -472,7 +556,7 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 						continue
 					}
 					if splitTodoCueRE.MatchString(line) && utf8.RuneCountInString(line) >= 14 {
-						add(line)
+						add(src.sliced.Project, src.workDir, line)
 						if len(out) >= maxItems {
 							return out
 						}
@@ -481,13 +565,17 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 			}
 		}
 		if len(tickets) > 0 && len(out) < maxItems {
-			add("Referenced tickets: " + strings.Join(tickets, ", "))
+			add(src.sliced.Project, src.workDir, "Referenced tickets: "+strings.Join(tickets, ", "))
 		}
 	}
 
-	// 3. Drifted or recently touched files (policy-filtered).
-	if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 4); len(drifted) > 0 && len(out) < maxItems {
-		add("Modified on disk since turn (re-read first): " + strings.Join(drifted, ", "))
+	// 3. Drifted or recently touched files (policy-filtered; skip disk os.Stat when OmitHostPaths is set).
+	var drifted []string
+	if !opts.OmitHostPaths {
+		drifted = detectWorkingTreeDrift(pol, dirCache, sources, 4)
+	}
+	if len(drifted) > 0 && len(out) < maxItems {
+		add(qProj, qWorkDir, "Modified on disk since turn (re-read first): "+strings.Join(drifted, ", "))
 	} else if len(sources) == 1 && len(sources[0].sliced.Touched) > 0 && len(out) < maxItems {
 		files := make([]string, 0, min(5, len(sources[0].sliced.Touched)))
 		for _, p := range sources[0].sliced.Touched {
@@ -503,7 +591,7 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 			if len(sources[0].sliced.Touched) > len(files) {
 				more = fmt.Sprintf(" (+%d more)", len(sources[0].sliced.Touched)-len(files))
 			}
-			add("Active files: " + strings.Join(files, ", ") + more)
+			add(sources[0].sliced.Project, sources[0].workDir, "Active files: "+strings.Join(files, ", ")+more)
 		}
 	}
 
@@ -511,18 +599,33 @@ func extractSplitOpenLoops(pol policy.Policy, dirCache map[string]string, source
 }
 
 func writeSplitSection(b *strings.Builder, heading string, items []string, fallback string, sectionCap int) {
-	if sectionCap < len(heading)+24 {
+	if sectionCap < len(heading)+16 {
 		return
 	}
 	var sb strings.Builder
 	sb.WriteString(heading)
 	sb.WriteByte('\n')
-	if len(items) == 0 {
-		line := "- " + fallback + "\n\n"
-		if sb.Len()+len(line) <= sectionCap {
+	writeFallback := func() bool {
+		line := "- " + fallback + "\n"
+		if sb.Len()+len(line)+1 <= sectionCap {
 			sb.WriteString(line)
-			b.WriteString(sb.String())
+			return true
 		}
+		avail := sectionCap - sb.Len() - 4
+		if avail < 12 {
+			return false
+		}
+		sb.WriteString("- " + clipUTF8Bytes(fallback, avail) + "\n")
+		return true
+	}
+	if len(items) == 0 {
+		if !writeFallback() {
+			return
+		}
+		if sb.Len()+1 <= sectionCap {
+			sb.WriteByte('\n')
+		}
+		b.WriteString(sb.String())
 		return
 	}
 	added := 0
@@ -530,7 +633,7 @@ func writeSplitSection(b *strings.Builder, heading string, items []string, fallb
 		line := "- " + it + "\n"
 		if sb.Len()+len(line)+1 > sectionCap {
 			avail := sectionCap - sb.Len() - 4
-			if added == 0 && avail >= 20 {
+			if added == 0 && avail >= 16 {
 				sb.WriteString("- " + clipUTF8Bytes(it, avail) + "\n")
 				added++
 			}
@@ -540,33 +643,48 @@ func writeSplitSection(b *strings.Builder, heading string, items []string, fallb
 		added++
 	}
 	if added == 0 {
-		sb.WriteString("- " + fallback + "\n")
+		if !writeFallback() {
+			return
+		}
 	}
-	sb.WriteByte('\n')
+	if sb.Len()+1 <= sectionCap {
+		sb.WriteByte('\n')
+	}
 	b.WriteString(sb.String())
 }
 
 func writeSplitSeedInner(inner *strings.Builder, pol policy.Policy, dirCache map[string]string, opts TransmuteOptions, sources []resolvedTransmuteSource, innerBudget int) {
+	if innerBudget <= 0 {
+		return
+	}
 	verified := extractSplitVerifiedInvariants(pol, dirCache, sources, 6)
-	antiCriteria := extractSplitUserAntiCriteria(sources, 7)
-	phaseGoal := extractSplitCurrentPhaseGoal(opts, sources)
-	openLoops := extractSplitOpenLoops(pol, dirCache, sources, 6)
+	antiCriteria := extractSplitUserAntiCriteria(pol, dirCache, sources, 7)
+	phaseGoal := extractSplitCurrentPhaseGoal(pol, dirCache, opts, sources)
+	openLoops := extractSplitOpenLoops(pol, dirCache, opts, sources, 6)
 
 	// Allocate deterministic per-section budgets across the strictly 4 sections
-	// so no single section can starve User Anti-Criteria or Current Phase Goal.
-	capVerified := max(160, innerBudget*26/100)
-	capAnti := max(180, innerBudget*30/100)
-	capGoal := max(160, innerBudget*22/100)
-	capOpen := max(140, innerBudget-capVerified-capAnti-capGoal)
+	// so no single section can starve User Anti-Criteria or Current Phase Goal,
+	// while strictly honoring innerBudget so the closing quote and footer are never clipped.
+	capVerified := innerBudget * 26 / 100
+	capAnti := innerBudget * 30 / 100
+	capGoal := innerBudget * 22 / 100
+	if innerBudget >= 640 {
+		capVerified = max(160, capVerified)
+		capAnti = max(180, capAnti)
+		capGoal = max(160, capGoal)
+	}
 
 	writeSplitSection(inner, "## Verified Invariants & Landed Commits", verified,
-		"none explicitly logged in parent session (verify git log / tests before assuming)", capVerified)
+		"none explicitly logged in parent session (verify git log / tests before assuming)",
+		min(capVerified, max(0, innerBudget-inner.Len())))
 	writeSplitSection(inner, "## User Anti-Criteria & Taste", antiCriteria,
-		"no explicit prohibitions extracted from user turns (respect repo invariants)", capAnti)
+		"no explicit prohibitions extracted from user turns (respect repo invariants)",
+		min(capAnti, max(0, innerBudget-inner.Len())))
 	writeSplitSection(inner, "## Current Phase Goal", phaseGoal,
-		"continue from the latest user goal (inspect parent deja session if ambiguous)", capGoal)
-	// Give Open Loops whatever budget remains after the first 3 sections.
-	remOpen := max(capOpen, innerBudget-inner.Len())
+		"continue from the latest user goal (inspect parent deja session if ambiguous)",
+		min(capGoal, max(0, innerBudget-inner.Len())))
+	// Give Open Loops strictly whatever budget remains after the first 3 sections.
+	remOpen := max(0, innerBudget-inner.Len())
 	writeSplitSection(inner, "## Open Loops", openLoops,
 		"none recorded; verify working tree and proceed with Current Phase Goal", remOpen)
 }
@@ -580,6 +698,7 @@ type TransmutePreviewRequest struct {
 	Mode    string
 	AtTurn  int
 	Goal    string
+	Remote  bool
 }
 
 // TransmutePreviewResponse is the wire payload for GET /api/transmute/preview.
@@ -631,8 +750,11 @@ func (e *Engine) PreviewTransmute(req TransmutePreviewRequest) (TransmutePreview
 	snap := e.snapshot()
 	gate := newSearchLivePolicyGate()
 	ent := findCatalogEntry(snap, item.harness, item.id)
-	if ent == nil || gate.blocked(ent) || isTransmutePreviewPathBlocked(gate, ent) {
+	if ent == nil || gate.blocked(ent) || srcpkg.ExcludedProject(ent.meta.Project) || isTransmutePreviewPathBlocked(gate, ent) {
 		return TransmutePreviewResponse{}, 404, fmt.Errorf("session not found")
+	}
+	if ent.meta.IsImported() {
+		return TransmutePreviewResponse{}, 422, fmt.Errorf("session was synced from another machine and cannot be transmuted locally")
 	}
 	if ent.isNote {
 		return TransmutePreviewResponse{}, 422, fmt.Errorf("promoted notes cannot be transmuted")
@@ -666,6 +788,10 @@ func (e *Engine) PreviewTransmute(req TransmutePreviewRequest) (TransmutePreview
 	if len(full.Touched) == 0 && len(ent.meta.Touched) > 0 {
 		full.Touched = ent.meta.Touched
 	}
+	if srcpkg.ExcludedProject(full.Project) || srcpkg.HarnessExcluded(full.Harness) ||
+		isTransmuteSessionBlocked(gate.pol, policy.ActivationSearch, full, "", gate.realDirCache) {
+		return TransmutePreviewResponse{}, 404, fmt.Errorf("session not found")
+	}
 
 	totalTurns := 0
 	if sp := inspect.BuildSpine(full); sp != nil {
@@ -677,30 +803,30 @@ func (e *Engine) PreviewTransmute(req TransmutePreviewRequest) (TransmutePreview
 		}
 	}
 
-	info := e.resolveOpenInfo(ent)
+	var info OpenInfo
+	if !req.Remote {
+		info = e.resolveOpenInfo(ent)
+	}
 	opts := TransmuteOptions{
-		Target: canonTarget,
-		WebURL: info.WebURL,
-		AtTurn: item.atTurn,
-		Goal:   strings.TrimSpace(req.Goal),
-		Mode:   normMode,
+		Target:        canonTarget,
+		WebURL:        info.WebURL,
+		AtTurn:        item.atTurn,
+		Goal:          strings.TrimSpace(req.Goal),
+		Mode:          normMode,
+		OmitHostPaths: req.Remote,
 	}
 	seed := BuildTransmuteSeed(full, opts)
 
 	defaultProjID := ""
-	if canonTarget == "t3" {
+	if !req.Remote && canonTarget == "t3" {
 		t3Meta := ListT3Projects()
 		if t3Meta.Available {
 			workDir := info.WorkDir
 			if workDir == "" {
 				workDir = ResolveSessionWorkDir(full.Path, full.Project)
 			}
-			if projArg, matched, rerr := resolveT3ProjectArg(t3Meta.Projects, "", workDir, full.Project, "", "", false); rerr == nil {
-				if matched.ID != "" {
-					defaultProjID = matched.ID
-				} else {
-					defaultProjID = projArg
-				}
+			if _, matched, rerr := resolveT3ProjectArg(t3Meta.Projects, "", workDir, full.Project, "", "", false); rerr == nil && matched.ID != "" {
+				defaultProjID = matched.ID
 			}
 		}
 	}
@@ -731,6 +857,11 @@ func isTransmutePreviewPathBlocked(gate *livePolicyGate, ent *catalogEntry) bool
 	}
 	if cleanPath, resolvedPath, verr := ValidateBucketTranscriptPath(ent.meta.Project, ent.meta.Path); verr == nil {
 		return gate.blockedWithResolvedPath(ent, cleanPath, resolvedPath)
+	} else if rawP := strings.TrimSpace(ent.meta.Path); rawP != "" {
+		cleanP := filepath.Clean(rawP)
+		if resolvedP, rerr := filepath.EvalSymlinks(cleanP); rerr == nil && gate.blockedWithResolvedPath(ent, cleanP, resolvedP) {
+			return true
+		}
 	}
 	return false
 }

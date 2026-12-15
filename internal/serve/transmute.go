@@ -71,8 +71,9 @@ type TransmuteOptions struct {
 	MergeSources   []TransmuteSource // optional 1+ additional sessions for A + B -> C synthesis
 	MergeSessions  []model.Session   // convenience shorthand when TranscriptPath/WebURL/AtTurn not needed
 	Fresh          bool              // allow explicit same-harness fresh continuation
-	Mode           string            // optional ""|"auto" (default), "research", or "code"
+	Mode           string            // optional ""|"auto" (default), "research", "code", or "split"
 	Activation     string            // optional policy activation (defaults to policy.ActivationSearch)
+	OmitHostPaths  bool              // omit local host filesystem paths & disk-drift probes (remote preview)
 }
 
 var transmuteTargetAliases = map[string]string{
@@ -537,14 +538,17 @@ func collectTransmuteSources(primary model.Session, opts TransmuteOptions, stric
 			sliced.Touched = filteredTouched
 		}
 
-		trPath := strings.TrimSpace(item.TranscriptPath)
-		if trPath != "" && isTransmutePathBlocked(pol, s.Project, trPath, dirCache) {
-			trPath = ""
-		}
-		if trPath == "" && !s.IsImported() && strings.TrimSpace(s.Path) != "" {
-			if clean, resolved, verr := ValidateBucketTranscriptPath(s.Project, s.Path); verr == nil {
-				if !pol.IgnoredCached(clean, resolved, s.Project, dirCache) {
-					trPath = clean
+		trPath := ""
+		if !opts.OmitHostPaths {
+			trPath = strings.TrimSpace(item.TranscriptPath)
+			if trPath != "" && isTransmutePathBlocked(pol, s.Project, trPath, dirCache) {
+				trPath = ""
+			}
+			if trPath == "" && !s.IsImported() && strings.TrimSpace(s.Path) != "" {
+				if clean, resolved, verr := ValidateBucketTranscriptPath(s.Project, s.Path); verr == nil {
+					if !pol.IgnoredCached(clean, resolved, s.Project, dirCache) {
+						trPath = clean
+					}
 				}
 			}
 		}
@@ -1698,6 +1702,9 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 		fmt.Fprintf(&hdr, "Phase-boundary split from %s (%s, %d turns, updated %s) into %s.\n",
 			cleanSingleLine(harness), cleanSingleLine(baseShortSel), primary.totalTurns, dateStr, targetLabel)
 		fmt.Fprintf(&hdr, "Parent session: deja:%s\n", parentShort)
+		if spineFilePath != "" {
+			fmt.Fprintf(&hdr, "Full dialogue spine (lossless): @%s\n", spineFilePath)
+		}
 		if cleanGoal != "" {
 			fmt.Fprintf(&hdr, "Goal: %s\n", clipRunes(cleanGoal, 240))
 		}
@@ -1875,12 +1882,14 @@ func BuildTransmuteSeed(s model.Session, opts TransmuteOptions) string {
 			}
 		}
 
-		if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
-			driftLine := "Working-tree drift on disk since turn (re-read before editing): " + strings.Join(drifted, ", ")
-			safeDrift := clipUTF8Bytes(neutralizeTransmuteText(driftLine), min(200, (innerBudget-inner.Len())/4))
-			if safeDrift != "" && inner.Len()+len(safeDrift)+2 <= innerBudget {
-				inner.WriteString(safeDrift)
-				inner.WriteString("\n\n")
+		if !opts.OmitHostPaths {
+			if drifted := detectWorkingTreeDrift(pol, dirCache, sources, 3); len(drifted) > 0 && innerBudget-inner.Len() >= 140 {
+				driftLine := "Working-tree drift on disk since turn (re-read before editing): " + strings.Join(drifted, ", ")
+				safeDrift := clipUTF8Bytes(neutralizeTransmuteText(driftLine), min(200, (innerBudget-inner.Len())/4))
+				if safeDrift != "" && inner.Len()+len(safeDrift)+2 <= innerBudget {
+					inner.WriteString(safeDrift)
+					inner.WriteString("\n\n")
+				}
 			}
 		}
 

@@ -366,6 +366,10 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			}
 			atTurn = parsed
 		}
+		isRemote := false
+		if rem := strings.TrimSpace(r.RemoteAddr); rem != "" && !isLoopbackHost(hostFromHostPort(rem)) {
+			isRemote = true
+		}
 		prevReq := TransmutePreviewRequest{
 			Harness: q.Get("harness"),
 			ID:      id,
@@ -373,14 +377,12 @@ func handleAPI(w http.ResponseWriter, r *http.Request, e *Engine, p string) {
 			Mode:    q.Get("mode"),
 			AtTurn:  atTurn,
 			Goal:    q.Get("goal"),
+			Remote:  isRemote,
 		}
 		resp, status, err := e.PreviewTransmute(prevReq)
 		if err != nil {
 			writeJSONError(w, status, err.Error(), isHead)
 			return
-		}
-		if rem := strings.TrimSpace(r.RemoteAddr); rem != "" && !isLoopbackHost(hostFromHostPort(rem)) {
-			resp.DefaultProjectID = ""
 		}
 		writeJSONRequest(w, r, http.StatusOK, resp, isHead)
 	default:

@@ -49,9 +49,10 @@ type handoverArgs struct {
 	herdr       bool
 	t3          bool
 	launcher    string
-	fresh       bool
-	mode        string
-	t3Project   string
+	fresh        bool
+	mode         string
+	modeExplicit string
+	t3Project    string
 	t3Worktree  string
 	t3Branch    string
 	t3Provider  string
@@ -193,18 +194,20 @@ func parseTransmuteArgs(dir string, args []string) (handoverArgs, error) {
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
 				return handoverArgs{}, errors.New("transmute: --mode takes auto, research, code, or split")
 			}
-			normMode, merr := serve.NormalizeTransmuteMode(args[i+1])
+			rawMode := strings.ToLower(strings.TrimSpace(args[i+1]))
+			normMode, merr := serve.NormalizeTransmuteMode(rawMode)
 			if merr != nil {
 				return handoverArgs{}, fmt.Errorf("transmute: %w", merr)
 			}
 			if out.mode == "split" && normMode != "split" {
 				return handoverArgs{}, fmt.Errorf("transmute: --split conflicts with --mode %s", args[i+1])
 			}
+			out.modeExplicit = rawMode
 			out.mode = normMode
 			i++
 		case "--split":
-			if out.mode != "" && out.mode != "split" {
-				return handoverArgs{}, fmt.Errorf("transmute: --split conflicts with --mode %s", out.mode)
+			if out.modeExplicit != "" && out.mode != "split" {
+				return handoverArgs{}, fmt.Errorf("transmute: --split conflicts with --mode %s", out.modeExplicit)
 			}
 			out.mode = "split"
 		case "--t3-project":

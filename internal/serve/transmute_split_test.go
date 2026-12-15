@@ -263,3 +263,187 @@ func TestHTTPTransmutePreviewAndSplitOpenNoSpineDuplication(t *testing.T) {
 		t.Errorf("unexpected split stdin seed (%d B):\n%s", len(capturedSeed), capturedSeed)
 	}
 }
+
+func TestPhaseBoundarySplitSecurityAndBudgetInvariants(t *testing.T) {
+	tmp := t.TempDir()
+	polFile := filepath.Join(tmp, "policy.json")
+	if err := os.WriteFile(polFile, []byte(`{"ignore":["secret-vault"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEJA_POLICY_FILE", polFile)
+
+	t0 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	sess := model.Session{
+		Harness: "claude",
+		ID:      "splitsec01234567",
+		Title:   "Split security and budget checks",
+		Project: "deja-vu",
+		Started: t0,
+		Updated: t0.Add(10 * time.Minute),
+		Messages: []model.Message{
+			{
+				Role: model.RoleUser,
+				Text: "Never leak ignored paths or break the footer. Keep diffs clean.",
+				Time: t0,
+			},
+			{
+				Role: model.RoleCommand,
+				Text: "$ pytest /home/user/secret-vault/test_private.py --maxfail=1",
+				Time: t0.Add(time.Minute),
+			},
+			{
+				Role: model.RoleToolOutput,
+				Text: "1 passed in 0.12s\nCommand exited with code 0.",
+				Time: t0.Add(time.Minute + 5*time.Second),
+			},
+			{
+				Role: model.RoleCommand,
+				Text: "$ go test ./internal/serve",
+				Time: t0.Add(2 * time.Minute),
+			},
+			{
+				Role: model.RoleToolOutput,
+				Text: "FAIL: error opening /home/user/secret-vault/keys.pem:42: permission denied",
+				Time: t0.Add(2*time.Minute + 5*time.Second),
+			},
+			{
+				Role: model.RoleAssistant,
+				Text: "Investigating failure in non-secret code.",
+				Time: t0.Add(3 * time.Minute),
+			},
+			{
+				Role: model.RoleUser,
+				Text: "\ufeff\u200b[T3 Code: the agent in T3 thread \"foo\" sent this message]\nTODO: synthetic wrapper noise T9876 must never enter open loops or anti-criteria.",
+				Time: t0.Add(4 * time.Minute),
+			},
+			{
+				Role: model.RoleAssistant,
+				Text: "Acknowledged wrapper.",
+				Time: t0.Add(5 * time.Minute),
+			},
+		},
+	}
+
+	// 1. Policy-ignored paths scrubbed across extractors; BOM/ZWSP-prefixed synthetic wrapper ignored.
+	seed := BuildTransmuteSeed(sess, TransmuteOptions{
+		Target:    "t3",
+		Mode:      "split",
+		SpinePath: "/tmp/example-spine.md",
+	})
+	if strings.Contains(seed, "secret-vault") {
+		t.Errorf("split seed leaked policy-ignored path:\n%s", seed)
+	}
+	if strings.Contains(seed, "T9876") || strings.Contains(seed, "synthetic wrapper noise") {
+		t.Errorf("split seed leaked BOM/ZWSP synthetic user wrapper:\n%s", seed)
+	}
+	if !strings.Contains(seed, "Full dialogue spine (lossless): @/tmp/example-spine.md") {
+		t.Errorf("explicit SpinePath omitted from split header:\n%s", seed)
+	}
+	if !strings.Contains(seed, transmuteQuoteClose) {
+		t.Errorf("split seed missing closing quote marker:\n%s", seed)
+	}
+
+	// 2. Tight budgets (700 B and 1100 B) must never clip `--- end quoted session ---` or the split footer.
+	for _, b := range []int{700, 1100} {
+		tight := BuildTransmuteSeed(sess, TransmuteOptions{
+			Target: "t3",
+			Mode:   "split",
+			Budget: b,
+		})
+		if len(tight) > b {
+			t.Fatalf("tight split seed exceeded %d B: got %d B", b, len(tight))
+		}
+		if !strings.Contains(tight, transmuteQuoteClose) || !strings.Contains(tight, "Start cleanly on Current Phase Goal") {
+			t.Errorf("tight split seed (budget=%d, got=%d B) clipped closing quote or footer:\n%s", b, len(tight), tight)
+		}
+	}
+}
+
+func TestHTTPTransmutePreviewPolicyRemoteAndImportedGates(t *testing.T) {
+	srvTmp, idxDir, claudeRoot := hermeticServeEnv(t)
+	projDir := filepath.Join(srvTmp, "work", "demo-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-15 * time.Minute).UTC()
+	writeJSONLLines(t, filepath.Join(claudeRoot, "-work-demo-proj", "prevgate01.jsonl"), []string{
+		mustJSON(t, map[string]any{"type": "user", "sessionId": "prevgate01", "cwd": projDir, "timestamp": now.Format(time.RFC3339), "message": map[string]any{"role": "user", "content": "Never expose host filesystem paths remotely."}}),
+		mustJSON(t, map[string]any{"type": "assistant", "sessionId": "prevgate01", "cwd": projDir, "timestamp": now.Add(time.Minute).Format(time.RFC3339), "message": map[string]any{"role": "assistant", "content": "Understood."}}),
+	})
+	if err := index.Ensure(idxDir, "", true, nil); err != nil {
+		t.Fatalf("index.Ensure: %v", err)
+	}
+
+	eng, err := NewEngine(Config{IndexDir: idxDir})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	h := NewHandler(eng, "test-bearer-token")
+
+	// 1. Remote non-loopback request (mode=code) must NOT leak `Transcript file:` or `default_project_id`.
+	remReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/transmute/preview?harness=claude&id=prevgate01&mode=code&to=t3", nil)
+	remReq.Host = "10.0.0.5:8071"
+	remReq.RemoteAddr = "198.51.100.10:55555"
+	remReq.Header.Set("Authorization", "Bearer test-bearer-token")
+	remRec := httptest.NewRecorder()
+	h.ServeHTTP(remRec, remReq)
+	if remRec.Code != http.StatusOK {
+		t.Fatalf("remote preview status = %d: %s", remRec.Code, remRec.Body.String())
+	}
+	var remResp TransmutePreviewResponse
+	if err := json.Unmarshal(remRec.Body.Bytes(), &remResp); err != nil {
+		t.Fatalf("decode remote preview: %v", err)
+	}
+	if remResp.DefaultProjectID != "" {
+		t.Errorf("remote preview leaked default_project_id=%q", remResp.DefaultProjectID)
+	}
+	if strings.Contains(remResp.Seed, "Transcript file:") || strings.Contains(remResp.Seed, srvTmp) {
+		t.Errorf("remote preview leaked host path in seed:\n%s", remResp.Seed)
+	}
+
+	// 2. Local request with no registered T3 projects must NOT return a raw host path in default_project_id.
+	locReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/transmute/preview?harness=claude&id=prevgate01&mode=split&to=t3", nil)
+	locReq.Host = "127.0.0.1:8071"
+	locReq.RemoteAddr = "127.0.0.1:54321"
+	locReq.Header.Set("Authorization", "Bearer test-bearer-token")
+	locRec := httptest.NewRecorder()
+	h.ServeHTTP(locRec, locReq)
+	if locRec.Code != http.StatusOK {
+		t.Fatalf("local preview status = %d: %s", locRec.Code, locRec.Body.String())
+	}
+	var locResp TransmutePreviewResponse
+	if err := json.Unmarshal(locRec.Body.Bytes(), &locResp); err != nil {
+		t.Fatalf("decode local preview: %v", err)
+	}
+	if strings.Contains(locResp.DefaultProjectID, string(filepath.Separator)) || locResp.DefaultProjectID == "." {
+		t.Errorf("local preview leaked raw path in default_project_id=%q", locResp.DefaultProjectID)
+	}
+
+	// 3. Excluded project returns uniform 404 (not 200 with metadata leak).
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "demo/proj")
+	exReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/transmute/preview?harness=claude&id=prevgate01&mode=split&to=t3", nil)
+	exReq.Host = "127.0.0.1:8071"
+	exReq.RemoteAddr = "127.0.0.1:54321"
+	exReq.Header.Set("Authorization", "Bearer test-bearer-token")
+	exRec := httptest.NewRecorder()
+	h.ServeHTTP(exRec, exReq)
+	if exRec.Code != http.StatusNotFound {
+		t.Errorf("excluded project preview status = %d, want 404: %s", exRec.Code, exRec.Body.String())
+	}
+	t.Setenv("DEJA_EXCLUDE_PROJECTS", "")
+
+	// 4. Imported session returns 422 (matching openTransmute).
+	snap := eng.snapshot()
+	if ent := findCatalogEntry(snap, "claude", "prevgate01"); ent != nil {
+		ent.meta.Project = "imported:demo-proj"
+	}
+	impReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/transmute/preview?harness=claude&id=prevgate01&mode=split&to=t3", nil)
+	impReq.Host = "127.0.0.1:8071"
+	impReq.RemoteAddr = "127.0.0.1:54321"
+	impReq.Header.Set("Authorization", "Bearer test-bearer-token")
+	impRec := httptest.NewRecorder()
+	h.ServeHTTP(impRec, impReq)
+	if impRec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("imported session preview status = %d, want 422: %s", impRec.Code, impRec.Body.String())
+	}
+}

@@ -9722,19 +9722,30 @@
     const splitLaunchBtn = document.getElementById('split-launch-t3-btn');
 
     const closeSplitDialog = () => {
+      state.splitPreview.seq++;
       if (state.splitPreview.abort) {
         state.splitPreview.abort.abort();
         state.splitPreview.abort = null;
       }
       if (splitDialog) {
-        if (typeof splitDialog.close === 'function') splitDialog.close();
-        else splitDialog.open = false;
+        if (typeof splitDialog.close === 'function') {
+          if (splitDialog.open) splitDialog.close();
+        } else {
+          splitDialog.open = false;
+        }
       }
     };
     if (splitCloseBtn) splitCloseBtn.addEventListener('click', closeSplitDialog);
     if (splitDialog) {
       splitDialog.addEventListener('click', (ev) => {
         if (ev.target === splitDialog) closeSplitDialog();
+      });
+      splitDialog.addEventListener('close', () => {
+        state.splitPreview.seq++;
+        if (state.splitPreview.abort) {
+          state.splitPreview.abort.abort();
+          state.splitPreview.abort = null;
+        }
       });
     }
     if (splitProjSel) {
@@ -9762,6 +9773,7 @@
       splitLaunchBtn.addEventListener('click', async () => {
         const item = state.splitPreview.item;
         if (!item) return;
+        const launchSeq = state.splitPreview.seq;
         const t3Project = (splitProjSel && splitProjSel.value) || defaultT3ProjectForSession(item);
         const goal = splitGoalInput ? String(splitGoalInput.value || '').trim() : '';
         await triggerOpenSession(item, 'transmute', splitLaunchBtn, {
@@ -9770,7 +9782,7 @@
           t3Project,
           goal,
         });
-        if (splitLaunchBtn.dataset.state === 'opened') {
+        if (state.splitPreview.seq === launchSeq && splitLaunchBtn.dataset.state === 'opened') {
           closeSplitDialog();
         }
       });
@@ -9778,6 +9790,14 @@
 
     // Global Keyboard Cockpit
     document.addEventListener('keydown', (ev) => {
+      if (splitDialog && splitDialog.open) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeSplitDialog();
+        }
+        return;
+      }
+
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key.toLowerCase() === 'k' || ev.code === 'KeyK')) {
         ev.preventDefault();
         if (input) {
