@@ -31,8 +31,8 @@ import (
 const (
 	queryVecCacheCap           = 64
 	semCosineCacheCap          = 64
-	defaultSemanticProbeLimit  = 60 * time.Millisecond
-	defaultSemanticRescueLimit = 90 * time.Millisecond
+	defaultSemanticProbeLimit  = 40 * time.Millisecond
+	defaultSemanticRescueLimit = 50 * time.Millisecond
 	asyncSemanticWarmLimit     = 4500 * time.Millisecond
 	semanticBreakerCooldown    = 15 * time.Second
 	semanticTimeoutCooldown    = 30 * time.Second

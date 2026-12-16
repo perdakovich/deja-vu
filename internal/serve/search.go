@@ -31,7 +31,7 @@ const (
 	defaultSearchLimit = 30
 	maxSearchLimit     = 200
 	searchPoolWindow   = 40
-	searchPoolCap      = 80
+	searchPoolCap      = 32
 	maxTouchedBadges   = 4
 	maxDisplayCommands = 2
 	maxChildrenShown   = 12
