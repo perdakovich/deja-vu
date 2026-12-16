@@ -554,8 +554,9 @@ func (e *Engine) batchHydratePageSessions(snap *catalogSnapshot, pageSlice []sco
 		}
 		wantFull := false
 		if normFree != "" {
-			mh, hasMH := msgHits[ent.key]
-			wantFull = !hasMH || mh.toolHits > 0
+			if mh, hasMH := msgHits[ent.key]; hasMH && mh.toolHits > 0 {
+				wantFull = true
+			}
 		}
 		if wantFull {
 			if _, seen := fullIdxByKey[ent.key]; !seen {
