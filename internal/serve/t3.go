@@ -26,6 +26,8 @@ const (
 	envDejaT3StateDB        = "DEJA_T3_STATE_DB"
 	envDejaT3Bin            = "DEJA_T3_BIN"
 	envDejaT3DefaultProject = "DEJA_T3_DEFAULT_PROJECT"
+	envDejaT3Provider       = "DEJA_T3_PROVIDER"
+	envDejaT3Model          = "DEJA_T3_MODEL"
 
 	t3LaunchTimeout = 30 * time.Second
 )
@@ -299,11 +301,12 @@ func (c *t3ProjectsCache) load(dbPath, home, t3Home string) []T3Project {
 			(t3Scratch != "" && canonRoot != "" && canonRoot == t3Scratch) ||
 			strings.HasSuffix(filepath.ToSlash(strings.ToLower(canonRoot)), "/.t3/scratch")
 		projects = append(projects, T3Project{
-			ID:            id,
-			Title:         title,
-			WorkspaceRoot: root,
-			IsUmbrella:    isUmbrella,
-			IsScratch:     isScratch,
+			ID:              id,
+			Title:           title,
+			WorkspaceRoot:   root,
+			HasDefaultModel: strings.TrimSpace(r.DefaultModelSelection) != "",
+			IsUmbrella:      isUmbrella,
+			IsScratch:       isScratch,
 		})
 	}
 
@@ -552,6 +555,82 @@ func parseT3StartOutput(raw []byte) (threadID, projectID, webLink, title string)
 	return "", "", "", ""
 }
 
+func pickRecentT3ModelSelection(rows []sources.T3ModelSelectionRow, projectID string) (string, string) {
+	if len(rows) == 0 {
+		return "", ""
+	}
+	isOrch := func(m string) bool {
+		return strings.Contains(strings.ToLower(m), "orchestrator")
+	}
+	type cand struct {
+		prov      string
+		model     string
+		sameProj  bool
+		isUser    bool
+		notOrch   bool
+	}
+	valid := make([]cand, 0, len(rows))
+	for _, r := range rows {
+		prov, perr := validateT3FlagToken("t3_provider", r.Provider, false)
+		mod, merr := validateT3FlagToken("t3_model", r.Model, false)
+		if perr != nil || merr != nil || prov == "" || mod == "" {
+			continue
+		}
+		valid = append(valid, cand{
+			prov:     prov,
+			model:    mod,
+			sameProj: projectID != "" && strings.EqualFold(strings.TrimSpace(r.ProjectID), projectID),
+			isUser:   strings.EqualFold(strings.TrimSpace(r.CreatedBy), "user"),
+			notOrch:  !isOrch(mod),
+		})
+	}
+	if len(valid) == 0 {
+		return "", ""
+	}
+	match := func(pred func(cand) bool) (string, string, bool) {
+		for _, c := range valid {
+			if pred(c) {
+				return c.prov, c.model, true
+			}
+		}
+		return "", "", false
+	}
+	for _, pred := range []func(cand) bool{
+		func(c cand) bool { return c.sameProj && c.isUser && c.notOrch },
+		func(c cand) bool { return c.sameProj && c.notOrch },
+		func(c cand) bool { return c.isUser && c.notOrch },
+		func(c cand) bool { return c.notOrch },
+		func(c cand) bool { return c.sameProj },
+		func(c cand) bool { return true },
+	} {
+		if p, m, ok := match(pred); ok {
+			return p, m
+		}
+	}
+	return "", ""
+}
+
+func resolveT3ModelSelection(cleanEnv []string, dbPath string, matchedProj T3Project, explicitProv, explicitModel string) (string, string) {
+	prov, _ := validateT3FlagToken("t3_provider", explicitProv, false)
+	mod, _ := validateT3FlagToken("t3_model", explicitModel, false)
+	if prov != "" || mod != "" {
+		return prov, mod
+	}
+	envProv, perr := validateT3FlagToken("t3_provider", envValue(cleanEnv, envDejaT3Provider), false)
+	envMod, merr := validateT3FlagToken("t3_model", envValue(cleanEnv, envDejaT3Model), false)
+	if perr == nil && merr == nil && envProv != "" && envMod != "" {
+		return envProv, envMod
+	}
+	if matchedProj.HasDefaultModel {
+		return "", ""
+	}
+	rows, err := sources.ReadT3RecentModelSelections(dbPath)
+	if err != nil {
+		return "", ""
+	}
+	return pickRecentT3ModelSelection(rows, matchedProj.ID)
+}
+
 func buildT3DeepLink(envID, threadID string) string {
 	envID = strings.TrimSpace(envID)
 	threadID = strings.TrimSpace(threadID)
@@ -611,10 +690,11 @@ func (l *DesktopLauncher) launchT3(ctx context.Context, spec LaunchSpec) (OpenRe
 	if br, _ := validateT3FlagToken("t3_branch", spec.T3Branch, false); br != "" {
 		args = append(args, "--branch="+br)
 	}
-	if prov, _ := validateT3FlagToken("t3_provider", spec.T3Provider, false); prov != "" {
+	prov, mod := resolveT3ModelSelection(cleanEnv, dbPath, matchedProj, spec.T3Provider, spec.T3Model)
+	if prov != "" {
 		args = append(args, "--provider="+prov)
 	}
-	if mod, _ := validateT3FlagToken("t3_model", spec.T3Model, false); mod != "" {
+	if mod != "" {
 		args = append(args, "--model="+mod)
 	}
 	for _, rawOpt := range spec.T3Options {

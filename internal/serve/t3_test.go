@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -404,5 +405,117 @@ func TestDesktopLauncherLaunchT3AndHTTPProjectsAPI(t *testing.T) {
 	}
 	if got := buildT3DeepLink("env-1", "bad thread\nid"); got != "" {
 		t.Errorf("buildT3DeepLink accepted unsafe threadID: %q", got)
+	}
+}
+
+func TestLaunchT3AutoResolvesRecentModelSelectionWhenProjectHasNoDefault(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not in PATH")
+	}
+	tmp := t.TempDir()
+	t3Home := filepath.Join(tmp, ".t3")
+	userData := filepath.Join(t3Home, "userdata")
+	if err := os.MkdirAll(userData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(userData, "statev2.sqlite")
+	sql := `
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  workspace_root TEXT NOT NULL,
+  default_model_selection_json TEXT,
+  deleted_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  default_provider TEXT NOT NULL,
+  provider_instance_id TEXT,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT,
+  payload_json TEXT NOT NULL
+);
+INSERT INTO projection_projects VALUES ('proj-null', 'umbrella', '` + tmp + `', NULL, NULL);
+INSERT INTO projection_projects VALUES ('proj-set', 'deja-vu', '` + filepath.Join(tmp, "deja-vu") + `', '{"provider":"codex","model":"gpt-5"}', NULL);
+INSERT INTO orchestration_v2_projection_threads VALUES ('t-sub', 'proj-null', 'acpRegistry', 'agy-acp', '2026-12-16T16:40:00Z', NULL, '{"createdBy":"agent","lineage":{"relationshipToParent":"subagent"},"modelSelection":{"model":"sub-model"}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('t-orch', 'proj-null', 'acpRegistry', 'agy-acp', '2026-12-16T16:35:00Z', NULL, '{"createdBy":"user","modelSelection":{"model":"gemini-pro-orchestrator-neon"}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('t-user', 'proj-null', 'acpRegistry', 'agy-acp', '2026-12-16T16:30:00Z', NULL, '{"createdBy":"user","modelSelection":{"model":"gemini-4-neon"}}');
+`
+	cmd := exec.Command("sqlite3", dbPath, sql)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed: %v: %s", err, out)
+	}
+
+	var gotArgs []string
+	launcher := &DesktopLauncher{
+		lookPath: func(bin string, _ []string) (string, error) {
+			if bin == "t3" {
+				return "/fake/bin/t3", nil
+			}
+			return "", os.ErrNotExist
+		},
+		environ: func() []string { return []string{"HOME=" + tmp, "DEJA_T3_HOME=" + t3Home, "PATH=/fake/bin"} },
+		homeDir: func() string { return tmp },
+		runT3: func(_ context.Context, _ string, args []string, _ string, _ []string) ([]byte, []byte, error) {
+			gotArgs = append([]string(nil), args...)
+			return []byte(`{"threadId":"thr-auto-1","projectId":"proj-null"}`), nil, nil
+		},
+	}
+
+	// 1. Project with NULL default_model_selection_json inherits recent non-orchestrator user model.
+	if _, err := launcher.Launch(context.Background(), LaunchSpec{
+		Harness:   "ai-mode",
+		ID:        "abc12345",
+		Target:    "transmute",
+		Launcher:  "t3",
+		T3Project: "proj-null",
+		Seed:      "seed body",
+		Title:     "auto model test",
+	}); err != nil {
+		t.Fatalf("Launch(proj-null): %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--provider=agy-acp") || !strings.Contains(joined, "--model=gemini-4-neon") {
+		t.Errorf("expected auto-resolved --provider=agy-acp --model=gemini-4-neon, got %q", joined)
+	}
+
+	// 2. Project WITH default_model_selection_json does not force --provider/--model.
+	gotArgs = nil
+	if _, err := launcher.Launch(context.Background(), LaunchSpec{
+		Harness:   "ai-mode",
+		ID:        "abc12345",
+		Target:    "transmute",
+		Launcher:  "t3",
+		T3Project: "proj-set",
+		Seed:      "seed body",
+		Title:     "default set test",
+	}); err != nil {
+		t.Fatalf("Launch(proj-set): %v", err)
+	}
+	joined = strings.Join(gotArgs, " ")
+	if strings.Contains(joined, "--provider=") || strings.Contains(joined, "--model=") {
+		t.Errorf("project with default model should not force --provider/--model, got %q", joined)
+	}
+
+	// 3. Env override DEJA_T3_PROVIDER + DEJA_T3_MODEL takes precedence over auto-resolved fallback.
+	launcher.environ = func() []string {
+		return []string{"HOME=" + tmp, "DEJA_T3_HOME=" + t3Home, "PATH=/fake/bin", "DEJA_T3_PROVIDER=codex", "DEJA_T3_MODEL=gpt-5.4"}
+	}
+	gotArgs = nil
+	if _, err := launcher.Launch(context.Background(), LaunchSpec{
+		Harness:   "ai-mode",
+		ID:        "abc12345",
+		Target:    "transmute",
+		Launcher:  "t3",
+		T3Project: "proj-null",
+		Seed:      "seed body",
+		Title:     "env override test",
+	}); err != nil {
+		t.Fatalf("Launch(env override): %v", err)
+	}
+	joined = strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--provider=codex") || !strings.Contains(joined, "--model=gpt-5.4") {
+		t.Errorf("expected env override --provider=codex --model=gpt-5.4, got %q", joined)
 	}
 }

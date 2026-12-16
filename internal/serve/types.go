@@ -113,11 +113,12 @@ type LaunchSpec struct {
 // WorkspaceRoot is retained server-side for directory matching and omitted from
 // HTTP JSON responses so local host paths are never exposed over /api/t3/projects.
 type T3Project struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	WorkspaceRoot string `json:"-"`
-	IsUmbrella    bool   `json:"is_umbrella,omitempty"`
-	IsScratch     bool   `json:"is_scratch,omitempty"`
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	WorkspaceRoot   string `json:"-"`
+	HasDefaultModel bool   `json:"-"`
+	IsUmbrella      bool   `json:"is_umbrella,omitempty"`
+	IsScratch       bool   `json:"is_scratch,omitempty"`
 }
 
 // T3ProjectsResponse is the wire payload for GET /api/t3/projects.
