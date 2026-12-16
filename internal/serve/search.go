@@ -31,6 +31,7 @@ const (
 	defaultSearchLimit = 30
 	maxSearchLimit     = 200
 	searchPoolWindow   = 40
+	searchPoolCap      = 80
 	maxTouchedBadges   = 4
 	maxDisplayCommands = 2
 	maxChildrenShown   = 12
@@ -1199,6 +1200,8 @@ func (e *Engine) lookupTextHitsWithIDF(stamp string, pq ParsedQuery) (map[string
 	res, err := index.SearchDetailed(e.cfg.IndexDir, query.Options{
 		Query:      lexQuery,
 		Window:     searchPoolWindow,
+		PoolCap:    searchPoolCap,
+		ExactOnly:  true,
 		Harness:    harnessOpt,
 		Since:      sinceOpt,
 		Now:        nowOpt,

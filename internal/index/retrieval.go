@@ -199,7 +199,7 @@ func searchDetailedRead(dir string, o query.Options) (SearchResult, error) {
 		// this check dropped it again (#2125).
 		var misses int
 		ss, misses, err = scanRecordsTextMisses(dir, m, o, postingOffsets(posts), fallbackVariants)
-		if err == nil && unread != nil {
+		if err == nil && unread != nil && o.PoolCap <= 0 {
 			var more []model.Session
 			if more, err = verifyUnread(dir, m, o, fallbackVariants, ss, pool, misses == 0); len(more) > 0 {
 				// Read now, so ranked with the rest; the scope's own matches

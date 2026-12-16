@@ -1816,10 +1816,21 @@ test('Phase-Boundary Split UI: Split -> Fresh T3 gated on turns >= 12, preview d
   const longSplitBtn = cards[1].querySelector('.row-act-split');
   assert.ok(longSplitBtn, 'expected .row-act-split on 30-turn card');
 
-  // Open long session in Reader -> #reader-split-t3-btn is visible.
+  // Card Ref button copies clean [Deja: "<title>"; id=<harness>:<id>] tag with 0 /api/open calls.
+  const cardRefBtn = cards[1].querySelector('.row-act-ref');
+  assert.ok(cardRefBtn, 'expected .row-act-ref on card');
+  cardRefBtn.click();
+  await h.flush();
+  assert.equal(openBodies.length, 0);
+  assert.equal(h.clipboardWrites[h.clipboardWrites.length - 1].text, '[Deja: "Long 30-turn multi-phase session"; id=claude:long30]');
+
+  // Open long session in Reader -> #reader-split-t3-btn and #reader-ref-btn work cleanly.
   cards[1].click();
   await h.flush();
   assert.equal(h.byId.get('reader-split-t3-btn').hidden, false);
+  h.byId.get('reader-ref-btn').click();
+  await h.flush();
+  assert.equal(h.clipboardWrites[h.clipboardWrites.length - 1].text, '[Deja: "Long 30-turn multi-phase session"; id=claude:long30]');
 
   // Click #reader-split-t3-btn -> opens preview dialog and fetches /api/transmute/preview?mode=split&to=t3.
   h.byId.get('reader-split-t3-btn').click();

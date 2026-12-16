@@ -31,10 +31,11 @@ import (
 const (
 	queryVecCacheCap           = 64
 	semCosineCacheCap          = 64
-	defaultSemanticProbeLimit  = 600 * time.Millisecond
-	defaultSemanticRescueLimit = 4500 * time.Millisecond
+	defaultSemanticProbeLimit  = 60 * time.Millisecond
+	defaultSemanticRescueLimit = 90 * time.Millisecond
+	asyncSemanticWarmLimit     = 4500 * time.Millisecond
 	semanticBreakerCooldown    = 15 * time.Second
-	semanticTimeoutCooldown    = 3 * time.Second
+	semanticTimeoutCooldown    = 30 * time.Second
 	maxSemanticQueryRunes      = 1024
 	maxSemanticRescue          = 20
 	semanticSampleCap          = 512
@@ -1108,7 +1109,7 @@ func (e *Engine) maybeWarmQueryVectorAsync(dim int, settings embedSettings, norm
 		if isClosed || e.isBreakerOpen(settings.url) {
 			return
 		}
-		vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery, defaultSemanticRescueLimit)
+		vec, status, err := e.requestQueryEmbedding(settings, settings.queryPrefix+normQuery, asyncSemanticWarmLimit)
 		if err != nil {
 			if !errors.Is(err, context.DeadlineExceeded) && (status == 0 || status >= 500 || status == http.StatusTooManyRequests) {
 				e.tripBreaker(settings.url, semanticBreakerCooldown)

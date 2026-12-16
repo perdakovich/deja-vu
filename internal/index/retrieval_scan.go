@@ -314,6 +314,9 @@ func poolPostings(posts []posting, m Manifest, o query.Options, holding int) poo
 		return all
 	}
 	n := search.PoolSize(o.Window)
+	if o.PoolCap > 0 && o.PoolCap < n {
+		n = o.PoolCap
+	}
 	records := map[uint32]int{}
 	for _, p := range posts {
 		records[p.Sid]++

@@ -136,6 +136,10 @@ type Options struct {
 	// that can reach the page: scoring every session a common word matched
 	// took 22 s and 2.6 GB on a 40k-session store (#5467).
 	Window int `json:"-"`
+	// PoolCap optionally caps the number of top-ranked sessions decoded from
+	// records.bin under Window (and skips the unread length-estimation sample).
+	// Interactive HTTP UI search sets this so common words stay <150ms.
+	PoolCap int `json:"-"`
 	// Unread describes the matching sessions retrieval left out under Window.
 	// Ranking needs their number and length for BM25's corpus figures, and
 	// the total needs their number.

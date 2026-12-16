@@ -1639,6 +1639,24 @@
     return ok;
   }
 
+  function buildDejaRefTag(item) {
+    if (!item || !item.id) return '';
+    const harness = String(item.harness || '').trim();
+    const id = String(item.id || '').trim();
+    const fullId = harness ? `${harness}:${id}` : id;
+    const rawTitle = String(item.title || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\[\]"]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const clipped = rawTitle.length > 72 ? `${rawTitle.slice(0, 71)}…` : rawTitle;
+    if (clipped) {
+      return `[Deja: "${clipped}"; id=${fullId}]`;
+    }
+    const shortId = String(item.short_id || id.slice(0, 12)).trim();
+    return `[Deja: ${harness ? `${harness}:` : ''}${shortId}; id=${fullId}]`;
+  }
+
   function flashCopyButton(btn, ok, fallbackMinW) {
     if (!btn) return;
     lockButtonMinWidth(btn, fallbackMinW);
@@ -2532,8 +2550,13 @@
           : 'opened in st');
       if (btn) {
         btn.dataset.state = 'opened';
-        setTimeout(() => {
+        const prevLabel = btn.dataset.origLabel || btn.textContent;
+        btn.dataset.origLabel = prevLabel;
+        if (btn._openTimer) clearTimeout(btn._openTimer);
+        btn._openTimer = setTimeout(() => {
           if (btn.dataset.state === 'opened') delete btn.dataset.state;
+          if (btn.dataset.origLabel) btn.textContent = btn.dataset.origLabel;
+          btn._openTimer = null;
         }, 1800);
       }
       const t3Link = payload && payload.t3_link ? String(payload.t3_link) : '';
@@ -2546,6 +2569,10 @@
         linkCopied = await writeClipboardString(t3Link);
         if (linkCopied) {
           toastMsg = `${label} · link copied`;
+          if (btn) {
+            const orig = (btn.dataset.origLabel || '').trim();
+            btn.textContent = orig.length <= 6 ? '✓ T3' : '✓ T3 copied';
+          }
         }
       }
       showStatus(toastMsg, 'ok');
@@ -4206,13 +4233,29 @@
             'Split ↗'
           )
         : null,
+      ep.id
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'row-act row-act-ref',
+              title: 'Copy [Deja: ...] reference for T3 chat (0 sidebar threads)',
+              onClick: (ev) => {
+                ev.stopPropagation();
+                selectEpisode(index, false);
+                copyText(buildDejaRefTag(ep), ev.currentTarget, 'Copied T3 ref');
+              },
+            },
+            'Ref'
+          )
+        : null,
       canTransmute && state.t3 && state.t3.available
         ? el(
             'button',
             {
               type: 'button',
               className: 'row-act row-act-t3',
-              title: 'Drive in T3 Code',
+              title: 'Wake as live T3 thread & copy t3-thread:// link',
               onClick: (ev) => {
                 ev.stopPropagation();
                 selectEpisode(index, false);
@@ -9542,6 +9585,7 @@
     const nextBtn = document.getElementById('reader-next-match');
     const foldBtn = document.getElementById('reader-fold-work');
     const openBtn = document.getElementById('reader-open-btn');
+    const readerRefBtn = document.getElementById('reader-ref-btn');
     const readerT3Btn = document.getElementById('reader-t3-btn');
     const readerSplitT3Btn = document.getElementById('reader-split-t3-btn');
     const readerT3Project = document.getElementById('reader-t3-project');
@@ -9568,6 +9612,14 @@
       openBtn.addEventListener('click', () => {
         const s = state.reader.session;
         if (s && isOpenable(s)) triggerOpenSession(s, 'auto', openBtn);
+      });
+    }
+    if (readerRefBtn) {
+      readerRefBtn.addEventListener('click', () => {
+        const s = state.reader.session;
+        if (s && s.id) {
+          copyText(buildDejaRefTag(s), readerRefBtn, 'Copied T3 ref');
+        }
       });
     }
     if (readerT3Btn) {

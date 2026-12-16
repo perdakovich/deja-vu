@@ -486,6 +486,10 @@ code {
   color: var(--hi);
 }
 
+.row-act-ref {
+  color: var(--hi);
+}
+
 .row-act-split {
   border-color: var(--amber-line);
   color: var(--hi);
@@ -3508,6 +3512,13 @@ html:not([data-kb-nav="1"]) .recall-row:hover {
   .topic-row-head {
     flex-wrap: wrap;
     gap: 4px;
+  }
+
+  .ep-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .colophon-keys {
