@@ -2,7 +2,6 @@ package sources
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -437,7 +436,9 @@ func zstdDecode(frame []byte) ([]byte, error) {
 	if len(frame) == 0 {
 		return nil, errors.New("zed: empty thread body")
 	}
-	cmd := proc.CommandContext(context.Background(), "zstd", "-d", "-c", "-q")
+	ctx, cancel := zstdCmdContext()
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "zstd", "-d", "-c", "-q")
 	cmd.Stdin = bytes.NewReader(frame)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out

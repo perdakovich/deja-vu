@@ -58,8 +58,17 @@ func zstdDecodeFile(path, harness string, raw []byte) ([]byte, error) {
 	return kept, nil
 }
 
+func zstdCmdContext() (context.Context, context.CancelFunc) {
+	if budget := storeReadBudget(); budget > 0 {
+		return context.WithTimeout(context.Background(), budget)
+	}
+	return context.Background(), func() {}
+}
+
 func zstdRun(in []byte) (out []byte, stderr string, err error) {
-	cmd := proc.CommandContext(context.Background(), "zstd", "-d", "-c", "-q")
+	ctx, cancel := zstdCmdContext()
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "zstd", "-d", "-c", "-q")
 	cmd.Stdin = bytes.NewReader(in)
 	var o, e bytes.Buffer
 	cmd.Stdout = &o
@@ -83,7 +92,9 @@ func zstdScan(path, harness string, scan func(io.Reader) error) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	cmd := proc.CommandContext(context.Background(), "zstd", "-d", "-c", "-q")
+	ctx, cancel := zstdCmdContext()
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "zstd", "-d", "-c", "-q")
 	cmd.Stdin = f
 	out, err := cmd.StdoutPipe()
 	if err != nil {

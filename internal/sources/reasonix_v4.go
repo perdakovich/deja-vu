@@ -2,7 +2,6 @@ package sources
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -153,7 +152,9 @@ func reasonixV4FramesOneByOne(frames [][]byte, sizes []int) ([][]byte, error) {
 }
 
 func reasonixZstd(in []byte) ([]byte, error) {
-	cmd := proc.CommandContext(context.Background(), "zstd", "-d", "-c", "-q")
+	ctx, cancel := zstdCmdContext()
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "zstd", "-d", "-c", "-q")
 	cmd.Stdin = bytes.NewReader(in)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out

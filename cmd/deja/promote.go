@@ -158,8 +158,10 @@ func runPromote(dir string, args []string, stdout io.Writer) error {
 	// never builds — until some other command happened to run (#910).
 	if index.Manual() {
 		fmt.Fprintln(os.Stderr, "deja: the note is written; automatic indexing is off, so it is searchable after the next `deja index`")
-	} else if err := index.EnsureForSearch(dir, search.Options{All: true}, false, noteIndexNarration(dir)); err != nil {
+	} else if busy, err := index.EnsureForSearchNoWait(dir, search.Options{All: true}, noteIndexNarration(dir)); err != nil {
 		fmt.Fprintf(os.Stderr, "deja: the note is written; the index could not be updated yet — %v\n", err)
+	} else if busy {
+		fmt.Fprintln(os.Stderr, "deja: the note is written; another build holds the index, so it is searchable after the next refresh")
 	}
 	// Promoting a session that was forgotten writes the note back to disk, but
 	// a tombstone lifts only through unforget by design — so the note stayed
